@@ -35,7 +35,7 @@ import {
   hostPlatformServices,
   loadWindowsPipeSecurity,
 } from '@canopy/core-platform';
-import { createNativeSecretProtectionOwner } from '@canopy/core-platform/secret-protection/owner';
+import { createSecretProtectionOwner } from '@canopy/core-platform/secret-protection/owner';
 import {
   CanopyDaemonUsageError,
   parseCanopyDaemonArguments,
@@ -215,7 +215,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     if (!(error instanceof CanopyDaemonUsageError)) throw error;
     return {
       code: EXIT_USAGE,
-      message: `${error.message}\nUsage: --data-root <path> --runtime-mode <prod|rc|dev>`,
+      message: `${error.message}\nUsage: --data-root <path> --runtime-mode <prod|rc|dev> [--lifetime <service|session>]`,
     };
   }
   if (typeof __CANOPY_DAEMON_SECURE_DIR_NAMES__ === 'undefined')
@@ -414,24 +414,26 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         : __CANOPY_DAEMON_CLOUD_ENDPOINT__),
   );
   const heapGuard = startDaemonHeapGuard({ host: 'core-daemon' });
+  const secureDataRoot = resolveSecureDataDir({
+    dataRoot: options.dataRoot,
+    environment: process.env,
+  }).path;
   const daemon = await startCanopyDaemon({
     startupSignal: stops.signal,
     startupTiming,
     heapGuard,
     recordStartupSeal: (sealed) => lifetime.recordSeal(sealed),
     nativeProtectionFor: (platform, identity) =>
-      createNativeSecretProtectionOwner({
+      createSecretProtectionOwner({
         ...identity,
         ...buildIdentity,
         os: platform.os,
         supervision: platform.supervision,
         secureFiles: platform.secureFiles,
+        secureDataRoot,
       }),
     ...options,
-    secureDataRoot: resolveSecureDataDir({
-      dataRoot: options.dataRoot,
-      environment: process.env,
-    }).path,
+    secureDataRoot,
     legacyPatPaths: resolveLegacyPatPaths({
       dataRoot: options.dataRoot,
       environment: process.env,

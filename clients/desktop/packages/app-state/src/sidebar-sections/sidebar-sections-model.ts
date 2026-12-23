@@ -13,14 +13,18 @@ import {
   DEFAULT_SIDEBAR_SECTION_LAYOUT,
   isSidebarSectionId,
   normalizeSidebarBotOrder,
+  normalizeSidebarPinnedChatOrder,
+  normalizeSidebarPinnedChatOrderList,
   normalizeSidebarSectionLayout,
   sameSidebarBotOrder,
+  sameSidebarPinnedChatOrderList,
   sameSidebarSectionLayout,
+  type SidebarPinnedChatOrder,
   type SidebarSectionId,
   type SidebarSectionLayout,
 } from '@canopy/protocol/sidebar';
 
-export type { SidebarSectionId, SidebarSectionLayout };
+export type { SidebarPinnedChatOrder, SidebarSectionId, SidebarSectionLayout };
 
 /** A section's ordering mode, structurally the protocol's `SidebarSortMode`. */
 export type SidebarSectionSortMode = 'manual' | 'last-updated';
@@ -74,6 +78,8 @@ export interface SidebarSectionsPrefs {
   readonly projectVisibility: Readonly<Record<string, boolean>>;
   /** The sections' order and the ones the user hid. */
   readonly layout: SidebarSectionLayout;
+  /** Manual cross-folder order for hoisted pinned chats, keyed by context. */
+  readonly pinnedChatOrder: SidebarPinnedChatOrder;
   /**
    * The Bot ids in the order the person dragged them into (CAN-10632);
    * empty keeps the Bots section's usual order.
@@ -86,6 +92,7 @@ export const DEFAULT_SIDEBAR_SECTIONS_PREFS: SidebarSectionsPrefs = {
   sort: {},
   projectVisibility: {},
   layout: DEFAULT_SIDEBAR_SECTION_LAYOUT,
+  pinnedChatOrder: {},
   botOrder: [],
 };
 
@@ -109,6 +116,11 @@ export type SidebarSectionsPatch =
   | {
       readonly kind: 'layout';
       readonly value: SidebarSectionLayout;
+    }
+  | {
+      readonly kind: 'pinned-chat-order';
+      readonly contextKey: string;
+      readonly value: readonly string[];
     }
   | {
       readonly kind: 'bot-order';
@@ -145,6 +157,21 @@ export function applySidebarSectionsPatch(
       return sameSidebarSectionLayout(prefs.layout, patch.value)
         ? prefs
         : { ...prefs, layout: patch.value };
+    case 'pinned-chat-order': {
+      if (patch.contextKey.length === 0) return prefs;
+      const nextList = normalizeSidebarPinnedChatOrderList(patch.value);
+      const currentList = prefs.pinnedChatOrder[patch.contextKey];
+      if (sameSidebarPinnedChatOrderList(currentList, nextList)) return prefs;
+      const nextOrder: Record<string, readonly string[]> = {
+        ...prefs.pinnedChatOrder,
+      };
+      if (nextList.length === 0) {
+        delete nextOrder[patch.contextKey];
+      } else {
+        nextOrder[patch.contextKey] = nextList;
+      }
+      return { ...prefs, pinnedChatOrder: nextOrder };
+    }
     case 'bot-order':
       return sameSidebarBotOrder(prefs.botOrder, patch.value)
         ? prefs
@@ -217,6 +244,8 @@ export function parseSidebarSectionsPrefs(
     layout:
       normalizeSidebarSectionLayout(value.layout) ??
       DEFAULT_SIDEBAR_SECTION_LAYOUT,
+    pinnedChatOrder:
+      normalizeSidebarPinnedChatOrder(value.pinnedChatOrder) ?? {},
     botOrder: normalizeSidebarBotOrder(value.botOrder),
   };
 }

@@ -1,7 +1,12 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { create } from 'zustand';
+import { LIVE_COLLABORATION_JOIN_NOT_FOUND } from '@canopy/ui-app/sharing/live-collaboration-copy';
+import { addToast } from '@/stores/toastStore';
 import { LiveShareCommentChangeSchema } from '@canopy/protocol/canopy-core';
-import { mentionsLiveSharePerson } from '@canopy/ui-app/sharing';
+import {
+  mentionsLiveSharePerson,
+  type LiveShareRemoveFromSidebarResult,
+} from '@canopy/ui-app/sharing';
 import { z } from 'zod';
 import type {
   LiveShareKeyedPerson,
@@ -193,10 +198,69 @@ export function onLiveShareFrames(
   };
 }
 
+/**
+ * How long the invite email's Join waits for its share to be listed: main
+ * reads the list again as it delivers the link, which claims an invite the
+ * account can now take.
+ */
+export const LIVE_SHARE_JOIN_WAIT_MS = 30_000;
+
+/**
+ * The share the invite email's Join asked for (CAN-10741), until the list
+ * holds it or the wait ends. Only a listed share opens, and only for this
+ * one request: a share listed later doesn't open over the person's work.
+ */
+let pendingOpen: {
+  readonly shareId: string;
+  readonly timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function clearPendingOpen(): void {
+  if (pendingOpen === null) return;
+  clearTimeout(pendingOpen.timer);
+  pendingOpen = null;
+}
+
+function openPendingShare(): void {
+  if (pendingOpen === null) return;
+  const { shareId } = pendingOpen;
+  const row = useLiveShareViewerStore
+    .getState()
+    .rows.find((candidate) => candidate.shareId === shareId);
+  if (row === undefined) return;
+  clearPendingOpen();
+  // Join asked for it, so a row hidden here comes back with the view.
+  useLiveShareViewerStore.setState((state) => {
+    if (!state.dismissed.has(row.grantId)) return state;
+    const dismissed = new Set(state.dismissed);
+    dismissed.delete(row.grantId);
+    return { dismissed };
+  });
+  openLiveShare(row.grantId);
+}
+
+function requestOpenShare(shareId: string): void {
+  clearPendingOpen();
+  pendingOpen = {
+    shareId,
+    timer: setTimeout((): void => {
+      pendingOpen = null;
+      addToast(LIVE_COLLABORATION_JOIN_NOT_FOUND, 'info', undefined, {
+        suppressOsNotification: true,
+      });
+    }, LIVE_SHARE_JOIN_WAIT_MS),
+  };
+  openPendingShare();
+}
+
 function apply(event: LiveShareViewerEvent): void {
   switch (event.type) {
     case 'sharedWithMe':
       useLiveShareViewerStore.setState({ rows: event.shares });
+      openPendingShare();
+      return;
+    case 'openShare':
+      requestOpenShare(event.shareId);
       return;
     case 'status':
       useLiveShareViewerStore.setState((state) => {
@@ -229,6 +293,9 @@ function apply(event: LiveShareViewerEvent): void {
     case 'ownerPresenceChanged':
       return;
     case 'reset':
+      // A pending Join outlives an account change: someone signed out when
+      // Join arrived signs in, and only the new account's own list can match
+      // it, so the entry opens once that list holds it.
       useLiveShareViewerStore.setState({
         rows: [],
         openGrantId: null,
@@ -256,6 +323,7 @@ export function startLiveShareViewer(): void {
       // main's own rows, as it pushes them in `sharedWithMe`.
       const rows: LiveShareSharedWithMeRow[] = result.value.filter(isRow);
       useLiveShareViewerStore.setState({ rows });
+      openPendingShare();
     })
     .catch((error: unknown) => {
       reportClientAppError(error, { source: 'live-share-viewer' });
@@ -281,6 +349,25 @@ export function closeLiveShare(): void {
   // Every navigation calls this: with no share open, notify no subscriber.
   if (useLiveShareViewerStore.getState().openGrantId === null) return;
   useLiveShareViewerStore.setState({ openGrantId: null });
+}
+
+/**
+ * Removes a share from this person's sidebar on the web (CAN-10738): every
+ * one of their desktops stops listing it, and the owner's grant stands.
+ */
+export async function removeLiveShareFromSidebar(
+  grantId: string,
+): Promise<LiveShareRemoveFromSidebarResult> {
+  const result = await window.api.liveShare.viewer({
+    type: 'dismiss',
+    grantId,
+  });
+  if (!result.ok) return { ok: false, message: result.message };
+  useLiveShareViewerStore.setState((state) => ({
+    openGrantId: state.openGrantId === grantId ? null : state.openGrantId,
+    rows: state.rows.filter((row) => row.grantId !== grantId),
+  }));
+  return { ok: true };
 }
 
 export function dismissLiveShare(grantId: string): void {

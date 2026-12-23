@@ -39,6 +39,7 @@ import {
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 import { assertShareScopeTarget } from '../lib/share-scope-target';
+import type { DialogReadBound } from './daemon-share-targets-route';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 
 export { CanopyCloudClientError };
@@ -833,8 +834,13 @@ export async function revokePipelinePublicShare(
 export async function listSharedOrganizations(
   params: ListSharedOrganizationsRequest,
   /** A dialog's bound (`withDialogReadBound`, CAN-9628); none otherwise. */
-  bound?: { readonly timeoutMs: number; readonly signal: AbortSignal },
+  bound?: DialogReadBound,
 ): Promise<ListSharedOrganizationsPayload> {
+  // CAN-9910: core-daemon reads the list on its Cloud account.
+  if (daemonSharing)
+    return (
+      await import('./daemon-share-targets-route')
+    ).pipelineShareTargetsDaemon.organizations(params, bound);
   const query = new URLSearchParams();
   if (params.limit !== undefined) {
     query.set('limit', String(params.limit));
@@ -853,8 +859,13 @@ export async function listSharedOrganizations(
 export async function listSharedTeams(
   params: ListSharedTeamsRequest,
   /** A dialog's bound (`withDialogReadBound`, CAN-9628); none otherwise. */
-  bound?: { readonly timeoutMs: number; readonly signal: AbortSignal },
+  bound?: DialogReadBound,
 ): Promise<ListSharedTeamsPayload> {
+  // CAN-9910: core-daemon reads the list on its Cloud account.
+  if (daemonSharing)
+    return (
+      await import('./daemon-share-targets-route')
+    ).pipelineShareTargetsDaemon.teams(params, bound);
   const query = new URLSearchParams();
   if (params.id) query.set('id', params.id);
   if (params.limit !== undefined) {

@@ -1,5 +1,8 @@
 import { CORE_PIPELINE_DEFINITION_OPERATIONS } from '@canopy/core-runtime/node/pipeline/daemon';
-import { CORE_PIPELINE_SHARED_OPERATIONS } from '@canopy/protocol/canopy-core';
+import {
+  CORE_PIPELINE_SHARE_TARGET_OPERATIONS,
+  CORE_PIPELINE_SHARED_OPERATIONS,
+} from '@canopy/protocol/canopy-core';
 import { CORE_PIPELINE_PROJECT_OPERATIONS } from '../pipeline-projects';
 import type { DaemonRouteRegistryDomain } from './types';
 
@@ -19,6 +22,8 @@ const CORE_PIPELINE_PACKAGE_INSTALL_WRITE_OPERATIONS: readonly string[] = [
 export const PIPELINES_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
   leaseBoundOperations: [
     ...CORE_PIPELINE_SHARED_OPERATIONS,
+    // CAN-9910: the share pickers' lists and cloud runs availability.
+    ...CORE_PIPELINE_SHARE_TARGET_OPERATIONS,
     'core.pipeline.package.installs.list',
     'core.pipeline.package.readiness.get',
     'core.pipeline.package.readiness.review',

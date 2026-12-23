@@ -6,6 +6,7 @@ import {
   killUnreapedLeaderGroup,
   PROCESS_TABLE_READ_BOUND_MS,
   ProvenProcessGroups,
+  type ProcessGroupTableReader,
 } from '@canopy/core-platform/execution-host/process-group';
 import {
   EXECUTION_HOST_MAX_OWNED_GROUPS,
@@ -22,7 +23,7 @@ import {
 } from '@canopy/execution-engine/node/agent-host/process/codex-app-server-process-registry';
 import { killChildProcessGroup } from '@canopy/execution-engine/node/lib/process-kill';
 import { CodexCapabilityStore } from '../../codex-runtime/capability-store';
-import { agentSecretSandboxDeniedReadPaths } from '../../codex-runtime/confined-sandbox';
+import { daemonHostSandboxDeniedReadPaths } from '../../codex-runtime/confined-sandbox';
 import {
   configureCodexRuntimeHostHooks,
   getCodexRuntimeHostHooks,
@@ -46,9 +47,9 @@ import {
  * no member is left, since a leader that exits on SIGTERM can leave children
  * running in it. A group is declared as its leader spawns, then only ever
  * signalled while it is proven to be the one this host started
- * (`ProvenProcessGroups`): an emptied group's ID can come back as an
- * unrelated group, which is never signalled. The record of each group's
- * members is refreshed at once, then every second (every 100 ms once its
+ * by a fresh table read or its own unreaped child. An empty group's ID
+ * can come back as an unrelated group, which is never signalled. Each group's
+ * member list is refreshed at once, then every second (every 100 ms once its
  * leader is gone), so a member started later keeps the proof. At most
  * {@link EXECUTION_HOST_MAX_OWNED_GROUPS} groups are owned: past that a new
  * app-server is killed at once and logged, which fails the run. The host's
@@ -58,11 +59,11 @@ import {
  * forks or exits unrecorded, then re-reads once and SIGKILLs (then SIGCONTs)
  * what that read proves (`ProvenProcessGroups.freezeAndKill`), and again on
  * each fresh read that still proves a group, within the same time budget,
- * since a read past its bound proves nothing. Each group
- * is tied to the app-server that declared it, by PID and the leader's
- * start time once read, so a later app-server given the same PID never
- * inherits the old one's group. Under the execution host shell each owned
- * group is also declared
+ * since a read past its bound proves nothing. If either read misses a
+ * group, the host can still kill it while its own leader pins the ID.
+ * Each group is tied to its app-server by PID and, once read, start time.
+ * A later app-server given the same PID never inherits the old group.
+ * Under the execution host shell each owned group is also declared
  * to the shell as it spawns and again with its proven members, and the shell
  * SIGKILLs the groups it can still prove whenever the entry ends (a memory
  * limit included). An
@@ -89,7 +90,6 @@ export interface DaemonAgentHostCodexRuntime {
 interface DaemonAgentHostCodexRuntimeInstance extends DaemonAgentHostCodexRuntime {
   own(proc: ChildProcess): void;
   release(proc: ChildProcess): void;
-  refresh(): Promise<void>;
   bindRegistry(): void;
 }
 
@@ -116,6 +116,8 @@ const STOP_SETTLE_TICK_MS = 25;
 
 function createInstance(
   dataRoot: () => string,
+  secureDataRoot?: string,
+  read?: ProcessGroupTableReader,
 ): DaemonAgentHostCodexRuntimeInstance {
   let runtime: CodexRuntimeService | undefined;
   let registryBound = false;
@@ -132,10 +134,15 @@ function createInstance(
   const ownedGroups = new ProvenProcessGroups({
     max: EXECUTION_HOST_MAX_OWNED_GROUPS,
     log,
+    read,
     onRefresh: ({ proven, gone }): void => {
       for (const pgid of gone) {
         leaderless.delete(pgid);
-        leaders.delete(pgid);
+        // An incomplete table can drop a group even before shutdown.
+        // Keep the child handle until exit, independently of table proof.
+        const leader = leaders.get(pgid);
+        if (!leader || leader.exitCode !== null || leader.signalCode !== null)
+          leaders.delete(pgid);
         releaseExecutionHostProcessGroup(pgid);
       }
       for (const pgid of proven)
@@ -176,19 +183,25 @@ function createInstance(
     registerCodexAppServerProcess(proc);
     if (hostOperatingSystem() === 'win32' || proc.pid === undefined) return;
     const pgid = proc.pid;
-    // Until Node reaps the leader its PID, so its group's ID, can't be reused.
+    // This vetoes a bare declaration once Node reports exit. The two
+    // fields alone are insufficient to signal outside the check phase.
     const unreaped = (): boolean =>
       proc.exitCode === null && proc.signalCode === null;
-    if (ownedGroups.declare(pgid, unreaped)) {
+    if (
+      (leaders.has(pgid) || leaders.size < EXECUTION_HOST_MAX_OWNED_GROUPS) &&
+      ownedGroups.declare(pgid, unreaped)
+    ) {
       leaders.set(pgid, proc);
       leaderless.delete(pgid);
       ownExecutionHostProcessGroup(pgid, []);
       scheduleRefresh(0);
       return;
     }
-    log(`Stopped Codex app-server ${pgid}: its process group is not owned.`);
-    // The leader is this host's unreaped child (no event loop turn has passed
-    // since its spawn), so neither its PID nor its group can have been reused.
+    log(
+      `Stopped Codex app-server ${pgid}: the host reached its limit of ${EXECUTION_HOST_MAX_OWNED_GROUPS} groups.`,
+    );
+    // startProcess calls this hook synchronously after spawn, before
+    // libuv can reap this child, even if we spawned inside an exit handler.
     killUnreapedLeaderGroup(pgid);
     proc.kill('SIGKILL');
   }
@@ -201,6 +214,10 @@ function createInstance(
   function release(proc: ChildProcess): void {
     unregisterCodexAppServerProcess(proc);
     if (proc.pid === undefined || leaders.get(proc.pid) !== proc) return;
+    if (!ownedGroups.has(proc.pid)) {
+      leaders.delete(proc.pid);
+      return;
+    }
     leaderless.add(proc.pid);
     scheduleRefresh(LEADERLESS_REFRESH_MS);
   }
@@ -265,8 +282,12 @@ function createInstance(
       // An app-server's stderr can name the routed request URL, whose path
       // carries the route capability; the host logs none of it.
       logAppServerStderr: (): void => {},
-      // Report-only helpers can't read any chat's agent secrets.
-      sandboxDeniedReadPaths: () => agentSecretSandboxDeniedReadPaths([root]),
+      // Report-only helpers can't read any chat's agent secrets or the
+      // server vault key.
+      sandboxDeniedReadPaths: () =>
+        daemonHostSandboxDeniedReadPaths(root, {
+          ...(secureDataRoot !== undefined && { secureDataRoot }),
+        }),
     });
     runtime = createCodexRuntimeService({
       capabilityStore: new CodexCapabilityStore(root),
@@ -275,17 +296,43 @@ function createInstance(
     return runtime;
   }
 
+  // A missed freeze and a missed kill can concern the same child.
+  const fallbackKills = new WeakSet<ChildProcess>();
+
   /**
-   * Stops this host's Codex runtime and every app-server it started. POSIX:
-   * one bounded read, SIGSTOP to every group it proves, then the runtime's
-   * own shutdown (bounded by `graceMs`; its SIGTERM to a frozen leader stays
-   * pending), one more bounded read, and SIGKILL then SIGCONT to the groups
-   * that read proves; a read that fails signals nothing. Until the groups
-   * drain or the budget of that one pass runs out, each further fresh read
-   * SIGKILLs then SIGCONTs the groups it still proves. win32: the runtime's
-   * shutdown, then the registry's per-process sweep. Idempotent; it never
-   * rejects. An instance that never started a runtime or owned a group has
-   * nothing to stop.
+   * libuv reaps a batch before delivering exit callbacks. Even a microtask
+   * between callbacks can see two null fields for a PID already reused.
+   * In the check phase that batch has finished. Check and signal together
+   * before libuv can reap again. A reaped leader needs fresh table proof
+   * from a surviving member. Without it, children can survive or stay frozen.
+   */
+  function killMissedGroups(handled: readonly number[]): Promise<void> {
+    const missed = [...leaders].filter(
+      ([pgid, proc]) => !handled.includes(pgid) && !fallbackKills.has(proc),
+    );
+    if (missed.length === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      setImmediate(() => {
+        for (const [pgid, proc] of missed) {
+          if (
+            leaders.get(pgid) !== proc ||
+            proc.exitCode !== null ||
+            proc.signalCode !== null
+          )
+            continue;
+          killUnreapedLeaderGroup(pgid, 'SIGCONT');
+          fallbackKills.add(proc);
+        }
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * Freeze proven groups before runtime shutdown, then kill on fresh proof.
+   * Cover missed groups before SIGTERM can orphan children and again after
+   * the kill read so a stopped leader can't strand its group. On win32 use
+   * the runtime and registry sweep. Idempotent and never rejects.
    */
   function shutdown(
     graceMs: number = DAEMON_AGENT_HOST_CODEX_SHUTDOWN_GRACE_MS,
@@ -295,7 +342,7 @@ function createInstance(
       refreshTimer = undefined;
       const current = runtime;
       runtime = undefined;
-      if (!current && !registryBound && ownedGroups.size === 0) return;
+      if (!current && !registryBound && leaders.size === 0) return;
       const stopRuntime = async (): Promise<void> => {
         if (current)
           await Promise.race([
@@ -318,16 +365,20 @@ function createInstance(
         2 * PROCESS_TABLE_READ_BOUND_MS +
         graceMs +
         STOP_SETTLE_MS;
-      await ownedGroups
-        .freezeAndKill(stopRuntime, PROCESS_TABLE_READ_BOUND_MS)
-        .catch(() => undefined);
-      // Killed members leave the group within a few scheduler ticks. A group
-      // still proven here escaped the kill: its read ran past its bound (a
-      // busy host's event loop can stall that long) and so proved nothing.
-      // Each fresh read SIGKILLs, then SIGCONTs, what it proves, as the kill
-      // step does, until the groups drain or the budget runs out; no proof is
-      // reused.
-      while (ownedGroups.size > 0) {
+      const { killed } = await ownedGroups
+        .freezeAndKill(async (frozen) => {
+          await killMissedGroups(frozen);
+          await stopRuntime();
+        }, PROCESS_TABLE_READ_BOUND_MS)
+        .catch(() => ({ killed: [] }));
+      await killMissedGroups(killed);
+      // Allow killed members to drain. Fresh reads can still prove a
+      // surviving member after its leader exits. Reserve time for both
+      // the pause and the read within the original deadline.
+      while (
+        ownedGroups.size > 0 &&
+        deadline - performance.now() >= 2 * STOP_SETTLE_TICK_MS
+      ) {
         await sleep(STOP_SETTLE_TICK_MS, undefined, { ref: false });
         const left = deadline - performance.now();
         // Too little time left for a read to finish.
@@ -347,21 +398,25 @@ function createInstance(
     shutdown,
     own,
     release,
-    refresh: async () => {
-      await refreshOwnedGroups();
-    },
     bindRegistry,
   };
 }
 
 /**
  * A Codex runtime for one in-process serving host (CAN-9909 8a-H), on the
- * daemon's own data root.
+ * daemon's own data root and, when given, its resolved secure data root.
  */
 export function createDaemonAgentHostCodexRuntime(options: {
   readonly dataRoot: string;
+  readonly secureDataRoot?: string;
+  /** Injected by teardown tests to control the bounded reads. */
+  readonly readProcessGroupTable?: ProcessGroupTableReader;
 }): DaemonAgentHostCodexRuntime {
-  const instance = createInstance(() => options.dataRoot);
+  const instance = createInstance(
+    () => options.dataRoot,
+    options.secureDataRoot,
+    options.readProcessGroupTable,
+  );
   return {
     acquire: () => instance.acquire(),
     shutdown: (graceMs) => instance.shutdown(graceMs),
@@ -384,11 +439,6 @@ export function ownDaemonAgentHostCodexAppServer(proc: ChildProcess): void {
 /** The agent host process's app-server release hook. */
 export function releaseDaemonAgentHostCodexAppServer(proc: ChildProcess): void {
   hostProcess().release(proc);
-}
-
-/** Re-proves the owned groups now (tests: settles released ones). */
-export async function refreshDaemonAgentHostCodexGroups(): Promise<void> {
-  await hostProcess().refresh();
 }
 
 /** Binds the app-server registry's group kill in the agent host process. */

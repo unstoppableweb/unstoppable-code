@@ -57,6 +57,8 @@ export const CORE_AUTOMATION_FAILURE_REASONS = [
   'access_removed',
   'service_unavailable',
   'artifact_not_published',
+  // CAN-5727: the run's agent was refused because its AI Credits ran out.
+  'no_credits',
 ] as const;
 
 export const CORE_AUTOMATION_IDEMPOTENCY_SCOPES = ['global', 'self'] as const;
@@ -147,7 +149,8 @@ export const CORE_AUTOMATION_RUN_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       // 2: `host_unavailable` skip reason (CAN-9910 A1).
       // 3: `service_unavailable` failure reason (CAN-10252).
       // 4: `artifact_not_published` failure reason (CAN-10634).
-      version: 4,
+      // 5: `no_credits` failure reason (CAN-5727).
+      version: 5,
       placement: 'core-only',
       params: CoreAutomationRunListParamsSchema,
       result: CoreAutomationRunListResultSchema,

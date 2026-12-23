@@ -81,7 +81,15 @@ import {
   isTerminalTarget,
 } from '@/lib/keyboardShortcuts';
 import { runDockedAppAdvisorBackChord } from '@/lib/appAdvisorDockBackChord';
-import { runNewTabShortcut } from '@/lib/newTabShortcut';
+import { getActivePanel, runNewTabShortcut } from '@/lib/newTabShortcut';
+import { DEFAULT_CHAT_GROUP_ID } from '@/lib/panels/panel-group-ids';
+import {
+  botStripShowsOnlyPrimary,
+  closeBotConversationTab,
+  isBotConversationBusy,
+  isBotConversationStripShown,
+  startBotChatBesidePrimary,
+} from '@/components/bots/useBotStripConversations';
 import {
   refreshInAppNotificationPrefs,
   refreshOsNotificationPrefs,
@@ -162,6 +170,22 @@ const CloudConnectGate = lazy(() =>
     default: m.CloudConnectGate,
   })),
 );
+
+/** The chat of a panel in a Work Entry's layout, if it is a chat panel. */
+function activeChatTabId(
+  projectId: string,
+  entryId: string,
+  panelId: string,
+): string | undefined {
+  const viewModel = getPanelLayoutViewModel(
+    makeWorktreePanelKey(projectId, entryId),
+  );
+  for (const group of viewModel?.groups ?? [])
+    for (const tab of group.tabs)
+      if (tab.panelId === panelId)
+        return tab.kind === 'chat' ? tab.instance?.chatTabId : undefined;
+  return undefined;
+}
 
 /**
  * The window's shared log-in gate, as the main window mounts it (CAN-10689):
@@ -458,6 +482,47 @@ export function AppAdvisorWindowApp(): JSX.Element {
             projectId: activeBotProjectId(),
             worktreeId: entryId,
           };
+          // On the docked Bot page a conversation's tab closes as its "X"
+          // does there: off the strip, never archived. The Primary chat,
+          // which has no "X", and a chat still working keep the old rules.
+          const chats =
+            useChatStore.getState().worktreeChats[
+              `${target.projectId}/${entryId}`
+            ];
+          const activePanel = getActivePanel(
+            makeWorktreePanelKey(target.projectId, entryId),
+          );
+          // Only the chat group's tabs ride the strip; ⌘W closes the one
+          // that has focus.
+          const focusedChatId =
+            isBotConversationStripShown() &&
+            activePanel?.kind === 'chat' &&
+            activePanel.groupId === DEFAULT_CHAT_GROUP_ID
+              ? activeChatTabId(target.projectId, entryId, activePanel.panelId)
+              : undefined;
+          if (focusedChatId !== undefined) {
+            const focused = chats?.tabs.find((tab) => tab.id === focusedChatId);
+            // A strip chat tab never closes through the layout, which
+            // archives a chat with history: with no chat to match, nothing.
+            if (focused === undefined) return;
+            // The Primary has no close. As when it was the page's only tab,
+            // ⌘W hides the page when the strip draws nothing else; with other
+            // tabs it does nothing. The layout's chat panels don't count:
+            // the strip keeps those it took off, undrawn.
+            if (focused.role === 'primary') {
+              if (botStripShowsOnlyPrimary(target.projectId, entryId))
+                useAppAdvisorStore.getState().closeDialog();
+              return;
+            }
+            // A busy chat falls through to the layout close, which refuses
+            // it by the same `getChatTabCloseBlocker` that
+            // `isBotConversationBusy` reads (with a notice for delegates or
+            // background work).
+            if (!isBotConversationBusy(target.projectId, focusedChatId)) {
+              void closeBotConversationTab(target.projectId, focusedChatId);
+              return;
+            }
+          }
           if (hasCloseableTabForShortcut(target)) {
             // Same path as the tab's "X": a busy chat refuses with its notice
             // and App Advisor stays visible. Do not consult the return value.
@@ -494,6 +559,12 @@ export function AppAdvisorWindowApp(): JSX.Element {
           worktreeId: entryId,
           target: event.target,
           createChatTab: (): void => {
+            // On the docked Bot page a new chat starts beside the Bot's
+            // Primary chat, as the strip's + does.
+            if (isBotConversationStripShown()) {
+              void startBotChatBesidePrimary();
+              return;
+            }
             void useStandaloneChatStore.getState().startNewChat();
           },
         });

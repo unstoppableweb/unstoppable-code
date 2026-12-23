@@ -273,6 +273,7 @@ const PAGE_SPECS: Readonly<
         'bot-proposal-card',
         'bot-work-card',
         'bot-decision-line',
+        'bot-work-line',
         'bot-approval-line',
         'bot-held-task',
         'bot-share-versions',

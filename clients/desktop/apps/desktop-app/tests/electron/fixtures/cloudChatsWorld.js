@@ -1,9 +1,26 @@
 import { randomUUID } from 'node:crypto';
-import * as webCoreWire from '../../../src/main/canopy-runtime/renderer-relay/__tests__/web-core-wire.ts';
 
-// The perf harness's tsx loads this TypeScript as CommonJS, and Playwright as
-// ESM; take the exports from whichever shape the loader produced (CAN-6838).
-const { isUuid, webCoreRequestSchema } = webCoreWire.default ?? webCoreWire;
+// Set by `loadWebCoreWire`, which `createCloudChatsWorld` awaits; only code
+// that runs inside a world may read them.
+let isUuid, webCoreRequestSchema;
+
+/**
+ * Loads the relay's protocol definitions when a world is first created, not
+ * when a spec imports this module. Built, the protocol catalog holds about
+ * 580 MB of heap. The Playwright runner imports every spec to collect the
+ * lane, never creates a world, and keeps whatever specs import until the run
+ * ends: on the 8 GB macOS runners its default 2 GB heap ran out (Develop UI
+ * Automation run 51007627277). Workers create worlds and load it.
+ */
+async function loadWebCoreWire() {
+  if (webCoreRequestSchema) return;
+  const webCoreWire =
+    await import('../../../src/main/canopy-runtime/renderer-relay/__tests__/web-core-wire.ts');
+  // The perf harness's tsx loads this TypeScript as CommonJS, and Playwright
+  // as ESM; take the exports from whichever shape the loader produced
+  // (CAN-6838).
+  ({ isUuid, webCoreRequestSchema } = webCoreWire.default ?? webCoreWire);
+}
 
 /**
  * A seeded cloud chat world for the desktop E2E harness (CAN-6280): the web
@@ -523,7 +540,8 @@ export function extraCloudTaskIds(count) {
   );
 }
 
-export function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
+export async function createCloudChatsWorld({ accountId, extraTasks = 0 }) {
+  await loadWebCoreWire();
   const seeded = SEEDED_CLOUD_CHATS;
   const state = {
     revision: 4,

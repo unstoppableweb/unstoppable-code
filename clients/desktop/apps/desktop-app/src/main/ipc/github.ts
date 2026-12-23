@@ -154,7 +154,7 @@ import {
   type GitHubPullRequestIpcDispatcher,
 } from '../canopy-runtime/github-pull-request-dispatch';
 import { CORE_PULL_REQUEST_GRANTS } from '@canopy/protocol/canopy-core';
-import { parsePullRequestId } from '@canopy/core-runtime/node/github';
+import { parsePullRequestId } from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
   dispatchedPullRequestClose,
   dispatchedPullRequestCreate,
@@ -239,6 +239,10 @@ import {
 } from './git-action-cancellation';
 import { triggerWorktreePrecommitFailureHook } from '../lib/worktree-precommit-failure-hook';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import {
+  isDaemonSelfCustodyHelperError,
+  SELF_CUSTODY_HELPER_MESSAGE,
+} from '../canopy-runtime/daemon-agent-custody';
 import { planPrSplit, PrSplitPlanningError } from '../lib/pr-split-planner';
 import {
   executePrSplit,
@@ -429,6 +433,27 @@ interface WorktreeRepoOperationRequest {
   worktreeId: string;
   repoIds?: string[];
   operationId?: string;
+  /** CAN-10712: false = a chat this operation starts stays behind. */
+  activateChat?: false;
+}
+
+function splitPlanRefusal(
+  error: unknown,
+): Extract<SplitPrPlanResult, { status: 'refused' }> {
+  if (isDaemonSelfCustodyHelperError(error))
+    return {
+      status: 'refused',
+      code: 'service_login',
+      message: SELF_CUSTODY_HELPER_MESSAGE,
+    };
+  if (error instanceof PrSplitPlanningError)
+    return {
+      status: 'refused',
+      code: error.code,
+      message: error.message,
+      ...(error.issues.length > 0 ? { issues: error.issues } : {}),
+    };
+  throw error;
 }
 
 type CancellableGitActionRequest = GitActionOperationRequest & {
@@ -1341,6 +1366,8 @@ export function registerGitHubHandlers(
             errorMessage: pullErrorMessage,
           },
           getWindow,
+          // CAN-10712: a background Bot turn's pull leaves the person's tab.
+          ...(request.activateChat === false ? { activateTab: false } : {}),
         });
         return {
           repoId: entry.repoId,
@@ -3407,6 +3434,11 @@ export function registerGitHubHandlers(
                 getWindow,
                 // The person's own PR status bar action.
                 turnSource: 'person',
+                // CAN-10712: a background Bot turn's merge leaves the
+                // person's tab.
+                ...(request.activateChat === false
+                  ? { activateTab: false }
+                  : {}),
                 ...(workspaceRead?.caller
                   ? { caller: workspaceRead.caller }
                   : {}),
@@ -3859,15 +3891,7 @@ export function registerGitHubHandlers(
         });
         return { status: 'ok', response };
       } catch (error) {
-        if (error instanceof PrSplitPlanningError) {
-          return {
-            status: 'refused',
-            code: error.code,
-            message: error.message,
-            ...(error.issues.length > 0 ? { issues: error.issues } : {}),
-          };
-        }
-        throw error;
+        return splitPlanRefusal(error);
       }
     },
   );
@@ -4319,18 +4343,7 @@ export function registerGitHubHandlers(
         // lock before returning the refused envelope. An unexpected throw
         // likewise releases before rethrowing.
         await rollbackStart();
-        if (error instanceof PrSplitPlanningError) {
-          return {
-            mode: 'plan',
-            result: {
-              status: 'refused',
-              code: error.code,
-              message: error.message,
-              ...(error.issues.length > 0 ? { issues: error.issues } : {}),
-            },
-          };
-        }
-        throw error;
+        return { mode: 'plan', result: splitPlanRefusal(error) };
       }
     },
   );

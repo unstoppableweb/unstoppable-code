@@ -76,9 +76,9 @@ export function seenPrimaryScopeChatId(
 
 // The Bot whose page is moving onto a chat of its Primary scope in this
 // renderer (CAN-10248): until that chat's tab is the active one, it is the
-// chat on screen, never the tab the scope last showed. A move names its
-// chat, or none for the Primary. The newest move owns it, so an earlier move
-// that ends later never clears it.
+// chat on screen. A move names its chat, or none for the tab the scope opens
+// on (CAN-10887). The newest move owns it, so an earlier move that ends later
+// never clears it.
 let scopeLanding: {
   readonly projectId: string;
   readonly chatId: string | null;
@@ -88,8 +88,8 @@ let scopeLandingToken = 0;
 
 /**
  * Bot renderer: the page starts moving onto a chat of this Bot's Primary
- * scope, the Primary when `chatId` is null. Returns the end of that move,
- * which clears it only while it is still the newest.
+ * scope, the tab the scope opens on when `chatId` is null. Returns the end of
+ * that move, which clears it only while it is still the newest.
  */
 export function beginBotScopeLanding(
   projectId: string,
@@ -105,7 +105,7 @@ export function beginBotScopeLanding(
 
 /**
  * The chat the page is moving onto in this Bot project's Primary scope, or
- * undefined when it is not moving there (or its Primary tab isn't loaded).
+ * undefined when it is not moving there (or that scope isn't loaded).
  */
 export function botScopeLandingChatId(
   projectId: string,
@@ -113,7 +113,24 @@ export function botScopeLandingChatId(
 ): string | undefined {
   if (scopeLanding?.projectId !== projectId) return undefined;
   return (
-    scopeLanding.chatId ?? scope?.tabs.find((tab) => tab.role === 'primary')?.id
+    scopeLanding.chatId ??
+    (scope === undefined ? undefined : primaryScopeOpeningTabId(scope)) ??
+    undefined
+  );
+}
+
+/**
+ * The chat tab a Bot's Bot-level Primary scope opens on (CAN-10887): the tab
+ * it last showed, kept with its tabs, or its Primary when that tab is gone.
+ * Null when it has neither.
+ */
+export function primaryScopeOpeningTabId(
+  scope: SeenBotChatScope,
+): string | null {
+  return (
+    scope.tabs.find((tab) => tab.id === scope.activeTabId)?.id ??
+    scope.tabs.find((tab) => tab.role === 'primary')?.id ??
+    null
   );
 }
 

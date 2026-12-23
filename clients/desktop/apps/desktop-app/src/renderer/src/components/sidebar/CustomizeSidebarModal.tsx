@@ -1,4 +1,5 @@
 import { type JSX, useCallback } from 'react';
+import { LIVE_COLLABORATION_SECTION_LABEL } from '@canopy/ui-app/sharing/live-collaboration-copy';
 import {
   CustomizeSidebarModal as SharedCustomizeSidebarModal,
   type CustomizeSidebarLayout,
@@ -85,6 +86,8 @@ export function CustomizeSidebarModal({
       sectionLayout={sectionLayout}
       isNavKeyShown={isNavKeyShown}
       isSectionAvailable={isSectionAvailable}
+      // Desktop's section holds live collaboration (CAN-10741).
+      sharedSectionLabel={LIVE_COLLABORATION_SECTION_LABEL}
       onSave={save}
       onClose={onClose}
     />

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { ApprovalPromptDecision } from '@canopy/protocol/approvals';
 import {
+  type CanopyCallerDescriptor,
+  CORE_APPROVAL_GRANTS,
   CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_PENDING_QUERY_DEFINITIONS,
   CORE_APPROVAL_PENDING_STREAM_DEFINITIONS,
@@ -124,13 +126,25 @@ export interface ApprovalPendingHandlers {
   >;
 }
 
+export interface ApprovalPendingHandlersOptions {
+  /**
+   * Whose `wait`-delivery requests are held while no client is attached,
+   * instead of failing at once (CAN-10760 R7a: the daemon's own chat turns).
+   * Composed in process, so no caller can ask for it on the wire; every other
+   * request, and every `events` one, keeps the no-client rule.
+   */
+  readonly holdsWithoutClient?: (caller: CanopyCallerDescriptor) => boolean;
+}
+
 /** Builds the approval-pending broker module for the daemon (CAN-6995 S4). */
-export function createDaemonApprovalPendingModule(): RuntimeModule {
+export function createDaemonApprovalPendingModule(
+  options: ApprovalPendingHandlersOptions = {},
+): RuntimeModule {
   return defineRuntimeModule({
     name: 'core.approval.pending',
     plane: 'core',
     definitions: CORE_APPROVAL_PENDING_DEFINITIONS,
-    handlers: createApprovalPendingHandlers(),
+    handlers: createApprovalPendingHandlers(options),
   });
 }
 
@@ -140,7 +154,9 @@ export function createDaemonApprovalPendingModule(): RuntimeModule {
  * (Electron main on Windows, CAN-5771 D19) serves the same handlers in
  * process, so both hosts settle requests by the same rules.
  */
-export function createApprovalPendingHandlers(): ApprovalPendingHandlers {
+export function createApprovalPendingHandlers(
+  options: ApprovalPendingHandlersOptions = {},
+): ApprovalPendingHandlers {
   // Active events stream sinks: scopeKey → Set<PendingSink>.
   const eventSinks = new Map<string, Set<PendingSink>>();
 
@@ -158,6 +174,11 @@ export function createApprovalPendingHandlers(): ApprovalPendingHandlers {
 
   // `events`-delivery requests: requestId → their chat's stream key.
   const detached = new Map<string, string>();
+
+  // Open requests of the core's own turns: the core itself stores the rule a
+  // project or global answer asks for, so only a responder that may write
+  // rules can give one (CAN-10760 R7a).
+  const storesAnswerRules = new Set<string>();
 
   // Host verdicts for the next revalidation of each open request.
   const hostVerdicts = new Map<string, ApprovalRevalidation>();
@@ -342,6 +363,7 @@ export function createApprovalPendingHandlers(): ApprovalPendingHandlers {
     const answered = answeredDecisions.get(requestId);
     answeredDecisions.delete(requestId);
     hostVerdicts.delete(requestId);
+    storesAnswerRules.delete(requestId);
     earlySettlements.delete(requestId);
     rememberSettledId(requestId);
     switch (settlement.state) {
@@ -449,6 +471,10 @@ export function createApprovalPendingHandlers(): ApprovalPendingHandlers {
               })
             : null;
 
+        const ownTurn =
+          params.delivery !== 'events' &&
+          options.holdsWithoutClient?.(context.caller) === true;
+        if (ownTurn) storesAnswerRules.add(requestId);
         const handle = broker.open({
           requestId,
           owner: sessionKey,
@@ -459,6 +485,7 @@ export function createApprovalPendingHandlers(): ApprovalPendingHandlers {
           },
           port,
           timeoutMs: timeoutMs ?? null,
+          holdWithoutClient: ownTurn,
           // The host owns policy: it sends a verdict for each of its
           // requests with `revise`. No verdict re-delivers the card.
           revalidate: (): Promise<ApprovalRevalidation> => {
@@ -598,8 +625,13 @@ export function createApprovalPendingHandlers(): ApprovalPendingHandlers {
           return { settled: earlier.settled };
         }
         // A secret-input card may only be allowed via secretInput.
+        const writesRule =
+          (decision.scope === 'project' || decision.scope === 'global') &&
+          storesAnswerRules.has(requestId);
         const settled =
-          decision.behavior === 'allow' && secretConsumers.has(requestId)
+          (decision.behavior === 'allow' && secretConsumers.has(requestId)) ||
+          (writesRule &&
+            !context.caller.grants.includes(CORE_APPROVAL_GRANTS.write))
             ? false
             : answer(
                 requestId,

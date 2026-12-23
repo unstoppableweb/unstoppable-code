@@ -7,7 +7,7 @@ import type {
   InspectMcpRemovalRequest,
   InspectMcpRemovalResult,
   ForceMcpRemovalRequest,
-  ForceMcpRemovalResult,
+  ForceMcpRemovalWindowResult,
 } from '@canopy/protocol/mcp-removal';
 import type {
   SecretRequestSettleParams,
@@ -1323,7 +1323,9 @@ export interface CanopyClient {
     inspect(
       request: InspectMcpRemovalRequest,
     ): Promise<InspectMcpRemovalResult>;
-    force(request: ForceMcpRemovalRequest): Promise<ForceMcpRemovalResult>;
+    force(
+      request: ForceMcpRemovalRequest,
+    ): Promise<ForceMcpRemovalWindowResult>;
   };
   /** Workspace Workflows feed. Absent until the host implements it. */
   readonly workflowsPanel?: WorkflowsPanelClient;

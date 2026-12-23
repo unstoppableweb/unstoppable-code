@@ -32,10 +32,12 @@ import {
   ProviderUsageCard,
   AntigravityUsageSection,
   OpenCodeUsageSection,
+} from '@/components/pages/usage/ProviderUsageCards';
+import {
   selectAccountProviderUsageSummaries,
   type AccountProviderUsageSummary,
   type UsageAccountProvider,
-} from '@/components/pages/usage/ProviderUsageCards';
+} from '@/components/pages/usage/account-provider-usage';
 import { AiCreditsUsageCard } from '@/components/pages/usage/AiCreditsUsageCard';
 import { InterruptedSessionsNotice } from '@/components/pages/usage/InterruptedSessionsNotice';
 import { useUsageRefresh } from '@/components/pages/usage/useUsageRefresh';

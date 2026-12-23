@@ -131,8 +131,25 @@ export const desktopPipelineExecutionsPort: AgentPipelineExecutionsPort<CanopyIn
       localOrCloud(action, call, (access) =>
         cancelCloudRun(access, action.executionId, controlKey(action, call)),
       ),
-    resume: (action, call) =>
-      localOrCloud(action, call, (access) =>
+    resume: async (action, call) => {
+      // Pause responses the agent writes go into the run's chats, which
+      // may be anywhere (CAN-10777). Recorded before the run resumes.
+      if (
+        call.scope &&
+        action.pauseResponses &&
+        action.pauseResponses.length > 0
+      ) {
+        const { contentShareRefusal } =
+          await import('../agent-secrets/content-lineage');
+        const refused = await contentShareRefusal({
+          projectId: call.scope.workspaceId,
+          worktreeId: call.scope.worktreeId,
+          chatId: call.scope.chatId,
+        });
+        if (refused !== null)
+          throw new AgentPortError('policy_blocked', refused);
+      }
+      return localOrCloud(action, call, (access) =>
         resumeCloudRun(
           access,
           action.executionId,
@@ -148,7 +165,8 @@ export const desktopPipelineExecutionsPort: AgentPipelineExecutionsPort<CanopyIn
           call.host.worktreeActionRuntime?.pipelineInitiationSource ??
             'automation',
         ),
-      ),
+      );
+    },
     // A cloud run has no retry yet, as on cloud chats: say so for a cloud
     // run's id instead of not finding it.
     retry: (action, call) =>

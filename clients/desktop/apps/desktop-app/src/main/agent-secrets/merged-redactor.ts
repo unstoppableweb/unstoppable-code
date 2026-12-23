@@ -1,5 +1,6 @@
 import {
   isAgentSecretName,
+  SecretValueMatcher,
   SecretValueRedactor,
 } from '@canopy/protocol/agent-secrets';
 
@@ -14,12 +15,21 @@ import {
 
 const PLACEHOLDER = /\[secret:([A-Z_][A-Z0-9_]{0,63})\]/g;
 
-export class MergedSecretRedactor {
-  private readonly redactor: SecretValueRedactor;
-  private readonly realNames = new Map<string, string>();
+type SecretGroups = ReadonlyArray<Readonly<Record<string, string>>>;
 
-  constructor(groups: ReadonlyArray<Readonly<Record<string, string>>>) {
+/**
+ * Secret groups compiled once, for a caller that makes many short-lived
+ * redactors over the same values: each {@link MergedSecretRedactor} built
+ * from it shares its matcher and keeps only its own stream state. The
+ * caller replaces it when the values change.
+ */
+export class CompiledSecretGroups {
+  readonly matcher: SecretValueMatcher;
+  readonly realNames: ReadonlyMap<string, string>;
+
+  constructor(groups: SecretGroups) {
     const values: Record<string, string> = {};
+    const realNames = new Map<string, string>();
     const seen = new Set<string>();
     for (const group of groups)
       for (const [name, value] of Object.entries(group)) {
@@ -31,9 +41,24 @@ export class MergedSecretRedactor {
           alias = `${name.slice(0, 56)}__V${index}`;
         if (!isAgentSecretName(alias)) continue;
         values[alias] = value;
-        this.realNames.set(alias, name);
+        realNames.set(alias, name);
       }
-    this.redactor = new SecretValueRedactor(values);
+    this.matcher = new SecretValueMatcher(values);
+    this.realNames = realNames;
+  }
+}
+
+export class MergedSecretRedactor {
+  private readonly redactor: SecretValueRedactor;
+  private readonly realNames: ReadonlyMap<string, string>;
+
+  constructor(source: SecretGroups | CompiledSecretGroups) {
+    const compiled =
+      source instanceof CompiledSecretGroups
+        ? source
+        : new CompiledSecretGroups(source);
+    this.redactor = new SecretValueRedactor(compiled.matcher);
+    this.realNames = compiled.realNames;
   }
 
   get redactions(): number {

@@ -39,7 +39,9 @@ import { resetResolvedCanopyDataDirForTests } from '@canopy/execution-engine/can
 import { registerIpcHandler } from '../ipc/register';
 import * as corePlatform from '@canopy/core-platform';
 import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import * as daemonMcpRoute from '../lib/daemon-mcp-server-route';
 import * as daemonAccess from '../canopy-runtime/electron-daemon-access';
+import type { DaemonRoutedLifecycle } from '../canopy-runtime/daemon-chat-lifecycle-route';
 import * as daemonSearchRoute from '../canopy-runtime/daemon-search-route';
 import { registerStandaloneChatHandlers } from '../ipc/standalone-chat';
 import {
@@ -184,7 +186,42 @@ import { message, scopeSource } from './helpers/chat-delta-journal-harness';
 import { drainOpenRepositories } from './helpers/chat-delta-journal-scope';
 import type * as CatalogCacheRouteModule from '../lib/daemon-catalog-cache-route';
 import type * as CatalogCacheDaemonHarness from './helpers/catalog-cache-daemon';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 
+// This file characterizes Electron main as the chat host: main's own
+// repository, migration and IPC handlers meet a newer manifest. Compiled rows
+// hand the agent host namespaces to the daemon, where main refuses every chat
+// write before the manifest is read. So the file runs on the in-process rows
+// (the agent host namespaces unlisted, main writing as before the flip), the
+// rows chat-format4-promotion-switch.test.ts calls in-process. Tests that cover the
+// daemon route still select it per test. Lazy: the import graph reads the rows
+// before this file's own declarations run.
+jest.mock('@canopy/core-runtime/storage', () => {
+  const actual = jest.requireActual<typeof StorageModule>(
+    '@canopy/core-runtime/storage',
+  );
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
+  return {
+    // Kept so `await import()` returns this object, which tests spy on.
+    __esModule: true,
+    ...actual,
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const agentHost: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).AGENT_HOST_NAMESPACES,
+        );
+        inProcess = actual.STORAGE_OWNERSHIP.filter(
+          (row) => !agentHost.has(row.id),
+        );
+      }
+      return inProcess;
+    },
+  };
+});
 jest.mock('electron', () => ({
   BrowserWindow: { getAllWindows: (): never[] => [] },
   dialog: { showOpenDialog: jest.fn() },
@@ -833,6 +870,42 @@ describe('version-5 chat-storage authority manifest characterization', () => {
       ).rejects.toThrow(MCP_SERVER_REF_REWRITE_INCOMPLETE);
       expect(repository.getLifecycle(target.scope)).toBe('recovery_error');
     });
+  });
+
+  it('asks the daemon about each unreadable MCP scope and never retries a refused move in main (CAN-9911)', async () => {
+    const target = fixture;
+    if (!target) throw new Error('Fixture missing');
+    const repository = installFreshService(target);
+    const route = jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    const rewrite = jest
+      .spyOn(daemonMcpRoute, 'rewriteMcpRefsInDaemon')
+      .mockRejectedValue(new Error('Daemon refused the scope'));
+    const request = {
+      from: [{ serverId: 'old-server' }],
+      to: { serverId: 'custom:new', configId: 'default' },
+    };
+    try {
+      await expectNoStorageChanges(target.workspaceRoot, async () => {
+        await expect(rewriteMcpServerRefs(request)).rejects.toThrow(
+          MCP_SERVER_REF_REWRITE_INCOMPLETE,
+        );
+        for (const scope of [target.scope, target.entryScope]) {
+          expect(rewrite).toHaveBeenCalledWith({
+            ...request,
+            scope: {
+              workspaceId: scope.projectId,
+              worktreeId: scope.worktreeId,
+            },
+          });
+          expect(repository.getLifecycle(scope)).toBe('unloaded');
+        }
+      });
+    } finally {
+      rewrite.mockRestore();
+      route.mockRestore();
+    }
   });
 
   it('marketplace pruning treats discovery failure as best-effort and never admits or writes the scope', async () => {
@@ -3760,6 +3833,415 @@ describe('CAN-9199 S39 chat:read-archive', () => {
       await dispatcher.shutdown();
     }
   });
+
+  it('CAN-9908 archives, auto-archives, restores and marks read through main while the chat rows are legacy', async () => {
+    await prepareRouteFixture();
+    routeTo('in_process').local.mockRestore();
+    const scope = {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+    };
+    const { createDesktopRuntime } =
+      await import('../canopy-runtime/desktop-runtime');
+    const { setChatStateCommandPort } = await import('../ipc/chat-state');
+    const { getChatStateService } =
+      await import('../services/chat-state-service');
+    const session = await import('@canopy/core-runtime/node/agent/session');
+    const main = getChatStateService();
+    const tab = (id: string): PersistedChatTab => ({
+      id,
+      title: id,
+      createdAt: CURRENT_AT,
+      providerType: 'claude',
+      messages: [message(`${id}-prompt`, 'Prompt', 'user')],
+    });
+    await main.replaceCompatibilityTabs(
+      scope,
+      {
+        version: 1,
+        activeTabId: 'kept',
+        tabs: [tab('kept'), tab('manual'), tab('auto'), tab('closed')],
+      },
+      { authoritative: true },
+    );
+    registerWorkspaceTypes(new Map([[request.projectId, 'single-repo']]));
+    setChatStateCommandPort(main);
+    const write = jest.fn();
+    const dispatcher = createDesktopRuntime({
+      chatLifecycleRoute: { daemon: { write } },
+    });
+    const caller = {
+      ...windowCaller(1),
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      grants: ['core.chat.write' as const],
+    };
+    // An in-process archive never asked who its sender is, so a sender main
+    // cannot place (a bridge going away) must not start refusing it.
+    const resolveCaller = jest.fn(() => caller);
+    const ids = async (): Promise<{ open: string[]; archived: string[] }> => ({
+      open: (await main.getCompatibilityTabs(scope)).tabs.map(({ id }) => id),
+      archived: (await main.getCompatibilityArchives(scope)).archived
+        .map((entry) => entry.tab.id)
+        .sort(),
+    });
+    try {
+      jest.mocked(registerIpcHandler).mockClear();
+      registerChatPersistenceHandlers(undefined, {
+        dispatcher,
+        resolveCaller,
+        resolveRelaySurface: jest.fn(),
+      });
+      const invoke = (channel: string, req: object): Promise<unknown> =>
+        registeredHandler(channel)(
+          { sender: { id: 1 } },
+          {
+            ...scope,
+            ...req,
+          },
+        );
+      // A running turn does not refuse a manual archive in process.
+      jest
+        .spyOn(session.agentSessionRuntime(), 'getActiveChatIds')
+        .mockReturnValueOnce(['manual']);
+      resolveCaller.mockImplementationOnce(() => {
+        throw new Error('Untrusted desktop IPC sender.');
+      });
+      await expect(
+        invoke(IPC_CHANNELS.chatArchiveTab, { tabId: 'manual', unread: true }),
+      ).resolves.toMatchObject([{ chatId: 'manual', unread: true }]);
+      resolveCaller.mockReset().mockReturnValue(caller);
+      await invoke(IPC_CHANNELS.chatArchiveTab, {
+        tabId: 'auto',
+        keepSession: true,
+        unread: true,
+      });
+      await expect(ids()).resolves.toEqual({
+        open: ['kept', 'closed'],
+        archived: ['auto', 'manual'],
+      });
+
+      await invoke(IPC_CHANNELS.chatMarkArchiveRead, { chatId: 'manual' });
+      await invoke(IPC_CHANNELS.chatMarkAllArchivesRead, {});
+      expect(
+        (await main.getCompatibilityArchives(scope)).archived.filter(
+          (entry) => entry.unread,
+        ),
+      ).toEqual([]);
+      await expect(
+        invoke(IPC_CHANNELS.chatRestoreArchive, { chatId: 'manual' }),
+      ).resolves.toMatchObject({ tab: { id: 'manual' } });
+
+      const { createChatCommandDispatchOptions, dispatchTrustedChatCommand } =
+        await import('../canopy-runtime/core-chat-command-adapter');
+      for (const command of [
+        { type: 'chat.close_tab', tabId: 'closed', mode: 'archive' },
+        {
+          type: 'chat.close_tabs',
+          targets: [{ tabId: 'manual', mode: 'archive' }],
+        },
+      ] as const)
+        await expect(
+          dispatchTrustedChatCommand(
+            {
+              schemaVersion: 1,
+              commandId: `legacy-${command.type}`,
+              ...scope,
+              command: command as never,
+            },
+            createChatCommandDispatchOptions(main, dispatcher, caller),
+          ),
+        ).resolves.toMatchObject({ outcome: 'applied' });
+      await expect(ids()).resolves.toEqual({
+        open: ['kept'],
+        archived: ['auto', 'closed', 'manual'],
+      });
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      setChatStateCommandPort(null);
+      await dispatcher.shutdown();
+    }
+  });
+
+  it.each(['enabled', 'archive disabled', 'command disabled'] as const)(
+    'CAN-9908 daemon-owned restore and mark-read with routing %s',
+    async (routing) => {
+      await prepareRouteFixture();
+      const { local } = routeTo(
+        routing === 'archive disabled' ? 'in_process' : 'daemon',
+      );
+      // This suite normally unlists the agent namespaces to keep main admitted.
+      // Hand every one to the daemon after seeding, whatever the compiled rows
+      // say, dropping any fixture singleton.
+      resetChatStateServiceForTests();
+      const storage = await import('@canopy/core-runtime/storage');
+      const { AGENT_HOST_NAMESPACES } =
+        await import('@canopy/core-runtime/node/agent/hosting');
+      const agentHost: ReadonlySet<string> = new Set(AGENT_HOST_NAMESPACES);
+      jest.spyOn(storage, 'STORAGE_OWNERSHIP', 'get').mockReturnValue([
+        ...storage.STORAGE_OWNERSHIP.filter((row) => !agentHost.has(row.id)),
+        ...AGENT_HOST_NAMESPACES.map(
+          (id): StorageOwnershipRow => ({
+            id,
+            transitionOwner: 'daemon',
+            currentWriters: ['daemon'],
+            schemaVersion: 1,
+            backupPolicy: 'required_before_flip',
+          }),
+        ),
+      ] as unknown as typeof storage.STORAGE_OWNERSHIP);
+      const { getAdmittedChatStateService } =
+        await import('../services/chat-state-service');
+      expect(getAdmittedChatStateService()).toBeNull();
+      const { createDesktopRuntime } =
+        await import('../canopy-runtime/desktop-runtime');
+      const bridge = await import('../remote-control/host/bridge-window');
+      jest.spyOn(bridge, 'isRemoteBridgeSender').mockReturnValue(false);
+      const command = jest.spyOn(ChatStateService.prototype, 'command');
+      const committed = jest.spyOn(
+        ChatStateService.prototype,
+        'getCompatibilityTabsAt',
+      );
+      const write = jest.fn(({ params }: DaemonRoutedLifecycle) =>
+        Promise.resolve({
+          outcome: 'applied' as const,
+          commandId: params.commandId,
+          revision: 3,
+        }),
+      );
+      const dispatcher = createDesktopRuntime({
+        chatStateReadRoute: { route: () => 'daemon' },
+        chatLifecycleRoute: {
+          route: () => (routing === 'enabled' ? 'daemon' : 'in_process'),
+          daemon: { write },
+        },
+      });
+      try {
+        const port = dispatcher.daemonChatStatePort;
+        if (!port) throw new Error('Expected the daemon chat state port');
+        const fallback = jest.spyOn(port, 'command');
+        const snapshot = jest.spyOn(port, 'getState');
+        jest.mocked(registerIpcHandler).mockClear();
+        registerChatPersistenceHandlers(undefined, {
+          dispatcher,
+          resolveCaller: () => ({
+            ...windowCaller(1),
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            grants: ['core.chat.write'],
+          }),
+          resolveRelaySurface: jest.fn(),
+        });
+        const invoke = (channel: string): Promise<unknown> =>
+          registeredHandler(channel)({ sender: { id: 1 } }, request);
+        if (routing === 'enabled') {
+          const scope = {
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+          };
+          const live = {
+            ...daemonTab,
+            title: 'Committed tab',
+            messages: [],
+            pinned: true,
+          };
+          const state = {
+            schemaVersion: 1 as const,
+            ...scope,
+            revision: 3,
+            archives: [],
+            runtimeByChatId: {},
+            queue: [],
+          };
+          snapshot
+            .mockResolvedValueOnce({
+              ...state,
+              tabsFile: { version: 1, activeTabId: ARCHIVE_ID, tabs: [live] },
+            })
+            .mockResolvedValueOnce({
+              ...state,
+              revision: 4,
+              tabsFile: {
+                version: 1,
+                activeTabId: 'other',
+                tabs: [{ ...live, id: 'other' }],
+              },
+            });
+          await expect(
+            invoke(IPC_CHANNELS.chatRestoreArchive),
+          ).resolves.toEqual({ tab: live });
+          await expect(invoke(IPC_CHANNELS.chatRestoreArchive)).rejects.toThrow(
+            'Archived chat could not be restored',
+          );
+          expect(write).toHaveBeenCalledTimes(2);
+          expect(snapshot.mock.calls).toEqual([[scope], [scope]]);
+          expect(write.mock.invocationCallOrder[0]).toBeLessThan(
+            snapshot.mock.invocationCallOrder[0],
+          );
+        } else {
+          const refusal =
+            routing === 'archive disabled'
+              ? {
+                  name: 'StorageWriteRefusedError',
+                  namespaceId: 'chat_storage_v2',
+                  writer: 'electron_main',
+                  reason: 'daemon_owned',
+                }
+              : { payload: { kind: 'capability_unavailable' } };
+          for (const channel of [
+            IPC_CHANNELS.chatRestoreArchive,
+            IPC_CHANNELS.chatMarkArchiveRead,
+            IPC_CHANNELS.chatMarkAllArchivesRead,
+          ])
+            await expect(invoke(channel)).rejects.toMatchObject(refusal);
+          expect(write).not.toHaveBeenCalled();
+          expect(snapshot).not.toHaveBeenCalled();
+        }
+        expect(fallback).not.toHaveBeenCalled();
+        expect(command).not.toHaveBeenCalled();
+        expect(local).not.toHaveBeenCalled();
+        expect(committed).not.toHaveBeenCalled();
+      } finally {
+        await dispatcher.shutdown();
+      }
+    },
+  );
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'CAN-9908 routes restore-archive and archive mark-read through core-daemon on %s with zero in-process fallback',
+    async (platform) => {
+      await prepareRouteFixture();
+      const { query, local } = routeTo('daemon', platform, false);
+      const liveTab: PersistedChatTab = {
+        ...daemonTab,
+        title: `Restored on ${platform}`,
+      };
+      const committed = jest
+        .spyOn(ChatStateService.prototype, 'getCompatibilityTabsAt')
+        .mockResolvedValue({
+          version: 1,
+          activeTabId: ARCHIVE_ID,
+          tabs: [liveTab],
+        });
+      const command = jest
+        .spyOn(ChatStateService.prototype, 'command')
+        .mockResolvedValue({
+          outcome: 'applied',
+          commandId: 'local-fallback',
+          revision: 99,
+        });
+      const summaries = jest
+        .spyOn(ChatStateService.prototype, 'getCompatibilityArchives')
+        .mockResolvedValue({ version: 1, archived: [] });
+      const { createDesktopRuntime } =
+        await import('../canopy-runtime/desktop-runtime');
+      const { LOCAL_DESKTOP_AUTHORITY_ID } =
+        await import('../canopy-runtime/desktop-runtime-identity');
+      const { setChatStateCommandPort } = await import('../ipc/chat-state');
+      const { getChatStateService } =
+        await import('../services/chat-state-service');
+      const bridge = await import('../remote-control/host/bridge-window');
+      jest.spyOn(bridge, 'isRemoteBridgeSender').mockReturnValue(false);
+      const write = jest.fn(({ params }: DaemonRoutedLifecycle) =>
+        Promise.resolve({
+          outcome: 'applied' as const,
+          commandId: params.commandId,
+          revision: 3,
+        }),
+      );
+      setChatStateCommandPort(getChatStateService());
+      const dispatcher = createDesktopRuntime({
+        chatLifecycleRoute: { platform: () => platform, daemon: { write } },
+      });
+      try {
+        jest.mocked(registerIpcHandler).mockClear();
+        registerChatPersistenceHandlers(undefined, {
+          dispatcher,
+          resolveCaller: () => ({
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'electron-web-contents:1',
+            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+            interfaceKind: 'desktop',
+            grants: ['core.chat.write'],
+          }),
+          resolveRelaySurface: jest.fn(),
+        });
+        registerWorkspaceTypes(new Map());
+
+        query.mockResolvedValueOnce({ tab: daemonTab });
+        await expect(
+          registeredHandler(IPC_CHANNELS.chatRestoreArchive)(
+            { sender: { id: 1 } },
+            request,
+          ),
+        ).resolves.toEqual({ tab: liveTab });
+        expect(committed).toHaveBeenCalledTimes(1);
+
+        query.mockResolvedValueOnce({ archives: [] });
+        await expect(
+          registeredHandler(IPC_CHANNELS.chatMarkArchiveRead)(
+            { sender: { id: 1 } },
+            request,
+          ),
+        ).resolves.toEqual([]);
+
+        query.mockResolvedValueOnce({ archives: [] });
+        await expect(
+          registeredHandler(IPC_CHANNELS.chatMarkAllArchivesRead)(
+            { sender: { id: 1 } },
+            request,
+          ),
+        ).resolves.toEqual([]);
+
+        expect(
+          write.mock.calls.map(([routed]) => [
+            routed.operation,
+            routed.params.action.type,
+          ]),
+        ).toEqual([
+          ['core.chat.archive', 'chat.restore_archive'],
+          ['core.chat.update', 'chat.mark_archive_read'],
+          ['core.chat.update', 'chat.mark_all_archives_read'],
+        ]);
+
+        // Daemon failure on each channel fails closed with zero in-process fallback.
+        const daemonDown = new CanopyClientError({
+          kind: 'unavailable',
+          message: 'Daemon offline.',
+          retry: { kind: 'never' },
+        });
+        query.mockResolvedValueOnce({ tab: daemonTab });
+        write.mockRejectedValueOnce(daemonDown);
+        await expect(
+          registeredHandler(IPC_CHANNELS.chatRestoreArchive)(
+            { sender: { id: 1 } },
+            request,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+        write.mockRejectedValueOnce(daemonDown);
+        await expect(
+          registeredHandler(IPC_CHANNELS.chatMarkArchiveRead)(
+            { sender: { id: 1 } },
+            request,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+        write.mockRejectedValueOnce(daemonDown);
+        await expect(
+          registeredHandler(IPC_CHANNELS.chatMarkAllArchivesRead)(
+            { sender: { id: 1 } },
+            request,
+          ),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+        expect(local).not.toHaveBeenCalled();
+        expect(command).not.toHaveBeenCalled();
+        expect(summaries).not.toHaveBeenCalled();
+      } finally {
+        setChatStateCommandPort(null);
+        await dispatcher.shutdown();
+      }
+    },
+  );
 
   it('Batch 1 confines memory sessions to the local tool and expires caller-bound matches', async () => {
     await prepareRouteFixture();

@@ -4,9 +4,13 @@ import {
   AvatarStack,
   Badge,
   Button,
+  DiffStatsBadge,
   PresenceAvatar,
   TitlebarIconButton,
+  WorktreePrMetadata,
   type AvatarStackPerson,
+  type WorktreeRowDiffStats,
+  type WorktreeRowPrStatus,
 } from '@canopy/ui-shared/components';
 import { CloseIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -15,6 +19,13 @@ import {
 } from '@canopy/ui-shared/lib/replay-privacy';
 import type { JSX } from 'react';
 import { liveSharePresenceLabel } from './LiveShareButton';
+import { LIVE_COLLABORATION_VIEWING_LABEL } from './live-collaboration-copy';
+
+/** The owner's sidebar context row for the entry, read-only (CAN-10739). */
+export interface LiveShareViewerContextRow {
+  readonly pullRequest: WorktreeRowPrStatus | null;
+  readonly diff: WorktreeRowDiffStats | null;
+}
 
 export interface LiveShareViewerBarProps {
   readonly title: string;
@@ -22,6 +33,11 @@ export interface LiveShareViewerBarProps {
   readonly ownerImage: string | null;
   /** The worktree's name, once known. */
   readonly entryName?: string | null;
+  /**
+   * The owner's context row (its PR with CI, and lines changed), when the
+   * owner's computer sends it.
+   */
+  readonly context?: LiveShareViewerContextRow | null;
   /** The owner's computer is connected now. */
   readonly connected: boolean;
   readonly reconnecting: boolean;
@@ -40,16 +56,22 @@ export interface LiveShareViewerBarProps {
 }
 
 /**
- * A live share viewer's bar (CAN-10560): whose share this is on the left; on
- * the right, following as a control that is always there (the two states
- * share one place, so nothing else moves), the other people here, and
- * Close. Host-neutral and callback driven.
+ * A live share viewer's bar (CAN-10560): whose share this is on the left,
+ * with the owner's sidebar context row (CAN-10739) after the worktree's
+ * name; on the right, the follow control, the other people here, and Close.
+ * Host-neutral and callback driven.
+ *
+ * The follow control says the state and offers the opposite action
+ * (CAN-10739): while following, "Following <owner>" beside a "Stop
+ * following" button; otherwise a "Follow <owner>" button. It is one button
+ * whose label changes, so keyboard focus stays on it.
  */
 export function LiveShareViewerBar({
   title,
   ownerName,
   ownerImage,
   entryName = null,
+  context = null,
   connected,
   reconnecting,
   notUpdating,
@@ -89,8 +111,29 @@ export function LiveShareViewerBar({
             </>
           )}
         </span>
+        {context !== null &&
+          (context.pullRequest !== null || context.diff !== null) && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1.5 text-s fg-tertiary"
+              data-testid="live-share-context-row"
+            >
+              {context.pullRequest !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <WorktreePrMetadata
+                    status={context.pullRequest}
+                    testIdSuffix="-live-share"
+                  />
+                </>
+              )}
+              {context.diff !== null &&
+                (context.diff.insertions > 0 || context.diff.deletions > 0) && (
+                  <DiffStatsBadge stats={context.diff} variant="condensed" />
+                )}
+            </span>
+          )}
       </span>
-      <Badge>View only</Badge>
+      <Badge>{LIVE_COLLABORATION_VIEWING_LABEL}</Badge>
       {reconnecting ? (
         <Badge data-testid="live-share-reconnecting">Reconnecting…</Badge>
       ) : (
@@ -99,28 +142,45 @@ export function LiveShareViewerBar({
         )
       )}
       <span className="flex-1" />
-      {follow !== null &&
-        (follow.following ? (
-          <Button
-            variant="ghost"
-            size="compact"
-            aria-pressed
-            pressedHover
+      {follow !== null && (
+        <span
+          className="inline-flex shrink-0 items-center gap-2"
+          data-testid="live-share-follow-control"
+        >
+          <span
+            role="status"
+            className="text-s fg-secondary"
             data-testid="live-share-following"
-            onClick={follow.onStopFollowing}
           >
-            Following <span className={REPLAY_BLOCK_CLASS}>{ownerName}</span>
-          </Button>
-        ) : (
+            {follow.following && (
+              <>
+                Following{' '}
+                <span className={REPLAY_BLOCK_CLASS}>{ownerName}</span>
+              </>
+            )}
+          </span>
           <Button
             variant="secondary"
             size="compact"
-            data-testid="live-share-follow-pill"
-            onClick={follow.onFollow}
+            data-testid={
+              follow.following
+                ? 'live-share-stop-following'
+                : 'live-share-follow-pill'
+            }
+            onClick={
+              follow.following ? follow.onStopFollowing : follow.onFollow
+            }
           >
-            Follow <span className={REPLAY_BLOCK_CLASS}>{ownerName}</span>
+            {follow.following ? (
+              'Stop following'
+            ) : (
+              <>
+                Follow <span className={REPLAY_BLOCK_CLASS}>{ownerName}</span>
+              </>
+            )}
           </Button>
-        ))}
+        </span>
+      )}
       {others.length > 0 ? (
         <span
           className="inline-flex items-center"

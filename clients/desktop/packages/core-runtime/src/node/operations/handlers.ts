@@ -28,7 +28,10 @@ import {
 } from './ledger/errors';
 import type { OperationLedgerEvent } from './ledger/ledger';
 import type { RemoteOperationService } from './remote';
-import type { OperationService } from './service';
+import {
+  OperationOwnerCancelUnavailableError,
+  type OperationService,
+} from './service';
 
 type OperationQueryHandlers = Pick<
   CanopyQueryHandlerMap<CanopyHandlerContext>,
@@ -106,6 +109,10 @@ function translate(error: unknown): unknown {
   }
   if (error instanceof OperationLedgerError)
     return canopyUnavailableError('Operation records are unavailable.');
+  // CAN-9907: the owner of the work could not be asked or did not answer;
+  // a typed refusal, never a silent success.
+  if (error instanceof OperationOwnerCancelUnavailableError)
+    return canopyUnavailableError(error.message);
   return error;
 }
 

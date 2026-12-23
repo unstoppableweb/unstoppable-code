@@ -70,6 +70,7 @@ import { WorktreeRowTrailingSpecimen } from './componentsLabWorktreeRowTrailing'
 import { BotHeldTaskSpecimen } from './componentsLabBotHeldTask';
 import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
 import { BotApprovalLineSpecimen } from './componentsLabBotApprovalLine';
+import { BotWorkLineSpecimen } from './componentsLabBotWorkLine';
 import {
   BotModeIntroSpecimen,
   BotModeNudgeSpecimen,
@@ -530,6 +531,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/BotDecisionLine.tsx',
     prs: [13755],
     View: BotDecisionLineSpecimen,
+  },
+  {
+    id: 'bot-work-line',
+    name: 'Bot work rows',
+    group: 'Unified',
+    note: 'The Tracking and Updated lines for a TrackWork call, with and without Open and with a long title; the check-in card offered, with Any time, saving and after a failed save; and the Suggestion label.',
+    source: 'packages/ui-shared/src/components/bots/BotWorkLine.tsx',
+    prs: [],
+    View: BotWorkLineSpecimen,
   },
   {
     id: 'bot-approval-line',

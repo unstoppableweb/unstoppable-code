@@ -9,7 +9,7 @@ import {
   refreshAiCreditsUsage,
   useAiCreditsUsage,
 } from '@/hooks/useAiCreditsUsage';
-import { selectAccountProviderUsageSummaries } from './ProviderUsageCards';
+import { selectAccountProviderUsageSummaries } from './account-provider-usage';
 
 /**
  * Read every usage group a Usage surface shows again: each provider, the

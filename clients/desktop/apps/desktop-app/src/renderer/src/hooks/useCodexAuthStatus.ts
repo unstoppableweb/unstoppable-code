@@ -19,6 +19,13 @@ let pending: Promise<AgentProviderAuthStatus> | null = null;
 let requestVersion = 0;
 let cacheEpoch = 0;
 const subscribers = new Set<() => void>();
+/**
+ * Every mounted reader, told each confirmed status as it lands, so a reader
+ * that starts no read of its own (`enabled: false`) follows the others.
+ */
+const confirmedStatusListeners = new Set<
+  (status: AgentProviderAuthStatus) => void
+>();
 
 function readFreshCachedStatus(): AgentProviderAuthStatus | null {
   if (!cache) {
@@ -41,7 +48,10 @@ export function invalidateCodexAuthStatusCache(): void {
 export function useCodexAuthStatus(
   refreshKey: number = 0,
   options: {
-    /** Off: no status read is started (a fresh cached one still shows). */
+    /**
+     * Off: no status read is started. A fresh cached status still shows, and
+     * the reader follows every status another reader confirms.
+     */
     enabled?: boolean;
   } = {},
 ): AgentProviderAuthStatus | null {
@@ -55,11 +65,16 @@ export function useCodexAuthStatus(
 
   useEffect(() => {
     const subscriber = (): void => {
+      // The sign-in changed: what this reader showed no longer holds. A
+      // reader that reads re-checks below; one that doesn't waits for a read.
+      setStatus(null);
       setObservedCacheEpoch(cacheEpoch);
     };
     subscribers.add(subscriber);
+    confirmedStatusListeners.add(setStatus);
     return (): void => {
       subscribers.delete(subscriber);
+      confirmedStatusListeners.delete(setStatus);
     };
   }, []);
 
@@ -99,6 +114,7 @@ export function useCodexAuthStatus(
             s.probeFailed !== true
           ) {
             cache = { status: s, cachedAtMs: Date.now() };
+            confirmedStatusListeners.forEach((listener) => listener(s));
           }
           // Observed per request, so consumers sharing it count once. A rejected
           // invoke lands in the catch below and is never an observation.

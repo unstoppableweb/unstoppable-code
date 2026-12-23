@@ -23,7 +23,7 @@ import type { PrTrackingReader } from './pr-tracking-snapshot';
  * `github:get-pr-state`): live read-only pull request status for a single-repo
  * or multi-repo worktree, served to the launching desktop's proven peer.
  *
- * Parity with Electron main's `fetchPrStatusForWorktree`:
+ * How each worktree is read:
  * - Multi-repo workspaces list repo entries and fetch up to 4 repos in
  *   parallel; an empty repo list answers `{ status: null }`.
  * - Single-repo workspaces read the checkout's current branch; a missing or

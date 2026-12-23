@@ -50,6 +50,7 @@ import {
   type WorkerGitPushParams,
   type WorkerGitRecordedRepositoryScope,
   type WorkerGitWorktreeAddParams,
+  type WorkerGitWorktreeAddResult,
   type WorkerGitActionCancelParams,
   type WorkerGitActionCancelResult,
   type WorkerGitCheckoutCleanParams,
@@ -192,6 +193,22 @@ const NO_SELECTION: ReadonlySet<DaemonGitWriteOperation> = new Set();
 
 /** The Git write main's own worktree lifecycle may send to the daemon (CAN-9221). */
 export type DaemonGitLifecycleOperation = 'worker.git.worktree.add';
+
+/**
+ * A revision 5 add (CAN-10710) as the lowest revision its fields need, for a
+ * daemon that doesn't serve the made branch's commit: 3 for an expected
+ * checkout name, 2 for a mode, else none. Any other add is unchanged.
+ */
+function withoutAddCommitRevision(
+  params: WorkerGitWorktreeAddParams,
+): WorkerGitWorktreeAddParams {
+  const { revision, ...rest } = params;
+  if (revision !== 5) return params;
+  if (rest.expectedCheckoutName !== undefined) return { ...rest, revision: 3 };
+  if (rest.startPoint !== undefined || rest.existingBranch !== undefined)
+    return { ...rest, revision: 2 };
+  return rest;
+}
 
 /**
  * Worktree create's add (CAN-9221). On Windows (CAN-9905) the add's origin
@@ -441,8 +458,8 @@ export interface DaemonGitWriteRoute {
     operation: DaemonGitLifecycleOperation,
     caller: CanopyCallerDescriptor,
     params: WorkerGitWorktreeAddParams,
-    direct: () => Promise<string>,
-  ): Promise<string>;
+    direct: () => Promise<WorkerGitWorktreeAddResult>,
+  ): Promise<WorkerGitWorktreeAddResult>;
   /** Window-initiated checkout file revert (CAN-9912). */
   revertCheckoutFile(
     caller: CanopyCallerDescriptor,
@@ -1114,11 +1131,15 @@ export function createDaemonGitWriteRoute(
       if (owner.aborted) throw quitting();
       // Only main's own proven peer holds worker.git.worktree.write; a daemon
       // that also serves the add's modes advertises their revision.
+      const advertised = client.manifest.schemaRevisions?.get(operation) ?? 1;
+      // CAN-10710: a daemon that doesn't serve the made branch's commit
+      // (revision 5) still takes the add, at the revision its fields need.
+      // Its answer says neither whether the add made the branch nor at which
+      // commit, so the cancel compares with the tip at cleanup start.
+      const sent = advertised < 5 ? withoutAddCommitRevision(params) : params;
       if (
         !client.manifest.has('operations', operation) ||
-        (params.revision !== undefined &&
-          (client.manifest.schemaRevisions?.get(operation) ?? 1) <
-            params.revision)
+        (sent.revision !== undefined && advertised < sent.revision)
       )
         return fallBack(direct);
       const signal = AbortSignal.any([owner, client.signal]);
@@ -1126,7 +1147,7 @@ export function createDaemonGitWriteRoute(
       const pending = client
         .instruction(
           'worker.git.worktree.add',
-          { ...params, scope: { ...scope, authorityId } },
+          { ...sent, scope: { ...scope, authorityId } },
           {
             signal,
             metadata: {
@@ -1138,7 +1159,7 @@ export function createDaemonGitWriteRoute(
           },
         )
         .then(
-          ({ branch }) => branch,
+          (result): WorkerGitWorktreeAddResult => result,
           (error: unknown) => {
             if (owner.aborted || client.signal.aborted)
               throw mayHaveCompleted(undefined);

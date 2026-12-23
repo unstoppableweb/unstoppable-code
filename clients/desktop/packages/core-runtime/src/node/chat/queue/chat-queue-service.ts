@@ -29,6 +29,7 @@ import type {
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import { isInternalChatRequest } from '@canopy/agent-transcript/chat-state/internal-chat-row';
 import type { AgentSenderContextError } from '../host/messaging/sender-context';
+import type { ChatTurnLaunchAttemptOwner } from '../storage/chat-turn-launch-attempts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import * as turnSessionReuse from '../host/turn-edges/turn-session-reuse';
@@ -437,6 +438,11 @@ export type ChatQueuePersistenceMutation =
   | {
       type: 'edit';
       request: ChatSendMessageRequest;
+      /** Only daemon custody records an edit's owner, even when unknown. */
+      custody?: {
+        entryId: string;
+        owner: ChatTurnLaunchAttemptOwner | undefined;
+      };
       /** Async question reopened when this queued answer became ordinary text. */
       restoredAsyncQuestionId?: string;
       commandResult?: ChatQueueCommandResult;
@@ -751,6 +757,10 @@ export interface ChatQueueWorktreeDeletionRollbackOptions {
 }
 
 export interface ChatQueueServiceDependencies {
+  /** Daemon custody only. Resolve before reserving the row or taking a writer. */
+  readonly ownerAtEdit?: (
+    workspaceId: string,
+  ) => Promise<ChatTurnLaunchAttemptOwner | undefined>;
   /** Read hosted funding for this work owner; never starts a turn. */
   readCreditFunding?(target: ChatQueueTarget): Promise<boolean>;
   checkWatcherIngress?(
@@ -5364,6 +5374,13 @@ export class ChatQueueService {
     /** The acting remote controller's session (CAN-8548). */
     holdOwner?: string,
   ): Promise<ChatQueueMutationResult> {
+    const { ownerAtEdit } = this.#dependencies;
+    const custody = ownerAtEdit
+      ? {
+          entryId: request.entryId,
+          owner: await ownerAtEdit(request.projectId).catch(() => undefined),
+        }
+      : undefined;
     for (
       let pending = this.pendingGuardedSave(request);
       pending;
@@ -5472,10 +5489,12 @@ export class ChatQueueService {
     ): ChatQueuePersistenceMutation => ({
       type: 'edit',
       request: edited,
+      ...(custody && { custody }),
       ...(restoredAsyncQuestionId ? { restoredAsyncQuestionId } : {}),
       ...(commandResult ? { commandResult } : {}),
     });
-    if (canCommit) {
+    // A steer or drain must never see edited text before its owner commits.
+    if (canCommit || custody) {
       const edited: HostQueuedMessage = { ...message };
       applyEdit(edited);
       const persistence = this.commitGuarded(

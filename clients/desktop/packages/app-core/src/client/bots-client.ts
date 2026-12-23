@@ -17,6 +17,11 @@ import type {
 } from '@canopy/protocol/canopy-core/core';
 
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
+import type {
+  BotActiveHours,
+  BotWorkItem,
+  BotWorkPersonStatus,
+} from '@canopy/protocol/canopy-core';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { BotTemplateRef } from '@canopy/protocol/bots/bot-templates';
 import type {
@@ -395,11 +400,80 @@ export interface BotsClient {
    */
   botSchedules?(botId: string): Promise<BotSchedulesRead | null>;
   /**
+   * A Bot's work record for its Work panel: every item, and its check-ins. `unsupported` when the host can't read it (a paired
+   * computer that didn't announce the read); null when it can't say now.
+   * Never rejects. Absent where the host has no Work panel.
+   */
+  botWork?(botId: string): Promise<BotWorkRead | null>;
+  /**
+   * The person's Pause, Resume, Mark as done, Stop or Delete of one work
+   * item, at the revision they saw. Never rejects. Absent where the panel is
+   * read-only (web Remote Control).
+   */
+  applyBotWork?(
+    botId: string,
+    change: BotWorkPersonChange,
+  ): Promise<BotWorkApplyOutcome>;
+  /**
+   * Turns a Bot's check-ins on or off, or records Not now on the chat's
+   * check-in offer. True when saved. Never rejects. Absent where the host
+   * can't change them.
+   */
+  setBotCheckIns?(botId: string, change: BotCheckInsChange): Promise<boolean>;
+  /**
    * Notify after the snapshot may have changed: a registry revision, the
    * `bots` experiment turning on or off, or the paired computer's
    * connection changing. Consumers re-read through `list()`.
    */
   subscribe(listener: () => void): Unsubscribe;
+}
+
+/** A Bot's work record as its Work panel reads it. */
+export type BotWorkRead =
+  | {
+      readonly status: 'ok';
+      readonly items: readonly BotWorkItem[];
+      readonly checkIns: BotWorkCheckIns;
+    }
+  | { readonly status: 'unsupported' };
+
+/** A Bot's check-ins as its work read reports them. */
+export interface BotWorkCheckIns {
+  readonly enabled: boolean;
+  /** The person chose Not now on the chat's check-in offer. */
+  readonly offerDismissed: boolean;
+  /** When the Bot may check in; null is any time. */
+  readonly activeHours: BotActiveHours | null;
+}
+
+/** The person's change to one work item from the Work panel. */
+export type BotWorkPersonChange =
+  | {
+      readonly kind: 'set_status';
+      readonly itemId: string;
+      readonly status: BotWorkPersonStatus;
+      readonly expectedRevision: number;
+    }
+  | {
+      readonly kind: 'delete';
+      readonly itemId: string;
+      readonly expectedRevision: number;
+    };
+
+export type BotWorkApplyOutcome =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      /** `changed`: the item changed or is gone; the panel reloads it. */
+      readonly reason: 'changed' | 'failed';
+    };
+
+/** A change to a Bot's check-ins. */
+export interface BotCheckInsChange {
+  readonly enabled?: boolean;
+  readonly dismissOffer?: true;
+  /** Where the person changed it, for the host's telemetry only. */
+  readonly surface?: 'chat_card' | 'item' | 'settings';
 }
 
 /** A paired computer's answer to a Bot's schedules read (CAN-10512). */

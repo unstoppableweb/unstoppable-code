@@ -281,6 +281,18 @@ export interface CreateDaemonModelGatewayDeviceUseModuleOptions {
 }
 
 /**
+ * The device-use module, and the daemon's in-process view of the same
+ * opt-outs (CAN-10600): `read` answers what `get` would, and `onChange` fires
+ * after each `set` that changed them, once the file is written.
+ */
+export interface DaemonModelGatewayDeviceUse {
+  readonly module: RuntimeModule;
+  /** Throws, as `get` does, when the file can't be read or the daemon stops. */
+  read(): Promise<ReadonlySet<string>>;
+  onChange(listener: () => void): () => void;
+}
+
+/**
  * Sole owner of `<data>/model-gateway-device-use.json` inside core-daemon
  * (CAN-9913 / CAN-7657). Serves `core.config.modelGatewayDeviceUse.get` and
  * `core.config.modelGatewayDeviceUse.set` to the launching desktop's proven
@@ -289,10 +301,17 @@ export interface CreateDaemonModelGatewayDeviceUseModuleOptions {
 export function createDaemonModelGatewayDeviceUseModule(
   options: CreateDaemonModelGatewayDeviceUseModuleOptions,
 ): RuntimeModule {
+  return createDaemonModelGatewayDeviceUse(options).module;
+}
+
+export function createDaemonModelGatewayDeviceUse(
+  options: CreateDaemonModelGatewayDeviceUseModuleOptions,
+): DaemonModelGatewayDeviceUse {
   const filePath = join(options.dataRoot, MODEL_GATEWAY_DEVICE_USE_FILENAME);
   let stopped = false;
   let cache: Set<string> | null = null;
   let queue: Promise<void> = Promise.resolve();
+  const listeners = new Set<() => void>();
 
   const assertNotStopped = (): void => {
     if (stopped || options.isStopped?.() === true) throw notAdmittedError();
@@ -314,7 +333,7 @@ export function createDaemonModelGatewayDeviceUseModule(
     return loaded;
   };
 
-  return defineRuntimeModule({
+  const runtimeModule = defineRuntimeModule({
     name: 'core.config.modelGatewayDeviceUse',
     plane: 'core',
     services: [
@@ -401,6 +420,15 @@ export function createDaemonModelGatewayDeviceUseModule(
               assertLeaseLive,
             );
             cache = next;
+            for (const listener of [...listeners]) {
+              try {
+                const result: unknown = listener();
+                if (result instanceof Promise) result.catch(() => undefined);
+              } catch {
+                // A listener's failure, thrown or rejected, never fails the
+                // saved choice.
+              }
+            }
             return { changed: true, offOrganizationIds };
           });
         },
@@ -408,4 +436,22 @@ export function createDaemonModelGatewayDeviceUseModule(
       streams: {},
     },
   });
+
+  return {
+    module: runtimeModule,
+    read: async () => {
+      assertNotStopped();
+      return enqueue(async () => {
+        assertNotStopped();
+        return new Set(await loadLocked());
+      });
+    },
+    onChange: (listener) => {
+      const entry = (): void => listener();
+      listeners.add(entry);
+      return () => {
+        listeners.delete(entry);
+      };
+    },
+  };
 }

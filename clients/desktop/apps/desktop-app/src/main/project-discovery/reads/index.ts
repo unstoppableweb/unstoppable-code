@@ -31,6 +31,10 @@ import {
   type ChatLastMessageResult,
 } from './last-message';
 import { TranscriptReader } from './transcript';
+import {
+  ContentLineageUnavailableError,
+  noteContentShared,
+} from '../../agent-secrets/content-lineage';
 import type { ChatReadContext } from '../chat-target';
 
 const cursors = new ReadCursorStore();
@@ -72,6 +76,7 @@ export async function dispatchProjectReadAction(
       context,
       handle,
       resolveLatestBinding,
+      caller,
     );
     return { ok: true, result };
   } catch (error) {
@@ -91,6 +96,12 @@ export async function dispatchProjectReadAction(
       }
       return { ok: false, error: { code: error.code, message: error.message } };
     }
+    // The read was refused before anything was returned (CAN-10777).
+    if (error instanceof ContentLineageUnavailableError)
+      return {
+        ok: false,
+        error: { code: 'policy_blocked', message: error.message },
+      };
     return {
       ok: false,
       error: {
@@ -140,6 +151,7 @@ export async function dispatchBotReadAction(
         context,
         handle,
         resolveLatestBinding,
+        caller,
       );
       return await admitBotEffect(admission, () => ({ ok: true, result }));
     } catch (error) {
@@ -163,6 +175,12 @@ export async function dispatchBotReadAction(
       }
       return { ok: false, error: { code: error.code, message: error.message } };
     }
+    // The read was refused before anything was returned (CAN-10777).
+    if (error instanceof ContentLineageUnavailableError)
+      return {
+        ok: false,
+        error: { code: 'policy_blocked', message: error.message },
+      };
     return {
       ok: false,
       error: {
@@ -179,7 +197,22 @@ async function runResolvedRead<TContext extends ChatReadContext>(
   context: TContext,
   handle: string | undefined,
   resolveLatestBinding: () => Promise<string>,
+  caller: ProjectDiscoveryCaller,
 ): Promise<AppAdvisorJson> {
+  // The read carries this chat's transcript into the caller's, so a loss
+  // there must reach every chat (CAN-10777). Recorded before anything is
+  // read; a chat reading its own history stays within its lineage.
+  const ownChat =
+    caller.kind === 'project_agent' &&
+    caller.projectId === context.scope.workspaceId &&
+    caller.worktreeId === context.scope.worktreeId &&
+    caller.chatId === context.scope.chatId;
+  if (!ownChat)
+    await noteContentShared({
+      projectId: context.scope.workspaceId,
+      worktreeId: context.scope.worktreeId,
+      chatId: context.scope.chatId,
+    });
   const cursor =
     handle !== undefined ? cursors.get(handle, binding) : undefined;
   const reader = new TranscriptReader(context, cursor?.transcriptRevision);

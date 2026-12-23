@@ -84,7 +84,6 @@ export function SidebarAutoDeleteBadge({
         <RailIconButton
           icon={Glyph}
           iconSize={14}
-          tone={attention ? 'warning' : 'armed'}
           tooltipLabel=""
           coarsePointerTarget
           disabled={disabled}

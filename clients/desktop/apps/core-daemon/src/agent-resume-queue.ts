@@ -6,6 +6,7 @@ import {
 import {
   createResumeQueueStore,
   ResumeQueueCorruptError,
+  ResumeQueueFullError,
   type ResumeQueueStore,
   type StoredResumeQueueSnapshot,
 } from '@canopy/core-runtime/node/chat/usage-limited-chats-store';
@@ -17,13 +18,15 @@ import {
 import {
   CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
   CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
+  type CoreAgentResumeQueueItem,
   type CoreAgentResumeQueueSnapshot,
 } from '@canopy/protocol/canopy-core';
 
 /*
- * The resume queue on core-daemon (CAN-9909, CAN-4708), its single writer on
- * macOS, Linux and Windows. Electron main loads and saves `<data>/resume-queue.json`
- * through `core.agent.usageLimit.resumeQueue.{load,save}` as the launching
+ * The resume queue on core-daemon (CAN-9909, CAN-4708, CAN-9908), its single
+ * writer on macOS, Linux and Windows. Electron main reads, enqueues, loads and
+ * saves `<data>/resume-queue.json` through
+ * `core.agent.usageLimit.resumeQueue.{load,save,get,enqueue}` as the launching
  * desktop's proven peer; it never reads or writes the file itself.
  */
 
@@ -86,6 +89,17 @@ function wireSnapshot(
 /** Typed and redacted: no chat IDs, titles or paths in the error. */
 function failure(error: unknown, failed: string): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
+  if (error instanceof ResumeQueueFullError) {
+    return new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        code: 'core.agent.usageLimit.queueFull',
+        message: error.message,
+        retry: { kind: 'never' },
+      },
+      error,
+    );
+  }
   if (error instanceof ResumeQueueCorruptError) {
     return new CanopyOperationError(
       {
@@ -126,6 +140,8 @@ export interface DaemonResumeQueueOptions {
   readonly rows?: readonly StorageOwnershipRow[];
   /** Decides a row scoped by platform; this host's unless given. */
   readonly platform?: StorageHostPlatform;
+  /** Tests only: wall clock for newly enqueued entries. */
+  readonly now?: () => number;
 }
 
 export function createDaemonResumeQueueHandlers(
@@ -142,6 +158,22 @@ export function createDaemonResumeQueueHandlers(
       params: { readonly snapshot: CoreAgentResumeQueueSnapshot },
       context: { readonly caller: Parameters<typeof isDesktopPeerCaller>[0] },
     ) => Promise<Record<string, never>>;
+    readonly 'core.agent.usageLimit.resumeQueue.get': (
+      params: Record<string, never>,
+      context: { readonly caller: Parameters<typeof isDesktopPeerCaller>[0] },
+    ) => Promise<{ readonly snapshot: CoreAgentResumeQueueSnapshot }>;
+    readonly 'core.agent.usageLimit.resumeQueue.enqueue': (
+      params: {
+        readonly items: readonly CoreAgentResumeQueueItem[];
+        readonly automatic?: boolean;
+        readonly admissionBlocked?: boolean;
+        readonly dispatchingId?: string;
+      },
+      context: { readonly caller: Parameters<typeof isDesktopPeerCaller>[0] },
+    ) => Promise<{
+      readonly snapshot: CoreAgentResumeQueueSnapshot;
+      readonly changed: boolean;
+    }>;
   };
 } {
   const store = createResumeQueueStore({
@@ -149,6 +181,7 @@ export function createDaemonResumeQueueHandlers(
     platform:
       options.platform === undefined ? hostPlatform() : options.platform,
     ...(options.rows && { rows: options.rows }),
+    ...(options.now && { now: options.now }),
   });
   const READ = "Couldn't read the resume queue.";
   const SAVE = "Couldn't save the resume queue.";
@@ -170,6 +203,34 @@ export function createDaemonResumeQueueHandlers(
         refuseUnlessDesktopPeer(context.caller);
         await guarded(SAVE, () => store.save(snapshot));
         return {};
+      },
+      'core.agent.usageLimit.resumeQueue.get': async (_params, context) => {
+        refuseUnlessDesktopPeer(context.caller);
+        return guarded(READ, async () => {
+          const snapshot = await store.get();
+          return { snapshot: wireSnapshot(snapshot) };
+        });
+      },
+      'core.agent.usageLimit.resumeQueue.enqueue': async (params, context) => {
+        refuseUnlessDesktopPeer(context.caller);
+        return guarded(SAVE, async () => {
+          const result = await store.enqueue({
+            items: params.items,
+            ...(params.automatic !== undefined && {
+              automatic: params.automatic,
+            }),
+            ...(params.admissionBlocked !== undefined && {
+              admissionBlocked: params.admissionBlocked,
+            }),
+            ...(params.dispatchingId !== undefined && {
+              dispatchingId: params.dispatchingId,
+            }),
+          });
+          return {
+            snapshot: wireSnapshot(result.snapshot),
+            changed: result.changed,
+          };
+        });
       },
     },
   };

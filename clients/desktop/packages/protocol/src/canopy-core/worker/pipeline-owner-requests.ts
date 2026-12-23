@@ -11,6 +11,7 @@ import {
 } from '../errors';
 import { servedRevisionGated } from '../served-revision-gate';
 import { BOT_SHARE_FAILURE_REASONS } from '../../bots/share-desktop';
+import { BotToolFactsSchema } from '../core/bots/approvals';
 import { BotIdSchema } from '../core/bots/record';
 import { BOT_MODE_ORIGINS_MAX } from '../../bots/bot-mode-origins';
 import {
@@ -38,6 +39,14 @@ import { ExplorerMemoryTargetSchema } from '../core/memory/explorer';
 import { PIPELINE_DEFINITION_QUERY_ERROR_CODES } from '../core/pipeline/operations';
 import { MemoryTargetSchema } from '../core/memory/maintenance';
 import { CatalogPluginHarnessesSchema } from '../core/catalog/snapshot';
+import {
+  WorktreeRecoveryFinishParamsSchema,
+  WorktreeRecoveryFinishResultSchema,
+  WorktreeRecoveryResolveParamsSchema,
+  WorktreeRecoveryResolveResultSchema,
+  WorktreeRecoverySetAsideParamsSchema,
+  WorktreeRecoverySetAsideResultSchema,
+} from '../core/worktree/recovery';
 import { CoreWorktreeSlashCommandsListResultSchema } from '../core/worktree/operations';
 import {
   CatalogInvocableInventoryResolveParamsSchema,
@@ -139,6 +148,15 @@ import {
  * later request for it gets, so a resume on another worker runs what the
  * child started with.
  *
+ * `owner.chat.close.*` (CAN-9908) are core-daemon's chat close hooks, in
+ * scope `core:chat-close`. Chat secrets, delegation and background-work
+ * state, and provider sessions live in Electron main, so a close the daemon
+ * commits for any client (desktop, CLI, Remote Control) reads main's
+ * close-blocking work first (`prepare`), then revokes each closed chat's
+ * secrets (`revokeSecrets`), tears down its session (`teardown`) and records
+ * the Ledger transition for a matching archive (`handback`). With
+ * no subscribed owner that serves them, the daemon commits no close.
+ *
  * `owner.isolatedJob.*` (CAN-6892) run one variant of a read-only job as a
  * child run in a sandbox of its own (`isolatedJobs` on the launch). The
  * variant's request and its outcome are JSON documents that cross in
@@ -158,6 +176,21 @@ const id = z.string().min(1).max(512);
 const model = z.string().min(1).max(512);
 const routeSessionId = z.string().min(1).max(3072);
 const text = (max: number): z.ZodString => z.string().max(max);
+
+/** The most chats one `owner.chat.close.prepare` names: `chat.close_tabs`' cap. */
+export const CHAT_CLOSE_OWNER_MAX_CHATS = 1_000;
+
+/**
+ * Why Electron main refuses a chat's close (CAN-9908): live delegates,
+ * close-blocking background work, or a running Claude terminal automation turn.
+ */
+export const CHAT_CLOSE_OWNER_BLOCK_REASONS = [
+  'delegates',
+  'background',
+  'terminal',
+] as const;
+export type ChatCloseOwnerBlockReason =
+  (typeof CHAT_CLOSE_OWNER_BLOCK_REASONS)[number];
 /** A shared Bot version: the sha256 of its canonical document (CAN-9529). */
 const sharedBotContentHash = z.string().regex(/^[0-9a-f]{64}$/);
 
@@ -251,6 +284,8 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.definition.sources',
   'owner.definition.visibility',
   'owner.bots.provisionPrimary',
+  'owner.bots.toolFacts',
+  'owner.bots.approvalsChanged',
   'owner.bots.readPrimary',
   'owner.bots.deliverWatcherMessage',
   'owner.bots.proposerProjects',
@@ -316,6 +351,9 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.summary.hasActiveTurns',
   'owner.review.refresh',
   'owner.review.pollTick',
+  'owner.worktree.recovery.finish',
+  'owner.worktree.recovery.resolve',
+  'owner.worktree.recovery.setAside',
   'owner.plan.diagram.generate',
   'owner.review.arm',
   'owner.review.comment.upsert',
@@ -324,6 +362,11 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.multiRepo.memberStep',
   'owner.chat.modelChange.prepare',
   'owner.chat.modelChange.apply',
+  'owner.chat.close.prepare',
+  'owner.chat.close.revokeSecrets',
+  'owner.chat.close.teardown',
+  'owner.chat.close.handback',
+  'owner.operation.cancel',
 ] as const;
 export type WorkerPipelineOwnerAction =
   (typeof WORKER_PIPELINE_OWNER_ACTIONS)[number];
@@ -368,9 +411,11 @@ export const WORKER_PIPELINE_OWNER_SCOPES = [
   'core:watchers',
   'core:summary',
   'core:review',
+  'core:worktree-recovery',
   'core:plan',
   'core:multi-repo',
   'core:chat-model-change',
+  'core:chat-close',
 ] as const;
 export type WorkerPipelineOwnerScope =
   (typeof WORKER_PIPELINE_OWNER_SCOPES)[number];
@@ -414,6 +459,8 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.definition.sources': 1,
   'owner.definition.visibility': 1,
   'owner.bots.provisionPrimary': 1,
+  'owner.bots.toolFacts': 1,
+  'owner.bots.approvalsChanged': 1,
   'owner.bots.readPrimary': 1,
   'owner.bots.deliverWatcherMessage': 1,
   'owner.bots.proposerProjects': 1,
@@ -460,7 +507,10 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.memory.consolidation.resolveModel': 2,
   'owner.memory.consolidation.runHelper': 2,
   'owner.memory.consolidation.restageImport': 1,
-  'owner.catalog.mainFacts': 3,
+  // Revision 3: the advisor discovery request (CAN-9910). Revision 4
+  // (CAN-6995): core-daemon sends the chat's tab row it owns; an owner that
+  // serves only revision 3 (advisor discovery) is never sent one.
+  'owner.catalog.mainFacts': 4,
   'owner.pipeline.botModeStep': 1,
   'owner.automation.run.execute': 2,
   'owner.w5.liveState.fence': 1,
@@ -480,6 +530,9 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.summary.hasActiveTurns': 1,
   'owner.review.refresh': 1,
   'owner.review.pollTick': 1,
+  'owner.worktree.recovery.finish': 1,
+  'owner.worktree.recovery.resolve': 1,
+  'owner.worktree.recovery.setAside': 1,
   'owner.plan.diagram.generate': 1,
   'owner.review.arm': 1,
   'owner.review.comment.upsert': 1,
@@ -488,6 +541,11 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.multiRepo.memberStep': 1,
   'owner.chat.modelChange.prepare': 1,
   'owner.chat.modelChange.apply': 1,
+  'owner.chat.close.prepare': 1,
+  'owner.chat.close.revokeSecrets': 1,
+  'owner.chat.close.teardown': 1,
+  'owner.chat.close.handback': 1,
+  'owner.operation.cancel': 1,
 } as const satisfies Partial<Record<WorkerPipelineOwnerAction, number>>);
 
 const OWNER_SERVED_REVISION_BY_ACTION = new Map<string, number>(
@@ -511,9 +569,12 @@ export function workerPipelineOwnerRequestRevision(request: {
   readonly phase?: unknown;
   readonly ownerKey?: unknown;
   readonly target?: unknown;
-  readonly invocableChat?: { readonly enableRef?: unknown };
+  readonly invocableChat?: {
+    readonly enableRef?: unknown;
+    readonly tab?: unknown;
+  };
   readonly advisorDiscovery?: unknown;
-  readonly invocableResolve?: unknown;
+  readonly invocableResolve?: { readonly tab?: unknown };
   readonly request?: unknown;
 }): number | undefined {
   if (request.action === 'owner.automation.manage') {
@@ -552,11 +613,17 @@ export function workerPipelineOwnerRequestRevision(request: {
   }
   if (request.action === 'owner.catalog.mainFacts' && request.advisorDiscovery)
     return 3;
-  if (request.action === 'owner.catalog.mainFacts')
+  if (request.action === 'owner.catalog.mainFacts') {
+    if (
+      request.invocableChat?.tab !== undefined ||
+      request.invocableResolve?.tab !== undefined
+    )
+      return 4;
     return request.invocableResolve !== undefined ||
       request.invocableChat?.enableRef !== undefined
       ? 2
       : 1;
+  }
   return OWNER_SERVED_REVISION_BY_ACTION.get(request.action);
 }
 
@@ -1032,6 +1099,51 @@ export const WorkerPipelineCatalogChatTabSchema = z.strictObject({
   inheritedPluginDefaultsVersion: z.number().int().min(0).optional(),
 });
 
+/**
+ * The composer fields of one chat tab that core-daemon read from its own
+ * chat host (CAN-6995), and nothing else: no messages, drafts, input
+ * delivery text or turn history. `started` says whether the chat has a
+ * provider session or any message, which picks its provider as main's own
+ * read did. Main rebuilds the tab from these fields and reads no chat
+ * storage of its own.
+ */
+export const WorkerPipelineCatalogComposerChatSchema = z.strictObject({
+  id,
+  kind: z.string().min(1).max(64).optional(),
+  model: z.string().min(1).max(512).optional(),
+  providerType: z.string().min(1).max(64).optional(),
+  executionHarness: z.string().min(1).max(64).optional(),
+  started: z.boolean(),
+  selectedRepoId: id.optional(),
+  pluginSelections: canopyJsonValueSchemaWithin(262_144).optional(),
+  disabledGlobalPluginSelections:
+    canopyJsonValueSchemaWithin(65_536).optional(),
+  inheritedPluginDefaultsVersion: z.number().int().min(0).optional(),
+  /**
+   * Only what main's Mod forecast reads (sec S5): the discovery's provider
+   * and the Mods it left out. Commands and MCP inventories stay with the
+   * daemon, which projects the composer's commands itself.
+   */
+  discovery: z
+    .strictObject({
+      providerType: z.string().min(1).max(64).optional(),
+      skippedMods: z
+        .array(
+          z.strictObject({
+            pluginId: z.string().min(1).max(512),
+            reason: z.string().min(1).max(128),
+          }),
+        )
+        .max(512)
+        .optional(),
+    })
+    .optional(),
+});
+export type WorkerPipelineCatalogComposerChat = z.infer<
+  typeof WorkerPipelineCatalogComposerChatSchema
+>;
+const catalogChatTabRow = WorkerPipelineCatalogComposerChatSchema;
+
 /** As many skill rows as one inventory load can hold. */
 export const WORKER_PIPELINE_INVOCABLE_SKILL_REFS_MAX = 20_000;
 const invocableSkillRef = z.strictObject({
@@ -1505,6 +1617,14 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
   z.strictObject({
     action: z.literal('owner.bots.provisionPrimary'),
     botId: BotIdSchema,
+  }),
+  z.strictObject({
+    action: z.literal('owner.bots.toolFacts'),
+    chat: BotToolFactsSchema.shape.chat,
+  }),
+  z.strictObject({
+    action: z.literal('owner.bots.approvalsChanged'),
+    chat: BotToolFactsSchema.shape.chat,
   }),
   /** Reads a Bot's live Primary chat destination in Electron main (CAN-9910 B2). */
   z.strictObject({
@@ -2006,6 +2126,8 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
         chatId: id,
         /** chatResolve: also answer the turn's selections with this row enabled. */
         enableRef: InvocableInventoryEnableRefSchema.optional(),
+        /** The chat's tab row, from core-daemon's chat host where it owns chats (CAN-6995). */
+        tab: catalogChatTabRow.optional(),
       })
       .optional(),
     /**
@@ -2021,6 +2143,8 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
         providerType: InvocableInventoryProviderSchema,
         entry: InvocableInventoryEntrySchema,
         selections: InvocableInventorySelectionsSchema,
+        /** The chat's tab row, from core-daemon's chat host where it owns chats (CAN-6995). */
+        tab: catalogChatTabRow.optional(),
       })
       .optional(),
     /**
@@ -2232,6 +2356,18 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     scopes: z.array(ReviewScopeSchema).min(1).max(128),
   }),
   z.strictObject({
+    action: z.literal('owner.worktree.recovery.finish'),
+    params: WorktreeRecoveryFinishParamsSchema,
+  }),
+  z.strictObject({
+    action: z.literal('owner.worktree.recovery.resolve'),
+    params: WorktreeRecoveryResolveParamsSchema,
+  }),
+  z.strictObject({
+    action: z.literal('owner.worktree.recovery.setAside'),
+    params: WorktreeRecoverySetAsideParamsSchema,
+  }),
+  z.strictObject({
     action: z.literal('owner.plan.diagram.generate'),
     scope: PlanScopeSchema,
     planId: id,
@@ -2338,6 +2474,66 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     ]),
     publishGuardId: id.optional(),
   }),
+  /**
+   * CAN-9908: the live close-blocking work Electron main runs for chats a
+   * core-daemon close names (delegates, background agents or workflows, a
+   * Claude terminal automation turn), read before the daemon commits.
+   */
+  z.strictObject({
+    action: z.literal('owner.chat.close.prepare'),
+    projectId: id,
+    worktreeId: id,
+    chatIds: z.array(id).min(1).max(CHAT_CLOSE_OWNER_MAX_CHATS),
+    /** Auto-archive retains the session and its delegation scope. */
+    keepSession: z.boolean(),
+  }),
+  /**
+   * CAN-9908: durably deletes a chat's agent secrets from Electron main's
+   * vault after core-daemon closed it; a failure answers `revoked: false`.
+   */
+  z.strictObject({
+    action: z.literal('owner.chat.close.revokeSecrets'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+  }),
+  /**
+   * CAN-9908: tears down the provider session and held sends Electron main
+   * keeps for a chat core-daemon closed. `keepSession` (auto-archive) only
+   * marks it idle and releases it once idle; `archived` also cancels its
+   * deferred tools reload and removes its delegate watchers.
+   */
+  z.strictObject({
+    action: z.literal('owner.chat.close.teardown'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    keepSession: z.boolean(),
+    archived: z.boolean(),
+  }),
+  /** Ledger handback after the committed archive passes the replay fence. */
+  z.strictObject({
+    action: z.literal('owner.chat.close.handback'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    archivedAt: z.iso.datetime(),
+  }),
+  /*
+   * CAN-9907 (core.operation.cancel on core-daemon): the daemon, which owns
+   * cancel admission and the ledger, asks the owner to stop work of a kind
+   * the owner's own domain runs, under `core:operation-ledger`. Only the
+   * daemon raises it, after it recorded the cancel intent; the owner applies
+   * its domain's rules and writes nothing. `requestedBy` is the initiator the
+   * ledger recorded.
+   */
+  z.strictObject({
+    action: z.literal('owner.operation.cancel'),
+    operationId: id,
+    kind: id,
+    reason: z.string().min(1).max(1_024),
+    requestedBy: id,
+  }),
 ] as const;
 
 export const WatcherAgentOwnerOutcomeSchema = z.discriminatedUnion('status', [
@@ -2361,6 +2557,19 @@ export const WatcherAgentOwnerOutcomeSchema = z.discriminatedUnion('status', [
 export type WatcherAgentOwnerOutcome = z.output<
   typeof WatcherAgentOwnerOutcomeSchema
 >;
+
+// A resumed move can include copies already held by earlier attempts.
+// Bound both lists on the owner response without changing the IPC result.
+const [setAside, setAsideRefused, setAsideInterrupted] =
+  WorktreeRecoverySetAsideResultSchema.options;
+const ownerSetAsideResult = z.discriminatedUnion('status', [
+  setAside.extend({
+    quarantinedNames: setAside.shape.quarantinedNames.max(1024),
+    putBackCopies: setAside.shape.putBackCopies.max(1024),
+  }),
+  setAsideRefused,
+  setAsideInterrupted,
+]);
 
 /** What core answers an owner request with, apart from host-local values. */
 export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
@@ -2649,6 +2858,11 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
       .array(z.strictObject({ definitionId: id, owner: id.nullable() }))
       .max(WORKER_PIPELINE_OWNER_DEFINITION_ROWS_MAX),
   }),
+  z.strictObject({
+    kind: z.literal('bots.toolFacts'),
+    facts: BotToolFactsSchema,
+  }),
+  z.strictObject({ kind: z.literal('bots.approvalsChanged') }),
   z.strictObject({ kind: z.literal('bots.provisionPrimary') }),
   z.strictObject({
     kind: z.literal('bots.readPrimary'),
@@ -3085,6 +3299,8 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     model: model.optional(),
     thinkingLevel: text(64).optional(),
     modelConfigJson: text(16_384).optional(),
+    /** The model's context window in tokens, from the owner's registry (CAN-10328). */
+    contextWindow: z.number().int().positive().max(100_000_000).optional(),
     refusalResult: z.enum(['skipped', 'failed']).optional(),
     refusalReason: text(4_096).optional(),
   }),
@@ -3256,6 +3472,18 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     acknowledged: z.number().int().min(0).max(128),
   }),
   z.strictObject({
+    kind: z.literal('worktree.recovery.finish'),
+    result: WorktreeRecoveryFinishResultSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('worktree.recovery.resolve'),
+    result: WorktreeRecoveryResolveResultSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('worktree.recovery.setAside'),
+    result: ownerSetAsideResult,
+  }),
+  z.strictObject({
     kind: z.literal('plan.diagram.generate'),
     outcome: z.enum(['result', 'refused', 'failed']),
     status: z.enum(PLAN_DIAGRAM_GENERATE_STATUSES).optional(),
@@ -3329,6 +3557,40 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('chat.modelChange.apply'),
     applied: z.boolean(),
   }),
+  z.strictObject({
+    kind: z.literal('chat.close.prepare'),
+    /** The chats that may not close now, each with its first blocking reason. */
+    blocked: z
+      .array(
+        z.strictObject({
+          chatId: id,
+          reason: z.enum(CHAT_CLOSE_OWNER_BLOCK_REASONS),
+        }),
+      )
+      .max(CHAT_CLOSE_OWNER_MAX_CHATS),
+  }),
+  z.strictObject({
+    kind: z.literal('chat.close.revokeSecrets'),
+    revoked: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('chat.close.teardown'),
+    settled: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('chat.close.handback'),
+    recorded: z.boolean(),
+  }),
+  /*
+   * `cancelled`: the domain stopped the work; `requested`: it will record the
+   * terminal state when the work stops; `refused`: its rules refuse this
+   * cancel; `unknown`: no domain here runs the kind.
+   */
+  z.strictObject({
+    kind: z.literal('operation.cancel'),
+    outcome: z.enum(['cancelled', 'requested', 'refused', 'unknown']),
+    message: text(1_024).optional(),
+  }),
 ]);
 export type WorkerPipelineOwnerResult = z.output<
   typeof WorkerPipelineOwnerResultSchema
@@ -3379,6 +3641,8 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.definition.sources': 'definition.sources',
   'owner.definition.visibility': 'definition.visibility',
   'owner.bots.provisionPrimary': 'bots.provisionPrimary',
+  'owner.bots.toolFacts': 'bots.toolFacts',
+  'owner.bots.approvalsChanged': 'bots.approvalsChanged',
   'owner.bots.readPrimary': 'bots.readPrimary',
   'owner.bots.deliverWatcherMessage': 'bots.deliverWatcherMessage',
   'owner.bots.proposerProjects': 'bots.proposerProjects',
@@ -3454,6 +3718,9 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.summary.hasActiveTurns': 'summary.hasActiveTurns',
   'owner.review.refresh': 'review.refresh',
   'owner.review.pollTick': 'review.pollTick',
+  'owner.worktree.recovery.finish': 'worktree.recovery.finish',
+  'owner.worktree.recovery.resolve': 'worktree.recovery.resolve',
+  'owner.worktree.recovery.setAside': 'worktree.recovery.setAside',
   'owner.plan.diagram.generate': 'plan.diagram.generate',
   'owner.review.arm': 'review.arm',
   'owner.review.comment.upsert': 'review.comment.upsert',
@@ -3462,6 +3729,11 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.multiRepo.memberStep': 'multiRepo.memberStep',
   'owner.chat.modelChange.prepare': 'chat.modelChange.prepare',
   'owner.chat.modelChange.apply': 'chat.modelChange.apply',
+  'owner.chat.close.prepare': 'chat.close.prepare',
+  'owner.chat.close.revokeSecrets': 'chat.close.revokeSecrets',
+  'owner.chat.close.teardown': 'chat.close.teardown',
+  'owner.chat.close.handback': 'chat.close.handback',
+  'owner.operation.cancel': 'operation.cancel',
 });
 
 const OWNER_ACTIONS: ReadonlySet<string> = new Set(

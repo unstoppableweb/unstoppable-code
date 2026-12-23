@@ -106,9 +106,15 @@ export async function createV2Scope(
   root: string,
   scopeId: string,
   chats: Array<{ id: string; messages: PersistedChatMessage[] }>,
+  /** Who seeds it: the daemon for scopes its compiled rows hand to it. */
+  writerPrincipal?: 'daemon',
 ): Promise<ChatStorageV2> {
   const store = new ChatStorageV2(root, scopeId);
-  await store.migrate(scopeSource(chats));
+  await store.migrate(
+    scopeSource(chats),
+    undefined,
+    writerPrincipal ? { writerPrincipal } : {},
+  );
   return store;
 }
 

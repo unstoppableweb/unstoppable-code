@@ -157,7 +157,8 @@ export function OrgProjectRow({
         <div className="flex min-w-0 items-center gap-2">
           {activatable ? (
             <ControlButton
-              presentation="project-catalog-row-press"
+              presentation="card-open"
+              appearance={{ content: 'hug', corner: 'row' }}
               aria-disabled={disabled || busy || undefined}
               onClick={activate}
             >

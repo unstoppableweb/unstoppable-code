@@ -1,11 +1,14 @@
+import { sameGitHubRepository } from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
-  sameGitHubRepository,
+  BRANCH_PR_LIMIT,
+  readPullRequestActivity,
+} from '@canopy/protocol/pull-requests';
+import {
   type GitHubRepositoryRef,
   type GitHubMergePolicy,
   type GitHubPullRequestRef,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/request-handle';
 import { mapWithConcurrency } from './concurrency';
-import { basename } from 'node:path';
 import type { RestEndpointMethodTypes } from '@octokit/rest';
 import type { ArchivedPullRequestMetadata } from '@canopy/desktop-shared/types';
 import type {
@@ -25,11 +28,9 @@ import type {
   PrMergeQueueSnapshot,
   PrMergeQueueStatus,
   PrStatusData,
-  RepoPrStatus,
   RepoPrTrackingData,
   ReviewStatus,
   ReviewerInfo,
-  WorktreePrStatus,
 } from '@canopy/desktop-shared/types/github';
 import { toPrMergeQueuePhase } from '@canopy/desktop-shared/types/github';
 import {
@@ -43,7 +44,7 @@ import {
   QUEUE_EVENTS_FIELDS,
   QUEUE_EVENTS_PAGE_SIZE,
 } from './github-broker/pull-requests';
-import { getCurrentBranch, getRemoteUrl } from './git';
+import { getRemoteUrl } from './git';
 import { getGitHubBroker } from './github-broker';
 import type { GitHubBrokerCredentialLease } from './github-broker/credential-port';
 import { isGitHubRateLimitError } from './github-pr-sweep';
@@ -66,11 +67,7 @@ import {
   readGitHubPullRequestMergePolicy as readMergePolicyWithClient,
   type MergePrForRepoResult,
 } from '@canopy/desktop-shared/node/github/pull-request-merge';
-import { resolveWorktreeCwd } from './resolve-worktree';
 import { isRecord } from './type-guards';
-import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
-import { isMultiRepoWorkspace } from './workspace-registry';
-import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export {
   classifyPrMergeError,
@@ -1112,6 +1109,8 @@ function withRequestPriority(
 }
 
 interface PrTrackingReadOptions {
+  /** Only worktree status reads include display rows for other branch PRs. */
+  includeActivity?: boolean;
   includeCommentCollections?: boolean;
   onCommentFetchSkipped?: (
     message: string,
@@ -1176,7 +1175,10 @@ export async function fetchRepoPrTrackingDataForRemote(
     options?.caller,
     options?.credential,
   );
-  const listPulls = (state: 'open' | 'all'): Promise<PullRequestListResponse> =>
+  const listPulls = (
+    state: 'open' | 'all',
+    limit = 1,
+  ): Promise<PullRequestListResponse> =>
     client.enqueue(
       (octokit, conditionalHeaders) =>
         octokit.pulls.list({
@@ -1184,18 +1186,27 @@ export async function fetchRepoPrTrackingDataForRemote(
           repo: remote.repo,
           head: `${remote.owner}:${branchName}`,
           state,
-          per_page: 1,
+          per_page: limit,
           headers: conditionalHeaders,
         }),
       'normal',
       conditionalRead(
-        `pulls.list:${repoResourceKey(remote)}:${state}:${branchName}`,
+        `pulls.list:${repoResourceKey(remote)}:${state}:${limit}:${branchName}`,
         isPullRequestListResponse,
       ),
     );
-  const openPulls = await listPulls('open');
-  const pulls = openPulls.data.length > 0 ? openPulls : await listPulls('all');
-  if (pulls.data.length === 0) {
+  // GitHub returns newest first. Even with a page of more recent closed
+  // PRs the open PR stays the sole subject of checks, hooks and writes.
+  const recent = options?.includeActivity
+    ? (await listPulls('all', BRANCH_PR_LIMIT)).data
+    : undefined;
+  const open =
+    recent?.find((item) => item.state === 'open') ??
+    (!recent || recent.length === BRANCH_PR_LIMIT
+      ? (await listPulls('open')).data[0]
+      : undefined);
+  const pr = open ?? (recent ?? (await listPulls('all')).data)[0];
+  if (!pr) {
     return {
       status: null,
       snapshot: null,
@@ -1204,7 +1215,6 @@ export async function fetchRepoPrTrackingDataForRemote(
     };
   }
 
-  const pr: GitHubPullRequestListItem = pulls.data[0];
   const read = await readTrackedPullRequest(
     client,
     remote,
@@ -1212,6 +1222,35 @@ export async function fetchRepoPrTrackingDataForRemote(
     pr,
     options,
   );
+  const { status } = read.trackingData;
+  if (status && recent && recent.length > 1) {
+    const others = recent
+      .filter((item) => item.number !== pr.number)
+      .slice(0, BRANCH_PR_LIMIT - 1);
+    const relatedPullRequests = await mapWithConcurrency(
+      others,
+      2,
+      async (item) => {
+        // REST lists omit line counts. A missing detail leaves just this
+        // row's counts unknown, without losing the primary status.
+        const detail = await readPullDetails(client, remote, item.number).catch(
+          () => null,
+        );
+        return {
+          prNumber: item.number,
+          prUrl: item.html_url,
+          title: item.title,
+          state: getPrState(item),
+          additions: detail?.data.additions,
+          deletions: detail?.data.deletions,
+        };
+      },
+    );
+    status.relatedPullRequests = readPullRequestActivity(
+      { relatedPullRequests },
+      pr.number,
+    ).relatedPullRequests;
+  }
   return read.trackingData;
 }
 
@@ -1286,6 +1325,27 @@ export async function fetchTrackedPullRequestData(args: {
   );
 }
 
+function readPullDetails(
+  client: GitHubClient,
+  remote: GitHubRepositoryRef,
+  number: number,
+): Promise<PullRequestDetailResponse> {
+  return client.enqueue(
+    (octokit, conditionalHeaders) =>
+      octokit.pulls.get({
+        owner: remote.owner,
+        repo: remote.repo,
+        pull_number: number,
+        headers: conditionalHeaders,
+      }),
+    'normal',
+    conditionalRead(
+      `pulls.get:${repoResourceKey(remote)}#${number}`,
+      isPullRequestDetailResponse,
+    ),
+  );
+}
+
 async function readTrackedPullRequest(
   client: GitHubClient,
   remote: { owner: string; repo: string },
@@ -1296,20 +1356,7 @@ async function readTrackedPullRequest(
 ): Promise<TrackedPullRequestRead> {
   const [prDetailsResult, checkRunsResult, reviewStatusResult] =
     await Promise.allSettled([
-      client.enqueue(
-        (octokit, conditionalHeaders) =>
-          octokit.pulls.get({
-            owner: remote.owner,
-            repo: remote.repo,
-            pull_number: pr.number,
-            headers: conditionalHeaders,
-          }),
-        'normal',
-        conditionalRead(
-          `pulls.get:${repoResourceKey(remote)}#${pr.number}`,
-          isPullRequestDetailResponse,
-        ),
-      ),
+      readPullDetails(client, remote, pr.number),
       client.enqueue(
         (octokit, conditionalHeaders) =>
           octokit.checks.listForRef({
@@ -1628,70 +1675,6 @@ export async function fetchPrStatusForRepo(
     priority: 'high',
   });
   return trackingData.status;
-}
-
-export async function fetchPrStatusForWorktree(
-  projectId: string,
-  worktreeId: string,
-): Promise<WorktreePrStatus | null> {
-  await guardBotEntry(projectId);
-  const cwd = resolveWorktreeCwd(projectId, worktreeId);
-
-  if (isMultiRepoWorkspace(projectId)) {
-    const repoEntries = await listWorkspaceWorktreeRepoEntries(
-      projectId,
-      cwd,
-    ).catch(() => []);
-    if (repoEntries.length === 0) {
-      return null;
-    }
-
-    const repos: RepoPrStatus[] = await mapWithConcurrency(
-      repoEntries,
-      4,
-      async (entry) => {
-        const branch = await getCurrentBranch(entry.repoPath).catch(() => '');
-        const trackingData = branch
-          ? await fetchRepoPrTrackingData(entry.repoPath, branch, {
-              priority: 'high',
-            }).catch(() => null)
-          : null;
-        return {
-          repoId: entry.repoId,
-          repoName: entry.repoName,
-          status: trackingData?.status ?? null,
-          prLookupAvailable:
-            trackingData != null && trackingData.remote !== null,
-        };
-      },
-    );
-
-    return {
-      repos,
-      lastCheckedAt: new Date().toISOString(),
-    };
-  }
-
-  const branch = await getCurrentBranch(cwd).catch(() => '');
-  if (!branch) {
-    return null;
-  }
-
-  const trackingData = await fetchRepoPrTrackingData(cwd, branch, {
-    priority: 'high',
-  }).catch(() => null);
-
-  return {
-    repos: [
-      {
-        repoId: basename(cwd),
-        repoName: basename(cwd),
-        status: trackingData?.status ?? null,
-        prLookupAvailable: trackingData != null && trackingData.remote !== null,
-      },
-    ],
-    lastCheckedAt: new Date().toISOString(),
-  };
 }
 
 async function resolvePullRequestWriteRepository(

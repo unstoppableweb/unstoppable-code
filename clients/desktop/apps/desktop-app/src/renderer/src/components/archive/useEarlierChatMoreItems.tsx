@@ -3,6 +3,7 @@ import {
   RenameDialog,
   type MoreWorktreeItem,
 } from '@canopy/ui-shared/components';
+import { visibleSidebarSections } from '@canopy/app-state';
 import {
   CHATS_SECTION_VISIBLE_ENTRIES,
   formatMoreWorktreeDate,
@@ -17,6 +18,7 @@ import {
 } from '@/stores/coworkEarlierChatsStore';
 import { useCoworkChatList } from '../sidebar/useCoworkChatList';
 import { useProjectsStore } from '@/stores/projectsStore';
+import { useDesktopSidebarSections } from '@/stores/sidebarSectionsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { openCoworkWorkEntryOnClick } from '@/lib/openCoworkWorkEntryFromSidebar';
 import { EarlierChatRemovalDialog } from './EarlierChatRemovalDialog';
@@ -83,8 +85,22 @@ export function useEarlierChatMoreItems({
   // published: the context's default chat project is capped at the Chats
   // section's size even while that section is collapsed and its row is not
   // mounted (opening an archived chat from the palette, say).
+  const defaultChatsWorkspaceId =
+    defaultCoworkWorkspaceIdForContext(scopingContext);
+  const hasChatsWorkspace = useProjectsStore((state) =>
+    state.projects.some(
+      (project) =>
+        project.type === 'cowork' && project.id === defaultChatsWorkspaceId,
+    ),
+  );
+  const sectionLayout = useDesktopSidebarSections(
+    (state) => state.rendered.layout,
+  );
+  const chatsSectionHoistsPinned =
+    hasChatsWorkspace &&
+    visibleSidebarSections(sectionLayout).includes('chats');
   const maxEntries =
-    workspaceId === defaultCoworkWorkspaceIdForContext(scopingContext)
+    workspaceId === defaultChatsWorkspaceId
       ? CHATS_SECTION_VISIBLE_ENTRIES
       : settings?.maxEntries;
   const { earlierChats, isActive, storedSidebarEntriesLoaded } =
@@ -92,6 +108,7 @@ export function useEarlierChatMoreItems({
       workspaceId,
       itemSortMode: workspace?.itemSortMode,
       maxEntries,
+      excludePinned: chatsSectionHoistsPinned,
     });
   // An inactive project's entries load when its sidebar row expands, and the
   // active project's when the chat page initializes. More can open without

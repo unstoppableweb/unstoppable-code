@@ -1,5 +1,6 @@
 import type { AgentChatHistoryPort } from '@canopy/agent-actions/families/chat-history';
 import { AgentPortError } from '@canopy/agent-actions';
+import { ContentLineageUnavailableError } from '../agent-secrets/content-lineage';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import {
   queryChatHistory,
@@ -20,11 +21,26 @@ function scopeFor(host: CanopyInjectedToolRuntime): ChatHistoryToolScope {
     chatId: scope.chatId,
   };
 }
+/** A lineage mark that can't be written refuses the read (CAN-10777). */
+async function lineageRefused<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (error instanceof ContentLineageUnavailableError)
+      throw new AgentPortError('policy_blocked', error.message);
+    throw error;
+  }
+}
+
 /** The same memory-granted operations as the injected tools, with trusted root-chat scope. */
 export const desktopChatHistoryPort: AgentChatHistoryPort<CanopyInjectedToolRuntime> =
   {
     search: (input, call) =>
-      queryChatHistory({ ...input, ...scopeFor(call.host) }),
+      lineageRefused(() =>
+        queryChatHistory({ ...input, ...scopeFor(call.host) }),
+      ),
     excerpt: (input, call) =>
-      queryChatExcerpt({ ...input, ...scopeFor(call.host) }),
+      lineageRefused(() =>
+        queryChatExcerpt({ ...input, ...scopeFor(call.host) }),
+      ),
   };

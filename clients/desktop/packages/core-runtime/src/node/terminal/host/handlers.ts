@@ -85,6 +85,20 @@ export interface WorkerTerminalHandlerOptions {
     registration: TerminalRecordRegistration,
   ) => void;
   readonly log?: (message: string, details: Record<string, unknown>) => void;
+  /**
+   * Env a managed create adds before it starts (CAN-9905): a daemon-owned
+   * Claude terminal's route token, which its client never sends. Throws to
+   * refuse a create that must not start without it.
+   */
+  readonly launchEnvironment?: (
+    caller: CanopyHandlerContext['caller'],
+    create: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly kind: string;
+      readonly env: Readonly<Record<string, unknown>> | undefined;
+    },
+  ) => Readonly<Record<string, string>> | undefined;
 }
 
 /** What the handlers need of the record authority. */
@@ -999,6 +1013,12 @@ export function createWorkerTerminalHandlers(
             );
           const root = await options.resolveRoot(params.scope, cwdRootId);
           const cwd = directoryIn(root, params.cwdRelativePath);
+          const injected = options.launchEnvironment?.(context.caller, {
+            projectId: workspaceId,
+            worktreeId,
+            kind,
+            env: params.env,
+          });
           const recorded = recordAttribution(params);
           const persist =
             recorded !== null && isDrawerOwnedTerminal(recorded.session);
@@ -1010,7 +1030,7 @@ export function createWorkerTerminalHandlers(
                 worktreeId,
                 root,
                 cwd,
-                environment: environmentOf(params.env),
+                environment: { ...environmentOf(params.env), ...injected },
                 shell: {
                   shell: params.shell ?? '',
                   args: params.args ?? [],

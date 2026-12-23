@@ -2579,6 +2579,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
       readMemoryConsolidationStatusInDaemon: jest.fn(() => Promise.resolve({})),
     };
     const mockBridgeSender = jest.fn<string | null, [unknown]>(() => null);
+    const watchScopeSpy = jest.fn();
     let register: typeof LocalMemoryIpc.registerLocalMemoryHandlers;
     let channels: typeof DesktopSharedTypes.IPC_CHANNELS;
     const MOCKED = [
@@ -2634,7 +2635,7 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
           dropBotLocalMemoryWatches: jest.fn(),
           unwatchLocalMemoryScope: jest.fn(),
           watchBotLocalMemoryScope: jest.fn(),
-          watchLocalMemoryScope: jest.fn(),
+          watchLocalMemoryScope: watchScopeSpy,
         }));
         jest.doMock('../main/remote-control/host/bridge-window', () => ({
           resolveRemoteBridgeSender: (sender: unknown): string | null =>
@@ -2844,6 +2845,27 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
         ]);
         expect(readUsageSpy).not.toHaveBeenCalled();
       } finally {
+        close();
+      }
+    });
+
+    it('routes local-memory:watch for an account replica through watchLocalMemoryScope (CAN-9910 FU-13721)', async () => {
+      handlers.clear();
+      watchScopeSpy.mockClear();
+      replica = true;
+      const close = register(() => true);
+      try {
+        const handler = handlers.get(channels.localMemoryWatch);
+        if (!handler) throw new Error('Missing local-memory:watch handler');
+        const sender = { id: 7 };
+        await handler({ sender }, { scope: 'user' });
+        expect(watchScopeSpy).toHaveBeenCalledWith(
+          { scope: 'user' },
+          '/nonexistent/memory',
+          sender,
+        );
+      } finally {
+        replica = false;
         close();
       }
     });

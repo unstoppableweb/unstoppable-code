@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef } from 'react';
+import { AlignmentFeedbackContext } from '../AlignmentFeedbackContext';
 import { clearPanelTabDrag, readPanelTabDrag } from './panel-dnd';
 import {
   LiveTabReorder,
@@ -36,6 +37,7 @@ export function usePanelTabLiveReorder({
 }: PanelTabLiveReorderHost): PanelTabLiveReorderHandle {
   // The live reorder of the tab being dragged, if any, and whether its drop
   // is waiting for the reordered tabs to render.
+  const onAlign = useContext(AlignmentFeedbackContext);
   const liveReorderRef = useRef<LiveTabReorder | null>(null);
   const liveSettleTimerRef = useRef<number | null>(null);
   const finishLiveReorder = (): void => {
@@ -67,9 +69,11 @@ export function usePanelTabLiveReorder({
       if (live === null || liveSettleTimerRef.current !== null) {
         return;
       }
+      const previousIndex = live.targetIndex;
       if (live.pointerMoved(event.clientX, event.clientY) !== 'strip') {
         return;
       }
+      if (previousIndex !== live.targetIndex) onAlign?.();
       event.preventDefault();
       event.stopPropagation();
       if (event.dataTransfer) {
@@ -132,7 +136,7 @@ export function usePanelTabLiveReorder({
       ownerDocument.removeEventListener('dragover', onDragOver, true);
       ownerDocument.removeEventListener('drop', onDrop, true);
     };
-  }, [fill, draggingPanelId]);
+  }, [fill, draggingPanelId, onAlign]);
 
   // The tabs changed order: a live reorder waiting on its drop settles into
   // the new layout before paint. One still in flight ends too, since its

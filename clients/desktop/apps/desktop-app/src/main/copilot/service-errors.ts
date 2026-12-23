@@ -1,4 +1,10 @@
+import { isCopilotPolicyRefusal } from '@canopy/copilot-recipient/failure';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
+
+export {
+  isCopilotNetworkFailure,
+  isCopilotNoSeatRefusal,
+} from '@canopy/copilot-recipient/failure';
 
 /**
  * The Copilot service refused a request because an organization or
@@ -93,59 +99,17 @@ export class CopilotSetupCancelledError extends Error {
   }
 }
 
-// Each phrase has an observed source; add one only with the same evidence.
-const POLICY_REFUSAL = [
-  // The Copilot service's 403 body for a seat under a disabled Copilot CLI
-  // policy, as the pinned runtime (Copilot CLI 1.0.89, 2026-10-14) folds it
-  // into the models.list request error.
-  /not authorized to use this copilot feature/i,
-  // The CLI's own wording for the same condition ("Access denied by policy
-  // settings"), per GitHub's Copilot CLI authentication troubleshooting page.
-  /access denied by (?:copilot )?policy/i,
-];
-
 /**
- * Recognize a policy refusal inside the SDK's error. The runtime folds the
- * HTTP status and body into the message text, so the body phrases are the
- * only stable signal; a bare 403 is left alone because a seat that does not
- * exist answers the same way.
+ * Recognize a policy refusal inside the SDK's error. The phrases are
+ * copilot-recipient's, shared with the daemon (CAN-10638).
  */
 export function describeCopilotServiceRefusal(
   error: unknown,
 ): CopilotPolicyError | undefined {
-  return POLICY_REFUSAL.some((pattern) => pattern.test(messageOf(error)))
-    ? new CopilotPolicyError()
-    : undefined;
-}
-
-/**
- * A refusal the service answered with 403 that isn't a policy refusal: as
- * above, a seat that doesn't exist answers 403 (CAN-7884). Check
- * {@link describeCopilotServiceRefusal} first.
- */
-export function isCopilotNoSeatRefusal(error: unknown): boolean {
-  return /\b403\b/.test(messageOf(error));
-}
-
-/**
- * Network evidence in a failed request, as opposed to a runtime that closed
- * or exited, which is not the network (CAN-7884).
- */
-export function isCopilotNetworkFailure(error: unknown): boolean {
-  return /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|socket hang up|network/i.test(
-    messageOf(error),
-  );
+  return isCopilotPolicyRefusal(error) ? new CopilotPolicyError() : undefined;
 }
 
 /** The original failure, kept as `cause` for diagnostics; never shown. */
 function withCause(error: Error, cause: unknown): Error {
   return cause === undefined ? error : Object.assign(error, { cause });
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error
-    ? error.message
-    : typeof error === 'string'
-      ? error
-      : '';
 }

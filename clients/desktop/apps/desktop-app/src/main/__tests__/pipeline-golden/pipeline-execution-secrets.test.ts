@@ -64,7 +64,10 @@ jest.mock('../../lib/user-environment-store', () => ({
 jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
-jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
+jest.mock('../../canopy-runtime/daemon-linear-token-route', () => ({
+  readLinearCredentialPresenceOnDaemon: jest.fn(),
+  readLinearTokenForExecutionOnDaemon: jest.fn(),
+}));
 // The daemon owns the definitions (CAN-7524): main's reads go out on its
 // route, here to a daemon over the golden world's data root.
 jest.mock('../../canopy-runtime/daemon-pipeline-definition-route', () =>
@@ -83,7 +86,10 @@ jest.mock('../../organization-capabilities/pipeline-gate', () => ({
 
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
-import { resolveLinearToken } from '../../lib/linear-auth';
+import {
+  readLinearCredentialPresenceOnDaemon,
+  readLinearTokenForExecutionOnDaemon,
+} from '../../canopy-runtime/daemon-linear-token-route';
 import { assertOrganizationPipelineAllowed } from '../../organization-capabilities/pipeline-gate';
 import * as daemonRoute from '../../pipelines/daemon-pipeline-route';
 import type * as PipelineHandlers from '../../pipelines/pipeline-handlers';
@@ -284,7 +290,11 @@ beforeAll(async () => {
       Promise.resolve({ data: config, encryptionAvailable: true }),
     );
   jest.mocked(readGitHubPatForExecution).mockReturnValue(canaries[1]);
-  jest.mocked(resolveLinearToken).mockResolvedValue(canaries[2]);
+  jest.mocked(readLinearCredentialPresenceOnDaemon).mockResolvedValue('stored');
+  jest.mocked(readLinearTokenForExecutionOnDaemon).mockResolvedValue({
+    status: 'ok',
+    value: canaries[2],
+  });
   compose();
   const { createElectronExecutionRuntime } =
     await import('../../pipelines/execution-runtime');
@@ -371,15 +381,85 @@ describe('Split PR admission during replay', () => {
       .mockImplementation(() => {});
     registerGitHubHandlers(() => null, {
       dispatcher: runtime,
-      resolveCaller: () => {
-        throw new Error('Review needs no caller');
-      },
+      resolveCaller: () => ({
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'review',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: [],
+      }),
     });
     polling.mockRestore();
   });
   afterAll(() => {
     splitStartSpy?.mockRestore();
     splitExitSpy?.mockRestore();
+  });
+
+  it('explains service custody in stable reviewed commits and both Split PR handlers and unlocks the workflow', async () => {
+    const { DaemonSelfCustodyHelperError } =
+      await import('../../canopy-runtime/daemon-agent-custody');
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const policy = await import('../../ipc/app-error-policy');
+    const planner = await import('../../lib/pr-split-planner');
+    const routes = await import('../../lib/daemon-commit-messages-route');
+    const candidates =
+      await import('../../lib/commit-generation-model-candidates');
+    const helper = await import('../../ollama/helper-invocation');
+    const stable = jest
+      .spyOn(policy, 'ipcShowsRawErrorDetail')
+      .mockReturnValue(false);
+    const models = jest
+      .spyOn(candidates, 'resolveCommitGenerationModelCandidates')
+      .mockResolvedValue({ model: 'haiku', fallbackModels: [] });
+    const owner = jest
+      .spyOn(helper, 'resolveHelperWorkOwner')
+      .mockResolvedValue({ kind: 'personal' });
+    const blocked = new DaemonSelfCustodyHelperError();
+    const message = blocked.message;
+    blocked.message = 'private diagnostic';
+    const tickets = jest
+      .spyOn(routes, 'withCommitMessageProxyTickets')
+      .mockRejectedValueOnce(blocked)
+      .mockRejectedValueOnce(new Error('private diagnostic'));
+    const dispatch = jest.spyOn(routes, 'routeCommitMessagesToDaemon');
+    const plan = jest.spyOn(planner, 'planPrSplit').mockRejectedValue(blocked);
+    const request = {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+    };
+    const invokeStable = async (channel: string): Promise<unknown> => {
+      try {
+        return await invokeIpc(channel, request);
+      } catch (error) {
+        throw toIpcRejection(channel, error);
+      }
+    };
+    try {
+      const commit = IPC_CHANNELS.githubGenerateCommitMessages;
+      await expect(invokeStable(commit)).rejects.toThrow(message);
+      const unrelated: unknown = await invokeStable(commit).catch(
+        (error: unknown) => error,
+      );
+      expect(String(unrelated)).not.toContain(message);
+      expect(String(unrelated)).not.toContain('private diagnostic');
+      expect(dispatch).not.toHaveBeenCalled();
+      const refused = { status: 'refused', code: 'service_login', message };
+      await expect(
+        invokeStable(IPC_CHANNELS.githubSplitPrPlan),
+      ).resolves.toEqual(refused);
+      splitExitSpy?.mockClear();
+      await expect(
+        invokeStable(IPC_CHANNELS.githubSplitWorkflowStart),
+      ).resolves.toEqual({ mode: 'plan', result: refused });
+      expect(splitExitSpy).toHaveBeenCalledTimes(1);
+      expect(splitLock.isSplitLocked(target.projectId, target.worktreeId)).toBe(
+        false,
+      );
+    } finally {
+      for (const spy of [stable, models, owner, tickets, dispatch, plan])
+        spy.mockRestore();
+    }
   });
 
   it('refuses Split PR after rerun returns but before persistStart installs running', async () => {
@@ -2450,6 +2530,9 @@ describe('every local start goes to the daemon (CAN-9910 P1)', () => {
     'host_actions',
     'owner_unavailable',
     'owner_lost_before_admission',
+    // CAN-10760: refused on the first send, or only once it was sent again.
+    'service_login',
+    'service_login_on_resend',
   ] as const)(
     'refuses %s without executing the staged launch in main (CAN-9910 G9)',
     async (gate) => {
@@ -2457,11 +2540,17 @@ describe('every local start goes to the daemon (CAN-9910 P1)', () => {
         await import('@canopy/execution-engine/node/pipelines/executor/pipeline-executor');
       const owner = await import('../../pipelines/daemon-pipeline-owner');
       const { CanopyClientError } = await import('@canopy/core-client');
-      const { pipelineOwnerUnavailableError } =
-        await import('@canopy/core-runtime/node/pipeline');
+      const {
+        pipelineOwnerUnavailableError,
+        pipelineServiceLoginRefusedError,
+      } = await import('@canopy/core-runtime/node/pipeline');
+      const { markUnreachable } =
+        await import('../../canopy-runtime/electron-daemon-connection');
       const { hasDaemonCommitHooksPending } =
         await import('../../pipelines/daemon-pipeline-commit-hooks');
       const lost = gate === 'owner_lost_before_admission';
+      const resent = gate === 'service_login_on_resend';
+      const login = resent || gate === 'service_login';
       const local = jest
         .spyOn(executor, 'executePipeline')
         .mockRejectedValue(new Error('Unexpected in-process launch'));
@@ -2473,8 +2562,35 @@ describe('every local start goes to the daemon (CAN-9910 P1)', () => {
       const send = jest
         .fn()
         .mockRejectedValue(
-          new CanopyClientError(pipelineOwnerUnavailableError().payload),
+          new CanopyClientError(
+            (login
+              ? pipelineServiceLoginRefusedError()
+              : pipelineOwnerUnavailableError()
+            ).payload,
+          ),
         );
+      if (resent)
+        send.mockRejectedValueOnce(
+          markUnreachable(
+            new Error('The connection dropped.'),
+            'connection_lost',
+          ),
+        );
+      const { signal } = new AbortController();
+      const client = { instruction: send, signal };
+      const session = {
+        signal,
+        client,
+        lease: {
+          register: (
+            _name: string,
+            live: (lease: unknown, connected: typeof client) => void,
+          ): (() => void) => {
+            live(null, client);
+            return () => undefined;
+          },
+        },
+      };
       const files = jest
         .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
         .mockResolvedValue({
@@ -2484,7 +2600,7 @@ describe('every local start goes to the daemon (CAN-9910 P1)', () => {
       const connections = jest
         .spyOn(daemonAccess, 'getElectronDaemonConnections')
         .mockReturnValue({
-          get: () => Promise.resolve({ client: { instruction: send } }),
+          get: () => Promise.resolve(session),
         } as unknown as ReturnType<
           typeof daemonAccess.getElectronDaemonConnections
         >);
@@ -2525,11 +2641,12 @@ describe('every local start goes to the daemon (CAN-9910 P1)', () => {
         expect(local.mock.calls.length).toBe(0);
         expect(result.success).toBe(false);
         expect(existsSync(join(world.root, `${name}.env`))).toBe(false);
-        expect(send).toHaveBeenCalledTimes(lost ? 1 : 0);
+        expect(send).toHaveBeenCalledTimes(resent ? 2 : lost || login ? 1 : 0);
         const executionId = inDaemon.mock.calls[0][0].params.executionId;
         expect(
           await hasDaemonCommitHooksPending(executionsDir, executionId),
-        ).toBe(false);
+          // The first send may have run, so only startup may clear its mark.
+        ).toBe(resent);
         const run = (
           await operations.service.list({
             kinds: ['core.pipeline.run'],
@@ -2546,15 +2663,19 @@ describe('every local start goes to the daemon (CAN-9910 P1)', () => {
                   code: 'worker.pipeline.launchRefused',
                   retry: { kind: 'never' },
                 }
-              : {
-                  kind: 'unavailable',
-                  code: 'worker.pipeline.daemonUnavailable',
-                  retry: { kind: 'same_request' },
-                  details: {
-                    reason: lost ? 'owner_unavailable' : gate,
-                    effects: 'none',
-                  },
-                },
+              : gate === 'service_login'
+                ? pipelineServiceLoginRefusedError().payload
+                : resent
+                  ? { code: 'worker.pipeline.startFailed' }
+                  : {
+                      kind: 'unavailable',
+                      code: 'worker.pipeline.daemonUnavailable',
+                      retry: { kind: 'same_request' },
+                      details: {
+                        reason: lost ? 'owner_unavailable' : gate,
+                        effects: 'none',
+                      },
+                    },
         });
       } finally {
         connections.mockRestore();

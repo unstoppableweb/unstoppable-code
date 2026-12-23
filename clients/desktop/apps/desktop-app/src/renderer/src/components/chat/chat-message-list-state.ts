@@ -26,6 +26,24 @@ export function shouldVirtualizeTranscript(
   return false;
 }
 
+/**
+ * Whether a transcript follows its bottom after a scroll event. Reaching the
+ * bottom starts following, and only a move up stops it: when the transcript
+ * grows by a large step, the browser's scroll anchoring can move the offset
+ * down part of the way and report a scroll before the resize observer pins
+ * the tail, which must not count as the reader leaving (CAN-10468).
+ */
+export function followsBottomAfterScroll(scroll: {
+  following: boolean;
+  previousTop: number;
+  top: number;
+  nearBottom: boolean;
+}): boolean {
+  return (
+    scroll.nearBottom || (scroll.following && scroll.top >= scroll.previousTop)
+  );
+}
+
 export function shouldPreloadTranscriptFileIndex(
   hasMessages: boolean,
   entry: CachedIndexEntry | undefined,

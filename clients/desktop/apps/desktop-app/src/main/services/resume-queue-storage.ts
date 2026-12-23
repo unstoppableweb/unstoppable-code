@@ -5,22 +5,32 @@ import {
   CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
 } from '@canopy/protocol/canopy-core';
 import type { ResumeQueueSnapshot } from '@canopy/desktop-shared/types';
-import { sendResumeQueueCall } from '../canopy-runtime/daemon-resume-queue-route';
+import {
+  sendResumeQueueCall,
+  type ResumeQueueDaemonEnqueueParams,
+} from '../canopy-runtime/daemon-resume-queue-route';
 
 /*
- * The resume queue storage client (CAN-9909, CAN-4708). Core-daemon is the
- * single writer of `<data>/resume-queue.json` on macOS, Linux and Windows;
- * Electron main sends every load and save through
- * `core.agent.usageLimit.resumeQueue.{load,save}` and never touches the file.
- * Corrupt or unsupported state rejects with the same message so the queue
- * pauses without discarding saved intent. A daemon outage fails closed, typed,
- * with no local file fallback.
+ * The resume queue storage client (CAN-9909, CAN-4708, CAN-9908). Core-daemon
+ * is the single writer of `<data>/resume-queue.json` on macOS, Linux and
+ * Windows; Electron main sends every load, save, snapshot read, and enqueue
+ * through `core.agent.usageLimit.resumeQueue.{load,save,get,enqueue}` and
+ * never touches the file. Corrupt or unsupported state rejects with the same
+ * message so the queue pauses without discarding saved intent. A daemon outage
+ * fails closed, typed, with no local file fallback.
  */
 
 function isUnreadableError(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
     error.payload.code === 'core.agent.usageLimit.unreadable'
+  );
+}
+
+function isQueueFullError(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.code === 'core.agent.usageLimit.queueFull'
   );
 }
 
@@ -45,38 +55,103 @@ function wireSnapshot(snapshot: ResumeQueueSnapshot): ResumeQueueSnapshot {
   };
 }
 
+function unreadableError(cause: unknown): Error {
+  const failure = new Error('Resume queue state is unsupported or corrupt.');
+  Object.assign(failure, { cause });
+  return failure;
+}
+
+export async function loadResumeQueueFromDaemon(): Promise<ResumeQueueSnapshot | null> {
+  try {
+    const raw = await sendResumeQueueCall({
+      operation: 'core.agent.usageLimit.resumeQueue.load',
+      params: {},
+    });
+    const parsed =
+      CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+        'core.agent.usageLimit.resumeQueue.load'
+      ].result.parse(raw);
+    return parsed.snapshot;
+  } catch (error) {
+    if (isUnreadableError(error)) throw unreadableError(error);
+    throw error;
+  }
+}
+
+export async function saveResumeQueueToDaemon(
+  snapshot: ResumeQueueSnapshot,
+): Promise<void> {
+  const raw = await sendResumeQueueCall({
+    operation: 'core.agent.usageLimit.resumeQueue.save',
+    params: { snapshot: wireSnapshot(snapshot) },
+  });
+  CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+    'core.agent.usageLimit.resumeQueue.save'
+  ].result.parse(raw);
+}
+
+export async function getResumeQueueFromDaemon(): Promise<ResumeQueueSnapshot> {
+  try {
+    const raw = await sendResumeQueueCall({
+      operation: 'core.agent.usageLimit.resumeQueue.get',
+      params: {},
+    });
+    const parsed =
+      CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+        'core.agent.usageLimit.resumeQueue.get'
+      ].result.parse(raw);
+    return parsed.snapshot;
+  } catch (error) {
+    if (isUnreadableError(error)) throw unreadableError(error);
+    throw error;
+  }
+}
+
+export async function enqueueResumeQueueOnDaemon(
+  params: ResumeQueueDaemonEnqueueParams,
+): Promise<{
+  readonly snapshot: ResumeQueueSnapshot;
+  readonly changed: boolean;
+}> {
+  try {
+    const raw = await sendResumeQueueCall({
+      operation: 'core.agent.usageLimit.resumeQueue.enqueue',
+      params,
+    });
+    return CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
+      'core.agent.usageLimit.resumeQueue.enqueue'
+    ].result.parse(raw);
+  } catch (error) {
+    if (isUnreadableError(error)) throw unreadableError(error);
+    if (isQueueFullError(error)) {
+      const failure = new Error(
+        'The resume queue is full. Finish or stop the current queue first.',
+      );
+      Object.assign(failure, { cause: error });
+      throw failure;
+    }
+    throw error;
+  }
+}
+
 /** Daemon-backed queue persistence. Never reads or writes files in Electron main. */
 export class ResumeQueueStorage {
-  async load(): Promise<ResumeQueueSnapshot | null> {
-    try {
-      const raw = await sendResumeQueueCall({
-        operation: 'core.agent.usageLimit.resumeQueue.load',
-        params: {},
-      });
-      const parsed =
-        CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
-          'core.agent.usageLimit.resumeQueue.load'
-        ].result.parse(raw);
-      return parsed.snapshot;
-    } catch (error) {
-      if (isUnreadableError(error)) {
-        const failure = new Error(
-          'Resume queue state is unsupported or corrupt.',
-        );
-        Object.assign(failure, { cause: error });
-        throw failure;
-      }
-      throw error;
-    }
+  load(): Promise<ResumeQueueSnapshot | null> {
+    return loadResumeQueueFromDaemon();
   }
 
-  async save(snapshot: ResumeQueueSnapshot): Promise<void> {
-    const raw = await sendResumeQueueCall({
-      operation: 'core.agent.usageLimit.resumeQueue.save',
-      params: { snapshot: wireSnapshot(snapshot) },
-    });
-    CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS[
-      'core.agent.usageLimit.resumeQueue.save'
-    ].result.parse(raw);
+  save(snapshot: ResumeQueueSnapshot): Promise<void> {
+    return saveResumeQueueToDaemon(snapshot);
+  }
+
+  get(): Promise<ResumeQueueSnapshot> {
+    return getResumeQueueFromDaemon();
+  }
+
+  enqueue(params: ResumeQueueDaemonEnqueueParams): Promise<{
+    readonly snapshot: ResumeQueueSnapshot;
+    readonly changed: boolean;
+  }> {
+    return enqueueResumeQueueOnDaemon(params);
   }
 }

@@ -21,7 +21,7 @@ import {
   rewriteMcpSelections,
   rewriteMcpTombstones,
   type McpServerRefMatcher,
-} from '../mcp/server-ref-matching';
+} from '@canopy/core-runtime/node/catalog/mcp-server-ref-matching';
 import {
   inheritedPluginLayersOf,
   pruneMarketplacePluginRefsFromValue,

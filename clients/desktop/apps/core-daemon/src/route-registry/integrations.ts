@@ -1,4 +1,5 @@
 import {
+  CORE_INTEGRATION_MCP_OAUTH_PREFIX,
   CORE_INTEGRATION_MODEL_GATEWAY_CUSTODY_PREFIX,
   CORE_PROVIDER_AUTH_OPERATIONS,
 } from '@canopy/protocol/canopy-core';
@@ -15,6 +16,7 @@ export const INTEGRATIONS_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     'core.integration.linear.issues.search',
     // CAN-10582: the saved Linear token check sends that token outbound too.
     'core.integration.linear.credential.check',
+    'core.integration.linear.credential.save',
     // CAN-10597: the gateway key save probes the gateway with the key.
     'core.integration.modelGatewayCredential.save',
     ...CORE_PULL_REQUEST_WATCH_LEDGER_OPERATIONS,
@@ -33,6 +35,8 @@ export const INTEGRATIONS_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
   leaseBoundPrefixes: [
     // CAN-10597: the gateway key custody, the raw-key lease included.
     CORE_INTEGRATION_MODEL_GATEWAY_CUSTODY_PREFIX,
+    // CAN-10813: MCP OAuth sign-in, served by S2-3 under the caller's lease.
+    CORE_INTEGRATION_MCP_OAUTH_PREFIX,
     // CAN-9911: org shared connections act under the cloud credential.
     'core.integration.sharedConnection.',
     // CAN-9912 L6 A1: the org project catalog acts under the cloud credential.

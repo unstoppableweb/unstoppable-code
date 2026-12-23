@@ -48,7 +48,7 @@ import {
   type VaultFamilyJournal,
 } from './family-custody';
 import type { VaultMigrationUpdate, VaultStore } from './store';
-import { initializeVault } from './store-init';
+import { initializeVault, type VaultInitStep } from './store-init';
 import type { VaultIntentDraft, VaultStoredEntry } from './store-records';
 import type { VaultSubkeys } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
@@ -127,12 +127,17 @@ export interface LegacyDeletionJournal {
 export type VaultReadOpenStep =
   /** The store is not open. */
   | 'store'
-  /** A new vault could not be started (its slot or header). */
+  /** A new vault's key slot could not be created. */
   | 'init'
+  /** A new vault's header write failed or may not have committed. */
+  | 'header'
   /** A stored row is malformed, or retention faulted the store for good. */
   | 'replay';
 
-/** Every refused open; `step` is internal context, never a branch for callers. */
+/**
+ * Every refused open. Callers refuse every `step` alike; only the daemon's
+ * open-failure diagnosis reads it.
+ */
 export interface VaultReadUnavailable {
   readonly kind: 'vault_unavailable';
   readonly step: VaultReadOpenStep;
@@ -156,6 +161,21 @@ function unavailable(
     step,
     ...(slotBlock && { slotBlock }),
   });
+}
+
+function initFailureStep(step: VaultInitStep): VaultReadOpenStep {
+  switch (step) {
+    case 'store':
+      return 'store';
+    case 'slot_conflict':
+    case 'slot_failed':
+    case 'slot_rejected':
+    case 'slot_uncertain':
+      return 'init';
+    case 'header':
+    case 'header_uncertain':
+      return 'header';
+  }
 }
 
 type Usability =
@@ -484,7 +504,8 @@ export async function openVaultReadRepository(
   if (header === null) {
     const initialized = await initializeVault(store, slots, signal);
     if (initialized.kind === 'blocked') return unavailable('init', initialized);
-    if (initialized.kind !== 'initialized') return unavailable('init');
+    if (initialized.kind !== 'initialized')
+      return unavailable(initFailureStep(initialized.step));
     ({ header, dataKey } = initialized);
   }
   let view: VaultReadView;

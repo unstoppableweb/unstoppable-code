@@ -1,6 +1,7 @@
 export * from './runtime/dispatcher';
 export * from './runtime/errors';
 export * from './runtime/array-bounds';
+export * from './runtime/claude-terminal-state';
 export * from './runtime/until-call-aborted';
 export * from './runtime/in-process-client';
 export type * from './runtime/types';

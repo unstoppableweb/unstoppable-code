@@ -1066,8 +1066,10 @@ describe.each(['claude', 'ollama'] as const)(
           'result',
         ]);
         for (const { context } of marked) expect(context).toEqual(TURN);
+        const options = claudeQueryParams().options;
+        // No model request for a session title Canopy never reads (CAN-9909).
+        expect(options?.env?.CLAUDE_CODE_DISABLE_TERMINAL_TITLE).toBe('1');
         if (providerType === 'ollama') {
-          const options = claudeQueryParams().options;
           expect(options?.model).toBe('llama3');
           expect(options?.env?.ANTHROPIC_BASE_URL).toBe(
             'http://127.0.0.1:11434',
@@ -4664,8 +4666,47 @@ describe('CAN-9909 #259 worktree summary follows the effective worker mode', () 
     expect(mockQuery.mock.calls).toHaveLength(calls + 1);
     expect(mockQuery.mock.calls[calls]?.[0].options).toMatchObject({
       strictMcpConfig: true,
+      env: { CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' },
     });
     expect(summary).toMatchObject({ title: 'T', description: 'D' });
+  });
+
+  it('asks for no session title from the run advisor (CAN-9909)', async () => {
+    const calls = mockQuery.mock.calls.length;
+    mockQuery.mockImplementationOnce(() => [
+      { type: 'system', subtype: 'init', session_id: 'advisor-session' },
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        structured_output: { findings: [] },
+      },
+    ]);
+    const { runInHelperWorker } = jest.requireActual<
+      typeof HelperWorkerContextModule
+    >('@canopy/desktop-shared/node/lib/helper-worker-context');
+    const { runPipelineAdvisorSdkTurn } =
+      await import('../pipelines/pipeline-advisor-sdk');
+    await expect(
+      runInHelperWorker(
+        { helperRunId: 'advisor-1', kind: 'pipeline_advisor' },
+        () =>
+          runPipelineAdvisorSdkTurn({
+            provider: 'claude',
+            model: 'claude-sonnet-4-6',
+            thinkingLevel: 'off',
+            executionDataDir: '/repo',
+            systemPrompt: 'advise',
+            userPrompt: 'Review this workflow run.',
+            schema: { type: 'object' },
+            observabilityTaskKey: 'advisor-1',
+          }),
+      ),
+    ).resolves.toMatchObject({ report: { findings: [] } });
+    expect(mockQuery.mock.calls).toHaveLength(calls + 1);
+    expect(mockQuery.mock.calls[calls]?.[0].options).toMatchObject({
+      env: { CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' },
+    });
   });
 
   it('keeps strictMcpConfig on the structured helper when workers are on', async () => {
@@ -4875,6 +4916,10 @@ describe('CAN-9909 U1-min forced-off worker fallbacks keep strict MCP', () => {
       ).toBeUndefined();
       setAll(undefined);
       expect(buildQueryOptions(step).strictMcpConfig).toBeUndefined();
+      // No step pays for a session title Canopy never reads (CAN-9909).
+      expect(buildQueryOptions(step).env).toMatchObject({
+        CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
+      });
     } finally {
       names.forEach((name, index) => {
         const value = previous[index];
@@ -5533,7 +5578,10 @@ describe('CAN-9909 displaced Claude launch gate', () => {
       // no native tools, no settings source that loads MCP servers, hooks or
       // connectors, no MCP server (strict), and the managed settings guard.
       expect(options).toMatchObject({
-        env: { CLAUDE_CONFIG_DIR: '/ws/p1/workers/claude' },
+        env: {
+          CLAUDE_CONFIG_DIR: '/ws/p1/workers/claude',
+          CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
+        },
         tools: [],
         allowedTools: [],
         settingSources: [],
@@ -5555,6 +5603,9 @@ describe('CAN-9909 displaced Claude launch gate', () => {
       });
       expect(queries[1]?.options).not.toHaveProperty('managedSettings');
       expect(queries[1]?.options).not.toHaveProperty('tools');
+      expect(queries[1]?.options).toMatchObject({
+        env: { CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1' },
+      });
     } finally {
       harness.mockRestore();
       sessionPort.resetAgentSessionHostPortForTests();

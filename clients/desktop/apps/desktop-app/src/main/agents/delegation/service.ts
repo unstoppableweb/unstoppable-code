@@ -70,7 +70,10 @@ import {
   type ManagedDelegationLifetimeLimitResult,
   type ManagedDelegationLifetimeOwner,
 } from '@canopy/core-runtime/node/agent/delegation-actor/actor-policy';
-import { GuardedDelegationStorage } from '@canopy/core-runtime/node/agent/delegation-actor/run-storage';
+import {
+  assertElectronMainDelegationRecordsWritable,
+  electronMainOwnsDelegationRecords,
+} from './gate';
 import type { DelegationLifetimePolicy } from '@canopy/desktop-shared/node/delegation/broker';
 import { stat } from 'node:fs/promises';
 import {
@@ -186,6 +189,8 @@ import type { DelegationStopReason } from '@canopy/desktop-shared/node/delegatio
 import type { AgentSessionOptions } from './service-host-ports';
 import { getProviderAuthGeneration } from '@canopy/desktop-shared/node/agent/session/session-manager';
 import { buildChatSessionKey } from './service-host-ports';
+import { routeDelegationSendToDaemon } from './daemon-upward-send';
+import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { resolveSessionWorkOwner } from './service-host-ports';
 import { clampToLiveApprovalMode } from './service-host-ports';
 import { resolveAgentModelRuntime } from './service-host-ports';
@@ -891,6 +896,9 @@ export async function managedDelegationWorkingDirectory(
  * Stream-only startup maintenance. This boundary intentionally creates neither
  * an actor nor a provider runtime; it reuses the transcript and settlement
  * ports that ordinary actors use and lets the broker perform the scoped repair.
+ * Under Path 2 (CAN-6995) the compiled rows keep the records and the repair
+ * checkpoint with Electron main, so main runs this pass; the daemon runs it
+ * only once the rows hand it both (daemonRunsStartupStreamRepair).
  */
 export async function repairStartupStreamScope(
   scope: StartupStreamRepairScope,
@@ -942,7 +950,7 @@ export async function repairStartupStreamScope(
     const broker = new AgentDelegationBroker({
       repairOnly: true,
       // Repair never replaces a record that changed since its scan read.
-      storage: new GuardedDelegationStorage(runsDirectory, 'electron_main', {
+      storage: new ElectronDelegationRunStorage(runsDirectory, {
         create: false,
         guardReplace: true,
         // The repair reads the runs directory discovery identified; a
@@ -1030,6 +1038,25 @@ function latestNoticeResultIndex(record: StoredDelegation): number | null {
   return indices.length > 0 ? Math.max(...indices) : null;
 }
 
+/**
+ * Defense-in-depth guard for Electron main's record storage without importing
+ * the daemon writer module (`run-storage.ts`). Refuses every write once
+ * `delegation_records` is daemon-owned.
+ */
+class ElectronDelegationRunStorage extends FileDelegationStorage {
+  override async commit(
+    ...args: Parameters<FileDelegationStorage['commit']>
+  ): Promise<void> {
+    assertElectronMainDelegationRecordsWritable();
+    return super.commit(...args);
+  }
+
+  override async prepareDirectory({ create = true } = {}): Promise<boolean> {
+    if (create) assertElectronMainDelegationRecordsWritable();
+    return super.prepareDirectory({ create });
+  }
+}
+
 async function actorFor(
   options: Pick<
     AgentSessionOptions,
@@ -1038,6 +1065,7 @@ async function actorFor(
   interfacePort: AgentInterfacePort,
   surface: ManagedDelegationSurface,
 ): Promise<Actor> {
+  assertElectronMainDelegationRecordsWritable();
   const directory = delegationDirectory(options);
   // Every actor of a custom Bot scope reads and writes its delegation folder
   // in the Bot folder: the Bot entry guard runs first.
@@ -1107,9 +1135,8 @@ async function actorFor(
         broker.extendCapabilityGrant(request),
     });
     const childMessages = new ManagedChildMessageInbox(() => broker);
-    const fileStorage = new GuardedDelegationStorage(
+    const fileStorage = new ElectronDelegationRunStorage(
       path.join(directory, 'runs'),
-      'electron_main',
     );
     // The broker remains the only writer. Readers observe a new record only
     // after its durable commit, never by reparsing the whole runs directory
@@ -2321,8 +2348,11 @@ class ManagedDelegationChatRoot {
   }
 
   /**
-   * Delivers a delegate's upward message to the root chat through the chat
-   * queue. The queue steers it into a running turn on arrival when the
+   * Delivers a delegate's upward message to the root chat. Under the daemon
+   * chat route it goes to core-daemon's send and turn launch, which refuse
+   * it typed until they carry the delegate's sender and hidden row; a refusal
+   * before the send answers `rejected` (CAN-9908). In process it goes through
+   * main's chat queue, which steers it into a running turn on arrival when the
    * provider accepts steering and no other generated input is being handed
    * off, recorded as a durable input so a pickup that starts its own turn is
    * owned and settled like any other. Otherwise it waits as a hidden internal
@@ -2371,6 +2401,64 @@ class ManagedDelegationChatRoot {
             'Delegate',
         }
       : undefined;
+    const base = {
+      projectId: this.target.projectId,
+      worktreeId: this.target.worktreeId,
+      chatId: this.target.chatId,
+      userMessageId: attemptId,
+      text: message,
+      providerType: current.providerType,
+      executionHarness: this.harness,
+      approvalMode: current.approvalMode,
+      sessionApprovalRules: current.sessionApprovalRules,
+      thinkingLevel: current.thinkingLevel,
+      modelConfig: current.modelConfig,
+      planMode: current.planMode,
+      pluginSelections: current.pluginSelections,
+      deferredToolsAllowed: current.deferredToolsAllowed,
+      globalInstructionsSnapshot: current.globalInstructionsSnapshot,
+      selectedRepoId: current.selectedRepoId,
+    };
+    const tail = {
+      model: current.model ?? current.selectedModel,
+      initiationSource: 'automation' as const,
+      managedDelegationDeliveryId: attemptId,
+      ...(internalRow ? { internalRow } : {}),
+      ...(agentSent ? { agentSent } : {}),
+    };
+    // CAN-9908: under the daemon chat route the root chat's turn runs on
+    // core-daemon, so the message goes there and never through main's chat
+    // state. A refusal before the send stored nothing, so it is rejected;
+    // any later failure stays unconfirmed.
+    try {
+      const routed = await routeDelegationSendToDaemon({ ...base, ...tail });
+      if (routed.kind === 'routed') return { kind: 'accepted', attemptId };
+      if (routed.kind === 'refused') {
+        // The enforcement point is daemon-chat-send-launch.ts
+        // `carriesOnlyWireFields` (#15254 owns it): until the daemon send
+        // carries a delegate's sender, hidden row and automation attribution,
+        // it refuses them typed before core.chat.message.send, so a delegate's
+        // words are never sent as the person's own.
+        this.hostMessages.retire(attemptId);
+        logMainProcessWarn('Delegate message refused before the daemon send', {
+          reason: routed.reason,
+        });
+        return {
+          kind: 'rejected',
+          attemptId,
+          reason:
+            'The root chat cannot take a delegate message on this computer yet.',
+        };
+      }
+    } catch {
+      this.hostMessages.retire(attemptId);
+      return {
+        kind: 'unknown',
+        attemptId,
+        reason:
+          'Delivery was not confirmed. This message will not be resent automatically.',
+      };
+    }
     try {
       // Defer chat-service so the chat dispatch graph loads only once a
       // delegate first messages its root chat.
@@ -2384,37 +2472,41 @@ class ManagedDelegationChatRoot {
         this.target.worktreeId,
         this.target.chatId,
       );
-      await dispatchLocalWorktreeChatMessage({
-        projectId: this.target.projectId,
-        worktreeId: this.target.worktreeId,
-        chatId: this.target.chatId,
-        userMessageId: attemptId,
-        text: message,
-        providerType: current.providerType,
-        executionHarness: this.harness,
-        approvalMode: current.approvalMode,
-        sessionApprovalRules: current.sessionApprovalRules,
-        thinkingLevel: current.thinkingLevel,
-        modelConfig: current.modelConfig,
-        planMode: current.planMode,
-        pluginSelections: current.pluginSelections,
-        deferredToolsAllowed: current.deferredToolsAllowed,
-        globalInstructionsSnapshot: current.globalInstructionsSnapshot,
-        selectedRepoId: current.selectedRepoId,
-        // `retained` is the sole source of `sdkSessionId`: it reflects the
-        // persisted tab's current provider session, which may have detached
-        // since this root last cached one. Falling back to a cached id here
-        // could resume a stale/foreign-provider native session.
-        ...retained,
-        model: current.model ?? current.selectedModel,
-        initiationSource: 'automation',
-        managedDelegationDeliveryId: attemptId,
-        ...(internalRow ? { internalRow } : {}),
-        ...(agentSent ? { agentSent } : {}),
-      });
+      await dispatchLocalWorktreeChatMessage(
+        {
+          ...base,
+          // `retained` is the sole source of `sdkSessionId`: it reflects the
+          // persisted tab's current provider session, which may have detached
+          // since this root last cached one. Falling back to a cached id here
+          // could resume a stale/foreign-provider native session.
+          ...retained,
+          ...tail,
+        },
+        undefined,
+        false,
+        undefined,
+        'managed-delegation',
+      );
       return { kind: 'accepted', attemptId };
-    } catch {
+    } catch (error) {
       this.hostMessages.retire(attemptId);
+      // CAN-9908: main's writer refused a daemon-owned namespace at its gate,
+      // before any write, so nothing was stored: rejected, not unconfirmed.
+      if (
+        error instanceof StorageWriteRefusedError &&
+        error.reason === 'daemon_owned'
+      ) {
+        logMainProcessWarn('Delegate message refused by main chat storage', {
+          namespace: error.namespaceId,
+          reason: error.reason,
+        });
+        return {
+          kind: 'rejected',
+          attemptId,
+          reason:
+            'The root chat cannot take a delegate message on this computer yet.',
+        };
+      }
       return {
         kind: 'unknown',
         attemptId,
@@ -3105,7 +3197,11 @@ export async function extendManagedDelegationLifetimeLimit(scope: {
   readonly worktreeId: string;
 }): Promise<ManagedDelegationLifetimeLimitResult> {
   const directory = delegationDirectory(scope);
-  if (shuttingDown || closingScopes.has(directory)) {
+  if (
+    shuttingDown ||
+    closingScopes.has(directory) ||
+    !electronMainOwnsDelegationRecords()
+  ) {
     managedDelegationLifetimeStatus.changed(scope);
     return { ok: false, reason: 'unavailable' };
   }
@@ -3171,6 +3267,7 @@ export async function createManagedDelegationSession(options: {
     options.currentOptions().managedDelegationSurface ?? 'worktree-chat';
   if (!isManagedDelegationSurfaceEnabled(surface))
     throw new Error('Managed delegation is unavailable for this chat surface.');
+  assertElectronMainDelegationRecordsWritable();
   initializeManagedService();
   if (cloudAuthority === undefined) {
     const initial = await loadCanopyCloudAccount();
@@ -3937,9 +4034,12 @@ export async function messageManagedDelegationForUser(
   const receiptStorage = new FileManagedDelegationMessageStorage(directory);
   const lockKey = `${directory}:${operationId}`;
   return withManagedDelegationMessageLock(lockKey, async () => {
+    const electronOwnsRecords = electronMainOwnsDelegationRecords();
     let receipt: StoredManagedDelegationMessageReceipt | undefined;
     try {
-      receipt = await receiptStorage.load(operationId);
+      receipt = electronOwnsRecords
+        ? await receiptStorage.load(operationId)
+        : await receiptStorage.loadReadOnly(operationId);
     } catch (error) {
       if (error instanceof ManagedMessageReceiptDecodeError)
         logMainProcessWarn(
@@ -3965,8 +4065,14 @@ export async function messageManagedDelegationForUser(
               'The delegation message receipt is invalid.',
             );
       const pending = pendingManagedMessageResult();
+      if (!electronOwnsRecords) return pending;
       return completeManagedMessageReceipt(receiptStorage, receipt, pending);
     }
+    if (!electronOwnsRecords)
+      return userMessageError(
+        'parent_unavailable',
+        'Live managed delegation is unavailable while delegation records are daemon-owned.',
+      );
 
     let streamCodec = false;
     const liveRoot = roots.get(chatKey(req));
@@ -4127,9 +4233,9 @@ export async function readManagedDelegationTreeForUser(
   target: ManagedDelegationChatTarget,
 ): Promise<ManagedDelegationTreeEntry[]> {
   if (!validChatTarget(target)) return [];
-  const records = await new FileDelegationStorage(
+  const { records } = await new FileDelegationStorage(
     path.join(delegationDirectory(target), 'runs'),
-  ).load();
+  ).loadReadOnly({ skipInvalid: true });
   const retained = records.filter(
     (record) =>
       record.parent.projectId === target.projectId &&
@@ -4165,7 +4271,15 @@ export async function readManagedDelegationTreeForUser(
       ? (inputs.get(record)?.readMetadata?.originAt ?? record.createdAt)
       : (legacyPrefixView(record).history?.[0]?.createdAt ?? record.createdAt);
   const selectedRecords = [...retained]
-    .sort((left, right) => createdAtOf(left) - createdAtOf(right))
+    .sort(
+      (left, right) =>
+        createdAtOf(left) - createdAtOf(right) ||
+        (left.state.delegationId < right.state.delegationId
+          ? -1
+          : left.state.delegationId > right.state.delegationId
+            ? 1
+            : 0),
+    )
     .slice(-1000);
   const streamRuns = new Map<
     StoredDelegation,
@@ -4625,9 +4739,9 @@ export async function readManagedDelegationRootsForUser(scope: {
       // Retained records remain useful while an actor is being restored.
     }
   }
-  const records = await new FileDelegationStorage(
+  const { records } = await new FileDelegationStorage(
     path.join(directory, 'runs'),
-  ).load();
+  ).loadReadOnly({ skipInvalid: true });
   const grouped = new Map<
     string,
     { readonly records: StoredDelegation[]; lastActivityAt: number }
@@ -4830,7 +4944,8 @@ async function actorForSessionEndSweep(scope: {
   if (
     !validDelegationIdentifier(scope.projectId, 'projectId') ||
     !validDelegationIdentifier(scope.worktreeId, 'worktreeId') ||
-    shuttingDown
+    shuttingDown ||
+    !electronMainOwnsDelegationRecords()
   )
     return undefined;
   const directory = delegationDirectory(scope);
@@ -4983,8 +5098,6 @@ export async function closeManagedDelegationScopeForLifecycle(target: {
   const prior = closingScopes.get(directory);
   if (prior) await prior;
   const closing = Promise.resolve().then(async () => {
-    const startupRepair = startupRepairAdmissions.wait(directory);
-    if (startupRepair) await startupRepair;
     const matching = Array.from(roots.values()).filter(
       (root) =>
         root.target.projectId === target.projectId &&

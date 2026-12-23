@@ -248,6 +248,7 @@ import {
 } from './chat-message-link-actions';
 import {
   estimateTranscriptSectionHeight,
+  followsBottomAfterScroll,
   presentVirtualItems,
   progressiveTranscriptRange,
   recalledTranscriptViewportRect,
@@ -2848,6 +2849,7 @@ export function ChatMessageList({
       });
     };
     const onScroll = (): void => {
+      const previousTop = pageViewportRef.current.top;
       pageViewportRef.current = { height: el.scrollHeight, top: el.scrollTop };
       updateStickyHeadState(el);
       growTranscriptOverscan(pageViewportRef.current.top);
@@ -2863,7 +2865,14 @@ export function ChatMessageList({
         return;
       }
       pendingScrollTopRef.current = null;
-      updateScrollState(el);
+      const following = followsBottomAfterScroll({
+        following: isNearBottomRef.current,
+        previousTop,
+        top: el.scrollTop,
+        nearBottom: isNearBottom(el),
+      });
+      isNearBottomRef.current = following;
+      scrollButtonVisibility.set(!following);
       userScrollVersionRef.current += 1;
       saveChatScrollPosition(
         activeScrollTargetRef.current,
@@ -2944,6 +2953,7 @@ export function ChatMessageList({
     growTranscriptOverscan,
     pinToBottom,
     restorePendingPosition,
+    scrollButtonVisibility,
     updateScrollState,
     updateStickyHeadState,
   ]);

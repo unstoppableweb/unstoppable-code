@@ -66,11 +66,15 @@ export interface DaemonClaudeHostTurn {
   readonly modelPermitted: boolean;
   readonly localMemoryEnabled: boolean;
   /**
-   * Main's per-tool Bot-mode decision for this turn (a Bot project's chat,
-   * or a declared turn with Bot origins): a refusal message, or null when
-   * the tool may run. The harness binds it; this host adds no policy.
+   * The bound turn's Bot-mode decision. Null passes this gate only; the
+   * ordinary approval check still applies.
    */
   readonly botModeToolRefusal: ClaudeSessionHostToolsPort['botModeToolRefusal'];
+  /**
+   * The turn-scoped loopback lease's env from main's attestation (CAN-6995
+   * native_auth option A), applied last to the CLI's spawn env only.
+   */
+  readonly routeEnv?: Readonly<Record<string, string>>;
 }
 
 export interface DaemonClaudeHostPortsOptions {
@@ -364,7 +368,11 @@ export function createDaemonClaudeHostPorts(
       // kill-on-close job, G0-3b-2b) a CLI's tools could outlive it.
       if ((options.platform ?? process.platform) === 'win32')
         throw new DaemonClaudeHostPortRefusedError('process.ownedTree');
-      const env: NodeJS.ProcessEnv = { ...spawnOptions.env };
+      // Main's lease for this turn wins over anything the session composed.
+      const env: NodeJS.ProcessEnv = {
+        ...spawnOptions.env,
+        ...options.turn()?.routeEnv,
+      };
       // Claude's Bash tool needs Git Bash on Windows; the isolated env drops it.
       if (
         (options.platform ?? process.platform) === 'win32' &&

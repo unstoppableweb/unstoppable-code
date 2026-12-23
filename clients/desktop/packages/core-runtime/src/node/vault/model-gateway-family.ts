@@ -48,6 +48,16 @@ export interface ModelGatewayFamilyPut {
 
 export interface ModelGatewayCustodyFamily extends IntegrationCredentialFamily {
   readonly put: ModelGatewayFamilyPut;
+  /**
+   * CAN-10598 (G-2a): true while the vault has never held this family (no
+   * entry and no custody record, not even a cleared one) and main's legacy
+   * file exists, so an empty read would hide keys main still holds. The
+   * file's version is never read: a newer writer's file keeps the guard on
+   * until main seeds it or repairs it. A throw (an unreadable file or
+   * record) is the caller's storage failure. Once false it stays false for
+   * this process: with the custody served nothing writes the legacy file.
+   */
+  unseeded(): Promise<boolean>;
 }
 
 export interface ModelGatewayCustodyFamilyOptions {
@@ -210,6 +220,29 @@ export function createModelGatewayCustodyFamily(
     }
   }
 
+  /** Set once the family is seen held, cleared or without a legacy file. */
+  let seen = false;
+  async function unseeded(): Promise<boolean> {
+    if (seen) return false;
+    // Any record counts, the cleared marker included: a cleared family is
+    // the owner's choice, never an unseeded one.
+    if ((await journal()).readStored() !== null) {
+      seen = true;
+      return false;
+    }
+    const repository = await options.repository();
+    if (
+      (await repository.list()).some(
+        (candidate) => candidate.family === row.family,
+      ) ||
+      (await options.legacyGeneration(identity)) === null
+    ) {
+      seen = true;
+      return false;
+    }
+    return true;
+  }
+
   return {
     row,
     authority,
@@ -217,5 +250,6 @@ export function createModelGatewayCustodyFamily(
     put: {
       put: (material) => put(material).catch(() => UNAVAILABLE),
     },
+    unseeded,
   };
 }

@@ -502,9 +502,9 @@ export function SidebarContextRow({
           // The row stands for the page on screen when it is one of the
           // context's own pages (Timeline, Statistics, Digests).
           aria-current={currentPage === null ? undefined : 'page'}
-          presentation={
-            atTop ? 'sidebar-context-picker-top' : 'sidebar-context-picker-row'
-          }
+          {...(atTop
+            ? { presentation: 'sidebar-context-picker-top' }
+            : { presentation: 'sidebar-nav', appearance: {} })}
         >
           <span
             className={

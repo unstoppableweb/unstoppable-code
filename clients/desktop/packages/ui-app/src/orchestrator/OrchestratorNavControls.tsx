@@ -49,6 +49,8 @@ export function OrchestratorNavControls({
           icon={SidebarHiddenLeftWideIcon}
           aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'}
           aria-expanded={!collapsed}
+          // The navigation stays open for good, so its toggle rests unfilled.
+          holdHoverWhenExpanded={false}
           data-testid="app-advisor-nav-collapse"
           tooltipLabel=""
         />

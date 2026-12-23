@@ -1,3 +1,8 @@
+import {
+  AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
+  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
+  refusedBillingOwner,
+} from '@canopy/protocol';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import {
   bindInMemoryAttachments,
@@ -23,7 +28,6 @@ import {
   resolveAiCreditsRoutingDecision,
   routingAttemptOf,
   resolveOrgGatewayCredential,
-  markOrgGatewayCredentialRejected,
   captureSessionWorkOwner,
   resolveSessionWorkOwner,
   resolveAccountProxySessionRoute,
@@ -152,6 +156,12 @@ import {
 } from '@canopy/desktop-shared/node/agent/providers/claude/claude-input-delivery';
 import { ClaudeSteerContinuation } from '@canopy/desktop-shared/node/agent/providers/claude/claude-steer-continuation';
 import {
+  createFirstPromptSignal,
+  PRE_SPAWN_SESSION_CLOSED,
+  resolveRoutingForQueuedPrompt,
+  type FirstPromptSignal,
+} from '@canopy/desktop-shared/node/agent/providers/claude/claude-pre-spawn-refusal';
+import {
   ClaudeEventTaskTracker,
   ClaudeTurnBindingTracker,
   getClaudeTurnLifecycleProducer,
@@ -177,7 +187,6 @@ import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/pro
 import {
   buildClaudeGatewayTurnFailure,
   ClaudeGatewayTurnTracker,
-  modelGatewayCredentialRejectionStatus,
   type ClaudeGatewayRouteIdentity,
 } from './claude-gateway-turn-failure';
 import type { GatewayTurnFailedEventData } from '@canopy/desktop-shared/types';
@@ -216,6 +225,7 @@ import {
   type ThinkingLevel,
   type PlanExitRequestEvent,
 } from '@canopy/desktop-shared/types';
+import { ClaudeSessionMcpServers } from '@canopy/desktop-shared/node/claude/claude-session-mcp-servers';
 import {
   approvalCheckForClaudeTool,
   claudePermissionModeFor,
@@ -285,6 +295,7 @@ import { isRecord } from '@canopy/core-runtime/node/type-guards';
 
 import { buildRtkClaudeHooks } from '@canopy/execution-engine/node/rtk/claude-hooks';
 import { resolveAnthropicMockEnvOverride } from '@canopy/execution-engine/node/e2e-mock-env';
+import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '@canopy/execution-engine/node/claude-session-title';
 import {
   CLAUDE_RECEIPT_READ_AHEAD_BYTES,
   CLAUDE_STDOUT_IN_FLIGHT_LIMIT_BYTES,
@@ -878,8 +889,22 @@ async function resolveClaudeAiCreditsRouting(
     // balance must surface a clear message and abort rather than spawn a
     // session that can't be billed (which would 401/402 natively).
     if (gatewayOnly) {
+      // The steady-state out-of-credits refusal, as in `codex-session.ts`:
+      // stamped so the reducer marks the refused turn and the recovery
+      // surface shows, and a reply wait reads it as out of credits
+      // (CAN-5727).
+      await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
+        // Marks the refused turn only when the balance read settled empty;
+        // a failed or inconclusive read keeps the error unmarked.
+        ...(context?.creditsEligibilityKnown === true
+          ? {
+              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
+              ...refusedBillingOwner(attribution.workOwner),
+            }
+          : {}),
+        error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildAiCreditsRequiredError(BRAND.displayName),
       });
       return AI_CREDITS_BACKSTOP_ABORT;
@@ -919,8 +944,21 @@ async function resolveClaudeAiCreditsRouting(
           'ai-credits-routing',
         )));
     if (refuse) {
+      // CAN-5727: a settled empty balance marks the refused turn, so a reply
+      // wait reads it as out of credits; a failed or inconclusive read, a
+      // sign-in-only refusal, doesn't.
+      const balanceEmpty = context !== null && context.creditsEligibilityKnown;
+      if (balanceEmpty) await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
+        ...(balanceEmpty
+          ? {
+              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
+              // Signing in to Claude runs this model too (CAN-5727).
+              [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: true,
+              ...refusedBillingOwner(attribution.workOwner),
+            }
+          : {}),
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildNoBillingSourceError('Claude'),
       });
@@ -1158,6 +1196,8 @@ export class ClaudeCodeProvider implements AgentProvider {
       sessionApprovalRules: opts.sessionApprovalRules ?? [],
     };
     const abortController = new AbortController();
+    // Routing refusals wait for a turn to carry them (CAN-10866).
+    const firstPrompt = createFirstPromptSignal(abortController.signal);
     const nativeClaudeSession = this.providerType === 'claude';
     const lifecycleScope = {
       projectId: opts.projectId,
@@ -2070,6 +2110,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       messageQueue.push(queuedMessage);
       pendingOrdinaryMessages.add(queuedMessage);
       pendingTurn ??= queuedMessage;
+      firstPrompt.markQueued();
       ownedKey.noteSessionMessageQueued(messageQueue.length);
       if (waitingForMessage) {
         const resolver = waitingForMessage;
@@ -2980,6 +3021,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         managedDelegation,
         detachManagedDelegation,
         ownsSession,
+        firstPrompt,
         readLedgerSettings,
         (connectionId) => {
           accountProxyConnectionId = connectionId;
@@ -3404,6 +3446,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     managedDelegation: ManagedDelegationSession | undefined,
     detachManagedDelegation: () => void,
     ownsSession: () => boolean,
+    firstPrompt: FirstPromptSignal,
     readLedgerSettings?: () => LedgerChatSettings,
     setAccountProxyConnectionId?: (connectionId: string | undefined) => void,
     turnSignal?: () => AbortSignal,
@@ -3459,8 +3502,6 @@ export class ClaudeCodeProvider implements AgentProvider {
     let approvalSession: ApprovalSessionHandle | undefined;
     // Full-access ambient secrets for this CLI process's own commands.
     let ambientSecrets: ClaudeAmbientSecretEnv | null = null;
-    let orgGatewayOrganizationId: string | undefined;
-    let orgGatewayCredentialVersion: string | undefined;
     let closeClaudeModSurface: (() => void) | undefined;
     try {
       ownedKey.recordSessionEvent({
@@ -3894,6 +3935,13 @@ export class ClaudeCodeProvider implements AgentProvider {
             ? Boolean(opts.pipelineEditorRuntime)
             : true;
       const canopyMcpServers: Record<string, McpServerConfig> = {};
+      // Every server this session can call, which a flattened MCP tool name
+      // is resolved against before it is approved (CAN-10319).
+      const sessionMcpServers = new ClaudeSessionMcpServers(() => [
+        ...Object.keys(resolvedMcpServers),
+        ...Object.keys(canopyMcpServers),
+      ]);
+      let mcpStatusQuery: Query | undefined;
       if (opts.assistantMode === 'app-advisor' && opts.appAdvisorRuntime) {
         // The Work Entry this session started in: the Ledger stays bound to
         // it, whatever entry the App Advisor window selects later. The gate
@@ -3950,6 +3998,9 @@ export class ClaudeCodeProvider implements AgentProvider {
             : {}),
           ...(opts.appAdvisorDecisionTool === true
             ? { appAdvisorDecisionTool: true }
+            : {}),
+          ...(opts.appAdvisorWorkTools === true
+            ? { appAdvisorWorkTools: true }
             : {}),
         });
         const mainUrl = proxyService.getCanopyWorktreeMcpUrl(key);
@@ -4176,9 +4227,24 @@ export class ClaudeCodeProvider implements AgentProvider {
       if (accountProxyRoute) {
         stopAccountProxySwitches = watchAccountProxySwitches(key, emitEvent);
       }
+      // A refusal reaches the turn it refuses, after the dispatch has sent it
+      // (CAN-10866): never an untagged terminal that closes the run first.
       const aiCreditsRouting = accountProxyRoute
         ? null
-        : await resolveClaudeAiCreditsRouting(opts, emitEvent, key);
+        : await resolveRoutingForQueuedPrompt(
+            (emit) => resolveClaudeAiCreditsRouting(opts, emit, key),
+            {
+              abort: AI_CREDITS_BACKSTOP_ABORT,
+              emit: (data) => emitEvent(data),
+              firstPrompt,
+              failureEvent: (error) => ({
+                type: 'error',
+                error: error instanceof Error ? error.message : String(error),
+                ...turnEndStateStamp(claudeQueryFailureState(error)),
+              }),
+            },
+          );
+      if (aiCreditsRouting === PRE_SPAWN_SESSION_CLOSED) return;
       if (aiCreditsRouting === AI_CREDITS_BACKSTOP_ABORT) {
         // The resolver already emitted a clear error explaining why this model
         // can't run. Do not spawn the native session — it would emit a second
@@ -4192,8 +4258,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         return;
       }
       const aiCreditsRouted = aiCreditsRouting !== null;
-      orgGatewayOrganizationId = aiCreditsRouting?.organizationId;
-      orgGatewayCredentialVersion = aiCreditsRouting?.credentialVersion;
       setAiCreditsRouted(
         aiCreditsRouted,
         aiCreditsRouting !== null &&
@@ -4258,6 +4322,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           ? { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' }
           : {}),
         ...(ambientSecrets?.env ?? {}),
+        ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
       };
 
       const connectorManagedRoute: ClaudeConnectorManagedRoute | undefined =
@@ -4414,7 +4479,13 @@ export class ClaudeCodeProvider implements AgentProvider {
           // both less specific and would prompt a second time.
           return { behavior: 'allow' };
         }
-        const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd);
+        const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd, {
+          mcpServers: await sessionMcpServers.forTool(
+            toolName,
+            mcpStatusQuery,
+            authorizationOptions.signal,
+          ),
+        });
         if (approval.failClosedReason) {
           return {
             behavior: 'deny',
@@ -5391,6 +5462,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             })
           : createSdkQuery(prompt);
         setQueryRef(attempt);
+        mcpStatusQuery = attempt;
         // A new process attaches its Mod surface again at its first init.
         claudeModSurface.restart();
         // Every attempt starts a fresh CLI process, which owns no background
@@ -5540,6 +5612,7 @@ export class ClaudeCodeProvider implements AgentProvider {
                     }
                   }
                   claudeProviderSessionId = data.session_id;
+                  sessionMcpServers.observeInit(data);
                   claudeModSurface.init(data);
                   // The commands Mods register as the session starts reach
                   // the chat's menu only from here.
@@ -5614,15 +5687,6 @@ export class ClaudeCodeProvider implements AgentProvider {
               if (queue.length === 0) saturated = false;
               wake();
               const { data, receipt } = item;
-              const rejectionStatus =
-                modelGatewayCredentialRejectionStatus(data);
-              if (orgGatewayOrganizationId && rejectionStatus) {
-                await markOrgGatewayCredentialRejected(
-                  orgGatewayOrganizationId,
-                  rejectionStatus,
-                  orgGatewayCredentialVersion,
-                );
-              }
               if (isClaudeTaskNotificationPreludeResult(data)) {
                 // Resumed task notifications are side channels, not root terminals.
                 if (receipt.hasForegroundTurn) {
@@ -5837,14 +5901,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         return;
       }
       const errorCode = getProviderErrorCode(error);
-      const rejectionStatus = modelGatewayCredentialRejectionStatus(error);
-      if (orgGatewayOrganizationId && rejectionStatus) {
-        await markOrgGatewayCredentialRejected(
-          orgGatewayOrganizationId,
-          rejectionStatus,
-          orgGatewayCredentialVersion,
-        );
-      }
       // An iterator rejection is also a settled root failure. Preserve quota
       // recovery without admitting child errors or advance limit notices.
       if (terminalTurn) {

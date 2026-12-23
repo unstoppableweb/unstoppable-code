@@ -5,10 +5,10 @@ import {
   CanopyOperationError,
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime';
-import {
-  STORAGE_OWNERSHIP,
-  type StorageOwnershipRow,
-} from '@canopy/core-runtime/storage';
+import * as owner from '../../pipelines/daemon-pipeline-owner';
+import { withPendingRecoveryReview } from '../../lib/worktree-recovery-owner';
+import { getDesktopW5RecoveryController } from '../desktop-w5-recovery';
+import { createDesktopRuntime } from '../desktop-runtime';
 import * as daemonAccess from '../electron-daemon-access';
 import { markUnreachable } from '../electron-daemon-connection';
 import { getElectronDaemonHealth } from '../electron-daemon-health';
@@ -16,99 +16,117 @@ import {
   DAEMON_WORKTREE_RECOVERY_PLATFORMS,
   finishWorktreeRecoveryInDaemon,
   listWorktreeRecoveryInDaemon,
-  resolveWorktreeRecoveryInDaemon,
   selectDaemonWorktreeRecovery,
   setAsideWorktreeRecoveryInDaemon,
 } from '../../lib/daemon-worktree-recovery-route';
 
-const daemonRecoveryOwnershipWithoutDestructiveLifecycles: readonly StorageOwnershipRow[] =
-  [
-    ...STORAGE_OWNERSHIP.filter(
-      (row: StorageOwnershipRow) =>
-        row.id !== 'archive_recovery_receipts' &&
-        row.id !== 'w5_quarantined_lifecycles',
-    ),
-    {
-      id: 'archive_recovery_receipts',
-      transitionOwner: 'daemon',
-      currentWriters: ['daemon'],
-      schemaVersion: 1,
-      backupPolicy: 'none',
-    },
-    {
-      id: 'w5_quarantined_lifecycles',
-      transitionOwner: 'daemon',
-      currentWriters: ['daemon'],
-      schemaVersion: 1,
-      backupPolicy: 'none',
-    },
-  ];
-
-const daemonRecoveryOwnership: readonly StorageOwnershipRow[] = [
-  ...daemonRecoveryOwnershipWithoutDestructiveLifecycles.filter(
-    (row: StorageOwnershipRow) => row.id !== 'w5_destructive_lifecycles',
-  ),
-  {
-    id: 'w5_destructive_lifecycles',
-    transitionOwner: 'daemon',
-    currentWriters: ['daemon'],
-    schemaVersion: 1,
-    backupPolicy: 'none',
-  },
-];
-
 export function registerDaemonWorktreeRecoveryRouteSuite(): void {
   describe('daemon-worktree-recovery-route (CAN-9912 Path C)', () => {
+    beforeEach(() => {
+      jest
+        .spyOn(owner, 'ensureDaemonPipelineOwnerSettlement')
+        .mockResolvedValue(undefined);
+    });
+
     afterEach(() => {
       jest.restoreAllMocks();
     });
 
-    test('enables darwin/linux/win32 and withholds all writes under compiled legacy ownership', async () => {
+    test('enables darwin/linux/win32 and refuses unreviewed mutations before connecting', async () => {
       expect(DAEMON_WORKTREE_RECOVERY_PLATFORMS).toEqual({
         darwin: true,
         linux: true,
         win32: true,
       });
-      expect(selectDaemonWorktreeRecovery()).toBe(false);
-      expect(
-        selectDaemonWorktreeRecovery(
-          daemonRecoveryOwnershipWithoutDestructiveLifecycles,
+      expect(selectDaemonWorktreeRecovery()).toBe(true);
+      const runtime = createDesktopRuntime();
+      const get = jest.spyOn(daemonAccess, 'getElectronDaemonConnections');
+      const caller = {
+        principalId: 'agent',
+        interfaceKind: 'desktop' as const,
+        authorityId: 'local-desktop',
+        clientInstanceId: 'test',
+        grants: ['core.worktree.write' as const],
+      };
+      const params = {
+        workspaceId: 'ws-1',
+        operationId: randomUUID(),
+        revision: 'a'.repeat(64),
+      };
+      await expect(
+        runtime.instruction(
+          'core.worktree.recovery.resolve',
+          { ...params, action: 'release' },
+          { caller },
         ),
-      ).toBe(false);
-      expect(selectDaemonWorktreeRecovery(daemonRecoveryOwnership)).toBe(true);
-
-      const getConnectionsSpy = jest.spyOn(
-        daemonAccess,
-        'getElectronDaemonConnections',
-      );
-      const opId = randomUUID();
-      const rev = 'a'.repeat(64);
-      expect(
-        await resolveWorktreeRecoveryInDaemon({
-          workspaceId: 'ws-1',
-          operationId: opId,
-          revision: rev,
-          action: 'release',
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        runtime.instruction('core.worktree.recovery.finish', params, {
+          caller,
         }),
-      ).toBeNull();
-      expect(
-        await finishWorktreeRecoveryInDaemon({
-          workspaceId: 'ws-1',
-          operationId: opId,
-          revision: rev,
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      await expect(
+        runtime.instruction('core.worktree.recovery.setAside', params, {
+          caller,
         }),
-      ).toBeNull();
-      expect(
-        await setAsideWorktreeRecoveryInDaemon({
-          workspaceId: 'ws-1',
-          operationId: opId,
-          revision: rev,
-        }),
-      ).toBeNull();
-      expect(getConnectionsSpy).not.toHaveBeenCalled();
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      expect(get).not.toHaveBeenCalled();
     });
 
-    test('dispatches list, resolve, finish, and setAside on electron-main:worktree-recovery when ownership flips', async () => {
+    test('the owner consumes only the exact pending review and refuses replay', async () => {
+      const params = {
+        workspaceId: 'ws-1',
+        operationId: randomUUID(),
+        revision: 'a'.repeat(64),
+      };
+      const request = {
+        action: 'owner.worktree.recovery.finish' as const,
+        params,
+      };
+      const generation = jest
+        .spyOn(owner, 'daemonPipelineOwnerGeneration')
+        .mockReturnValue(1);
+      const finish = jest
+        .spyOn(
+          await import('../../lib/worktree-recovery-finish'),
+          'finishWorktreeRecovery',
+        )
+        .mockResolvedValue({ status: 'refused', check: 'review-changed' });
+      await withPendingRecoveryReview(request, 30000, async (deadlineAt) => {
+        const send = (
+          revision: string,
+        ): Promise<owner.DaemonPipelineOwnerAnswer> =>
+          owner.routeDaemonPipelineHostRequest(
+            {
+              executionId: 'core:worktree-recovery',
+              requestId: randomUUID(),
+              jobId: '_run',
+              stepId: '_run',
+              attempt: 0,
+              iteration: 0,
+              owner: null,
+              childExecutionId: null,
+              deadlineAt,
+              request: { ...request, params: { ...params, revision } },
+            },
+            new AbortController().signal,
+          );
+        expect((await send('b'.repeat(64))).result.status).toBe('failure');
+        generation.mockReturnValueOnce(2);
+        expect((await send(params.revision)).result.status).toBe('failure');
+        expect((await send(params.revision)).result).toEqual({
+          status: 'owner',
+          value: {
+            kind: 'worktree.recovery.finish',
+            result: { status: 'refused', check: 'review-changed' },
+          },
+        });
+        expect((await send(params.revision)).result.status).toBe('failure');
+        expect(finish).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    test('dispatches list, resolve, finish, and setAside on electron-main:worktree-recovery under compiled ownership', async () => {
       jest.spyOn(getElectronDaemonHealth(), 'isLatched').mockReturnValue(false);
       jest
         .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
@@ -183,20 +201,38 @@ export function registerDaemonWorktreeRecoveryRouteSuite(): void {
       );
       expect(listRes).toEqual({ entries: [], resolutions: [], check: 'ok' });
 
-      const resolveRes = await resolveWorktreeRecoveryInDaemon(
+      const runtime = createDesktopRuntime();
+      const caller = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'test-reviewer',
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop' as const,
+        grants: ['core.worktree.write' as const],
+      };
+      // A cold-status failure must not revoke a confirmed action.
+      const refresh = jest
+        .spyOn(getDesktopW5RecoveryController(), 'refreshJournals')
+        .mockRejectedValue(new Error('Status unavailable'));
+      const resolveRes = await runtime.instruction(
+        'core.worktree.recovery.resolve',
         {
           workspaceId: 'ws-1',
           operationId: opId,
           revision: rev,
           action: 'delete-hold',
         },
-        { ownership: daemonRecoveryOwnership },
+        { caller },
       );
       expect(resolveRes).toEqual({ status: 'hold-deleted', operationId: opId });
 
-      const finishRes = await finishWorktreeRecoveryInDaemon(
-        { workspaceId: 'ws-1', operationId: opId, revision: rev },
-        { ownership: daemonRecoveryOwnership },
+      const finishRes = await runtime.instruction(
+        'core.worktree.recovery.finish',
+        {
+          workspaceId: 'ws-1',
+          operationId: opId,
+          revision: rev,
+        },
+        { caller },
       );
       expect(finishRes).toEqual({
         status: 'finished',
@@ -205,11 +241,22 @@ export function registerDaemonWorktreeRecoveryRouteSuite(): void {
         gitCleanupPending: false,
       });
 
-      const setAsideRes = await setAsideWorktreeRecoveryInDaemon(
-        { workspaceId: 'ws-1', operationId: opId, revision: rev },
-        { ownership: daemonRecoveryOwnership },
+      const setAsideRes = await runtime.instruction(
+        'core.worktree.recovery.setAside',
+        {
+          workspaceId: 'ws-1',
+          operationId: opId,
+          revision: rev,
+        },
+        { caller },
       );
-      expect(setAsideRes?.status).toBe('set-aside');
+      expect(setAsideRes.status).toBe('set-aside');
+      expect(refresh).toHaveBeenCalledTimes(3);
+      expect(instruction.mock.calls.map(([name]) => name)).toEqual([
+        'core.worktree.recovery.resolve',
+        'core.worktree.recovery.finish',
+        'core.worktree.recovery.setAside',
+      ]);
 
       expect(getConnection).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -228,10 +275,7 @@ export function registerDaemonWorktreeRecoveryRouteSuite(): void {
         .mockReturnValue(true);
 
       await expect(
-        listWorktreeRecoveryInDaemon(
-          { workspaceId: 'ws-1' },
-          { ownership: daemonRecoveryOwnership },
-        ),
+        listWorktreeRecoveryInDaemon({ workspaceId: 'ws-1' }),
       ).rejects.toThrow(CanopyOperationError);
 
       isLatchedSpy.mockReturnValue(false);
@@ -256,12 +300,17 @@ export function registerDaemonWorktreeRecoveryRouteSuite(): void {
           typeof daemonAccess.getElectronDaemonConnections
         >);
       expect(
-        await listWorktreeRecoveryInDaemon(
-          { workspaceId: 'ws-1' },
-          { ownership: daemonRecoveryOwnership },
-        ),
+        await listWorktreeRecoveryInDaemon({ workspaceId: 'ws-1' }),
       ).toBeNull();
 
+      await expect(
+        finishWorktreeRecoveryInDaemon({
+          workspaceId: 'ws-1',
+          operationId: opId,
+          revision: rev,
+        }),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(owner.ensureDaemonPipelineOwnerSettlement).not.toHaveBeenCalled();
       const noteFallbackSpy = jest
         .spyOn(getElectronDaemonHealth(), 'noteFallback')
         .mockImplementation(() => undefined);
@@ -276,10 +325,11 @@ export function registerDaemonWorktreeRecoveryRouteSuite(): void {
           typeof daemonAccess.getElectronDaemonConnections
         >);
       await expect(
-        setAsideWorktreeRecoveryInDaemon(
-          { workspaceId: 'ws-1', operationId: opId, revision: rev },
-          { ownership: daemonRecoveryOwnership },
-        ),
+        setAsideWorktreeRecoveryInDaemon({
+          workspaceId: 'ws-1',
+          operationId: opId,
+          revision: rev,
+        }),
       ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
       expect(noteFallbackSpy).toHaveBeenCalledWith(
         'worktree_reads',
@@ -306,10 +356,11 @@ export function registerDaemonWorktreeRecoveryRouteSuite(): void {
           typeof daemonAccess.getElectronDaemonConnections
         >);
       await expect(
-        finishWorktreeRecoveryInDaemon(
-          { workspaceId: 'ws-1', operationId: opId, revision: rev },
-          { ownership: daemonRecoveryOwnership },
-        ),
+        finishWorktreeRecoveryInDaemon({
+          workspaceId: 'ws-1',
+          operationId: opId,
+          revision: rev,
+        }),
       ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
     });
   });

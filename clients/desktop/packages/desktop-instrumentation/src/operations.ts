@@ -127,6 +127,49 @@ export const DESKTOP_OPERATIONS = {
     posthogEvent: 'bots:template_bot_create',
     contextKeys: ['template_id', 'template_version'],
   },
+  // Bot work (CAN-10696): a Bot's work record, its check-ins and its limit
+  // on unprompted suggestions. The Bot's kind and fixed values only, never
+  // a Bot's name, an item's text or a suggestion.
+  'canopy.bot_work_panel_view': {
+    kind: 'product',
+    posthogEvent: 'bot_work:panel_view',
+    contextKeys: ['entry_point', 'bot_kind'],
+  },
+  'canopy.bot_work_check_ins_update': {
+    kind: 'product',
+    posthogEvent: 'bot_work:check_ins_update',
+    contextKeys: ['is_enabled', 'change_surface', 'bot_kind'],
+  },
+  'canopy.bot_work_item_create': {
+    kind: 'product',
+    posthogEvent: 'bot_work:item_create',
+    contextKeys: ['bot_kind'],
+  },
+  'canopy.bot_work_item_end': {
+    kind: 'product',
+    posthogEvent: 'bot_work:item_end',
+    contextKeys: ['item_status', 'bot_kind'],
+  },
+  'canopy.bot_work_check_in_send': {
+    kind: 'product',
+    posthogEvent: 'bot_work:check_in_send',
+    contextKeys: ['due_count', 'bot_kind'],
+  },
+  'canopy.bot_work_check_in_turn_end': {
+    kind: 'product',
+    posthogEvent: 'bot_work:check_in_turn_end',
+    contextKeys: ['is_quiet', 'bot_kind'],
+  },
+  'canopy.bot_work_suggestion_create': {
+    kind: 'product',
+    posthogEvent: 'bot_work:suggestion_create',
+    contextKeys: ['bot_kind'],
+  },
+  'canopy.bot_work_suggestion_fail': {
+    kind: 'product',
+    posthogEvent: 'bot_work:suggestion_fail',
+    contextKeys: ['refusal_reason', 'bot_kind'],
+  },
   // The first-run first-job step (CAN-10444): its view, the person's pick
   // or Skip, and whether the job reached the bot. Which job and set, never
   // the project, topic or words the person gave it.

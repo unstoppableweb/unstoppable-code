@@ -255,6 +255,7 @@ import {
   type WorkerGitOperationHandle,
   type WorkerGitPushParams,
   type WorkerGitWorktreeAddParams,
+  type WorkerGitWorktreeAddResult,
 } from '@canopy/protocol/canopy-core';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
 import {
@@ -649,6 +650,38 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
         { id: 'web', name: 'web', repoPath: webRepo },
       ],
     });
+    // CAN-6995: the compiled rows hand chats to core-daemon, so an archive's
+    // chat fence and wipe go to the daemon. No daemon runs here, so the route
+    // names it and the stub daemon answers, as
+    // worktree-archive-confirmed-branch.golden.test.ts does.
+    const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const { createChatScopeRoute } =
+      await import('../../canopy-runtime/daemon-chat-scope-route');
+    const { stubDaemonChatScopeWrite } =
+      await import('../../__tests__/helpers/chat-state-service-fixture');
+    setChatScopeDeletionForTests(
+      createChatScopeDeletion({
+        route: () =>
+          createChatScopeRoute({
+            route: () => 'daemon',
+            workspaceType: (id) =>
+              id === SINGLE
+                ? 'single-repo'
+                : id === MULTI
+                  ? 'multi-repo'
+                  : null,
+            registryComplete: () => true,
+            hasCodeReviewRow: () => false,
+            daemon: stubDaemonChatScopeWrite,
+          }),
+        revokeScopeSecrets: () => Promise.resolve(),
+      }),
+    );
+    // The queue half of the removal decides the scope from main's registry,
+    // so it reads this test's workspaces first.
+    const { refreshWorkspaceRegistries } = await import('../sidebar-items');
+    await refreshWorkspaceRegistries();
     closeW5Store = await installRoutedW5GoldenStore({
       onStore: (store) => {
         routedStore = store;
@@ -663,6 +696,9 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     await settleDetachedWork();
     await gitRuntime.shutdown();
     await closeW5Store?.();
+    const { setChatScopeDeletionForTests } =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    setChatScopeDeletionForTests();
     jest.restoreAllMocks();
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = originalDataDir;
@@ -3075,10 +3111,12 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
     });
     return {
       run: (caller, sent = params) =>
-        route.runForLifecycle('worker.git.worktree.add', caller, sent, () => {
-          direct.push(caller.clientInstanceId);
-          return Promise.resolve('in-process');
-        }),
+        route
+          .runForLifecycle('worker.git.worktree.add', caller, sent, () => {
+            direct.push(caller.clientInstanceId);
+            return Promise.resolve({ branch: 'in-process' });
+          })
+          .then(({ branch }) => branch),
       direct,
       owner,
     };
@@ -3205,6 +3243,81 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
     expect([...unoffered.sent, ...unrevised.sent, ...older.sent]).toEqual([]);
   });
 
+  it("passes create's revision 5 add and its commit through a daemon that serves it, and sends a daemon that doesn't the lowest revision the add's fields need, still on the daemon (CAN-10710)", async () => {
+    const commit = 'e'.repeat(40);
+    const current = fakeClient({
+      revision: 5,
+      reply: () => Promise.resolve({ branch: 'topic', created: true, commit }),
+    });
+    const named = {
+      ...moded,
+      revision: 5 as const,
+      expectedCheckoutName: 'reserved',
+    };
+    const route = (
+      client: DaemonGitWriteClient,
+      sent: WorkerGitWorktreeAddParams,
+    ): Promise<WorkerGitWorktreeAddResult> =>
+      createDaemonGitWriteRoute({
+        lifetime: createElectronDaemonCallerLifetime(),
+        connections: () => ({
+          get: (): Promise<{ client: DaemonGitWriteClient }> =>
+            Promise.resolve({ client }),
+        }),
+        hostContext: () => Promise.resolve({ authorityId: AUTHORITY }),
+        workspaceType: () => 'single-repo',
+        resolveWorktreeTargetIds: (projectId, worktreeId) => ({
+          projectId,
+          worktreeId,
+        }),
+        platform: 'darwin',
+        lifecycleOwner: new AbortController().signal,
+        now: () => NOW,
+      }).runForLifecycle('worker.git.worktree.add', createCaller, sent, () =>
+        Promise.reject(new Error('the add must not run in process')),
+      );
+    await expect(route(current.client, named)).resolves.toEqual({
+      branch: 'topic',
+      created: true,
+      commit,
+    });
+    expect(current.sent.map(({ params }) => params)).toEqual([
+      { ...named, scope: { ...named.scope, authorityId: AUTHORITY } },
+    ]);
+
+    // An older daemon: the expected name needs 3, a mode 2, a bare add none.
+    const third = fakeClient({ revision: 3 });
+    const fourth = fakeClient({ revision: 4 });
+    const second = fakeClient({ revision: 2 });
+    const first = fakeClient({ revision: 1 });
+    const bare = { ...params, revision: 5 as const };
+    await expect(
+      Promise.all([
+        route(third.client, named),
+        route(fourth.client, named),
+        route(second.client, { ...moded, revision: 5 }),
+        route(first.client, bare),
+      ]),
+    ).resolves.toEqual([
+      { branch: 'topic-2' },
+      { branch: 'topic-2' },
+      { branch: 'topic-2' },
+      { branch: 'topic-2' },
+    ]);
+    const scoped = (sent: WorkerGitWorktreeAddParams): unknown => ({
+      ...sent,
+      scope: { ...sent.scope, authorityId: AUTHORITY },
+    });
+    expect(
+      [third, fourth, second, first].map(({ sent }) => sent[0]?.params),
+    ).toEqual([
+      scoped({ ...named, revision: 3 }),
+      scoped({ ...named, revision: 3 }),
+      scoped(moded),
+      scoped(params),
+    ]);
+  });
+
   it('never sends an add once the app is quitting, and refuses one in flight as "may have completed" without a second send', async () => {
     const quit = harness();
     quit.owner?.abort();
@@ -3263,23 +3376,24 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
   });
 
   it('runs create in process until composition installs the route, and stops when it is uninstalled', async () => {
-    const direct = (): Promise<string> => Promise.resolve('in-process');
+    const direct = (): Promise<WorkerGitWorktreeAddResult> =>
+      Promise.resolve({ branch: 'in-process' });
     await expect(
       routeWorktreeCreateAdd(createCaller, params, direct),
-    ).resolves.toBe('in-process');
+    ).resolves.toEqual({ branch: 'in-process' });
     const uninstall = installWorktreeCreateAddRoute(() =>
-      Promise.resolve('routed'),
+      Promise.resolve({ branch: 'routed' }),
     );
     try {
       await expect(
         routeWorktreeCreateAdd(createCaller, params, direct),
-      ).resolves.toBe('routed');
+      ).resolves.toEqual({ branch: 'routed' });
     } finally {
       uninstall();
     }
     await expect(
       routeWorktreeCreateAdd(createCaller, params, direct),
-    ).resolves.toBe('in-process');
+    ).resolves.toEqual({ branch: 'in-process' });
   });
 
   describe("create's choice between the daemon and in process", () => {
@@ -3363,9 +3477,11 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
     ): Promise<{ result: unknown; sent: WorkerGitWorktreeAddParams[] }> {
       const sent: WorkerGitWorktreeAddParams[] = [];
       const uninstall = installWorktreeCreateAddRoute(
-        (_caller, params): Promise<string> => {
+        (_caller, params): Promise<WorkerGitWorktreeAddResult> => {
           sent.push(params);
-          return (options.reply ?? (() => Promise.resolve('routed')))();
+          return (options.reply ?? (() => Promise.resolve('routed')))().then(
+            (branch) => ({ branch }),
+          );
         },
       );
       try {
@@ -3378,7 +3494,7 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
           'topic',
           options.mode ? { mode: options.mode } : {},
         ).then(
-          (branch) => branch as unknown,
+          ({ branch }) => branch as unknown,
           (error: unknown) => error,
         );
         return { result, sent };
@@ -3387,7 +3503,7 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
       }
     }
 
-    it("sends the checkout name of create's projected folder as revision 3's expected name, and none for a folder outside the worktrees root", async () => {
+    it("sends the checkout name of create's projected folder as an expected name at revision 5 (CAN-10710: the add answers its commit), and none for a folder outside the worktrees root", async () => {
       recorded([]);
       const named = await create(scope, {
         mode: { kind: 'startPoint', startPoint: 'main' },
@@ -3400,11 +3516,11 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
         {
           scope,
           branch: 'topic',
-          revision: 3,
+          revision: 5,
           startPoint: 'main',
           expectedCheckoutName: 'projected-name',
         },
-        { scope, branch: 'topic' },
+        { scope, branch: 'topic', revision: 5 },
       ]);
       expect(inProcess).not.toHaveBeenCalled();
     });
@@ -3438,6 +3554,7 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
         expect(inProcess.mock.calls[0]?.[1]).toEqual({
           scope: addScope,
           branch: 'topic',
+          revision: 5,
         });
       },
     );
@@ -3451,7 +3568,7 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
         {
           scope: addScope,
           branch: 'topic',
-          revision: 3,
+          revision: 5,
           expectedCheckoutName: 'projected-name',
         },
       ]);
@@ -3552,9 +3669,9 @@ describe('worktree create add on the daemon route (CAN-9221)', () => {
       runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
       sent = [];
       uninstallRoute = installWorktreeCreateAddRoute(
-        (_caller, params): Promise<string> => {
+        (_caller, params): Promise<WorkerGitWorktreeAddResult> => {
           sent.push(params);
-          return Promise.resolve(params.branch);
+          return Promise.resolve({ branch: params.branch });
         },
       );
     }, TEST_TIMEOUT_MS);

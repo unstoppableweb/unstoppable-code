@@ -70,6 +70,7 @@ import {
   useDesktopBotTriggers,
   useDesktopBotTriggersEnabled,
 } from '@/lib/bots/desktop-bot-triggers';
+import { scheduleCronSaveProblem } from '@/lib/scheduleNextRuns';
 import { buildTimeSlotOptions } from '@/lib/timeSlotOptions';
 import {
   retryNewBotStart,
@@ -476,6 +477,7 @@ export function NewBotStartSteps(props: {
         timeZoneNote={BOT_SCHEDULES_COPY.timeZone(
           friendlyTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone),
         )}
+        cronProblem={scheduleCronSaveProblem}
         setupFor={setupFor(linear, telegram.setup)}
         noteFor={noteFor}
         routine={routine}

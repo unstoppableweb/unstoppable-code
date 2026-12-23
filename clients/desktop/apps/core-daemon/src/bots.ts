@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import { assertDerivedChatStorageConfined } from './chat-host-reads';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import type {
   PlatformOperatingSystem,
@@ -42,6 +49,67 @@ export interface DaemonBotsModuleOptions {
   readonly brandInternalName?: string;
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
   readonly provisionPrimaryDeadlineMs?: number;
+  /** Absent only while main owns chats. A missing host must fail the write. */
+  readonly getChatRepository?: () => ChatStateV2Repository | undefined;
+}
+
+type ChatMutation = Parameters<ChatStateV2Repository['transact']>[1][number];
+
+/** Read and reconcile every live role in one trusted chat transaction. */
+async function writePrimaryTab(
+  options: DaemonBotsModuleOptions,
+  botId: BotId,
+  tabId: string,
+  assertCurrent: () => void,
+): Promise<void> {
+  const repository = options.getChatRepository?.();
+  if (!repository) throw new Error('The daemon chat state host is not ready.');
+  const projectId = projectIdForBotId(botId);
+  const scope = { projectId, worktreeId: BOT_PRIMARY_SCOPE_ID };
+  await assertDerivedChatStorageConfined(options.dataRoot, {
+    workspaceId: projectId,
+    worktreeId: scope.worktreeId,
+  });
+  await repository.transactWith(
+    scope,
+    ({ tabsFile }): ChatMutation[] => {
+      assertCurrent();
+      const existing = tabsFile.tabs.find((tab) => tab.id === tabId);
+      if (existing?.kind === 'file')
+        throw new Error('A Primary chat tab cannot use a file tab id.');
+      const mutations: ChatMutation[] = [];
+      for (const tab of tabsFile.tabs) {
+        const primary = tab.id === tabId;
+        if (primary === (tab.role === 'primary')) continue;
+        const role: 'primary' | null = primary ? 'primary' : null;
+        const patch = { title: tab.title, role };
+        mutations.push({ type: 'tab.metadata_patched', tabId: tab.id, patch });
+      }
+      if (!existing) {
+        mutations.push({
+          type: 'tab.created',
+          tab: {
+            id: tabId,
+            title: 'New chat',
+            createdAt: new Date().toISOString(),
+            messages: [],
+            role: 'primary',
+          },
+        });
+        if (!tabsFile.activeTabId)
+          mutations.push({ type: 'tab.active_changed', activeTabId: tabId });
+      }
+      return mutations;
+    },
+    {
+      source: 'migration',
+      mutationId: randomUUID(),
+      checkpoint: true,
+      chatIds: [tabId],
+      trustedPrimaryRoleChange: true,
+      beforePublish: assertCurrent,
+    },
+  );
 }
 
 export interface DaemonBotsCoreBundle {
@@ -136,6 +204,10 @@ export function createDaemonBotsCore(
     syncDirectory: async (directoryPath) => {
       await flushDirectory(directoryPath, { os: options.os });
     },
+    ...(options.getChatRepository && {
+      writePrimaryTab: (botId, tabId, assertCurrent): Promise<void> =>
+        writePrimaryTab(options, botId, tabId, assertCurrent),
+    }),
     ...(provisionPrimary ? { provisionPrimary } : {}),
   });
 

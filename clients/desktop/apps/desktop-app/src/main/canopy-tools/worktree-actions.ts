@@ -1,5 +1,6 @@
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { PAIRED_TRACKED_PLAN_REFUSAL } from '@canopy/desktop-shared/lib/app-advisor-tracked-plan-results';
+import { backgroundTurnNeedsPersonResponse } from '../app-advisor/presentation-held-back';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   deriveWorkflowTarget,
@@ -696,6 +697,12 @@ export interface WorktreeActionRuntime {
     worktreeId: string;
     chatTabId: string;
   };
+  /**
+   * CAN-10712: whether the system browser may open on the person's screen,
+   * read just before it opens. App Advisor sets it from the Bot turn
+   * (`botTurnMayMovePerson`); absent means it may, as today.
+   */
+  mayOpenExternal?: () => boolean;
   projectId: string;
   worktreeId: string;
   chatId: string;
@@ -2491,6 +2498,8 @@ async function browserOpen(
           'invalid_target',
           'A browser handoff requires an in-app browser URL.',
         );
+      if (runtime.mayOpenExternal?.() === false)
+        return backgroundTurnNeedsPersonResponse('');
       await service.openExternal(requestedUrl);
       sendToWindow(runtime.getWindow(), IPC_CHANNELS.browserEvent, {
         type: 'app-link-local-only-conflict',
@@ -3177,6 +3186,8 @@ async function browserOpenExternalAction(
   if (!url || isFileBrowserUrl(url) || !isSafeExternalBrowserUrl(url)) {
     return error('invalid_target', 'Enter an http or https URL.');
   }
+  if (runtime.mayOpenExternal?.() === false)
+    return backgroundTurnNeedsPersonResponse('');
   await service.openExternal(url);
   return ok({ browser, openedUrl: url } as unknown as AppAdvisorJson);
 }

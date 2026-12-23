@@ -1,14 +1,24 @@
 import { isReadableLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
-import { ControlButton, ErrorBanner } from '@canopy/ui-shared/components';
 import {
+  ActivityActionRow,
+  ActivityCardState,
+  Button,
+  Dot,
+  ErrorBanner,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
+import {
+  createContext,
   lazy,
   memo,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type MouseEventHandler,
   type JSX,
 } from 'react';
 import {
@@ -88,7 +98,16 @@ function isWorktreeChatOpenArchiveTranscriptDetail(
   );
 }
 
+const ArchiveActionContext = createContext<JSX.Element | null>(null);
+
+/** Only the trigger follows the visibility of the Actions section. */
+export function ArchivedChatsAction(): JSX.Element | null {
+  return useContext(ArchiveActionContext);
+}
+
 export interface ArchivedChatsControlProps {
+  /** Keep archive events and dialogs mounted around this workspace. */
+  children?: JSX.Element;
   /**
    * Optional scope override. When provided, the control lists and mutates
    * archives for this `(projectId, worktreeId)` instead of the globally
@@ -117,28 +136,26 @@ export interface ArchivedChatsControlProps {
    * Marks this instance as the app's PRIMARY archived-chats surface even when
    * `scope` is provided: it handles the global open-archives events and
    * reports the App Advisor `chat.archivedChats` UI-state slice. Exactly one
-   * mounted instance may set this (the main-window worktree header);
+   * mounted instance may set this (the main worktree);
    * secondary scoped instances (plan-explore modal, cowork, popouts) omit it.
    */
   primarySurface?: boolean;
 }
 
 /**
- * The archived-chats affordance: archive icon (with unread tint + count),
- * hover popover of recent archives, right-click "Mark all as read" menu, the
- * full archive list modal, and the read-only transcript viewer.
- *
- * Extracted from ChatTabBar so both hosts can mount it: the worktree page's
- * `WorktreeTopBar` (which replaced ChatTabBar there) and ChatTabBar itself
- * (still used by non-worktree chat surfaces such as the Plan Explore modal).
- * Renders nothing while the scoped worktree has no archived chats.
+ * The Activity row opens the full archive list directly. Standalone archive
+ * icons also preview recent chats on hover. Both support the unread menu
+ * and the read-only transcript viewer.
+ * Hides the trigger while the scoped worktree has no archived chats.
  */
 export const ArchivedChatsControl = memo(function ArchivedChatsControl({
   scope,
+  children,
   popoverAlign = 'right',
   primarySurface = false,
   className = '',
 }: ArchivedChatsControlProps = {}): JSX.Element | null {
+  const inCard = useInActivityCard() || children !== undefined;
   const hasScopedSelection = scope != null;
   const scopedProjectId = scope?.projectId;
   const scopedWorktreeId = scope?.worktreeId;
@@ -504,62 +521,98 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
     void markAllArchivedChatsRead(sel.projectId, sel.worktreeId);
   }, [scope, markAllArchivedChatsRead, readOnlyArchive]);
 
-  if (archivedSummaries.length === 0) {
-    return null;
-  }
-
-  return (
-    <div
-      className={`relative shrink-0 ${className}`.trimEnd()}
-      onPointerLeave={() => setArchivePopoverOpen(false)}
-    >
-      <ControlButton
-        type="button"
-        data-testid="chat-tab-archive"
-        data-unread={hasUnreadArchived ? 'true' : undefined}
-        onPointerEnter={() => {
-          archiveViewVersion.current += 1;
-          setArchivePopoverOpen(true);
-        }}
-        onClick={openArchiveModal}
-        onContextMenu={(e): void => {
-          if (readOnlyArchive) return;
-          e.preventDefault();
-          setArchivePopoverOpen(false);
-          setArchiveMenu({ x: e.clientX, y: e.clientY });
-        }}
-        // Matches the shared TitlebarIconButton frame (tab strip `+`, group
-        // chrome) — hand-rolled rather than the shared component because the
-        // count badge renders as a child, and hovering opens the archive
-        // popover, which the component's built-in tooltip would fight.
-        presentation="archive-chats-trigger"
-        appearance={hasUnreadArchived}
-        aria-label={`Archived ${CHAT_UNIT_LABEL}s (${archivedSummaries.length})`}
-        aria-haspopup="dialog"
+  const openMenu: MouseEventHandler<HTMLButtonElement> = (event) => {
+    if (readOnlyArchive) return;
+    event.preventDefault();
+    setArchivePopoverOpen(false);
+    setArchiveMenu({ x: event.clientX, y: event.clientY });
+  };
+  const trigger =
+    archivedSummaries.length === 0 ? null : (
+      <div
+        className={`relative shrink-0 ${className}`.trimEnd()}
+        onPointerLeave={
+          inCard ? undefined : (): void => setArchivePopoverOpen(false)
+        }
       >
-        <ArchiveIcon size={16} />
-        <Count
-          value={archivedSummaries.length}
-          placement="icon"
-          data-testid="chat-tab-archive-count"
-          className="pointer-events-none absolute -right-1 -top-1"
-        />
-      </ControlButton>
-      {archivePopoverOpen && (
-        <ArchivedChatsPopover
-          summaries={archivedSummaries}
-          onOpenChat={handleOpenArchivedChat}
-          onRestore={handleRestoreArchived}
-          restoreDisabled={restoreDisabled}
-          restoreError={restoreError}
-          onSummarize={canSummarize ? handleSummarizeArchived : undefined}
-          onOpenModal={openArchiveModal}
-          summarizingIds={summarizingIds}
-          restoringIds={restoringIds}
-          align={popoverAlign}
-        />
+        {inCard ? (
+          <ActivityActionRow
+            icon={<ArchiveIcon />}
+            testId="chat-tab-archive"
+            label={`Archived ${CHAT_UNIT_LABEL}s`}
+            onClick={openArchiveModal}
+            buttonProps={{
+              'aria-haspopup': 'dialog',
+              onContextMenu: openMenu,
+            }}
+          >
+            {hasUnreadArchived && (
+              <Dot tone="unread" label="Unread archived chats" />
+            )}
+            <ActivityCardState>
+              <span data-testid="chat-tab-archive-count">
+                {archivedSummaries.length}
+              </span>
+            </ActivityCardState>
+          </ActivityActionRow>
+        ) : (
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              iconShape="nested"
+              ink={hasUnreadArchived ? 'warning' : 'default'}
+              // Beside the tab strip's other controls, so the hit area stays its own.
+              touchArea="contained"
+              className="electron-no-drag"
+              data-testid="chat-tab-archive"
+              data-unread={hasUnreadArchived ? 'true' : undefined}
+              onPointerEnter={() => {
+                archiveViewVersion.current += 1;
+                setArchivePopoverOpen(true);
+              }}
+              onClick={openArchiveModal}
+              onContextMenu={openMenu}
+              aria-label={`Archived ${CHAT_UNIT_LABEL}s (${archivedSummaries.length})`}
+              aria-haspopup="dialog"
+            >
+              <ArchiveIcon size={16} />
+              <Count
+                value={archivedSummaries.length}
+                placement="icon"
+                data-testid="chat-tab-archive-count"
+                className="pointer-events-none absolute -right-1 -top-1"
+              />
+            </Button>
+            {archivePopoverOpen && (
+              <ArchivedChatsPopover
+                summaries={archivedSummaries}
+                onOpenChat={handleOpenArchivedChat}
+                onRestore={handleRestoreArchived}
+                restoreDisabled={restoreDisabled}
+                restoreError={restoreError}
+                onSummarize={canSummarize ? handleSummarizeArchived : undefined}
+                onOpenModal={openArchiveModal}
+                summarizingIds={summarizingIds}
+                restoringIds={restoringIds}
+                align={popoverAlign}
+              />
+            )}
+          </>
+        )}
+      </div>
+    );
+  return (
+    <>
+      {children ? (
+        <ArchiveActionContext.Provider value={trigger}>
+          {children}
+        </ArchiveActionContext.Provider>
+      ) : (
+        trigger
       )}
-      {archiveMenu && (
+      {trigger && archiveMenu && (
         <TabContextMenu
           x={archiveMenu.x}
           y={archiveMenu.y}
@@ -577,7 +630,7 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
           ]}
         />
       )}
-      {archiveModalOpen && (
+      {trigger && archiveModalOpen && (
         <Suspense fallback={null}>
           <ArchivedChatsModal
             summaries={archivedSummaries}
@@ -616,6 +669,6 @@ export const ArchivedChatsControl = memo(function ArchivedChatsControl({
           />
         </Suspense>
       )}
-    </div>
+    </>
   );
 });

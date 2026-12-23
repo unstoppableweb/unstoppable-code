@@ -28,6 +28,11 @@ import type * as Protocol from '@canopy/protocol/canopy-core';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getResolvedCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  createChatScopeSplitRoute,
+  setChatScopeSplitRouteForTests,
+} from '../daemon-chat-scope-split-route';
+import { ChatStateV2Repository } from '../../services/chat-state-v2-repository';
 import { registerWorkspaceWscoreDesktopRouteSuite } from './daemon-workspace-wscore-route-suite';
 import type {
   ScriptDescriptor,
@@ -108,7 +113,6 @@ jest.mock('../../lib/user-environment-store', () => ({
 jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
-jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
 jest.mock('../../resource-monitor', () => ({
   getResourceMonitorService: (): unknown => ({
     registerProcess: (): unknown => ({ unregister: (): void => undefined }),
@@ -3756,4 +3760,32 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
   });
 });
 
-registerWorkspaceWscoreDesktopRouteSuite();
+describe('workspace routes with daemon-owned chats', () => {
+  // The split preview starts with legacy files. Let its flush migrate the
+  // fixture through the daemon writer before either preview reads it.
+  beforeEach(() => {
+    setChatScopeSplitRouteForTests(
+      createChatScopeSplitRoute({
+        flush: async ({ scope }, attempt) => {
+          attempt.markReached();
+          attempt.markDispatched();
+          const repository = new ChatStateV2Repository({
+            writerPrincipal: 'daemon',
+            enableFormat4: true,
+          });
+          try {
+            await repository.flushScope(scope);
+            return { flushed: true };
+          } finally {
+            await repository.drainAll();
+          }
+        },
+      }),
+    );
+  });
+  afterEach(() => {
+    setChatScopeSplitRouteForTests();
+  });
+
+  registerWorkspaceWscoreDesktopRouteSuite();
+});

@@ -1,6 +1,7 @@
 import {
   query as claudeQuery,
   type McpServerConfig,
+  type Options as ClaudeQueryOptions,
   type SdkPluginConfig,
   type SettingSource,
   type SpawnOptions,
@@ -20,6 +21,7 @@ import {
   getBundledRgBinaryPath,
   getEnhancedEnv,
 } from '../../pipelines/config-paths';
+import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '../claude-session-title';
 import { claudeNativeMemoryOptions } from './native-memory';
 import {
   extractStructuredToolInput,
@@ -173,6 +175,13 @@ export interface ClaudeStructuredHelperQueryOptions<T> {
    * options above.
    */
   connectorRead?: ClaudeConnectorRead;
+  /**
+   * The host's last word on the launch settings, over whatever set them
+   * (CAN-10760): a launch on the background service's own login narrows them.
+   */
+  restrictSettings?: (
+    settings: ClaudeQueryOptions['settings'],
+  ) => ClaudeQueryOptions['settings'];
 }
 
 export interface ClaudeStructuredHelperQueryResult<T> {
@@ -399,12 +408,13 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
       )
     : undefined;
   const childEnv = displaced
-    ? { ...displaced.env }
+    ? { ...displaced.env, ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV }
     : {
         ...getEnhancedEnv({
           environment: resolveAgentEnvironment(options.workspaceId),
         }),
         ...options.claudeEnvOverride,
+        ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
       };
   const disallowedTools = displaced
     ? [...new Set([...(options.disallowedTools ?? []), 'ScheduleWakeup'])]
@@ -478,6 +488,13 @@ async function runClaudeStructuredHelperQueryAttempt<T>(
       // memory is enabled (CAN-1969).
       ...nativeMemoryOptions,
       ...(admissionSettings ? { settings: admissionSettings } : {}),
+      ...(options.restrictSettings
+        ? {
+            settings: options.restrictSettings(
+              admissionSettings ?? nativeMemoryOptions.settings,
+            ),
+          }
+        : {}),
       outputFormat: {
         type: 'json_schema',
         schema: options.schema,

@@ -6,17 +6,14 @@ import {
   usePanelLayoutStore,
 } from '@/stores/panelLayoutStore';
 import { chatTabToPanelSeed } from './chat-panel-binding';
+import { unplacedChatStarter } from './chat-panel-sync';
 
 /**
- * Creates a chat tab and places its bound panel in `groupId`.
+ * Creates a chat from the tab strip or menu. The first chat gets a left
+ * column when it fits. Other chats open in the requested group.
  *
- * Shared by the tab strip's `+` button (which creates a chat directly) and
- * the add-panel menu's `New Chat` row, so both land the panel in the group
- * the user acted on rather than wherever the chat ⇄ panel sync bridge would
- * place it. The bridge reconciles on a microtask and skips instance keys that
- * already have a panel, so adding the panel synchronously here (same task as
- * `createTab`) wins over its MRU placement; the bridge's active-tab sweep then
- * just focuses the panel placed here.
+ * Bind synchronously before the sync bridge's microtask. The bridge skips
+ * already placed instances and focuses the new panel in its chosen group.
  */
 export function addChatPanelToGroup(
   worktreeKey: string,
@@ -38,6 +35,11 @@ export function addChatPanelToGroup(
     return;
   }
 
+  const starter = unplacedChatStarter(ownerKey);
+  if (starter) {
+    placeChatPanel(worktreeKey, groupId, starter);
+    return;
+  }
   const tabsBefore = new Set(
     (useChatStore.getState().worktreeChats[ownerKey]?.tabs ?? []).map(
       (tab) => tab.id,
@@ -71,12 +73,14 @@ function placeChatPanel(
   // default layout would mint); fall back to a generated id if it is somehow
   // taken in the family (sync-bridge convention).
   const added = layoutStore.addTab(worktreeKey, groupId, seed.kind, {
+    openFirstChatPanel: true,
     panelId: seed.panelId,
     title: seed.title,
     instance: seed.instance,
   });
   if (added === null) {
     layoutStore.addTab(worktreeKey, groupId, seed.kind, {
+      openFirstChatPanel: true,
       title: seed.title,
       instance: seed.instance,
     });

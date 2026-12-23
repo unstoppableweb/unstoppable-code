@@ -46,10 +46,13 @@ function tryRollback(db: DatabaseSync, priorMaxPageCount?: number): boolean {
   }
 }
 
-function checkSettledRowId(db: DatabaseSync): void {
+export function checkStoreRowId(
+  db: DatabaseSync,
+  phase: 'savepoint' | 'settled',
+): void {
   if (isStoreConnectionUnavailable(db)) return;
   try {
-    if (db.isOpen && !db.isTransaction) {
+    if (db.isOpen && db.isTransaction === (phase === 'savepoint')) {
       const statement = db.prepare('SELECT last_insert_rowid() AS row_id');
       statement.setReadBigInts(true);
       const rowId = statement.get()?.['row_id'];
@@ -83,7 +86,7 @@ export function runStoreTransaction<Result>(
 
   function rollback(required: boolean): void {
     if (tryRollback(db, priorMaxPageCount)) {
-      if (required) checkSettledRowId(db);
+      if (required) checkStoreRowId(db, 'settled');
       return;
     }
     markStoreConnectionUnavailable(db);
@@ -117,7 +120,7 @@ export function runStoreTransaction<Result>(
         step: 'commit',
       });
     }
-    checkSettledRowId(db);
+    checkStoreRowId(db, 'settled');
   } else {
     rollback(true);
   }

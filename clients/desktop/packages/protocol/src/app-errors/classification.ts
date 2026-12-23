@@ -140,6 +140,7 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.local_page_folder_too_large': true,
   'external.sign_in_launch_failed': true,
   'external.github_token_locked': true,
+  'external.git_environment_too_large': true,
   'external.sign_in_declined': true,
   'external.sign_in_code_expired': true,
   'external.setup_in_progress': true,

@@ -33,8 +33,8 @@ import {
   sep,
 } from 'node:path';
 import {
-  CODE_GRAPH_RUNTIME_MODULES,
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
+  STAGED_RUNTIME_MODULES,
 } from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
 import { sanitizeDiagnosticText } from './diagnostic-text.mjs';
 
@@ -68,10 +68,10 @@ const OLLAMA_OWNED_NAMES = new Set([
   '.ollama-files.json',
 ]);
 
+// `code-graph` ownership covers every staged runtime package, Copilot SDK
+// included (CAN-10638).
 const CODE_GRAPH_MODULE_KEYS = Object.freeze(
-  CODE_GRAPH_RUNTIME_MODULES.map(
-    (name) => `node_modules/${name.toLowerCase()}`,
-  ),
+  STAGED_RUNTIME_MODULES.map((name) => `node_modules/${name.toLowerCase()}`),
 );
 const PIPELINES_SUBTREE_KEY =
   DAEMON_BUNDLED_PIPELINES_DIRECTORY.join('/').toLowerCase();

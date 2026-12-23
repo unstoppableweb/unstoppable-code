@@ -78,7 +78,10 @@ function makeHarness(): {
     command: jest.fn(),
     subscribe,
   };
-  const runtime = createDesktopRuntime({ getChatStatePort: () => port });
+  const runtime = createDesktopRuntime({
+    getChatStatePort: () => port,
+    chatEventsRoute: { route: () => 'in_process' },
+  });
   const emit = (revision: number): ChatStateChangedEvent => {
     const event: ChatStateChangedEvent = {
       schemaVersion: 1,
@@ -1443,6 +1446,7 @@ describe('chat queue push under the daemon agent host route (CAN-9199 CQ-2a)', (
       read: jest.Mock;
       send: jest.Mock;
     },
+    retryBanner?: jest.Mock,
   ): Promise<(item: Record<string, unknown>) => void> {
     let onFrame: ((frame: never) => void) | undefined;
     const openDaemon: DaemonChatEventsSession['open'] = (
@@ -1459,6 +1463,7 @@ describe('chat queue push under the daemon agent host route (CAN-9199 CQ-2a)', (
       platform: () => 'linux',
       daemon: { open: openDaemon },
       queueRefresh: { ...queueRefresh, delayMs: 0 },
+      ...(retryBanner && { retryBanner }),
     } as never);
     let sequence = 0;
     await route.open(
@@ -1518,6 +1523,144 @@ describe('chat queue push under the daemon agent host route (CAN-9199 CQ-2a)', (
     emit(batch(4, [{ type: 'tab.removed', tabId: 'tab-1' }]));
     await settle();
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('CAN-9908 R1 clears a snapshot-hydrated retry without a preceding active push', async () => {
+    const { readDaemonChatTransientRetrySnapshot } =
+      await import('../daemon-chat-sessions-route');
+    const banner = jest.fn();
+    const emit = await open(
+      push,
+      { read: jest.fn(() => Promise.resolve([])), send: jest.fn() },
+      banner,
+    );
+    const target = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-hydrated',
+    };
+    const state = {
+      provider: 'claude',
+      active: true,
+      attempt: 1,
+      maxAttempts: 5,
+      nextRetryAt: 1000,
+      exhausted: false,
+    };
+    const snapshot = await readDaemonChatTransientRetrySnapshot({
+      route: () => 'daemon',
+      platform: () => 'linux',
+      session: () =>
+        Promise.resolve({
+          query: jest
+            .fn()
+            .mockResolvedValue({ entries: [{ ...target, state }] }),
+          instruction: jest.fn(),
+        }),
+    });
+    expect(snapshot).toMatchObject([{ ...target, data: state }]);
+    // Another window's later read, once the retry is gone, keeps this
+    // window's pending banner so the next patch still clears it.
+    const read = (
+      entries: readonly object[],
+    ): ReturnType<typeof readDaemonChatTransientRetrySnapshot> =>
+      readDaemonChatTransientRetrySnapshot({
+        route: () => 'daemon',
+        platform: () => 'linux',
+        session: () =>
+          Promise.resolve({
+            query: jest.fn().mockResolvedValue({ entries }),
+            instruction: jest.fn(),
+          }),
+      });
+    await expect(read([])).resolves.toEqual([]);
+    emit(batch(2, [runtime(target.chatId)]));
+    emit(batch(3, [runtime(target.chatId)]));
+    const cleared = {
+      ...target,
+      data: {
+        ...state,
+        type: 'canopy_transient_retry_state',
+        active: false,
+        nextRetryAt: null,
+      },
+    };
+    expect(banner.mock.calls).toEqual([[cleared]]);
+
+    // A removed tab is forgotten: neither its hydrated entry nor its shown
+    // banner is cleared or deduplicated against later.
+    const removed = { ...target, chatId: 'chat-removed' };
+    await read([{ ...removed, state }]);
+    emit(batch(4, [{ type: 'tab.removed', tabId: removed.chatId }]));
+    emit(batch(5, [runtime(removed.chatId)]));
+    expect(banner.mock.calls).toEqual([[cleared]]);
+  });
+
+  it("rebuilds the retry banner push from the daemon's committed retry state, once per change, and clears a shown banner (CAN-9908)", async () => {
+    const read = jest.fn(() => Promise.resolve([]));
+    const banner = jest.fn();
+    const retry = {
+      provider: 'claude',
+      active: true,
+      attempt: 1,
+      maxAttempts: 5,
+      nextRetryAt: 1_000,
+      exhausted: false,
+    };
+    const patched = (
+      chatId: string,
+      transientRetry?: Record<string, unknown>,
+    ): Record<string, unknown> => ({
+      type: 'runtime.patched',
+      chatId,
+      runtime: {
+        status: 'idle',
+        queuedMessageIds: [],
+        ...(transientRetry && { transientRetry }),
+      },
+    });
+    const target = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+    };
+    // A window's own stream never drives the push.
+    const windowStream = await open(window, { read, send: jest.fn() }, banner);
+    windowStream(batch(2, [patched('chat-1', retry)]));
+    expect(banner).not.toHaveBeenCalled();
+    const emit = await open(push, { read, send: jest.fn() }, banner);
+    emit(batch(2, [patched('chat-1', retry)]));
+    // The same state again (another runtime change) is not pushed twice.
+    emit(batch(3, [patched('chat-1', retry)]));
+    // A chat with no shown banner and no retry pushes nothing.
+    emit(batch(4, [patched('chat-2')]));
+    emit(batch(5, [patched('chat-1', { ...retry, attempt: 2 })]));
+    emit(batch(6, [patched('chat-1')]));
+    expect(banner.mock.calls).toEqual([
+      [{ ...target, data: { type: 'canopy_transient_retry_state', ...retry } }],
+      [
+        {
+          ...target,
+          data: {
+            type: 'canopy_transient_retry_state',
+            ...retry,
+            attempt: 2,
+          },
+        },
+      ],
+      [
+        {
+          ...target,
+          data: {
+            type: 'canopy_transient_retry_state',
+            ...retry,
+            attempt: 2,
+            active: false,
+            nextRetryAt: null,
+          },
+        },
+      ],
+    ]);
   });
 
   it("reads nothing for another subscriber's stream, and a failed read pushes nothing", async () => {

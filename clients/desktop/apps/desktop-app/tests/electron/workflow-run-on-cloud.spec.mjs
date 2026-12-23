@@ -178,7 +178,7 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     expect(cloud.state.starts).toEqual([]);
     expect(cloud.state.refusedStarts).toHaveLength(1);
     await models.getByTestId('cloud-model-replacement-select').click();
-    await window.getByRole('option', { name: 'Opus 5.5' }).click();
+    await window.getByRole('option', { name: 'Opus 5.6' }).click();
     await models.getByTestId('cloud-model-replacement-confirm').click();
     await expect(models).toBeHidden({ timeout: 30_000 });
     await expect(
@@ -192,7 +192,7 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       eventName: 'dispatch',
       modelChoices: {
         choices: [
-          { itemKey: 'review#0', modelId: 'anthropic/claude-opus-5.5' },
+          { itemKey: 'review#0', modelId: 'anthropic/claude-opus-5.6' },
         ],
       },
       _meta: { idempotencyKey: expect.any(String) },
@@ -366,7 +366,7 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     await expect(taskModels).toBeVisible({ timeout: 45_000 });
     expect(cloud.state.preparingStarts).toHaveLength(1);
     await taskModels.getByTestId('cloud-model-replacement-select').click();
-    await window.getByRole('option', { name: 'Opus 5.5' }).click();
+    await window.getByRole('option', { name: 'Opus 5.6' }).click();
     await taskModels.getByTestId('cloud-model-replacement-confirm').click();
     await expect(taskModels).toBeHidden({ timeout: 30_000 });
     await expect.poll(() => cloud.state.starts.length).toBe(2);

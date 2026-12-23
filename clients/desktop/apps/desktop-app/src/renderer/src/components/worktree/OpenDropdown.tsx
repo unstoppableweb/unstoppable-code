@@ -1,9 +1,11 @@
 import {
-  ControlButton,
+  ActivityActionRow,
+  ActivityCardIconAction,
+  Button,
   MorphLabel,
   type MorphLabelBreakpoint,
 } from '@canopy/ui-shared/components';
-import { OpenAppSplitSurface } from '@canopy/ui-shared/components';
+import { SplitButton } from '@canopy/ui-shared/primitives';
 import {
   type JSX,
   useCallback,
@@ -23,6 +25,8 @@ import {
   Tooltip,
 } from '@canopy/ui-shared';
 import {
+  CursorIcon,
+  ExternalIcon,
   ChevronDownMediumIcon,
   CopyIcon,
   SettingsIcon,
@@ -33,9 +37,9 @@ import { pt } from '@/lib/platform-text';
 import { uiText } from '@/lib/ui-text';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { selectPreferredOpenApp } from './openInAppSelection';
-import { Divider } from '@canopy/ui-shared/components';
 
 interface OpenDropdownProps {
+  card?: boolean;
   projectId: string;
   worktreeId: string;
   /**
@@ -47,10 +51,18 @@ interface OpenDropdownProps {
   labelBreakpoint?: MorphLabelBreakpoint;
 }
 
+function appIcon(app: DetectedApp): JSX.Element | null {
+  if (app.id === 'cursor') return <CursorIcon size={16} />;
+  return app.icon ? (
+    <img src={app.icon} alt="" className="h-4 w-4" draggable={false} />
+  ) : null;
+}
+
 export function OpenDropdown({
   projectId,
   worktreeId,
   labelBreakpoint = 'prbar-560',
+  card = false,
 }: OpenDropdownProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const [apps, setApps] = useState<DetectedApp[]>([]);
@@ -118,69 +130,87 @@ export function OpenDropdown({
     disabledOpenApps: disabledApps,
   });
 
+  const selectedIcon = splitApp && appIcon(splitApp);
+
+  const toggleMenu = (): void => {
+    refreshPreferences();
+    setOpen((prev) => !prev);
+  };
+  const menuProps = {
+    ref: triggerRef,
+    'aria-haspopup': 'menu' as const,
+    'aria-expanded': open,
+    'aria-controls': open ? menuId : undefined,
+  };
+
   return (
-    <div className="relative flex items-center">
-      {/* Split control on the house secondary surface — the same shell the
-          shared Button secondary and action chips compose through
-          SECONDARY_SURFACE_CLASS: [app icon] | divider | [chevron menu]. The
-          shell sits on the wrapper and the hover overlay on each segment so
-          only the hovered half lights up. */}
-      <OpenAppSplitSurface>
-        {splitApp && splitApp.icon && (
-          <>
-            {/* Icon-only below 560px, so the app name has to live in a
-                tooltip. Uses the shared Tooltip (not the native `title`) so
-                it matches the rest of the chrome and appears promptly. */}
-            <Tooltip
-              label={`Open in ${splitApp.name}`}
-              className="items-stretch"
-            >
-              <ControlButton
-                type="button"
-                data-testid="worktree-open-app"
-                onClick={() => handleOpenApp(splitApp.id)}
-                presentation="worktree-open-app"
-                aria-label={`Open in ${splitApp.name}`}
+    <>
+      {card ? (
+        <ActivityActionRow
+          icon={selectedIcon ?? <ExternalIcon />}
+          label={splitApp ? `Open in ${splitApp.name}` : 'Open in…'}
+          testId={splitApp ? 'activity-open-editor' : 'worktree-open-trigger'}
+          onClick={splitApp ? () => handleOpenApp(splitApp.id) : toggleMenu}
+          buttonProps={splitApp ? undefined : menuProps}
+          actions={
+            splitApp && (
+              <ActivityCardIconAction
+                buttonProps={menuProps}
+                testId="worktree-open-trigger"
+                label="Open in…"
+                onClick={toggleMenu}
               >
-                {/* Compact mode: below a 560px status region the label drops and
-                  the control is just [app icon] | [chevron]. */}
-                <MorphLabel at={labelBreakpoint} gap="end">
-                  Open in
-                </MorphLabel>
-                <img
-                  src={splitApp.icon}
-                  alt=""
-                  className="h-4 w-4"
-                  draggable={false}
-                />
-              </ControlButton>
+                <ChevronDownMediumIcon />
+              </ActivityCardIconAction>
+            )
+          }
+        />
+      ) : (
+        <div className="electron-no-drag relative flex items-center">
+          {splitApp && selectedIcon ? (
+            // Icon-only in a narrow bar, so the app name has to live in a
+            // tooltip.
+            <SplitButton
+              ref={triggerRef}
+              variant="secondary"
+              size="sm"
+              foldsLabel
+              onClick={() => handleOpenApp(splitApp.id)}
+              aria-label={`Open in ${splitApp.name}`}
+              tooltip={`Open in ${splitApp.name}`}
+              data-testid="worktree-open-app"
+              menuLabel="Open in…"
+              menuTooltip="Open in…"
+              menuOpen={open}
+              onMenuToggle={toggleMenu}
+              menuId={menuId}
+              menuTestId="worktree-open-trigger"
+            >
+              <MorphLabel at={labelBreakpoint} gap="end">
+                Open in
+              </MorphLabel>
+              {selectedIcon}
+            </SplitButton>
+          ) : (
+            <Tooltip label="Open in…" suppressed={open}>
+              <Button
+                ref={triggerRef}
+                variant="secondary"
+                size="sm"
+                data-testid="worktree-open-trigger"
+                onClick={toggleMenu}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                aria-controls={open ? menuId : undefined}
+                aria-label="Open in…"
+              >
+                Open in
+                <ChevronDownMediumIcon size={16} className="shrink-0" />
+              </Button>
             </Tooltip>
-            <span className="flex h-4 self-center">
-              <Divider orientation="vertical" aria-hidden />
-            </span>
-          </>
-        )}
-        <Tooltip label="Open in…" className="items-stretch" suppressed={open}>
-          <ControlButton
-            ref={triggerRef}
-            type="button"
-            data-testid="worktree-open-trigger"
-            onClick={() => {
-              refreshPreferences();
-              setOpen((prev) => !prev);
-            }}
-            aria-haspopup="menu"
-            aria-expanded={open}
-            aria-controls={open ? menuId : undefined}
-            aria-label="Open in…"
-            presentation="worktree-open-menu"
-            appearance={Boolean(splitApp?.icon)}
-          >
-            {(!splitApp || !splitApp.icon) && 'Open in'}
-            <ChevronDownMediumIcon size={16} className="shrink-0 fg-primary" />
-          </ControlButton>
-        </Tooltip>
-      </OpenAppSplitSurface>
+          )}
+        </div>
+      )}
 
       <Menu
         id={menuId}
@@ -208,16 +238,7 @@ export function OpenDropdown({
                 className="min-w-0"
                 onClick={() => handleOpenApp(appItem.id)}
               >
-                <MenuItemIcon>
-                  {appItem.icon ? (
-                    <img
-                      src={appItem.icon}
-                      alt=""
-                      className="h-4 w-4"
-                      draggable={false}
-                    />
-                  ) : null}
-                </MenuItemIcon>
+                <MenuItemIcon>{appIcon(appItem)}</MenuItemIcon>
                 <span className="min-w-0 flex-1 truncate whitespace-nowrap">
                   {appItem.name}
                 </span>
@@ -252,6 +273,6 @@ export function OpenDropdown({
           </MenuItem>
         </ActionMenuRowStyle>
       </Menu>
-    </div>
+    </>
   );
 }

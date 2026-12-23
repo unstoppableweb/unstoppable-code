@@ -67,6 +67,7 @@ import {
 } from '../../canopy-runtime/daemon-chat-scope-route';
 import {
   IPC_CHANNELS,
+  type ApprovalMode,
   type ChatStateCommandPort,
   type ChatStateSnapshot,
   type PersistedChatTab,
@@ -75,6 +76,8 @@ import type * as RecoveryModule from '../../canopy-runtime/desktop-w5-recovery';
 import type * as ArchiveRouteModule from '../../canopy-runtime/daemon-chat-archive-route';
 import type * as CommandAdapterModule from '../../canopy-runtime/core-chat-command-adapter';
 import type * as ScopeRouteModule from '../../canopy-runtime/daemon-chat-scope-route';
+import type * as SessionChatScopeReadsModule from '../session-chat-scope-reads';
+import { readSessionChatScope } from '../session-chat-scope-reads';
 import type * as RegisterModule from '../../ipc/register';
 import type * as RepositoryModule from '../chat-state-v2-repository';
 import type * as StorageModule from '@canopy/core-runtime/storage';
@@ -93,6 +96,15 @@ import {
 } from '../../lib/admitted-chat-state-guards';
 import { findSharedArtifactVisual } from '../../shared-artifacts/chat-visuals';
 import * as migrations from '../../lib/migrations';
+import * as turnRuns from '../../agent-runs/turn-runs';
+import * as approvalModeResolution from '../../lib/approval-mode-resolution';
+import * as coworkFolderGuard from '../../lib/cowork-folder-guard';
+import * as resolveWorktree from '../../lib/resolve-worktree';
+import {
+  beginApprovalModeTransition,
+  clearLiveApprovalMode,
+} from '../../approvals/live-approval-modes';
+import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
 import {
   COWORK_WORK_ENTRIES_MIGRATION_KEY,
   migrateCoworkChatsToWorkEntries,
@@ -143,6 +155,8 @@ jest.mock('../../canopy-runtime/daemon-session-snapshot', () => ({
 }));
 jest.mock('../../ipc/chat-state', () => ({
   registerChatStateHandlers: jest.fn(() => (): void => undefined),
+  // No window port is installed: a send falls back to the dispatcher's.
+  getChatStateCommandPort: (): null => null,
 }));
 // Main-only chat hooks that registerChatHandlers installs on its service.
 jest.mock('../../app-advisor/slack-thread-updates', () => ({
@@ -194,6 +208,16 @@ jest.mock('../../canopy-runtime/daemon-chat-scope-route', () => {
     createChatScopeRoute: jest.fn(actual.createChatScopeRoute),
     // CAN-9908: chat:flush-scope sends a daemon-served flush here.
     flushDaemonChatScope: jest.fn(() => Promise.resolve()),
+  };
+});
+// CAN-9908 I2p2: a daemon-served summary reads its scope here.
+jest.mock('../session-chat-scope-reads', () => {
+  const actual = jest.requireActual<typeof SessionChatScopeReadsModule>(
+    '../session-chat-scope-reads',
+  );
+  return {
+    ...actual,
+    readSessionChatScope: jest.fn(actual.readSessionChatScope),
   };
 });
 jest.mock('../../lib/e2e-gate', () => ({ isE2eBuild: jest.fn() }));
@@ -651,6 +675,8 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     grants: ['core.chat.read'],
   };
   const scopeRoute = {
+    captureStaging: jest.fn(),
+    importStaging: jest.fn(),
     isDaemon: jest.fn(() => true),
     flush: jest.fn(() => Promise.resolve()),
     withFence: jest.fn(),
@@ -1032,6 +1058,137 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     expect(legacyStateQuery).not.toHaveBeenCalled();
     expect(scopeRoute.flush).not.toHaveBeenCalled();
     expect(flushDaemonChatScope).not.toHaveBeenCalled();
+  });
+
+  it('answers a daemon-served summary plan review without main chat state (CAN-9908 I2p2)', async () => {
+    mockOwnership.rows = fullFlip;
+    const planTab = {
+      ...tab,
+      planMode: true,
+      pendingPlanExit: { source: 'claude' },
+      pendingPlanExitRequestId: 'request-1',
+      trackedPlanId: 'plan-1',
+      trackedPlanSource: 'claude',
+      trackedPlanReviewStatus: 'pending',
+      latestRevisionNumber: 2,
+    } as unknown as PersistedChatTab;
+    jest.mocked(readSessionChatScope).mockResolvedValueOnce({
+      tabsFile: { version: 1, tabs: [planTab], activeTabId: planTab.id },
+      daemon: { runtimeByChatId: {}, queue: [], turnByChatId: {} },
+    });
+    const { listWorktreeChatSummaries } = await import('../chat-service');
+
+    const summaries = await listWorktreeChatSummaries({
+      workspaceId: req.projectId,
+      worktreeId: req.worktreeId,
+    });
+
+    expect(summaries[0]?.planReview).toEqual({
+      source: 'claude',
+      requestId: 'request-1',
+      planId: 'plan-1',
+      revisionNumber: 2,
+    });
+    expect(mockOptions).toEqual([]);
+  });
+
+  it("sends at the daemon chat's saved approval mode, and asks when that chat cannot be read (CAN-9909)", async () => {
+    mockOwnership.rows = fullFlip;
+    jest
+      .spyOn(coworkFolderGuard, 'assertCoworkChatRootPresent')
+      .mockResolvedValue(undefined);
+    jest.spyOn(resolveWorktree, 'resolveWorktreeCwd').mockReturnValue('/repo');
+    jest
+      .spyOn(turnRuns, 'findWorkerRoot')
+      .mockResolvedValue({ id: 'root-1', path: '/repo' });
+    // The workspace default is full access, so a read that fell back to it
+    // would show.
+    const defaults = jest
+      .spyOn(approvalModeResolution, 'resolvePersistedApprovalMode')
+      .mockImplementation((_project, _worktree, mode) =>
+        Promise.resolve(mode ?? 'full-access'),
+      );
+    const getState = jest.fn<Promise<ChatStateSnapshot>, [unknown]>();
+    // The daemon's answer to a send it already steered: no launch follows.
+    const instruction = jest.fn<Promise<unknown>, unknown[]>(() =>
+      Promise.resolve({
+        outcome: 'already_applied',
+        reason: CHAT_SEND_STEERED_REASON,
+      }),
+    );
+    jest.mocked(registerIpcHandler).mockClear();
+    registerChatHandlers(
+      {
+        getMainWindow: (): null => null,
+        getAppAdvisorWindow: (): null => null,
+      } as unknown as WindowAccessors,
+      {
+        dispatcher: { daemonChatStatePort: { getState }, instruction },
+        resolveCaller: () => caller,
+      } as unknown as Parameters<typeof registerChatHandlers>[1],
+    );
+    const saved = (approvalMode?: ApprovalMode): void => {
+      getState.mockResolvedValueOnce({
+        ...snapshot,
+        tabsFile: {
+          ...snapshot.tabsFile,
+          tabs: [{ ...tab, approvalMode }],
+        },
+      });
+    };
+    const sentMode = async (approvalMode: ApprovalMode): Promise<unknown> => {
+      instruction.mockClear();
+      defaults.mockClear();
+      await expect(
+        invoke(IPC_CHANNELS.chatSendMessage, {
+          ...req,
+          chatId: tab.id,
+          userMessageId: 'message-1',
+          text: 'Run the checks',
+          approvalMode,
+        }),
+      ).resolves.toEqual({ disposition: 'already_accepted' });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      const [operation, params] = instruction.mock.calls[0] ?? [];
+      expect(operation).toBe('core.chat.message.send');
+      return (params as { launchIntent: { approval: { mode: string } } })
+        .launchIntent.approval.mode;
+    };
+
+    // A saved Auto chat stays on Auto; a stricter send keeps its own mode.
+    saved('auto');
+    await expect(sentMode('full-access')).resolves.toBe('auto');
+    expect(getState).toHaveBeenLastCalledWith(req);
+    saved('full-access');
+    await expect(sentMode('full-access')).resolves.toBe('full-access');
+    saved('auto');
+    await expect(sentMode('ask')).resolves.toBe('ask');
+    // A pending switch to a stricter mode still bounds the saved one.
+    beginApprovalModeTransition(req.projectId, req.worktreeId, tab.id, 'ask');
+    try {
+      saved('auto');
+      await expect(sentMode('full-access')).resolves.toBe('ask');
+    } finally {
+      clearLiveApprovalMode(req.projectId, req.worktreeId, tab.id);
+    }
+    // A readable chat that stores no mode takes the workspace default.
+    saved();
+    await expect(sentMode('full-access')).resolves.toBe('full-access');
+    expect(defaults).toHaveBeenCalledTimes(1);
+    // A failed read, or a chat the daemon does not have, asks: the default is
+    // never read.
+    getState.mockRejectedValueOnce(new Error('daemon unavailable'));
+    await expect(sentMode('full-access')).resolves.toBe('ask');
+    expect(defaults).not.toHaveBeenCalled();
+    getState.mockResolvedValueOnce({
+      ...snapshot,
+      tabsFile: { ...snapshot.tabsFile, tabs: [] },
+    });
+    await expect(sentMode('full-access')).resolves.toBe('ask');
+    expect(defaults).not.toHaveBeenCalled();
+    // Main's own chat state stayed forbidden, and was never built.
+    expect(() => getChatStateService()).toThrow(StorageWriteRefusedError);
+    expect(mockOptions).toEqual([]);
   });
 });
 

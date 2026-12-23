@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import { RemoteOperationService } from '@canopy/core-runtime/node/operations/remote';
 import { createRemoteCoreOperationHandlers } from '@canopy/core-runtime/node/operations/handlers';
-import { CORE_SUMMARY_REGENERATE_KIND } from '@canopy/core-runtime/node/summary';
+import { CORE_SUMMARY_REGENERATE_KIND } from '@canopy/core-runtime/node/summary/core-summary-schedule';
 import {
   type CoreOperationHandlers,
   type OperationLedgerTransport,
@@ -120,25 +120,34 @@ export function setLocalSummaryOperationCanceller(
  * checks Electron main's local fallback schedule first so sentinel or
  * pre-cutover fallback runs are aborted by the schedule that owns them.
  */
+/**
+ * Cancels a `core.summary.regenerate` run Electron main's local fallback or
+ * sentinel schedule owns, in process (CAN-9910); null when it owns none, so
+ * the cancel goes to core-daemon.
+ */
+export async function cancelLocalSummaryOperation(
+  operationId: string,
+): Promise<CoreOperationCancelResult | null> {
+  if (!localSummaryOperationCanceller) return null;
+  const localOutcome = await localSummaryOperationCanceller(operationId);
+  if (localOutcome === null) return null;
+  const operation = await daemonOperationService?.get(operationId);
+  if (!operation) return null;
+  return {
+    operation,
+    outcome:
+      operation.status === 'completed' || operation.status === 'failed'
+        ? 'already-terminal'
+        : localOutcome,
+  };
+}
+
 async function deliverCancelInDaemon(
   operationId: string,
   request: { reason: string },
 ): Promise<CoreOperationCancelResult> {
-  if (localSummaryOperationCanceller) {
-    const localOutcome = await localSummaryOperationCanceller(operationId);
-    if (localOutcome !== null) {
-      const operation = await daemonOperationService?.get(operationId);
-      if (operation) {
-        return {
-          operation,
-          outcome:
-            operation.status === 'completed' || operation.status === 'failed'
-              ? 'already-terminal'
-              : localOutcome,
-        };
-      }
-    }
-  }
+  const local = await cancelLocalSummaryOperation(operationId);
+  if (local) return local;
   const access = await import('./electron-daemon-access');
   const { authorityId } = await access.getElectronDaemonFilesContext();
   const session = await access.getElectronDaemonConnections().get(

@@ -4,8 +4,8 @@
  * the Orchestrator nav row (decision D1): the default Bot is its first row
  * unless the person pins another above it. Each Bot is one row (CAN-10248):
  * its row opens its Primary chat, for the Orchestrator and custom Bots alike,
- * and the Bot page's Conversations lists its other chats, Tasks and channel
- * conversations. Only a migration main still holds is listed under the
+ * and the ⌄ at the end of the Bot page's tab strip lists its other chats,
+ * Tasks and channel conversations. Only a migration main still holds is listed under the
  * Orchestrator's row, until it finishes (CAN-9556 Rule P). Bot rows carry
  * the person's placement menus (Pin to top, Pin to project, Hide from
  * sidebar), written through the registry; the
@@ -77,7 +77,6 @@ import { isRemoteWindow } from '@/client/relay-call';
 import { useDesktopSuggestedBots } from './useDesktopSuggestedBots';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
-import { setBotConversationsMigrate } from '@/stores/botConversationsStore';
 import {
   useChatSidebarStore,
   type ChatSidebarState,
@@ -469,14 +468,6 @@ export function useDesktopBotsSidebar(
     listRevision: useAppAdvisorEntryListRevision(),
   });
   const { pending: pendingMigrations, open: resumeMigration } = migration;
-  // The Bot page's Conversations offers Migrate into a Bot on the
-  // Orchestrator's conversations; this section owns the migration's dialog.
-  const migrateAvailable = visible && migration.available;
-  useEffect(() => {
-    if (!migrateAvailable) return undefined;
-    setBotConversationsMigrate(resumeMigration);
-    return (): void => setBotConversationsMigrate(null);
-  }, [migrateAvailable, resumeMigration]);
   // CAN-9818: the organization's suggestions the member hasn't added. None in
   // a window that controls another computer: the Bots here are that
   // computer's, which serves its suggestions to browsers only (CAN-9877).
@@ -506,15 +497,25 @@ export function useDesktopBotsSidebar(
   // until it finishes, even once its task left the Orchestrator's
   // conversations (CAN-9556 Rule P). Migrate into a Bot itself is offered on
   // those conversations in the Bot page's Conversations.
+  const setDockActionsHost = useCallback(
+    (dockActionsHost: HTMLDivElement | null): void => {
+      useAppAdvisorStore.setState({ dockActionsHost });
+    },
+    [],
+  );
   const renderBotNotices = useCallback(
-    (botId: string): ReactNode =>
-      botId === APP_ADVISOR_BOT_ID && pendingMigrations.length > 0 ? (
-        <LegacyTaskMigrationPendingEntries
-          pending={pendingMigrations}
-          onResume={resumeMigration}
-        />
-      ) : null,
-    [pendingMigrations, resumeMigration],
+    (botId: string): ReactNode => (
+      <>
+        {botId === selectedBotId && <div ref={setDockActionsHost} />}
+        {botId === APP_ADVISOR_BOT_ID && pendingMigrations.length > 0 && (
+          <LegacyTaskMigrationPendingEntries
+            pending={pendingMigrations}
+            onResume={resumeMigration}
+          />
+        )}
+      </>
+    ),
+    [pendingMigrations, resumeMigration, selectedBotId, setDockActionsHost],
   );
   const renderHoverPreview = useCallback(
     (bot: BotRecord, status: BotRowStatus | undefined): ReactNode => (

@@ -49,10 +49,12 @@ import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
   CONFIG_DOCUMENT_WRITES_HELD_REASON,
   CONFIG_GRANTS,
+  CORE_CONFIG_INVALIDATED_EVENT,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS,
   CORE_CONFIG_EVENT_FAMILY,
 } from '@canopy/protocol/canopy-core';
+import type { McpRemovalSavesHeldCause } from '@canopy/protocol/mcp-removal';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import type {
   ClaudeModPreferencesPatch,
@@ -217,6 +219,14 @@ export interface DaemonPreferenceDocument {
   ): Promise<{ previous: PreferencesData; next: PreferencesData }>;
   /** The one admission check every preferences write path asks first. */
   readonly writes: Pick<WriteLatch, 'admit' | 'state'>;
+  /** Why client saves are refused now; undefined once they are open. */
+  savesHeldBy(): McpRemovalSavesHeldCause | undefined;
+  /**
+   * Resolves on this document's `writesOpened` event, or once `signal`
+   * aborts: the caller bounds it. As a refused save does, it asks for the
+   * retry a deferred activation is due.
+   */
+  waitForSavesOpen(signal: AbortSignal): Promise<void>;
   /** Publishes a `core.config.committed` event after a direct repository update. */
   readonly notifyCommitted: (change: {
     readonly previous: DaemonStoredPreferences;
@@ -312,6 +322,28 @@ function logActivation(
         { outcome: outcome.kind, step: outcome.step },
       );
       return;
+  }
+}
+
+/** Why saves stay held after `outcome`, for the person whose change waits. */
+function savesHeldCause(
+  outcome: PreferencesOwnerFlipOutcome,
+): McpRemovalSavesHeldCause {
+  switch (outcome.kind) {
+    case 'deferred':
+      // `unknown` alone may be a list that failed, not an app that runs.
+      return outcome.peers.some((peer) => peer !== 'unknown')
+        ? 'olderApp'
+        : 'starting';
+    case 'record-unreadable':
+      return 'ownerUnreadable';
+    case 'owned-elsewhere':
+    case 'inert':
+      return 'otherOwner';
+    case 'active':
+    case 'activated':
+    case 'pending':
+      return 'starting';
   }
 }
 
@@ -417,6 +449,8 @@ export function createDaemonPreferenceDocument(
 
   // `deferred` retries; `held` waits for a restart; `admitted` is final.
   let phase: 'loading' | 'deferred' | 'held' | 'admitted' = 'loading';
+  // What the last attempt found; an attempt that failed says nothing more.
+  let heldBy: McpRemovalSavesHeldCause = 'starting';
   let lastAttemptAt = Number.NEGATIVE_INFINITY;
   let attempting: Promise<void> | undefined;
   // A trigger an attempt in flight or the interval held back, run once later:
@@ -539,6 +573,7 @@ export function createDaemonPreferenceDocument(
     if (!isDaemonPreferencesWriter(options.ownership)) {
       // Nothing is captured, and the app's migration record is never opened.
       phase = 'held';
+      heldBy = 'otherOwner';
       logActivation(log, { kind: 'inert' });
       return;
     }
@@ -585,6 +620,7 @@ export function createDaemonPreferenceDocument(
       return;
     }
     logActivation(log, outcome);
+    heldBy = savesHeldCause(outcome);
     if (outcome.kind === 'deferred') {
       phase = 'deferred';
       return;
@@ -644,6 +680,28 @@ export function createDaemonPreferenceDocument(
   const load = (): Promise<void> =>
     attempting ??
     (phase === 'loading' && !stopping ? run() : Promise.resolve());
+
+  const waitForSavesOpen = (signal: AbortSignal): Promise<void> => {
+    if (latch.state() === 'open' || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const { journal } = events;
+      // From the head in the same turn as the check above: none is missed.
+      const subscribed = journal.subscribe(journal.head(), ({ event }) => {
+        if (
+          event.name === CORE_CONFIG_INVALIDATED_EVENT &&
+          event.payload.writesOpened === true
+        )
+          end();
+      });
+      const end = (): void => {
+        signal.removeEventListener('abort', end);
+        if (subscribed.kind === 'subscribed') subscribed.unsubscribe();
+        resolve();
+      };
+      signal.addEventListener('abort', end, { once: true });
+      retryActivation();
+    });
+  };
 
   const quiesce = (): Promise<void> => {
     stopping = true;
@@ -804,6 +862,8 @@ export function createDaemonPreferenceDocument(
         ],
     keepAwake,
     writes: latch,
+    savesHeldBy: () => (latch.state() === 'open' ? undefined : heldBy),
+    waitForSavesOpen,
     hostStore: store,
     notifyCommitted: (change): void => {
       events.committed(change);

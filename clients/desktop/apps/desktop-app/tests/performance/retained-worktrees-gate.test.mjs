@@ -44,7 +44,11 @@ import {
   readGateConfig,
   validateGateConfig,
 } from './retained-worktrees-gate.mjs';
-import { retainedEventWork, retainedIdleRates } from './retained-worktrees.mjs';
+import {
+  measureRetainedPhases,
+  retainedEventWork,
+  retainedIdleRates,
+} from './retained-worktrees.mjs';
 import {
   readWorkRatchetInputs,
   workRatchetFingerprint,
@@ -890,6 +894,8 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     assert.ok(['block', 'report'].includes(matched.gate), matched.gate);
     assert.equal(matched.profile, 'stress');
     assert.equal(matched.retainedWorktrees, 170);
+    assert.equal(matched.repeat, 5);
+    assert.equal(matched.warmup, 0);
     assert.deepEqual(
       matched.signals.map((signal) => signal.id),
       Object.keys(MATCHED_SIGNALS),
@@ -925,6 +931,44 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     const gate = config();
     delete gate.matched;
     assert.throws(() => validateGateConfig(gate), /matched section/);
+  });
+
+  it('stops after idle only for the matched stress run, skipping both later settles', async () => {
+    const measured = withStaleSignal(phases());
+    const calls = [];
+    const record = (name) => async () => {
+      calls.push(name);
+      return measured[name];
+    };
+    const run = (profile, env) =>
+      measureRetainedPhases(
+        {
+          profile,
+          idle: measured.idle,
+          stale: record('stale'),
+          focus: record('focus'),
+          chat: record('chat'),
+          settle: record('settle'),
+        },
+        env,
+      );
+    const matched = { RETAINED_WORKTREES_MATCHED_GATE: 'true' };
+    const result = await run('stress', matched);
+    assert.deepEqual(result, { idle: measured.idle });
+    assert.deepEqual(calls, []);
+    assert.equal(retainedEventWork(result), null);
+
+    for (const [profile, env] of [
+      ['stress', {}],
+      ['stress', { RETAINED_WORKTREES_MATCHED_GATE: 'false' }],
+      ['baseline', matched],
+      ['counters', matched],
+      ['smoke', matched],
+    ]) {
+      calls.length = 0;
+      assert.deepEqual(await run(profile, env), measured);
+      assert.deepEqual(calls, ['stale', 'settle', 'focus', 'settle', 'chat']);
+    }
   });
 
   it('reads the signals from the idle phase: CPU, reads plus captures, and list commits per minute', () => {

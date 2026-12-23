@@ -40,3 +40,4 @@ export * from './LiveShareMessage';
 export * from './live-share-people';
 export * from './LiveShareRoom';
 export * from './live-share-room';
+export * from './live-collaboration-copy';

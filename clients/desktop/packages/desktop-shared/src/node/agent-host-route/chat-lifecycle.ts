@@ -1,9 +1,11 @@
 import {
   CORE_CHAT_DAEMON_SEED_FIELDS,
   CoreChatArchiveParamsSchema,
+  CoreChatDeleteParamsSchema,
   CoreChatForkParamsSchema,
   CoreChatCreateParamsSchema,
   CoreChatUpdateParamsSchema,
+  daemonChatReplacement,
   isCoreChatDaemonSeedTranscript,
   type CanopyInstructionParams,
 } from '@canopy/protocol/canopy-core';
@@ -33,7 +35,8 @@ export type ChatLifecycleInstruction =
   | 'core.chat.create'
   | 'core.chat.update'
   | 'core.chat.fork'
-  | 'core.chat.archive';
+  | 'core.chat.archive'
+  | 'core.chat.delete';
 
 export type DaemonRoutedLifecycle = {
   [K in ChatLifecycleInstruction]: {
@@ -163,6 +166,12 @@ export function parsedChatLifecycle(
       ? { operation, params: parsed.data }
       : undefined;
   }
+  if (operation === 'core.chat.delete') {
+    const parsed = CoreChatDeleteParamsSchema.safeParse(raw);
+    return parsed.success && isLocalLifecycleCommand(parsed.data)
+      ? { operation, params: parsed.data }
+      : undefined;
+  }
   if (operation === 'core.chat.create') {
     const parsed = CoreChatCreateParamsSchema.safeParse(raw);
     if (!parsed.success || !isLocalLifecycleCommand(parsed.data))
@@ -179,8 +188,21 @@ export function parsedChatLifecycle(
 export function chatLifecycleActionServed(
   routed: DaemonRoutedLifecycle,
 ): boolean {
+  // CAN-9908: closes go to the daemon too, which runs the close hooks main
+  // holds (close-block work, secret revocation, session teardown) over its
+  // owner channel for every client.
   if (routed.operation === 'core.chat.archive')
-    return routed.params.action.type === 'chat.restore_archive';
+    return (
+      routed.params.action.type === 'chat.restore_archive' ||
+      routed.params.action.type === 'chat.archive_tab'
+    );
+  if (routed.operation === 'core.chat.delete') {
+    const { action } = routed.params;
+    if (daemonChatReplacement(action) === false) return false;
+    if (action.type === 'chat.close_tab')
+      return action.mode !== 'discard' && action.scope === undefined;
+    return action.targets.every(({ mode }) => mode !== 'discard');
+  }
   if (routed.operation === 'core.chat.fork') {
     const { action } = routed.params;
     return (

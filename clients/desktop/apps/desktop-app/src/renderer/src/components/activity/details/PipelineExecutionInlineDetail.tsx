@@ -639,8 +639,11 @@ export function PipelineExecutionInlineDetail({
                                             setSelectedStep(stepRef);
                                           }
                                         }}
-                                        presentation="workflow-inline-step"
-                                        appearance={isSelected}
+                                        presentation="project-choice"
+                                        appearance={{
+                                          selected: isSelected,
+                                          layout: 'row',
+                                        }}
                                       >
                                         <div className="min-w-0 flex items-center gap-1.5">
                                           <ChevronIcon open={isSelected} />

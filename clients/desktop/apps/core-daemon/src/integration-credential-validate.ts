@@ -1,6 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
+import {
+  defineRuntimeModule,
+  type CanopyHandlerContext,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
 import {
   createCredentialValidateHandler,
   type CredentialProbeOutcome,
@@ -16,7 +20,11 @@ import {
   LOCAL_MODEL_GATEWAY_READ,
 } from '@canopy/protocol/canopy-core';
 import { GATEWAY_VALIDATE_REVISION } from '@canopy/protocol/model-gateway/discovery';
-import { createGatewayValidationPort } from './gateway-credential-validation';
+import {
+  createCustodyGatewayValidationPort,
+  createGatewayValidationPort,
+  type GatewayValidationCustody,
+} from './gateway-credential-validation';
 import { readDeviceGateway } from './local-model-gateway';
 import type {
   CloudAccountAuthorityRead,
@@ -77,6 +85,22 @@ export async function isBlockedByEgress(
   }
 }
 
+/**
+ * The gateway validate's refusal of `url`: {@link isBlockedByEgress}, except
+ * that a self-host build exempts a target the policy or device configured.
+ */
+export async function isGatewayValidateBlocked(
+  url: string,
+  configured: boolean,
+  dataRoot: string,
+  egressPolicy: DaemonEgressPolicy,
+): Promise<boolean> {
+  return (
+    !(configured && egressPolicy.profile === 'self-host') &&
+    isBlockedByEgress(url, dataRoot, egressPolicy)
+  );
+}
+
 export function createDaemonIntegrationCredentialValidate(options: {
   readonly dataRoot: string;
   readonly egressPolicy: DaemonEgressPolicy;
@@ -89,6 +113,16 @@ export function createDaemonIntegrationCredentialValidate(options: {
   readonly gateway?: {
     readonly secureDataRoot: string;
     readAccount(): Promise<CloudAccountAuthorityRead>;
+    /**
+     * CAN-10598 (G-2c): the custody the validate re-points at once it is
+     * served; the probe runs under the validate's own context.
+     */
+    readonly custody?: Omit<GatewayValidationCustody, 'probe'> & {
+      probe(
+        params: Parameters<GatewayValidationCustody['probe']>[0],
+        context: CanopyHandlerContext,
+      ): Promise<unknown>;
+    };
   };
 }): RuntimeModule {
   const e2eEndpoint =
@@ -160,24 +194,35 @@ export function createDaemonIntegrationCredentialValidate(options: {
             gateway &&
             context.caller.grants.includes(LOCAL_MODEL_GATEWAY_READ)
           ) {
+            const legacy = createGatewayValidationPort(
+              {
+                readAccount: () => gateway.readAccount(),
+                readDevice: () => readDeviceGateway(gateway.secureDataRoot),
+                send: options.send ?? globalThis.fetch,
+                isBlocked: (url, configured) =>
+                  isGatewayValidateBlocked(
+                    url,
+                    configured,
+                    options.dataRoot,
+                    options.egressPolicy,
+                  ),
+              },
+              params.provisionalDeviceOrganizationId,
+            );
+            const custody = gateway.custody;
             const validateGateway = createCredentialValidateHandler({
-              modelGateway: createGatewayValidationPort(
-                {
-                  readAccount: () => gateway.readAccount(),
-                  readDevice: () => readDeviceGateway(gateway.secureDataRoot),
-                  send: options.send ?? globalThis.fetch,
-                  isBlocked: async (url, configured) =>
-                    !(
-                      configured && options.egressPolicy.profile === 'self-host'
-                    ) &&
-                    isBlockedByEgress(
-                      url,
-                      options.dataRoot,
-                      options.egressPolicy,
-                    ),
-                },
-                params.provisionalDeviceOrganizationId,
-              ),
+              modelGateway: custody
+                ? createCustodyGatewayValidationPort(
+                    {
+                      served: custody.served,
+                      authorize: (input) => custody.authorize(input),
+                      probe: (probeParams, signal) =>
+                        custody.probe(probeParams, { ...context, signal }),
+                      readDevice: () => custody.readDevice(),
+                    },
+                    legacy,
+                  )
+                : legacy,
             });
             return validateGateway(params, context);
           }

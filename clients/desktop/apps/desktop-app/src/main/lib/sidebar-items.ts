@@ -643,6 +643,7 @@ async function readCoworkWorkspace(
     alwaysShow: config.alwaysShow,
     owner: config.owner,
     workEntryCount: workEntrySummary.count,
+    pinnedWorkEntryCount: workEntrySummary.pinnedCount,
     lastActivityAt: workEntrySummary.lastActivityAt,
     archivedContainerCount,
     archiveRetentionDays: config.cowork?.archiveRetentionDays,

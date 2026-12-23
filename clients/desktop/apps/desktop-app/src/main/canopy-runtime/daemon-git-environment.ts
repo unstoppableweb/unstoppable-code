@@ -2,6 +2,7 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { withGitRequestContextEnv } from '@canopy/desktop-shared/node/git-request-context';
 import { getEnhancedEnv } from '@canopy/execution-engine/pipelines/config-paths';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   CanopyHostExecutionSchema,
   type CanopyHostExecution,
@@ -33,11 +34,18 @@ function carriesCredentialAuthority(key: string): boolean {
   );
 }
 
-/** Fixed text: never names a variable or value. */
+/**
+ * Fixed text: never names a variable or value. It classifies itself
+ * (CAN-10730), so every daemon Git route that refuses with it presents one app
+ * error with fixed copy instead of `app.unexpected`.
+ */
 export class DaemonGitEnvironmentError extends Error {
+  static readonly appErrorCode = 'external.git_environment_too_large';
+
   constructor() {
     super('The Git environment exceeds the host execution limits.');
     this.name = 'DaemonGitEnvironmentError';
+    classifyError(this, DaemonGitEnvironmentError.appErrorCode);
   }
 }
 

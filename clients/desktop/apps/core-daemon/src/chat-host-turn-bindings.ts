@@ -121,7 +121,9 @@ export function createDaemonChatQueueExecution(options: {
   readonly attempts: DaemonChatTurnAttempts;
   readonly getRepository: () => ChatStateV2Repository | undefined;
 }): DaemonChatQueueExecutionSeam {
+  const { ownerAtSend } = options.attempts;
   return {
+    ...(ownerAtSend && { ownerAtEdit: ownerAtSend }),
     dispatch: async (request, _origin, _fromQueue, authorization) => {
       const scope = {
         projectId: request.projectId,
@@ -179,8 +181,9 @@ export function createDaemonChatQueueExecution(options: {
 const OFFERED_STOPS_KEPT = 4_096;
 
 /**
- * Turn attempts whose attempt Stop of an accepted run records the resume
- * offer (main's Stop offers it too). A replayed Stop never offers again, so
+ * Turn attempts whose attempt Stop of an accepted run, or the user's turn
+ * Stop (`stopQueued` with `offerResume`), records the resume offer (main's
+ * Stop offers it too). A replayed Stop never offers again, so
  * a resume already dispatched is never offered twice.
  */
 export function withDaemonChatResumeOffers(
@@ -188,6 +191,8 @@ export function withDaemonChatResumeOffers(
   options: {
     readonly getRepository: () => ChatStateV2Repository | undefined;
     readonly resumes: StoppedTurnResumeService;
+    /** Logs an offer that could not be recorded; never throws. */
+    readonly onError?: (error: unknown, context: string) => void;
   },
 ): DaemonChatTurnAttempts {
   // Replay guard only: bounded, oldest first out. A record a resume already
@@ -200,31 +205,68 @@ export function withDaemonChatResumeOffers(
       offered.delete(oldest);
     }
   };
+  const readOffer = async (
+    scope: Scope,
+    stopRequestId: string,
+    locate: (
+      view: ChatTurnLaunchAttemptsView,
+    ) => ChatTurnLaunchAttemptRecord | undefined,
+  ): Promise<void> => {
+    if (offered.has(stopRequestId)) return;
+    const { view } = await readView(options.getRepository, scope);
+    const record = locate(view);
+    if (
+      record?.state === 'ended' &&
+      record.stopRequestId === stopRequestId &&
+      record.intent &&
+      view.forMessage(record.chatId, record.messageId)?.attemptRef ===
+        record.attemptRef
+    ) {
+      remember(stopRequestId);
+      options.resumes.offer(
+        { ...scope, chatId: record.chatId },
+        record.messageId,
+      );
+    }
+  };
+  /**
+   * The Stop is already durable here, so a failed offer never fails it
+   * (CAN-10760 R8): the read is tried once more, then only the offer is lost.
+   */
+  const offer = async (
+    ...args: Parameters<typeof readOffer>
+  ): Promise<void> => {
+    try {
+      await readOffer(...args).catch(() => readOffer(...args));
+    } catch (error) {
+      options.onError?.(error, 'chat-turn-stop:resume-offer');
+    }
+  };
   return {
     ...attempts,
     stop: async (exact, context) => {
       const outcome = await attempts.stop(exact, context);
-      if (outcome !== 'stopped' || offered.has(exact.stopRequestId))
-        return outcome;
-      const scope = {
-        projectId: exact.scope.workspaceId,
-        worktreeId: exact.scope.worktreeId,
-      };
-      const { view } = await readView(options.getRepository, scope);
-      const record = view.find(exact.attemptRef);
-      if (
-        record?.state === 'ended' &&
-        record.stopRequestId === exact.stopRequestId &&
-        record.intent &&
-        view.forMessage(record.chatId, record.messageId)?.attemptRef ===
-          record.attemptRef
-      ) {
-        remember(exact.stopRequestId);
-        options.resumes.offer(
-          { ...scope, chatId: record.chatId },
-          record.messageId,
+      if (outcome === 'stopped')
+        await offer(
+          {
+            projectId: exact.scope.workspaceId,
+            worktreeId: exact.scope.worktreeId,
+          },
+          exact.stopRequestId,
+          (view) => view.find(exact.attemptRef),
         );
-      }
+      return outcome;
+    },
+    stopQueued: async (key, stopRequestId, stopOptions) => {
+      const outcome = await attempts.stopQueued(
+        key,
+        stopRequestId,
+        stopOptions,
+      );
+      if (outcome === 'stopped' && stopOptions?.offerResume)
+        await offer(key.scope, stopRequestId, (view) =>
+          view.forMessage(key.chatId, key.messageId),
+        );
       return outcome;
     },
   };
@@ -288,6 +330,7 @@ export function createDaemonChatTurnResumeLauncher(options: {
           )
             return [];
           receipt = options.attempts.mint(transaction, {
+            manualResume: true,
             key: {
               scope,
               chatId,
@@ -296,6 +339,8 @@ export function createDaemonChatTurnResumeLauncher(options: {
               admissionGeneration: newest.admissionGeneration + 1,
             },
             intent: intent.data,
+            // Whose work the message was, not whose the workspace is now.
+            ...(newest.sentOwner && { sentOwner: newest.sentOwner }),
           });
           return [];
         },

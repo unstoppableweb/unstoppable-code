@@ -1,5 +1,3 @@
-import { ControlButton } from '@canopy/ui-shared/components';
-import { WorkflowNavJobRow } from '@canopy/ui-shared/components';
 import { useMemo, useRef, useState, type JSX } from 'react';
 import type {
   ExecutionState,
@@ -19,6 +17,7 @@ import {
   Surface,
   Button,
   Count,
+  ListRow,
   Picker,
   PickerOption,
   PickerOptionCheck,
@@ -67,28 +66,6 @@ export type PipelineDetailsSelection =
   | PipelineDetailsDefinitionTarget
   | null;
 
-/**
- * Max pixel height of the child list under an expanded parent. A fan-out can
- * materialize a couple hundred children, so the list scrolls rather than
- * growing the nav unboundedly.
- */
-
-/**
- * The selected row's left accent line: a painted element on the row's
- * leading edge, so selecting a row never shifts its content the way a
- * `border-l` would. The row carries `relative` so the line spans its full
- * height.
- */
-function SelectionMarker(): JSX.Element {
-  return (
-    <span
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-y-0 left-0 w-0.5 line-accent"
-      data-testid="pipeline-details-nav-selection-marker"
-    />
-  );
-}
-
 export function PipelineDetailsNav({
   id,
   state,
@@ -136,9 +113,8 @@ export function PipelineDetailsNav({
     selected !== null && 'entry' in selected && selected.entry === 'cost';
   const definitionSelected = isPipelineDetailsDefinitionSelection(selected);
 
-  // Every row is full-bleed inside this scrolling list, which would cut off
-  // a ring drawn outside it, so rows draw the shared focus ring inside their
-  // edges (`focus-ring focus-ring-inset`).
+  // The list scrolls and would cut off a ring outside its rows, so every row
+  // draws its focus ring inside.
   return (
     <Surface
       as="nav"
@@ -149,55 +125,47 @@ export function PipelineDetailsNav({
       className="flex w-64 shrink-0 flex-col overflow-y-auto"
       data-testid="pipeline-details-nav"
     >
-      <ControlButton
-        type="button"
-        presentation="workflow-detail-nav"
-        appearance={selected === null}
-        aria-current={selected === null ? 'true' : undefined}
-        onClick={(): void => onSelect(null)}
-        data-testid="pipeline-details-nav-summary"
-      >
-        <AppCatalogBoardIcon
-          size="sm"
-          aria-hidden="true"
-          className="shrink-0"
-        />
-        Summary
-        {selected === null && <SelectionMarker />}
-      </ControlButton>
-
-      {costEntry !== undefined ? (
-        <ControlButton
-          type="button"
-          presentation="workflow-detail-nav"
-          appearance={costSelected}
-          aria-current={costSelected ? 'true' : undefined}
-          onClick={(): void => onSelect({ entry: 'cost' })}
-          data-testid="pipeline-job-list-cost"
+      <div className="flex flex-col gap-0.5 px-2 pt-2">
+        <ListRow
+          focusInset
+          selected={selected === null}
+          aria-current={selected === null ? 'true' : undefined}
+          onClick={(): void => onSelect(null)}
+          data-testid="pipeline-details-nav-summary"
+          icon={<AppCatalogBoardIcon size="sm" aria-hidden="true" />}
         >
-          <CostIcon size="sm" className="shrink-0" />
-          <span className="min-w-0 flex-1">Cost</span>
-          <span className="shrink-0 tabular-nums text-2xs fg-secondary">
-            {costEntry.amount}
-          </span>
-          {costSelected && <SelectionMarker />}
-        </ControlButton>
-      ) : null}
+          Summary
+        </ListRow>
 
-      <ControlButton
-        type="button"
-        presentation="workflow-detail-nav"
-        appearance={definitionSelected}
-        aria-current={definitionSelected ? 'true' : undefined}
-        onClick={(): void => onSelect({ entry: 'definition' })}
-        data-testid="pipeline-job-list-definition"
-      >
-        <AppCatalogFileIcon size="sm" aria-hidden="true" className="shrink-0" />
-        Definition used
-        {definitionSelected && <SelectionMarker />}
-      </ControlButton>
+        {costEntry !== undefined ? (
+          <ListRow
+            focusInset
+            selected={costSelected}
+            aria-current={costSelected ? 'true' : undefined}
+            onClick={(): void => onSelect({ entry: 'cost' })}
+            data-testid="pipeline-job-list-cost"
+            icon={<CostIcon size="sm" />}
+            trailing={
+              <span className="text-2xs fg-secondary">{costEntry.amount}</span>
+            }
+          >
+            Cost
+          </ListRow>
+        ) : null}
 
-      <div className="flex items-center justify-between px-3.5 pb-1 pt-3 text-2xs fg-secondary">
+        <ListRow
+          focusInset
+          selected={definitionSelected}
+          aria-current={definitionSelected ? 'true' : undefined}
+          onClick={(): void => onSelect({ entry: 'definition' })}
+          data-testid="pipeline-job-list-definition"
+          icon={<AppCatalogFileIcon size="sm" aria-hidden="true" />}
+        >
+          Definition used
+        </ListRow>
+      </div>
+
+      <div className="flex items-center justify-between px-4 pb-1 pt-3 text-2xs fg-secondary">
         <span>All jobs · {visibleJobs.length}</span>
         <PipelineStatusFilter
           present={present}
@@ -207,7 +175,7 @@ export function PipelineDetailsNav({
         />
       </div>
 
-      <div className="flex-1">
+      <div className="flex flex-1 flex-col gap-0.5 px-2 pb-2">
         {visibleJobs.map((jobId) => (
           <PipelineNavJob
             key={jobId}
@@ -221,7 +189,7 @@ export function PipelineDetailsNav({
       </div>
 
       <Surface variant="section" boundary="top">
-        <div className="px-3.5 py-2 text-s">
+        <div className="px-4 py-2 text-s">
           <Button
             variant="link"
             onClick={openDefinition}
@@ -288,7 +256,7 @@ function PipelineNavJob({
 
   return (
     <div>
-      <WorkflowNavJobRow active={parentActive} matrix={isMatrix}>
+      <div className="flex items-center gap-0.5">
         {isMatrix && (
           <Button
             variant="ghost"
@@ -302,30 +270,32 @@ function PipelineNavJob({
             <ChevronIcon open={expanded} />
           </Button>
         )}
-        <ControlButton
-          type="button"
+        <ListRow
+          focusInset
           onClick={(): void => onSelect({ jobId })}
-          presentation="workflow-detail-job"
-          appearance={isMatrix}
+          selected={parentActive}
           aria-current={parentActive ? 'true' : undefined}
           data-testid={`pipeline-details-nav-job-${jobId}`}
+          icon={
+            <StatusGlyph
+              state={pipelineStatusGlyphState(group?.status ?? 'pending')}
+              size={12}
+            />
+          }
+          trailing={
+            isMatrix ? (
+              <span
+                className="text-2xs"
+                data-testid={`pipeline-details-nav-job-child-count-${jobId}`}
+              >
+                <Count value={children.length} /> variants
+              </span>
+            ) : undefined
+          }
         >
-          <StatusGlyph
-            state={pipelineStatusGlyphState(group?.status ?? 'pending')}
-            size={12}
-          />
-          <span className="min-w-0 flex-1 truncate text-s">{name}</span>
-          {isMatrix && (
-            <span
-              className="shrink-0 text-2xs fg-quaternary"
-              data-testid={`pipeline-details-nav-job-child-count-${jobId}`}
-            >
-              <Count value={children.length} /> variants
-            </span>
-          )}
-        </ControlButton>
-        {parentActive && <SelectionMarker />}
-      </WorkflowNavJobRow>
+          {name}
+        </ListRow>
+      </div>
       {expanded && (
         // A neutral rail: it names no color utility, so the base
         // `* { border-color }` rule draws it in `--line-base`.
@@ -374,28 +344,27 @@ function PipelineNavMatrixVariant({
   onSelect: (target: PipelineDetailsSelection) => void;
 }): JSX.Element {
   return (
-    <ControlButton
-      type="button"
+    <ListRow
+      size="sm"
+      focusInset
       onClick={(): void => onSelect({ jobId, variantJobId: child.id })}
-      presentation="workflow-detail-child"
-      appearance={active}
+      selected={active}
       aria-current={active ? 'true' : undefined}
       data-testid={`pipeline-details-nav-child-${jobId}-${child.id}`}
-    >
-      <StatusGlyph
-        state={pipelineStatusGlyphState(child.result?.status ?? 'pending')}
-        size={12}
-      />
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-2xs">
-          {child.definition?.name ?? child.id}
-        </span>
-        <span className="block truncate text-3xs fg-secondary">
+      icon={
+        <StatusGlyph
+          state={pipelineStatusGlyphState(child.result?.status ?? 'pending')}
+          size={12}
+        />
+      }
+      description={
+        <span className="text-3xs">
           {JSON.stringify(child.definition?.matrix?.values ?? {})}
         </span>
-      </span>
-      {active && <SelectionMarker />}
-    </ControlButton>
+      }
+    >
+      <span className="text-2xs">{child.definition?.name ?? child.id}</span>
+    </ListRow>
   );
 }
 

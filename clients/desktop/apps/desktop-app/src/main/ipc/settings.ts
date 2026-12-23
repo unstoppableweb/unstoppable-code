@@ -19,7 +19,6 @@ import {
 } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import { reportSecureStorageFailure } from '../observability/secure-storage-failure-reporter';
 import { probeModelGateway } from '../services/model-gateway-probe';
-import { createHash } from 'node:crypto';
 import {
   observeProviderConnection,
   recordProviderConnectionFailure,
@@ -36,8 +35,6 @@ import {
   revokeReplacedDesktopKeyInDaemon,
 } from '../canopy-cloud/daemon-cloud-sign-in-keys';
 import { OAuthLoginEndedError } from '../canopy-cloud/oauth-login-errors';
-import { mkdir, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { parseLinearIssueSearchQuery } from '@canopy/protocol/reference-previews';
 import { BRAND } from '@canopy/brand/current';
 import { parseCanopyCloudSignInRequest } from '../canopy-cloud/sign-in-request';
@@ -182,14 +179,6 @@ import {
   readPreferencesFile,
   writePreferencesFile,
 } from '../lib/preferences-store';
-import {
-  invalidateLinearTokenCache,
-  readStoredLinearTokenWithStatus,
-} from '../lib/linear-auth';
-import {
-  getLegacyLinearTokenFilePath,
-  getLinearTokenFilePath,
-} from '../lib/paths';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import type { CoreIntegrationDispatcher } from '../canopy-runtime/core-integration-adapter';
@@ -202,17 +191,17 @@ import {
   validateStoredLinearTokenForIpc,
 } from '../canopy-runtime/linear-integration-dispatch';
 import { searchLinearIssuesInDaemon } from '../canopy-runtime/daemon-linear-issue-search-route';
-import { readLinearCredentialPresenceOnDaemon } from '../canopy-runtime/daemon-linear-token-route';
-import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
-import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
-import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
+import {
+  readLinearCredentialPresenceOnDaemon,
+  saveLinearTokenOnDaemon,
+} from '../canopy-runtime/daemon-linear-token-route';
 import {
   desktopCredentialValidateRoute,
   validateCanopyCloudApiKeyThroughCore,
   validateModelGatewayCredentialForIpc,
   type CredentialValidateRoute,
 } from '../canopy-runtime/credential-validate-dispatch';
-import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github';
+import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github/core-integration';
 import {
   REQUIRED_CANOPY_CLOUD_CAPABILITIES,
   type CoreIntegrationCredentialValidateResult,
@@ -234,8 +223,6 @@ import {
   readClaudeSettingsAuthStatus,
 } from '../auth/provider-auth-state';
 import { invalidateReconcileViewerCache } from '../lib/github-pr-reconcile';
-import { isMissingFileError } from '../lib/fs-utils';
-import { writeFileAtomically } from '../lib/atomic-file';
 import {
   getSecretStoragePolicy,
   getSecureStorageFailure,
@@ -268,6 +255,20 @@ import {
   refreshPersonalGatewayKey,
 } from '../lib/model-gateway-state';
 import { isModelGatewayUsedOnThisComputer } from '../lib/model-gateway-device-use';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import { LOCAL_MODEL_GATEWAY_ACCOUNT_ID } from '../lib/local-model-gateway-store';
+import {
+  legacyModelGatewayCustodyError,
+  modelGatewayConnectionFingerprint,
+  modelGatewayCustodyAccount,
+  readModelGatewayCustodyStatus,
+  subscribeModelGatewayCustodyKeyChanges,
+  withLegacyGatewayErrors,
+} from '../canopy-runtime/model-gateway-custody-callers';
+import {
+  clearModelGatewayCredentialInDaemon,
+  saveModelGatewayCredentialInDaemon,
+} from '../canopy-runtime/electron-daemon-model-gateway-custody-access';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { invalidateModelGatewaySessions } from '@canopy/core-runtime/node/agent/session';
@@ -1052,6 +1053,33 @@ function disconnectedAiCreditsState(): CanopyCloudAiCreditsState {
 }
 
 /**
+ * CAN-5727: the connected account's AI Credits balance as `owner`'s runs see
+ * it, read on its own: a failed subscription read never hides it. Null when
+ * no account is connected or the balance read fails. Never throws.
+ */
+export async function loadCanopyCloudAiCreditsBalance(
+  owner: WorkOwner,
+): Promise<AiCreditsBalance | null> {
+  const account = toPublicCanopyCloudAccountState(
+    await loadCanopyCloudAccount(),
+  );
+  if (!account.hasApiKey) return null;
+  try {
+    const balance = await requestCanopyCloudJson<AiCreditsBalance>(
+      '/api/v1/ai-credits/balance',
+      {
+        headers: {
+          [AI_CREDITS_WORK_OWNER_HEADER]: serializeWorkspaceContext(owner),
+        },
+      },
+    );
+    return scopeAiCreditsBalanceToWorkOwner(balance, owner);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Load the connected account's UD AI Credits subscription + balance from the
  * cloud. Never throws: a disconnected account yields a disconnected state, a
  * missing UD account sets `noUdAccount`, and a transient failure sets `error`.
@@ -1808,17 +1836,10 @@ async function loadLinearCredentialPresence(): Promise<
   // Sampled before the read: a write that lands during it leaves a newer
   // revision, so this answer never passes for the key that write saved.
   const revision = linearCredentialRevision;
-  // CAN-10593: under owned custody the daemon's vault is the only copy.
-  if (LINEAR_TOKEN_OWNED_CUSTODY) {
-    const state = await readLinearCredentialPresenceOnDaemon();
-    return state === 'unreadable'
-      ? { success: false, error: "Couldn't read saved credentials." }
-      : { success: true, stored: state === 'stored', revision };
-  }
-  const result = credentialReadResult(await readStoredLinearTokenWithStatus());
-  return typeof result === 'string'
-    ? { success: true, stored: result.trim().length > 0, revision }
-    : result;
+  const state = await readLinearCredentialPresenceOnDaemon();
+  return state === 'unreadable'
+    ? { success: false, error: "Couldn't read saved credentials." }
+    : { success: true, stored: state === 'stored', revision };
 }
 
 /**
@@ -2005,8 +2026,8 @@ async function readGatewayConnectionScope(
 async function observeGatewayConnection(
   organizationId: string,
   scope: string | null,
-  apiKey: string,
-  baseUrl: string,
+  /** `modelGatewayConnectionFingerprint`; null for no usable key. */
+  fingerprint: string | null,
   via: 'read' | 'in_app',
   baselineOnly = false,
   readGeneration?: number,
@@ -2025,11 +2046,7 @@ async function observeGatewayConnection(
     via,
     baselineOnly,
     scope,
-    fingerprint: apiKey
-      ? createHash('sha256')
-          .update(JSON.stringify([baseUrl, apiKey]))
-          .digest('hex')
-      : null,
+    fingerprint,
   });
 }
 
@@ -2059,6 +2076,8 @@ async function saveModelGatewayCredentialSteps(
   options: ModelGatewayCredentialSaveOptions,
   progress: ModelGatewayCredentialSaveProgress,
 ): Promise<ModelGatewayCredentialSaveSettlement> {
+  if (MODEL_GATEWAY_OWNED_CUSTODY)
+    return saveModelGatewayCredentialInCustody(input, options);
   options.signal?.throwIfAborted();
   const { gatewayId } = input;
   const authorized = await authorizeModelGatewayCredential(
@@ -2086,10 +2105,12 @@ async function saveModelGatewayCredentialSteps(
     await observeGatewayConnection(
       input.organizationId,
       scope,
-      previous && previous.validated !== false && !previous.lastError
-        ? previous.apiKey
-        : '',
-      previous?.baseUrlAtSave ?? '',
+      modelGatewayConnectionFingerprint(
+        previous?.baseUrlAtSave ?? '',
+        previous && previous.validated !== false && !previous.lastError
+          ? previous.apiKey
+          : '',
+      ),
       'read',
       previous?.validated === undefined,
       readGeneration,
@@ -2117,8 +2138,7 @@ async function saveModelGatewayCredentialSteps(
     await observeGatewayConnection(
       input.organizationId,
       scope,
-      '',
-      normalizedInput.baseUrl,
+      null,
       'in_app',
       false,
       undefined,
@@ -2173,8 +2193,10 @@ async function saveModelGatewayCredentialSteps(
     await observeGatewayConnection(
       input.organizationId,
       scope,
-      input.apiKey.trim(),
-      normalizedInput.baseUrl,
+      modelGatewayConnectionFingerprint(
+        normalizedInput.baseUrl,
+        input.apiKey.trim(),
+      ),
       'in_app',
       false,
       undefined,
@@ -2194,6 +2216,111 @@ async function saveModelGatewayCredentialSteps(
       validation: { valid: true },
     },
     legacy: { valid: probe.valid, error: probe.error },
+  };
+}
+
+const GATEWAY_VERDICT_TEXT = {
+  invalid: 'The gateway URL is invalid.',
+  unauthorized: 'The gateway rejected this API key.',
+  unreachable: 'Unable to reach the AI gateway.',
+} as const;
+
+/**
+ * CAN-10598 (G-2c): the save over the custody's keyed save, which authorizes,
+ * probes and stores in one call (a lost reply is resent under its key). The
+ * typed result and the legacy value are main's, each custody refusal is
+ * main's legacy error, and the analytics read the status's fingerprint.
+ */
+async function saveModelGatewayCredentialInCustody(
+  input: ModelGatewayCredentialInput,
+  options: ModelGatewayCredentialSaveOptions,
+): Promise<ModelGatewayCredentialSaveSettlement> {
+  options.signal?.throwIfAborted();
+  const { gatewayId } = input;
+  // The device connect names the device; the custody fences the real account.
+  const account =
+    options.expectedAccountId === undefined ||
+    options.expectedAccountId === LOCAL_MODEL_GATEWAY_ACCOUNT_ID
+      ? await modelGatewayCustodyAccount(input.organizationId)
+      : { expectedAccountId: options.expectedAccountId };
+  const scope = await readGatewayConnectionScope(
+    input.organizationId,
+    gatewayId,
+  );
+  const readGeneration = gatewayCredentialSaveGeneration(scope);
+  try {
+    const previous = await readModelGatewayCustodyStatus(
+      input.organizationId,
+      undefined,
+      gatewayId,
+    );
+    await observeGatewayConnection(
+      input.organizationId,
+      scope,
+      previous.connectionFingerprint ?? null,
+      'read',
+      previous.validated === undefined,
+      readGeneration,
+      gatewayId,
+    );
+  } catch {
+    // Analytics baseline collection must not block replacing an unreadable key.
+  }
+  const apiKey = input.apiKey.trim();
+  if (apiKey) {
+    await options.beforeSave?.();
+    options.signal?.throwIfAborted();
+  }
+  // The signal cancels only until the save is sent, its session wait
+  // included: the keyed save has no daemon cancel, so abandoning it would
+  // report a cancel beside the key the daemon still stores. A blank key's
+  // clear ignores it, as the legacy clear does.
+  const result = await saveModelGatewayCredentialInDaemon(
+    {
+      ...account,
+      organizationId: input.organizationId,
+      // As sent: the custody normalizes it once, as the legacy save does.
+      baseUrl: input.baseUrl,
+      apiKey: input.apiKey,
+      ...(gatewayId ? { gatewayId } : {}),
+      ...(input.kind === undefined ? {} : { kind: input.kind }),
+    },
+    undefined,
+    apiKey ? options.signal : undefined,
+  ).catch((error: unknown) => {
+    throw legacyModelGatewayCustodyError(error);
+  });
+  if (result.action === 'notSaved')
+    return {
+      result,
+      legacy: {
+        valid: false,
+        error: result.validation.valid
+          ? null
+          : GATEWAY_VERDICT_TEXT[result.validation.errorKind],
+      },
+    };
+  advanceGatewayCredentialSaveGeneration(scope);
+  const normalizedBaseUrl =
+    normalizeModelGatewayBaseUrl(input.baseUrl) ?? input.baseUrl;
+  await observeGatewayConnection(
+    input.organizationId,
+    scope,
+    result.action === 'saved'
+      ? modelGatewayConnectionFingerprint(normalizedBaseUrl, apiKey)
+      : null,
+    'in_app',
+    false,
+    undefined,
+    gatewayId,
+  );
+  await afterModelGatewayCredentialChanged(input.organizationId, gatewayId);
+  return {
+    result,
+    legacy:
+      result.action === 'saved'
+        ? { valid: true, error: null }
+        : { valid: false, error: null },
   };
 }
 
@@ -2226,6 +2353,37 @@ export async function afterModelGatewayCredentialChanged(
     process.stderr.write(
       `[settings] Failed to invalidate model gateway sessions after save: ${error instanceof Error ? error.name : 'unknown'}\n`,
     );
+  }
+}
+
+const CUSTODY_CLEAR_OUTCOMES = {
+  cleared: 'cleared',
+  nothingToClear: 'nothing-to-clear',
+  unauthorized: 'unauthorized',
+} as const;
+
+/**
+ * CAN-10598 (G-2c): `clearModelGatewayCredential` over the custody. A
+ * switched account is `unauthorized`, as the legacy clear answers it.
+ */
+async function clearModelGatewayCredentialInCustody(
+  organizationId: string,
+  expectedAccountId: string,
+  gatewayId: string | undefined,
+): Promise<'cleared' | 'nothing-to-clear' | 'unauthorized'> {
+  try {
+    const { outcome } = await clearModelGatewayCredentialInDaemon({
+      scope: 'gateway',
+      expectedAccountId,
+      organizationId,
+      ...(gatewayId ? { gatewayId } : {}),
+    });
+    return CUSTODY_CLEAR_OUTCOMES[outcome];
+  } catch (error) {
+    const legacy = legacyModelGatewayCustodyError(error);
+    if (legacy instanceof GatewayCredentialAccountChangedError)
+      return 'unauthorized';
+    throw legacy;
   }
 }
 
@@ -2266,31 +2424,58 @@ export async function clearModelGatewayCredentialForRemovedGateway(
   return enqueueModelGatewayCredentialSave(organizationId, async () => {
     if (gateway?.removed) {
       const scope = await readGatewayConnectionScope(organizationId, gatewayId);
-      const cleared = await clearModelGatewayCredentialsForRemovedGateway({
-        accountId: expectedAccountId,
-        organizationId,
-        gatewayId: gateway.gatewayId,
-      });
+      const cleared = MODEL_GATEWAY_OWNED_CUSTODY
+        ? (
+            await withLegacyGatewayErrors(() =>
+              clearModelGatewayCredentialInDaemon({
+                scope: 'removedGateway',
+                accountId: expectedAccountId,
+                organizationId,
+                gatewayId: gateway.gatewayId,
+              }),
+            )
+          ).outcome === 'cleared'
+        : await clearModelGatewayCredentialsForRemovedGateway({
+            accountId: expectedAccountId,
+            organizationId,
+            gatewayId: gateway.gatewayId,
+          });
       // Fence a connect for the gone gateway that started before the clear.
       if (cleared) advanceGatewayCredentialSaveGeneration(scope);
       if (!cleared) return true;
     } else if (staleBaseUrlFingerprint !== undefined) {
-      const cleared = await clearModelGatewayCredentialsForEndpoint({
+      const endpoint = {
         accountId: expectedAccountId,
         organizationId,
         baseUrlFingerprint: staleBaseUrlFingerprint,
         ...(gateway
           ? { gatewayId: gateway.gatewayId, wasDefault: gateway.wasDefault }
           : {}),
-      });
+      };
+      const cleared = MODEL_GATEWAY_OWNED_CUSTODY
+        ? (
+            await withLegacyGatewayErrors(() =>
+              clearModelGatewayCredentialInDaemon({
+                scope: 'endpoint',
+                ...endpoint,
+              }),
+            )
+          ).outcome === 'cleared'
+        : await clearModelGatewayCredentialsForEndpoint(endpoint);
       if (!cleared) return true;
     } else {
       const scope = await readGatewayConnectionScope(organizationId, gatewayId);
-      const result = await clearModelGatewayCredential(
-        organizationId,
-        expectedAccountId,
-        gatewayId,
-      );
+      const result = MODEL_GATEWAY_OWNED_CUSTODY
+        ? await clearModelGatewayCredentialInCustody(
+            organizationId,
+            expectedAccountId,
+            gatewayId,
+          )
+        : await clearModelGatewayCredential(
+            organizationId,
+            expectedAccountId,
+            gatewayId,
+          );
       if (result === 'unauthorized') {
         logMainProcessWarn(
           '[settings] Skipped removed AI gateway key clear for an unauthorized account',
@@ -2327,47 +2512,114 @@ export function broadcastModelGatewayCredentialChanged(
     );
 }
 
-async function saveLinearToken(token: string): Promise<void> {
-  try {
-    await writeLinearToken(token);
-  } finally {
-    // A failed write may still have removed or replaced a file.
-    linearCredentialRevision += 1;
-  }
+/**
+ * CAN-10598 (G-2c): with the custody on, every key change it reports also
+ * reaches each window, so mounted key rows and banners re-read after a
+ * write whose reply was lost. Main's own writes still broadcast as before.
+ * An account key change also re-reads the Personal keys, as a save that
+ * returned does, so the picker shows a gateway whose key such a write saved.
+ */
+export function startModelGatewayCustodyKeyChangeBroadcasts(): () => void {
+  if (!MODEL_GATEWAY_OWNED_CUSTODY) return () => undefined;
+  return subscribeModelGatewayCustodyKeyChanges(
+    (organizationId) => {
+      broadcastModelGatewayCredentialChanged(organizationId);
+    },
+    async () => {
+      if (await refreshPersonalGatewayKey()) broadcastModelRegistryUpdated();
+    },
+  );
 }
 
-async function writeLinearToken(token: string): Promise<void> {
-  const normalized = token.trim();
-  const filePath = getLinearTokenFilePath();
+/** An opt-out yields to "Use only my AI gateway", which keeps routing here. */
+async function isModelGatewayNotUsedOnThisComputer(
+  organizationId: string,
+): Promise<boolean> {
+  // An unknown choice (background service down) shows as not used here, as
+  // routing treats it.
+  return (
+    !(await isModelGatewayUsedOnThisComputer(organizationId).catch(
+      () => false,
+    )) &&
+    !getCurrentModelGatewayIndex().byOrganization.has(
+      normalizeUuid(organizationId) ?? organizationId,
+    )
+  );
+}
 
-  if (!normalized) {
-    await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
-      (error: unknown) => {
-        if (!isMissingFileError(error)) throw error;
-      },
+/**
+ * CAN-10598 (G-2c): the key row's state from the custody's status, which
+ * never carries the key: its mask, and main's analytics fingerprint.
+ */
+async function loadModelGatewayCredentialStateInCustody(
+  organizationId: string,
+  expectedBaseUrl: string | undefined,
+  gatewayId: string | undefined,
+  scope: string | null,
+  readGeneration: number,
+): Promise<ModelGatewayCredentialState> {
+  let status: Awaited<ReturnType<typeof readModelGatewayCustodyStatus>> | null =
+    null;
+  let notUsedOnThisComputer = false;
+  let secureStorageFailure: SecureStorageFailure | null = null;
+  try {
+    status = await readModelGatewayCustodyStatus(
+      organizationId,
+      expectedBaseUrl,
+      gatewayId,
     );
-    try {
-      await rm(filePath);
-    } catch (error) {
-      if (!isMissingFileError(error)) throw error;
-    }
-    void daemonCredentialRoute.writeThrough('linear.apiToken', '');
-    return;
+    notUsedOnThisComputer =
+      await isModelGatewayNotUsedOnThisComputer(organizationId);
+    await observeGatewayConnection(
+      organizationId,
+      scope,
+      status.connectionFingerprint ?? null,
+      'read',
+      status.validated === undefined,
+      readGeneration,
+      gatewayId,
+    );
+  } catch (error) {
+    // As the legacy read: unavailable storage is a renderable state.
+    secureStorageFailure = getSecureStorageFailure(error);
+    if (
+      !secureStorageFailure &&
+      !(error instanceof GatewayCredentialStorageUnavailableError)
+    )
+      throw error;
   }
+  const keyStatus: ModelGatewayKeyStatus = status?.hasKey
+    ? {
+        hasKey: true,
+        apiKey: 'present',
+        maskedSuffix: status.maskedSuffix ?? '…',
+      }
+    : { hasKey: false, apiKey: '' };
+  return {
+    ...keyStatus,
+    organizationId,
+    ...(gatewayId ? { gatewayId } : {}),
+    baseUrlAtSave: status?.baseUrlAtSave ?? '',
+    updatedAt: status?.updatedAt,
+    lastValidatedAt: status?.lastValidatedAt,
+    lastError: status?.lastError,
+    // As the legacy row: a failed read still reports main's write policy.
+    storageAvailable:
+      secureStorageFailure === null ||
+      isModelGatewayCredentialStorageAvailable(),
+    ...(status?.keyForOtherUrl ? { keyForOtherUrl: true } : {}),
+    ...(notUsedOnThisComputer ? { notUsedOnThisComputer: true } : {}),
+    ...(secureStorageFailure ? { secureStorageFailure } : {}),
+  };
+}
 
-  const encrypted = getSecretStoragePolicy().encrypt(normalized);
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  getSecretStoragePolicy().assertCanWrite();
-  await writeFileAtomically(filePath, encrypted, { mode: 0o600 });
-  const generation = legacyPatCiphertextGeneration(encrypted);
-  await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
-    () => undefined,
-  );
-  void daemonCredentialRoute.writeThrough(
-    'linear.apiToken',
-    normalized,
-    generation,
-  );
+async function saveLinearToken(token: string): Promise<void> {
+  try {
+    await saveLinearTokenOnDaemon(token);
+  } finally {
+    // An acknowledgement can be lost after the vault commit.
+    linearCredentialRevision += 1;
+  }
 }
 
 /** The Settings API key save, shared with App Advisor (CAN-6008). */
@@ -2899,7 +3151,6 @@ export function registerSettingsHandlers(runtime: {
         await captureLinearTokenSave(token, {
           save: saveLinearToken,
           storageFailure: credentialStorageFailure,
-          invalidateCache: invalidateLinearTokenCache,
         }),
         (error, failure) =>
           reportCredentialSaveFailure('linear-token', error, failure),
@@ -2940,6 +3191,14 @@ export function registerSettingsHandlers(runtime: {
         throw new Error('Invalid AI gateway.');
       const scope = await readGatewayConnectionScope(organizationId, gatewayId);
       const readGeneration = gatewayCredentialSaveGeneration(scope);
+      if (MODEL_GATEWAY_OWNED_CUSTODY)
+        return loadModelGatewayCredentialStateInCustody(
+          organizationId,
+          expectedBaseUrl,
+          gatewayId,
+          scope,
+          readGeneration,
+        );
       let record: Awaited<ReturnType<typeof loadModelGatewayCredential>> = null;
       let keyForOtherUrl = false;
       let notUsedOnThisComputer = false;
@@ -2953,24 +3212,17 @@ export function registerSettingsHandlers(runtime: {
         keyForOtherUrl =
           !record?.apiKey.trim() &&
           (await hasModelGatewayCredential(organizationId, gatewayId));
-        // An opt-out yields to "Use only my AI gateway", which keeps the
-        // gateway routing here.
-        // An unknown choice (background service down) shows as not used here,
-        // as routing treats it.
         notUsedOnThisComputer =
-          !(await isModelGatewayUsedOnThisComputer(organizationId).catch(
-            () => false,
-          )) &&
-          !getCurrentModelGatewayIndex().byOrganization.has(
-            normalizeUuid(organizationId) ?? organizationId,
-          );
+          await isModelGatewayNotUsedOnThisComputer(organizationId);
         await observeGatewayConnection(
           organizationId,
           scope,
-          record && record.validated !== false && !record.lastError
-            ? record.apiKey
-            : '',
-          record?.baseUrlAtSave ?? '',
+          modelGatewayConnectionFingerprint(
+            record?.baseUrlAtSave ?? '',
+            record && record.validated !== false && !record.lastError
+              ? record.apiKey
+              : '',
+          ),
           'read',
           record?.validated === undefined,
           readGeneration,

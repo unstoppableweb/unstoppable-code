@@ -39,7 +39,10 @@ import { acquireDirectoryLock } from './directory-lock.mjs';
 import { daemonBuildIdentity } from './check-migration-role-package.mjs';
 import {
   CODE_GRAPH_RUNTIME_MODULES,
+  COPILOT_SDK_RUNTIME_MODULES,
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
+  STAGED_RUNTIME_MODULES,
+  STAGED_RUNTIME_ROOTS,
 } from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
 import {
   checkSourcesRecord,
@@ -49,7 +52,7 @@ import {
   writeSourcesRecord,
 } from './core-daemon-sources.mjs';
 import { walkOwnedReleaseTree } from './cli-release-paths.mjs';
-import { isSourceMapFile } from './code-graph-runtime-staging.mjs';
+import { stagedRuntimeFilter } from './staged-runtime-subset.mjs';
 import {
   formatPinnedDiagnostic,
   sanitizeDiagnosticText,
@@ -150,8 +153,7 @@ const ARM64_RUNTIME_TREES = Object.freeze([
   PIPELINES_OUT,
   'node-pty',
   'execution-hosts',
-  'resources/code-graph',
-  ...CODE_GRAPH_RUNTIME_MODULES.map((mod) => `node_modules/${mod}`),
+  ...STAGED_RUNTIME_ROOTS,
 ]);
 
 function listPipelineFiles(anchorRoot, baseDir, label) {
@@ -161,15 +163,17 @@ function listPipelineFiles(anchorRoot, baseDir, label) {
     .sort();
 }
 
-function collectCodeGraphModuleFiles(root, mod) {
+/** The files the build stages from package `mod`, as checkout paths. */
+function collectRuntimeModuleFiles(root, mod) {
   const pkgDir = join(root, 'node_modules', ...mod.split('/'));
   if (!existsSync(pkgDir)) return [];
   const realRoot = realpathSync(pkgDir);
+  const staged = stagedRuntimeFilter(mod, realRoot);
   const files = [];
   const walk = (cur) => {
     for (const entry of readdirSync(cur, { withFileTypes: true })) {
       const full = join(cur, entry.name);
-      if (isSourceMapFile(full)) continue;
+      if (!staged(full)) continue;
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile())
         files.push(join(pkgDir, relative(realRoot, full)));
@@ -227,7 +231,7 @@ export function coreDaemonStaticInputs({
         )
       : []),
     // The packages the build copies or builds from, as it resolves them.
-    ...[...CODE_GRAPH_RUNTIME_MODULES, 'node-pty'].map((name) =>
+    ...[...STAGED_RUNTIME_MODULES, 'node-pty'].map((name) =>
       join(root, 'node_modules', name, 'package.json'),
     ),
     // Staging copies this JavaScript without bundling it. Same-version pnpm
@@ -235,8 +239,13 @@ export function coreDaemonStaticInputs({
     ...filesUnder(join(root, 'node_modules', 'node-pty', 'lib')).filter(
       (path) => path.endsWith('.js') && !path.endsWith('.test.js'),
     ),
+    // The Copilot SDK subset is an input on every host (CAN-10638); the
+    // code-graph packages' files are inputs only on win32-arm64 below.
+    ...COPILOT_SDK_RUNTIME_MODULES.flatMap((mod) =>
+      collectRuntimeModuleFiles(root, mod),
+    ),
     // Native node-pty rebuilds from binding.gyp, src/, and deps/ on Windows,
-    // stages LICENSE, and copies CODE_GRAPH_RUNTIME_MODULES without .map files.
+    // stages LICENSE, and copies the code-graph packages' subset.
     ...(platform === 'win32' && arch === 'arm64'
       ? [
           join(root, 'node_modules', 'node-pty', 'binding.gyp'),
@@ -248,7 +257,7 @@ export function coreDaemonStaticInputs({
             ? filesUnder(join(root, 'node_modules', 'node-pty', 'deps'))
             : []),
           ...CODE_GRAPH_RUNTIME_MODULES.flatMap((mod) =>
-            collectCodeGraphModuleFiles(root, mod),
+            collectRuntimeModuleFiles(root, mod),
           ),
         ]
       : []),
@@ -293,6 +302,98 @@ export function devCoreDaemonPaths({ root, brand, platform, arch }) {
   };
 }
 
+/**
+ * Why the staged files of `modules` no longer match the source record, or
+ * null. Content edits already stale the record; this catches added files.
+ */
+function runtimeModuleMembershipReason(root, record, modules, label) {
+  for (const mod of modules) {
+    const prefix = `node_modules/${mod}/`;
+    const recMod = Object.keys(record?.inputs ?? {})
+      .filter((k) => k.startsWith(prefix))
+      .sort();
+    let curMod;
+    try {
+      curMod = collectRuntimeModuleFiles(root, mod)
+        .map((p) => relative(root, p).split(sep).join('/'))
+        .sort();
+    } catch (error) {
+      return sanitizeHostMsg(
+        root,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (curMod.join('\0') !== recMod.join('\0'))
+      return `${label} in node_modules/${mod} changed membership`;
+  }
+  return null;
+}
+
+/**
+ * Why the staged files under any of `trees` beside the daemon no longer
+ * match its record's companions, or null. The companion hashes catch
+ * changed and missing files; this catches added ones.
+ */
+function runtimeOutputMembershipReason(root, dir, record, trees) {
+  const companionKeys = Object.keys(record?.companions ?? {});
+  for (const tree of trees) {
+    const recTree = companionKeys
+      .filter((k) => k.startsWith(`${tree}/`))
+      .sort();
+    if (!recTree.length) return `source record omits runtime outputs (${tree})`;
+    let curTree;
+    try {
+      curTree = listPipelineFiles(
+        root,
+        join(dir, ...tree.split('/')),
+        `runtime outputs (${tree})`,
+      )
+        .map((p) => relative(dir, p).split(sep).join('/'))
+        .sort();
+    } catch (error) {
+      return sanitizeHostMsg(
+        root,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    if (curTree.join('\0') !== recTree.join('\0'))
+      return `runtime outputs in ${tree} changed membership`;
+  }
+  return null;
+}
+
+/**
+ * The Copilot SDK source subset on every host, and the staged runtime roots
+ * beside the daemon except on win32-arm64, whose own check covers them.
+ */
+function checkStagedRuntimeFreshness(root, artifactPath, status, outputTrees) {
+  if (status.state !== 'fresh') return status;
+  let record;
+  try {
+    record = JSON.parse(readFileSync(sourcesRecordPath(artifactPath), 'utf8'));
+  } catch {
+    return {
+      ...status,
+      state: 'stale',
+      reason: 'has no readable source record',
+    };
+  }
+  const reason =
+    runtimeModuleMembershipReason(
+      root,
+      record,
+      COPILOT_SDK_RUNTIME_MODULES,
+      'staged runtime inputs',
+    ) ??
+    runtimeOutputMembershipReason(
+      root,
+      dirname(artifactPath),
+      record,
+      outputTrees,
+    );
+  return reason ? { ...status, state: 'stale', reason } : status;
+}
+
 function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
   if (status.state !== 'fresh') return status;
   const stale = (reason) => ({ ...status, state: 'stale', reason });
@@ -309,7 +410,6 @@ function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
     return stale(
       `source record omits bundled pipeline sources (${PIPELINES_SRC})`,
     );
-  const dir = dirname(artifactPath);
   const rels = (base, dirPath, label) =>
     listPipelineFiles(root, dirPath, label)
       .map((p) => relative(base, p).split(sep).join('/'))
@@ -339,55 +439,20 @@ function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
     !Object.hasOwn(record?.inputs ?? {}, ptyLicenseKey)
   )
     return stale(`source record omits ${ptyLicenseKey}`);
-  for (const mod of CODE_GRAPH_RUNTIME_MODULES) {
-    const prefix = `node_modules/${mod}/`;
-    const recMod = Object.keys(record?.inputs ?? {})
-      .filter((k) => k.startsWith(prefix))
-      .sort();
-    let curMod;
-    try {
-      curMod = collectCodeGraphModuleFiles(root, mod)
-        .map((p) => relative(root, p).split(sep).join('/'))
-        .sort();
-    } catch (error) {
-      return stale(
-        sanitizeHostMsg(
-          root,
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
-    }
-    if (curMod.join('\0') !== recMod.join('\0'))
-      return stale(
-        `code-graph runtime inputs in node_modules/${mod} changed membership`,
-      );
-  }
-  const companionKeys = Object.keys(record?.companions ?? {});
-  for (const tree of ARM64_RUNTIME_TREES) {
-    const recTree = companionKeys
-      .filter((k) => k.startsWith(`${tree}/`))
-      .sort();
-    if (!recTree.length)
-      return stale(`source record omits runtime outputs (${tree})`);
-    let curTree;
-    try {
-      curTree = rels(
-        dir,
-        join(dir, ...tree.split('/')),
-        `runtime outputs (${tree})`,
-      );
-    } catch (error) {
-      return stale(
-        sanitizeHostMsg(
-          root,
-          error instanceof Error ? error.message : String(error),
-        ),
-      );
-    }
-    if (curTree.join('\0') !== recTree.join('\0'))
-      return stale(`runtime outputs in ${tree} changed membership`);
-  }
-  return status;
+  const moduleReason = runtimeModuleMembershipReason(
+    root,
+    record,
+    CODE_GRAPH_RUNTIME_MODULES,
+    'code-graph runtime inputs',
+  );
+  if (moduleReason) return stale(moduleReason);
+  const outputReason = runtimeOutputMembershipReason(
+    root,
+    dirname(artifactPath),
+    record,
+    ARM64_RUNTIME_TREES,
+  );
+  return outputReason ? stale(outputReason) : status;
 }
 
 /** Both artifacts' states; reads the checkout, never builds. */
@@ -417,6 +482,12 @@ export function inspectDevCoreDaemon({
       }),
     }),
   };
+  daemon = checkStagedRuntimeFreshness(
+    root,
+    paths.executable,
+    daemon,
+    isArm64 ? [] : STAGED_RUNTIME_ROOTS,
+  );
   if (isArm64) {
     daemon = checkWin32Arm64RuntimeFreshness(root, paths.executable, daemon);
     if (daemon.state === 'stale' && typeof daemon.reason === 'string')

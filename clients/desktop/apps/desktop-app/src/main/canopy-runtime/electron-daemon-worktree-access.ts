@@ -19,6 +19,7 @@ import {
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
 import { getElectronDaemonHealth } from './electron-daemon-health';
+import { isReadLeaseLost } from './daemon-read-lease';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 const DAEMON_CURSOR_LIMIT = 256;
@@ -196,7 +197,10 @@ export function errorPayload(error: unknown): CanopyErrorPayload | undefined {
     : undefined;
 }
 
-/** A lapsed lease: the code-free `not_found` lease-required refusal. */
+/**
+ * A lapsed lease: the code-free `not_found` lease-required refusal, so nothing
+ * was sent. Writes rely on that; a read uses `isReadLeaseLost`.
+ */
 export function isLeaseRefusal(error: unknown): boolean {
   const payload = errorPayload(error);
   return (
@@ -237,7 +241,7 @@ async function runOnDaemon<Result>(
       getElectronDaemonHealth().noteFallback('worktree_reads', reason);
       return null;
     }
-    if (isLeaseRefusal(error) || isCapabilityUnavailable(error)) return null;
+    if (isReadLeaseLost(error) || isCapabilityUnavailable(error)) return null;
     throw asOperationError(error);
   }
 }
@@ -284,7 +288,7 @@ async function failClosed<Result>(
       getElectronDaemonHealth().noteFallback('worktree_reads', reason);
       throw daemonWorktreeReadUnavailable();
     }
-    if (isLeaseRefusal(error)) throw daemonWorktreeReadUnavailable();
+    if (isReadLeaseLost(error)) throw daemonWorktreeReadUnavailable();
     const kind = errorPayload(error)?.kind;
     if (
       kind === 'capability_unavailable' ||

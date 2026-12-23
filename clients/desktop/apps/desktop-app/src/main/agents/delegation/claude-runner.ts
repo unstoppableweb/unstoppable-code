@@ -71,6 +71,10 @@ import {
   type DelegationNativePolicy,
 } from './native-policy';
 import { claudePermissionModeFor } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
+import {
+  ClaudeSessionMcpServers,
+  gatedClaudeMcpTarget,
+} from '@canopy/desktop-shared/node/claude/claude-session-mcp-servers';
 import type {
   DelegationCapabilityReloadController,
   DelegationCapabilityReloadHost,
@@ -176,39 +180,6 @@ function selectedMcpTool(
     return Boolean(tool);
   });
 }
-
-/**
- * Server/tool identity for a provider-gated MCP call. Splits the flattened
- * `mcp__<server>__<tool>` name against the *known* gated server names,
- * mirroring `approvalCheckForClaudeTool`'s MCP branch
- * (`packages/desktop-shared/src/node/claude/claude-approval-adapter.ts`) closely enough to share its
- * approval identity and its fail-closed posture: more than one gated server
- * name explaining the same flattened string, or a second `__` surviving
- * inside the derived tool name (the same "server `a` + tool `b__c` / server
- * `a__b` + tool `c`" collision that adapter documents), is reported as
- * `'ambiguous'` and denied rather than resolved either way. A server NOT in
- * `gatedServers` never reaches this function's ambiguity check — it keeps
- * today's transport-gated allow, unaffected by this field's introduction.
- */
-function providerGatedMcpTarget(
-  name: string,
-  gatedServers: readonly string[],
-): { server: string; tool: string } | 'ambiguous' | undefined {
-  if (!gatedServers.length || !name.startsWith('mcp__')) return undefined;
-  const matches = gatedServers.flatMap((server) => {
-    const prefix = `mcp__${server}__`;
-    return name.startsWith(prefix)
-      ? [{ server, tool: name.slice(prefix.length) }]
-      : [];
-  });
-  if (matches.length > 1) return 'ambiguous';
-  const match = matches[0];
-  if (match && match.tool.includes('__')) return 'ambiguous';
-  return match;
-}
-
-const AMBIGUOUS_MCP_REASON =
-  'Ambiguous MCP server/tool identity; denied by default.';
 
 function managedMessage(message: string): string {
   // The SDK dispatches a leading /name outside the Skill allowlist.
@@ -480,6 +451,12 @@ export function createClaudeDelegationRunner(options: {
             retryable: false,
           });
         const gatedServers = prepared.providerGatedMcpServers ?? [];
+        // Strict MCP config limits the child to these servers; Claude's own
+        // report joins them as it does for a chat (CAN-10319).
+        const childMcpServers = new ClaudeSessionMcpServers(() => [
+          ...Object.keys(selectedMcpServers),
+          ...(nested ? [namespace] : []),
+        ]);
         const privateReads = [
           ...DELEGATION_NATIVE_PRIVATE_PATTERNS.map(
             (pattern) => `Read(${pattern})`,
@@ -578,15 +555,22 @@ export function createClaudeDelegationRunner(options: {
                           },
                         };
                       }
-                      const gatedMcp = providerGatedMcpTarget(
+                      const gatedMcp = gatedClaudeMcpTarget(
                         input.tool_name,
                         gatedServers,
+                        gatedServers.length
+                          ? await childMcpServers.forTool(
+                              input.tool_name,
+                              stream,
+                              controller.signal,
+                            )
+                          : undefined,
                       );
                       if (gatedMcp) {
                         // Without a tool_use id to pair with canUseTool, the
                         // hook's check stands alone.
                         const approvedMcp =
-                          gatedMcp === 'ambiguous'
+                          'denied' in gatedMcp
                             ? false
                             : toolUseId
                               ? await prepared.tools.authorizeMcpToolUse(
@@ -611,8 +595,8 @@ export function createClaudeDelegationRunner(options: {
                               ? {}
                               : {
                                   permissionDecisionReason:
-                                    gatedMcp === 'ambiguous'
-                                      ? AMBIGUOUS_MCP_REASON
+                                    'denied' in gatedMcp
+                                      ? gatedMcp.denied
                                       : 'Delegated task permissions and parent approval policy',
                                 }),
                           },
@@ -698,10 +682,20 @@ export function createClaudeDelegationRunner(options: {
               // so this check must run before the transport-gated fallback
               // below — otherwise a gated server's own membership in
               // `selectedMcpServers` would let it slip through ungated.
-              const gatedMcp = providerGatedMcpTarget(name, gatedServers);
+              const gatedMcp = gatedClaudeMcpTarget(
+                name,
+                gatedServers,
+                gatedServers.length
+                  ? await childMcpServers.forTool(
+                      name,
+                      stream,
+                      controller.signal,
+                    )
+                  : undefined,
+              );
               if (gatedMcp) {
                 const approvedMcp =
-                  gatedMcp === 'ambiguous'
+                  'denied' in gatedMcp
                     ? false
                     : await prepared.tools.authorizeMcpToolUse(
                         gatedMcp.server,
@@ -714,8 +708,8 @@ export function createClaudeDelegationRunner(options: {
                   : {
                       behavior: 'deny',
                       message:
-                        gatedMcp === 'ambiguous'
-                          ? AMBIGUOUS_MCP_REASON
+                        'denied' in gatedMcp
+                          ? gatedMcp.denied
                           : 'This tool is unavailable under the delegated task permissions.',
                     };
               }
@@ -904,6 +898,9 @@ export function createClaudeDelegationRunner(options: {
               quotaEvents = [...quotaEvents, event].slice(-4);
             if (event.type === 'system' && event.subtype === 'init') {
               nativeSessionId = event.session_id;
+              // A subagent's init doesn't speak for the child's servers.
+              if (record(event)?.parent_tool_use_id == null)
+                childMcpServers.observeInit(event);
               if (!startedEmitted) {
                 startedEmitted = true;
                 await context.emit({

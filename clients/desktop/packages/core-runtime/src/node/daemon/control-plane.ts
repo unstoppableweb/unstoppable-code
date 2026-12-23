@@ -21,6 +21,7 @@ import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_ENTRY_IMPORT_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
+  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
   CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   CORE_SUMMARY_REGENERATE_CANCEL,
   CORE_WORKSPACE_ITEM_IMPORT_CANCEL,
@@ -173,6 +174,11 @@ const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
     CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   ],
   ['core.worktree.branchNaming.run', CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL],
+  // CAN-10598: an abandoned gateway re-probe never sends the key.
+  [
+    'core.integration.modelGateway.credential.probe',
+    CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
+  ],
 ]);
 const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set([
   ...CANCELLABLE_QUERIES.values(),
@@ -1509,11 +1515,6 @@ function serveControlConnection(
           return;
         }
         owner = true;
-        const swapped = options.ownerHandover?.onSwap(() =>
-          connection.close(OWNER_REFUSED),
-        );
-        if (swapped)
-          connection.signal.addEventListener('abort', swapped, { once: true });
       }
       // A failed peer proof is not an error: the connection stays ordinary.
       const peerClaim = desktopPeerProofOf(request.params);
@@ -1522,6 +1523,16 @@ function serveControlConnection(
         typeof peerClaim === 'string' &&
         options.ownerProof?.verifyPeer(connection.connectionId, peerClaim) ===
           true;
+      // Both proofs belong to this owner generation. Only owner connections
+      // renew the lease, but a swap must also retire its desktop peers.
+      if ((owner || peer) && options.ownerHandover) {
+        const unsubscribe = options.ownerHandover.onSwap(() =>
+          connection.close(OWNER_REFUSED),
+        );
+        connection.signal.addEventListener('abort', unsubscribe, {
+          once: true,
+        });
+      }
       const ticket = windowTicketOf(request.params);
       if (ticket !== undefined) {
         // Redeemed even when refused below, so no ticket is tried twice.

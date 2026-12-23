@@ -94,10 +94,10 @@ export async function revokeChatSecret(
 }
 
 /** Codex's Restart to apply. */
-export function restartChatForSecrets(
+export async function restartChatForSecrets(
   request: AgentSecretsChatScope,
-): AgentSecretsActionResponse {
-  return restartForAmbientSecrets(scopeOf(request))
+): Promise<AgentSecretsActionResponse> {
+  return (await restartForAmbientSecrets(scopeOf(request)))
     ? { ok: true }
     : { ok: false, error: 'Nothing to restart in this chat.' };
 }

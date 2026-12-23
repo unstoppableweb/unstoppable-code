@@ -24,7 +24,12 @@ import {
   type GitHubCredentialAuthority,
 } from '../github-credential-authority';
 import { createGitHubCredentialFenceStore } from '../github-credential-fence-store';
-import { GITHUB_PAT_OWNED_FAMILY_ROW } from '../families';
+import {
+  DAEMON_VAULT_FAMILY_ROWS,
+  GITHUB_PAT_OWNED_FAMILY_ROW,
+  type DaemonVaultFamily,
+  type DaemonVaultFamilyRow,
+} from '../families';
 import {
   openVaultReadRepository,
   type VaultReadRepository,
@@ -2760,21 +2765,37 @@ function fakeImport(result: CopilotSealedImportResult): {
 }
 
 describe('the sealed Copilot import module (CAN-4513 P9-S1b)', () => {
-  it('opens the Copilot pilot state only for a composition that selected the sealed import, and issues it once', async () => {
-    const make = (copilotPilotSelected?: boolean): DaemonVault =>
+  it('opens the Copilot pilot state only for a composition that selected the active copilot-account row, and issues it once', async () => {
+    let made = 0;
+    const make = (
+      selectedFamilies?: readonly DaemonVaultFamily[],
+      rows?: readonly DaemonVaultFamilyRow[],
+    ): DaemonVault =>
       createDaemonVault({
-        secureDataRoot: join(root, `copilot-${String(copilotPilotSelected)}`),
+        secureDataRoot: join(root, `copilot-${String((made += 1))}`),
         platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
         slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
-        ...(copilotPilotSelected !== undefined && { copilotPilotSelected }),
+        ...(selectedFamilies && { selectedFamilies }),
+        ...(rows && { rows }),
       });
     const mode = { kind: 'initialize-unused', hostFence: 'absent' } as const;
-    for (const unselected of [make(), make(false)]) {
+    // CAN-10637: a reserved row is never opened, even when listed.
+    const reserved = DAEMON_VAULT_FAMILY_ROWS.map((row) =>
+      row.family === 'copilot-account'
+        ? { ...row, state: 'reserved' as const }
+        : row,
+    );
+    for (const unselected of [
+      make(),
+      make([]),
+      make(['workflow-vault-keys']),
+      make(['copilot-account'], reserved),
+    ]) {
       try {
         await expect(unselected.copilotPilotState(mode)).rejects.toMatchObject({
           payload: { code: 'core.vault.entry.writerRefused' },
         });
-        // The reserved row still mints no writer of its own.
+        // ADR 7 custody mints no writer of its own.
         await expect(
           unselected.writer('copilot-account'),
         ).rejects.toMatchObject({
@@ -2784,7 +2805,7 @@ describe('the sealed Copilot import module (CAN-4513 P9-S1b)', () => {
         await unselected.dispose();
       }
     }
-    const selected = make(true);
+    const selected = make(['copilot-account']);
     try {
       const state = await selected.copilotPilotState(mode);
       expect(state.unused()).toBe(true);

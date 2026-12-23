@@ -11,6 +11,7 @@ export * from './antigravity-models';
 export * from './agent-usage-limits';
 export * from './agent-provider-facts';
 export * from './agent-provider-usage';
+export * from './agent-copilot-connection';
 export * from './agent-session-events';
 export * from './agent-claude-worker';
 export * from './catalog';

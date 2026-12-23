@@ -52,8 +52,10 @@ import {
 } from '../../pipeline-editor/workflow-attachments';
 import { createWorkflowSealedStorage } from '../../pipeline-editor/workflow-sealed-storage';
 import { setWorkflowScopeOwnerSourcesForTesting } from '../../pipeline-editor/workflow-scope-access';
+import type * as StopModule from '../daemon-chat-send-launch';
 import type {
   ArchivedChatsFile,
+  ChatCancelResult,
   ChatStateCommandPort,
   ChatStateSnapshot,
   ChatTabsFile,
@@ -1694,8 +1696,9 @@ describe('bounded block projection regression', () => {
 describe('chat scope lifecycle stays off the renderer relay (CAN-9176)', () => {
   const operations = Object.keys(CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS);
 
-  it('covers all ten scope operations', () => {
-    expect(operations).toHaveLength(10);
+  // CAN-6995: core.chat.scope.workflowArchive joined the ten.
+  it('covers all eleven scope operations', () => {
+    expect(operations).toHaveLength(11);
   });
 
   // A relay built with its own `allows` override still drops admin methods,
@@ -6205,6 +6208,211 @@ describe('CAN-9199 routed chat reads admit only callers main vouches for', () =>
       },
     };
   }
+
+  it.each([undefined, 'retry-1'])(
+    'CAN-9908 R2 routes only authorized retry Stop (%s) through the scoped daemon session',
+    async (expectedUserMessageId) => {
+      const { stopDaemonLaunchedTurn } =
+        await import('../daemon-chat-send-launch');
+      const { stopDaemonChatRetry } =
+        await import('../daemon-chat-sessions-route');
+      const daemonRoute = {
+        route: () => 'daemon' as const,
+        platform: () => 'linux' as const,
+      };
+      const { opened, restore } = await spyDaemonSessions();
+      const instruction = jest.fn().mockResolvedValue({ cancelled: true });
+      opened.mockResolvedValue({ client: { instruction } });
+      const req = {
+        projectId: 'p1',
+        worktreeId: 'w1',
+        chatId: 'retry-chat',
+        ...(expectedUserMessageId && { expectedUserMessageId }),
+      };
+      const deps: Parameters<typeof stopDaemonLaunchedTurn>[1] = {
+        caller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-web-contents:7',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.chat.write'],
+        }),
+        oneWindow: false,
+        ...daemonRoute,
+        // The production Stop transport, over the spied daemon session.
+        stopRetry: (target) => stopDaemonChatRetry(target, daemonRoute),
+        cancelRetry: jest.fn().mockResolvedValue(undefined),
+      };
+      try {
+        await stopDaemonLaunchedTurn(req, { ...deps, caller: () => undefined });
+        await stopDaemonLaunchedTurn(req, { ...deps, oneWindow: true });
+        // Chats hosted in process: main's own Stop answers, untouched.
+        await expect(
+          stopDaemonLaunchedTurn(req, { ...deps, route: () => 'in_process' }),
+        ).resolves.toBeUndefined();
+        expect(deps.cancelRetry).not.toHaveBeenCalled();
+        expect(opened).not.toHaveBeenCalled();
+        const answer = await stopDaemonLaunchedTurn(req, deps);
+        expect(instruction).toHaveBeenCalledWith(
+          'core.chat.transientRetry.cancel',
+          {
+            scope: { workspaceId: 'p1', worktreeId: 'w1' },
+            chatId: 'retry-chat',
+            stop: expectedUserMessageId ? { expectedUserMessageId } : {},
+          },
+        );
+        expect(answer).toEqual(
+          expectedUserMessageId ? { outcome: 'stop_requested' } : {},
+        );
+      } finally {
+        restore();
+      }
+    },
+  );
+
+  const STOP_CHAT = { projectId: 'p1', worktreeId: 'w1', chatId: 'stop-chat' };
+  /** A Stop from this computer's own window whose daemon retry Stop fails. */
+  function failedRetryStop(inMain: {
+    hasTurn: boolean;
+    stop: () => Promise<ChatCancelResult>;
+  }): {
+    refusal: Error;
+    stopRetry: jest.Mock;
+    stopInMain: jest.Mock;
+    warn: jest.Mock;
+    deps: Parameters<typeof StopModule.stopDaemonLaunchedTurn>[1] & {
+      cancelRetry: jest.Mock;
+    };
+  } {
+    const refusal = new Error('retry stop refused');
+    const stopRetry = jest.fn().mockRejectedValue(refusal);
+    const stopInMain = jest.fn(inMain.stop);
+    const warn = jest.fn();
+    return {
+      refusal,
+      stopRetry,
+      stopInMain,
+      warn,
+      deps: {
+        caller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-web-contents:7',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.chat.write'],
+        }),
+        oneWindow: false,
+        route: () => 'daemon',
+        platform: () => 'linux',
+        cancelRetry: jest.fn().mockResolvedValue(undefined),
+        stopRetry,
+        inMain: { hasTurn: () => inMain.hasTurn, stop: stopInMain },
+        warn,
+      },
+    };
+  }
+
+  it("CAN-9907 a refused retry Stop with no launch binding runs main's Stop, and is reported when main had no turn to stop", async () => {
+    const { stopDaemonLaunchedTurn } =
+      await import('../daemon-chat-send-launch');
+    // A plain Stop, and main answers it whether or not anything ran.
+    const plain = failedRetryStop({
+      hasTurn: false,
+      stop: () => Promise.resolve({}),
+    });
+    await expect(stopDaemonLaunchedTurn(STOP_CHAT, plain.deps)).rejects.toBe(
+      plain.refusal,
+    );
+    expect(plain.stopInMain).toHaveBeenCalledTimes(1);
+    expect(plain.warn).not.toHaveBeenCalled();
+    // A Stop aimed at the retry's own message: main runs another turn.
+    const exact = failedRetryStop({
+      hasTurn: true,
+      stop: () => Promise.resolve({ outcome: 'turn_not_active' }),
+    });
+    await expect(
+      stopDaemonLaunchedTurn(
+        { ...STOP_CHAT, expectedUserMessageId: 'retry-1' },
+        exact.deps,
+      ),
+    ).rejects.toBe(exact.refusal);
+    expect(exact.stopInMain).toHaveBeenCalledTimes(1);
+    // Main's own failure with nothing to stop never hides the refusal.
+    const both = failedRetryStop({
+      hasTurn: false,
+      stop: () => Promise.reject(new Error('main has no chat state')),
+    });
+    await expect(stopDaemonLaunchedTurn(STOP_CHAT, both.deps)).rejects.toBe(
+      both.refusal,
+    );
+    expect(both.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("CAN-9907 a refused retry Stop never keeps main's Stop from the turn main runs", async () => {
+    const { stopDaemonLaunchedTurn } =
+      await import('../daemon-chat-send-launch');
+    const plain = failedRetryStop({
+      hasTurn: true,
+      stop: () =>
+        Promise.resolve({ resumableTurn: { userMessageId: 'main-1' } }),
+    });
+    await expect(
+      stopDaemonLaunchedTurn(STOP_CHAT, plain.deps),
+    ).resolves.toEqual({ resumableTurn: { userMessageId: 'main-1' } });
+    expect(plain.stopInMain).toHaveBeenCalledTimes(1);
+    expect(plain.warn).toHaveBeenCalledWith(
+      '[chat-stop] Daemon retry stop failed',
+      plain.refusal,
+    );
+    const exact = failedRetryStop({
+      hasTurn: true,
+      stop: () => Promise.resolve({ outcome: 'stop_requested' }),
+    });
+    await expect(
+      stopDaemonLaunchedTurn(
+        { ...STOP_CHAT, expectedUserMessageId: 'main-1' },
+        exact.deps,
+      ),
+    ).resolves.toEqual({ outcome: 'stop_requested' });
+    // Main's turn that would not stop is what the person must hear about.
+    const stuck = new Error('main could not stop');
+    const failed = failedRetryStop({
+      hasTurn: true,
+      stop: () => Promise.reject(stuck),
+    });
+    await expect(stopDaemonLaunchedTurn(STOP_CHAT, failed.deps)).rejects.toBe(
+      stuck,
+    );
+  });
+
+  it.each([
+    ['a Pipeline Assistant chat', PIPELINE_EDITOR_PROJECT_ID, 'w1'],
+    [
+      'a workflow assistant chat',
+      PIPELINE_EDITOR_PROJECT_ID,
+      'wf-11111111-1111-4111-8111-111111111111',
+    ],
+    ['a workflow archive scope', 'p1', 'wf-legacy-quarantine-v1'],
+  ])(
+    "CAN-9907 a Stop in %s is main's alone: the daemon refuses those scopes and is not asked",
+    async (_label, projectId, worktreeId) => {
+      const { stopDaemonLaunchedTurn } =
+        await import('../daemon-chat-send-launch');
+      const { deps, stopRetry, stopInMain } = failedRetryStop({
+        hasTurn: true,
+        stop: () => Promise.resolve({}),
+      });
+      const target = { projectId, worktreeId, chatId: 'stop-chat' };
+      for (const extra of [{}, { expectedUserMessageId: 'main-1' }])
+        // Undefined: the handler goes on to main's Stop itself, once.
+        await expect(
+          stopDaemonLaunchedTurn({ ...target, ...extra }, deps),
+        ).resolves.toBeUndefined();
+      expect(deps.cancelRetry).not.toHaveBeenCalled();
+      expect(stopRetry).not.toHaveBeenCalled();
+      expect(stopInMain).not.toHaveBeenCalled();
+    },
+  );
 
   it('forwards each state and content read only for its admitted callers and refuses every other caller before the daemon', async () => {
     const { dispatcher, spies } = admissionRuntime();

@@ -1,9 +1,13 @@
 import { type JSX, useEffect, useMemo } from 'react';
-import { LiveShareSharedWithYouSection } from '@canopy/ui-app/sharing';
+import {
+  LiveShareSharedWithYouSection,
+  type LiveShareRemoveFromSidebarResult,
+} from '@canopy/ui-app/sharing';
 import { Surface } from '@canopy/ui-shared/components';
 import { LiveShareViewerPage } from './LiveShareViewerPage';
 import {
   openLiveShare,
+  removeLiveShareFromSidebar,
   startLiveShareViewer,
   useLiveShareViewerStore,
 } from './live-share-viewer-store';
@@ -24,6 +28,9 @@ export function DesktopLiveShareSharedWithYou(): JSX.Element | null {
       rows={rows.filter((row) => !dismissed.has(row.grantId))}
       selectedGrantId={openGrantId}
       onOpen={(row): void => openLiveShare(row.grantId)}
+      onRemove={(row): Promise<LiveShareRemoveFromSidebarResult> =>
+        removeLiveShareFromSidebar(row.grantId)
+      }
       mentioned={mentionedGrants}
     />
   );

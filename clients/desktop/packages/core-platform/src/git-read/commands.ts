@@ -712,7 +712,9 @@ function reviewPatchEnvironment(
  * `SSH_ASKPASS` unset, OpenSSH would otherwise fall back to its built-in
  * askpass helper when it has a display but no terminal.
  */
-function withoutAskpass(environment: GitReadEnvironment): GitReadEnvironment {
+export function withoutAskpass(
+  environment: GitReadEnvironment,
+): GitReadEnvironment {
   return Object.freeze({
     ...Object.fromEntries(
       Object.entries(nonInteractiveEnvironment(environment)).filter(

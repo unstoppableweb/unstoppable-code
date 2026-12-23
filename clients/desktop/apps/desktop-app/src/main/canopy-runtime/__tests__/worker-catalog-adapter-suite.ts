@@ -787,6 +787,141 @@ export function registerWorkerCatalogAdapterSuite(): void {
       }
     });
 
+    it("produces a descriptor for a device server that core-daemon materializes, from the daemon's view of a file carrying a field the view drops (CAN-10797)", async () => {
+      const { describeMcpServerForMaterialization } =
+        await import('../../mcp/mcp-materialization');
+      const { createDaemonCatalogMaterialization } =
+        await import('../../../../../core-daemon/src/catalog-materialization');
+      const { McpServerDiskRepository } =
+        await import('@canopy/core-runtime/node/catalog/mcp-servers');
+      const serverId = '7d1e0c4a-2b3f-4c5d-8e9f-0a1b2c3d4e5f';
+      const configId = 'cfg-device-1';
+      const updatedAt = '2026-12-18T12:00:00.000Z';
+      const index = {
+        version: 1,
+        servers: [
+          {
+            id: serverId,
+            name: 'Device example',
+            description: '',
+            type: 'http',
+            updatedAt,
+            configs: [{ id: configId, name: 'Default', enabled: true }],
+          },
+        ],
+      };
+      const file = {
+        version: 1,
+        server: {
+          definition: {
+            id: serverId,
+            name: 'Device example',
+            description: '',
+            type: 'http',
+            url: 'https://mcp.example.com/mcp',
+            // A newer save keeps fields this build doesn't know, at both
+            // levels. Main's old raw-file projection kept both; the daemon's
+            // old one dropped this one and kept the config's; the view drops
+            // both. Any host off the view disagrees with the other.
+            extensionField: { kept: true },
+            createdAt: updatedAt,
+            updatedAt,
+          },
+          configs: [
+            {
+              id: configId,
+              name: 'Default',
+              description: '',
+              enabled: true,
+              envVars: {},
+              extraArgs: [],
+              extraHeaders: {},
+              extensionField: { kept: true },
+              createdAt: updatedAt,
+              updatedAt,
+            },
+          ],
+        },
+      };
+      const dataRoot = await mkdtemp(join(tmpdir(), 'c10797-device-'));
+      try {
+        await mkdir(join(dataRoot, 'mcp-servers'), { recursive: true });
+        await writeFile(
+          join(dataRoot, 'mcp-servers', 'index.json'),
+          JSON.stringify(index),
+          'utf8',
+        );
+        await writeFile(
+          join(dataRoot, 'mcp-servers', `server-${serverId}.json`),
+          JSON.stringify(file),
+          'utf8',
+        );
+        const repository = new McpServerDiskRepository(dataRoot);
+        const described = await describeMcpServerForMaterialization(
+          { serverId, configId },
+          {
+            readFile: (path) =>
+              path.endsWith('index.json')
+                ? Promise.resolve(JSON.stringify(index))
+                : path.endsWith(`server-${serverId}.json`)
+                  ? Promise.resolve(JSON.stringify(file))
+                  : Promise.reject(new Error(`unexpected read ${path}`)),
+            // What `core.catalog.mcpServer.get` serves main.
+            readServerView: async (id) => ({
+              kind: 'found',
+              file: await repository.loadServerView(id),
+            }),
+            loadAccountConnections: () =>
+              Promise.reject(new Error('unexpected account read')),
+          },
+        );
+        if (described === null) throw new Error('Expected a descriptor');
+        expect(described.descriptor.binding).toBe('device');
+        const composed = createDaemonCatalogMaterialization({
+          dataRoot,
+          os: 'linux',
+          bundledSkillsDir: () => undefined,
+          mcpServerRepository: repository,
+          readCloudAccount: () => Promise.resolve({ kind: 'signed_out' }),
+          listAccountMcpConnections: () => Promise.resolve([]),
+        });
+        const materialize =
+          composed.module.handlers.instructions['worker.catalog.materialize'];
+        if (!materialize) throw new Error('Expected materialize');
+        const { fingerprint, materializationId } =
+          catalogMaterializationIdentity([described.descriptor], SCOPE);
+        await expect(
+          materialize(
+            {
+              materializationId,
+              scope: SCOPE,
+              itemDescriptors: [described.descriptor],
+              expectedFingerprint: fingerprint,
+              _meta: { idempotencyKey: materializationId },
+            },
+            makeContext(),
+          ),
+        ).resolves.toEqual({
+          materializationId,
+          state: 'ready',
+          fingerprint,
+          effectiveItems: [
+            {
+              entryId: described.descriptor.entryId,
+              kind: 'mcp_server',
+              transport: 'http',
+            },
+          ],
+          diagnostics: [],
+        });
+        expect(
+          composed.reader.resolve(materializationId)?.mcpServers[0]?.server,
+        ).toEqual(described.pinned);
+      } finally {
+        await rm(dataRoot, { recursive: true, force: true });
+      }
+    });
+
     it('refuses a request whose trusted account changed after its last account read was taken', async () => {
       const accountDescriptor: CatalogMaterializationMcpServerDescriptor = {
         kind: 'mcp_server',

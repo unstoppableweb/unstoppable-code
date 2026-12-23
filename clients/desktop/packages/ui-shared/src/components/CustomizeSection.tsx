@@ -97,6 +97,7 @@ export function CustomizeSection({
               <ControlButton
                 type="button"
                 presentation="section-heading-toggle"
+                appearance={{ placement: 'heading' }}
                 aria-expanded={!collapsed}
                 aria-controls={`${domId}-body`}
                 data-testid={`${domId}-toggle`}

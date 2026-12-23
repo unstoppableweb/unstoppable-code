@@ -1,4 +1,7 @@
-import { CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT } from './cloud-account-custody';
+import {
+  CLOUD_ACCOUNT_CUSTODY_UNAVAILABLE_REASONS,
+  CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+} from './cloud-account-custody';
 import { z } from 'zod';
 import {
   defineCanopyInstruction,
@@ -71,6 +74,20 @@ export const CloudAccountStatusSchema = z.strictObject({
 export type CloudAccountSummary = z.output<typeof CloudAccountSummarySchema>;
 export type CloudAccountStatus = z.output<typeof CloudAccountStatusSchema>;
 
+/**
+ * The daemon's own login (CAN-10811): `connectWithKey`, `disconnect` (its
+ * sign-out) and `status.get`, for every same-user connection that is not a
+ * window (the CLI, ordinary and proven peers). Mike accepted same-user trust
+ * for provisioning and clearing the daemon's credential (q-43 B), for every
+ * caller with daemon-controlled access (core-daemon q-73/q-75). Custody
+ * reads, `provision`, `refresh`, `resetUnreadable` and `signIn.step` stay
+ * with the trusted grant. Remote Control and any forwarder of remote input
+ * must not pass these operations through (Mike, q-14): the daemon cannot
+ * tell a forwarded call from its forwarder's own.
+ */
+export const CLOUD_ACCOUNT_SIGN_IN_GRANT =
+  'core.integration.cloudAccount.signIn' as const;
+
 export const CoreCloudAccountSignInStartParamsSchema = z.strictObject({});
 export const CoreCloudAccountSignInStartResultSchema = z.strictObject({
   account: CloudAccountSummarySchema,
@@ -82,13 +99,19 @@ export const CoreCloudAccountSignInCancelResultSchema = z.strictObject({});
 
 export const CoreCloudAccountConnectWithKeyParamsSchema = z.strictObject({
   apiKey: z.string().min(1).max(4096).meta({ writeOnly: true }),
+  /**
+   * Replace another account the daemon holds (CAN-10811). Without it a held
+   * account answers `accountHeld` before any probe; the same key reconnects.
+   * The launching desktop's trusted connection always replaces, as in v1.
+   */
+  replace: z.boolean().optional(),
 });
 export const CoreCloudAccountConnectWithKeyResultSchema = z.strictObject({
   account: CloudAccountSummarySchema,
 });
 
 export const CoreCloudAccountDisconnectParamsSchema = z.strictObject({
-  /** From custody.get; a disconnect without it is answered `fenceRequired`. */
+  /** From status.get; a disconnect without it is answered `fenceRequired`. */
   expectedCredentialGeneration: z.number().int().nonnegative().optional(),
 });
 export const CoreCloudAccountDisconnectResultSchema = z.strictObject({
@@ -125,6 +148,7 @@ export const CORE_CLOUD_ACCOUNT_SIGN_IN_CANCEL_ERROR_CODES = [
 ] as const;
 
 export const CORE_CLOUD_ACCOUNT_CONNECT_WITH_KEY_ERROR_CODES = [
+  'core.integration.cloudAccount.accountHeld',
   'core.integration.cloudAccount.keyRejected',
   'core.integration.cloudAccount.missingCapabilities',
   'core.integration.cloudAccount.providerUnreachable',
@@ -155,14 +179,20 @@ export type CoreCloudAccountResetUnreadableResult = z.output<
   typeof CoreCloudAccountResetUnreadableResultSchema
 >;
 
+const SIGN_IN_GRANTS = [
+  'core.integration.write',
+  CLOUD_ACCOUNT_SIGN_IN_GRANT,
+] as const;
+
 /**
  * The desktop cloud account (CAN-4168). The daemon serves `connectWithKey`,
  * `disconnect` and `resetUnreadable` over its own account record where
  * account authority is selected (CAN-6997), and `signIn.step` (CAN-9905):
  * every Cloud request of the desktop's sign-in, which the desktop commits to
- * its own record and then provisions the daemon from. `signIn.start` and
- * `signIn.cancel` stay defined, not served. On the web the account is the
- * hosted session, so the web core does not serve them.
+ * its own record and then provisions the daemon from. CAN-10811 opens
+ * `connectWithKey` and `disconnect` to the daemon's own login callers.
+ * `signIn.start` and `signIn.cancel` stay defined, not served. On the web
+ * the account is the hosted session, so the web core does not serve them.
  */
 export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
@@ -192,6 +222,10 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: ['core.integration.write'],
     }),
+    // CAN-10811: under the sign-in grant, with `replace` and `accountHeld`.
+    // Neither needs a version: an optional field and an added code
+    // (protocol README, "Operation versions"), and every v1 caller holds
+    // the trusted grant, whose implicit replace is unchanged.
     'core.integration.cloudAccount.connectWithKey': defineCanopyInstruction({
       plane: 'core',
       domain: 'integration',
@@ -203,10 +237,7 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
         CORE_CLOUD_ACCOUNT_CONNECT_WITH_KEY_ERROR_CODES,
       ),
       idempotency: 'keyed',
-      requiredGrants: [
-        'core.integration.write',
-        CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
-      ],
+      requiredGrants: SIGN_IN_GRANTS,
     }),
     'core.integration.cloudAccount.disconnect': defineCanopyInstruction({
       plane: 'core',
@@ -221,10 +252,8 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
       // A clear that may have committed is never replayed: without its
       // generation fence, a replay would clear a later replacement (CAN-6997).
       idempotency: 'none',
-      requiredGrants: [
-        'core.integration.write',
-        CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
-      ],
+      // CAN-10811: the daemon's sign-out; the trusted peer holds it too.
+      requiredGrants: SIGN_IN_GRANTS,
     }),
     'core.integration.cloudAccount.resetUnreadable': defineCanopyInstruction({
       plane: 'core',
@@ -304,6 +333,41 @@ const CloudAccountReadErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
+export const CoreCloudAccountStatusGetParamsSchema = z.strictObject({});
+/**
+ * The daemon's account for its login clients (CAN-10811): never the key or
+ * its digest. Unreadable custody is a state here, not a failure.
+ */
+export const CoreCloudAccountStatusGetResultSchema = z.strictObject({
+  /** The build's Cloud origin; null when it has none. */
+  baseUrl: z.string().min(1).max(2048).nullable(),
+  custody: z.strictObject({
+    state: z.enum(['active', 'inactive', 'unavailable']),
+    /** Only with state `unavailable`. */
+    unavailableReason: z
+      .enum(CLOUD_ACCOUNT_CUSTODY_UNAVAILABLE_REASONS)
+      .optional(),
+  }),
+  kind: z.enum(CLOUD_ACCOUNT_KINDS),
+  /** The fence `disconnect` takes; null while custody cannot be read. */
+  credentialGeneration: z.number().int().min(0).nullable(),
+  sessionExpired: z.boolean(),
+  /**
+   * Cloud refused the stored key (a 401 or 403) until a later check accepts
+   * it; the account stays held. Also true while `sessionExpired`.
+   */
+  credentialRefused: z.boolean(),
+  accountId: OpaqueIdSchema.nullable(),
+  email: z.string().max(512).nullable(),
+  name: z.string().max(512).nullable(),
+  personalOrganizationId: OpaqueIdSchema.nullable(),
+  organizations: z.array(CloudAccountOrganizationSchema).max(500),
+});
+
+export type CoreCloudAccountStatusGetResult = z.output<
+  typeof CoreCloudAccountStatusGetResultSchema
+>;
+
 /**
  * Credential-free reads of the build's Cloud (CAN-9905): the endpoint the
  * daemon was built with, and that server's sign-in methods. Neither reads
@@ -336,3 +400,22 @@ export const CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     }),
   },
 );
+
+/**
+ * CAN-10811: the daemon's account for its own login clients (the CLI's
+ * `account status`), served beside `connectWithKey` and `disconnect`.
+ */
+export const CORE_CLOUD_ACCOUNT_SIGN_IN_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.integration.cloudAccount.status.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreCloudAccountStatusGetParamsSchema,
+      result: CoreCloudAccountStatusGetResultSchema,
+      error: CloudAccountReadErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: ['core.integration.read', CLOUD_ACCOUNT_SIGN_IN_GRANT],
+    }),
+  });

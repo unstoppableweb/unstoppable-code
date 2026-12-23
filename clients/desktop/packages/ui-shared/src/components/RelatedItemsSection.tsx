@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { ListRow } from '../primitives/ListRow';
 import type { JSX, ReactNode } from 'react';
 import type { UnifiedEntryKind } from '@canopy/protocol/unified-entry';
 import { CUSTOMIZE_ROW_GRID_CLASS } from '../lib/customize-grid';
@@ -48,10 +48,28 @@ interface RelatedItemsSectionProps {
   footer?: ReactNode;
 }
 
+/** The row's second line: the subtitle, then why the item is related. */
+function relatedItemDescription(
+  item: RelatedItemRow,
+  list: boolean,
+): ReactNode {
+  const reason = list && !item.reasonInline ? undefined : item.reason;
+  if (!item.subtitle && !reason) return undefined;
+  return (
+    <>
+      {item.subtitle && (
+        <span className={item.subtitleReplayClass}>{item.subtitle}</span>
+      )}
+      {item.subtitle && reason && ' · '}
+      {reason}
+    </>
+  );
+}
+
 /**
  * Sectioned list of related items shown on skill, plugin, and pipeline detail
  * surfaces. Follows the pipeline-settings section idiom (heading, optional
- * description, bordered rows) so it reads natively on every host. Renders a
+ * description, rows) so it reads natively on every host. Renders a
  * small empty state when there are no items; renders nothing while loading so
  * the empty state never flashes.
  */
@@ -81,109 +99,70 @@ export function RelatedItemsSection({
           {emptyLabel}
         </p>
       ) : (
-        // `list` rows are the Customize list's row cards (CAN-4261): an
-        // avatar, the name with its tinted type, the inset rounded hover,
-        // in the same two-column grid as Installed and Browse.
+        // `list` rows sit in the same grid as Installed and Browse (CAN-4261):
+        // an avatar and the name with its tinted type.
         <div className="@container">
           <div
             data-testid={`${testId}-rows`}
             className={list ? CUSTOMIZE_ROW_GRID_CLASS : 'flex flex-col gap-2'}
           >
             {items.map((item) => (
-              <ControlButton
+              <ListRow
                 key={item.key}
-                type="button"
+                size="lg"
                 onClick={item.onOpen}
                 data-testid={`${testId}-item-${item.key}`}
-                // `hover:bg-subtle` is the app's row hover (MenuItem,
-                // the sidebar rows, SidebarPageNav), and it lives here rather
-                // than at a call site: hosts render this primitive as-is, and a
-                // restyling class on a shared component is a design-lint error.
-                presentation="customize-related-item"
-                appearance={{ list }}
-              >
-                {list && item.icon === undefined && item.logo !== undefined && (
-                  <span
-                    data-testid={`${testId}-item-${item.key}-avatar`}
-                    className={`flex shrink-0${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
-                  >
-                    {item.logo}
-                  </span>
-                )}
-                {list && item.icon === undefined && item.logo === undefined && (
-                  <span
-                    data-testid={`${testId}-item-${item.key}-avatar`}
-                    className={`flex shrink-0${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
-                  >
-                    <McpServerLogo
-                      size={28}
-                      fallback="monogram"
-                      name={item.title}
-                      shape="circle"
-                      fit="contain"
-                    />
-                  </span>
-                )}
-                {item.icon !== undefined && (
-                  <div className="shrink-0 w-8 h-8 rounded-lg bg-accent-subtle flex items-center justify-center text-m">
-                    {item.icon || '⚡'}
-                  </div>
-                )}
-                <div className="min-w-0 flex-1">
-                  <div
-                    className={`flex items-center ${list ? 'gap-1.5' : 'gap-2'}`}
-                  >
-                    <span
-                      className={`min-w-0 truncate text-s font-medium fg-primary${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
-                    >
-                      {item.title}
+                icon={
+                  item.icon !== undefined ? (
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-subtle text-m">
+                      {item.icon || '⚡'}
                     </span>
-                    {item.badge && item.kind && (
-                      <MarketplaceTypeLabel
-                        kind={item.kind}
-                        label={item.badge}
-                      />
-                    )}
-                    {item.badge &&
-                      !item.kind &&
-                      (list ? (
-                        <span className="shrink-0 text-xs fg-secondary">
-                          {item.badge}
-                        </span>
-                      ) : (
-                        <Badge>{item.badge}</Badge>
-                      ))}
-                    {item.sourceLabel && (
-                      <PipelineSourceLabel>
-                        {item.sourceLabel}
-                      </PipelineSourceLabel>
-                    )}
-                  </div>
-                  {(item.subtitle ||
-                    (list && item.reasonInline && item.reason)) && (
-                    <p
-                      className={`mt-0.5 truncate text-xs ${list ? 'fg-tertiary' : 'fg-secondary'}`}
+                  ) : list ? (
+                    <span
+                      data-testid={`${testId}-item-${item.key}-avatar`}
+                      className={`flex${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
                     >
-                      {item.subtitle && (
-                        <span className={item.subtitleReplayClass}>
-                          {item.subtitle}
-                        </span>
+                      {item.logo ?? (
+                        <McpServerLogo
+                          size={28}
+                          fallback="monogram"
+                          name={item.title}
+                          shape="circle"
+                          fit="contain"
+                        />
                       )}
-                      {list && item.reasonInline && item.reason && (
-                        <>
-                          {item.subtitle && ' · '}
-                          {item.reason}
-                        </>
-                      )}
-                    </p>
+                    </span>
+                  ) : undefined
+                }
+                description={relatedItemDescription(item, list)}
+              >
+                <span
+                  className={`flex min-w-0 items-center ${list ? 'gap-1.5' : 'gap-2'}`}
+                >
+                  <span
+                    className={`min-w-0 truncate font-medium${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+                  >
+                    {item.title}
+                  </span>
+                  {item.badge && item.kind && (
+                    <MarketplaceTypeLabel kind={item.kind} label={item.badge} />
                   )}
-                  {item.reason && !list && (
-                    <p className="text-xs fg-secondary mt-0.5 truncate">
-                      {item.reason}
-                    </p>
+                  {item.badge &&
+                    !item.kind &&
+                    (list ? (
+                      <span className="shrink-0 text-xs fg-secondary">
+                        {item.badge}
+                      </span>
+                    ) : (
+                      <Badge>{item.badge}</Badge>
+                    ))}
+                  {item.sourceLabel && (
+                    <PipelineSourceLabel>
+                      {item.sourceLabel}
+                    </PipelineSourceLabel>
                   )}
-                </div>
-              </ControlButton>
+                </span>
+              </ListRow>
             ))}
           </div>
         </div>

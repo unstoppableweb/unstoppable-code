@@ -83,6 +83,7 @@ import {
   stageTurn,
 } from '../../agent-runs/turn-worker-host';
 import { sharedApprovalDaemon } from '../../__tests__/helpers/in-memory-approval-daemon';
+import { registerDaemonAgentTurnRouteSuite } from '../../canopy-runtime/__tests__/daemon-agent-turn-route-suite';
 import {
   ApprovalRequestEndedError,
   requestApprovalDecision,
@@ -795,6 +796,28 @@ describe('turn control on the worker (CAN-9115)', () => {
     run.settle('completed');
   });
 
+  // CAN-9909: the production worker adapter (no `loadRuns`) keeps a turn main
+  // staged on its own worker; it is never forwarded to core-daemon.
+  it('a hook turn main staged runs on its worker and its Stop applies there', async () => {
+    const run = await beginChatTurnRun({
+      ...request,
+      initiationSource: 'hook',
+    });
+    await run.execute(() => undefined);
+    const { active } = poolStops();
+    expect(
+      stopActiveChatTurn(buildStopKey('ws', 'wt', 'chat'), 'message'),
+    ).toBe(true);
+    expect(active).toHaveBeenCalledWith(
+      sessionManager.buildSessionKey('ws', 'wt', 'chat'),
+      'message',
+    );
+    const recorded = await recordedControls(1);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({ status: 'completed' });
+    run.settle('completed');
+  });
+
   it('a Stop naming input the provider picked up stops that turn, though the run keeps its first id', async () => {
     const run = await liveRun();
     const { active } = poolStops();
@@ -1426,3 +1449,5 @@ describe('a policy or AI gateway change while a turn is prepared (CAN-9961)', ()
     await applyEnforcedSettings(null);
   });
 });
+
+registerDaemonAgentTurnRouteSuite();

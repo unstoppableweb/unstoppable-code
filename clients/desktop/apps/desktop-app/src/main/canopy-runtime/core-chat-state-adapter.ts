@@ -12,11 +12,14 @@ import { isLegacyChatEvent } from './daemon-chat-events-route';
 import { legacyChatStateEvent } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import { logMainProcessError } from '../lib/main-process-logging';
 import type {
+  CanopyCallerDescriptor,
   CanopyQueryHandlerMap,
   CanopyQueryResult,
   CanopyStreamCursor,
   CanopyWorkspaceScope,
   CoreChatNoBillingSource,
+  CoreChatRefusedInput,
+  CoreChatRuntimeTurn,
   CoreChatTabSettings,
   CoreChatTabUsage,
   CoreChatTodoItem,
@@ -46,7 +49,7 @@ import {
   desktopChatReader,
   LOCAL_DESKTOP_AUTHORITY_ID,
 } from './desktop-runtime-identity';
-import { chatDisplayLabel } from '@canopy/protocol';
+import { chatDisplayLabel, chatTabLabel } from '@canopy/protocol';
 import type { ChatEventReplayLog } from '@canopy/core-runtime/node/chat/state/services/chat-event-replay-log';
 import { unservedRevision } from './core-chat-read-adapter';
 import { canonicalDaemonChatScope } from '../lib/cowork-migration-map';
@@ -193,7 +196,40 @@ export function projectChatNoBillingSource(
 ): CoreChatNoBillingSource | undefined {
   const state = tab.aiCreditsNoBillingSource;
   if (!state || !isUsageProvider(state.provider)) return undefined;
-  return { provider: state.provider, detectedAt: usageCount(state.detectedAt) };
+  return {
+    provider: state.provider,
+    detectedAt: usageCount(state.detectedAt),
+    ...(state.userMessageId === undefined
+      ? {}
+      : { userMessageId: state.userMessageId }),
+    ...(state.signInResolves === true ? { signInResolves: true } : {}),
+    ...ownerOf(state.billingOwner),
+    ...(state.stamped === true ? { stamped: true } : {}),
+  };
+}
+
+function projectChatRefusedInputs(
+  tab: PersistedChatTab,
+): CoreChatRefusedInput[] | undefined {
+  const entries = (tab.aiCreditsRefusedInputs ?? []).flatMap((entry) =>
+    typeof entry.userMessageId === 'string' &&
+    entry.userMessageId !== '' &&
+    typeof entry.detectedAt === 'number' &&
+    isUsageProvider(entry.provider)
+      ? [
+          {
+            userMessageId: entry.userMessageId,
+            provider: entry.provider,
+            detectedAt: usageCount(entry.detectedAt),
+            ...(entry.signInResolves === true
+              ? { signInResolves: true as const }
+              : {}),
+            ...ownerOf(entry.billingOwner),
+          },
+        ]
+      : [],
+  );
+  return entries.length === 0 ? undefined : entries.slice(-16);
 }
 
 function projectChatTabExtras(
@@ -206,6 +242,7 @@ function projectChatTabExtras(
   | 'usage'
   | 'usageLimit'
   | 'noBillingSource'
+  | 'refusedInputs'
   | 'facts'
 > {
   if ((tab.kind ?? 'chat') !== 'chat') return {};
@@ -214,6 +251,7 @@ function projectChatTabExtras(
   const usage = projectChatTabUsage(tab.usage);
   const usageLimit = projectChatUsageLimit(tab);
   const noBillingSource = projectChatNoBillingSource(tab);
+  const refusedInputs = projectChatRefusedInputs(tab);
   return {
     settings: projectChatTabSettings(tab),
     ...(todos === undefined ? {} : { todos }),
@@ -221,6 +259,7 @@ function projectChatTabExtras(
     ...(usage === undefined ? {} : { usage }),
     ...(usageLimit === undefined ? {} : { usageLimit }),
     ...(noBillingSource === undefined ? {} : { noBillingSource }),
+    ...(refusedInputs === undefined ? {} : { refusedInputs }),
     facts: projectChatTabFacts(tab),
   };
 }
@@ -414,6 +453,7 @@ export function createCoreChatStateAdapter(
               customTitle: tab.customTitle,
               fallback: tab.title,
             }),
+            tabLabel: chatTabLabel(tab),
             state: listState(snapshot.runtimeByChatId[tab.id]?.status),
             revision: snapshot.revision,
             createdAt: tab.createdAt,
@@ -449,6 +489,31 @@ export function createCoreChatStateAdapter(
 }
 
 /**
+ * One daemon chat scope as the compatibility port reads it, plus each
+ * chat's canonical turn summary, which main's chat state view has no place
+ * for (CAN-9908: the session snapshot's summary rows render it).
+ */
+export async function readDaemonChatScopeSnapshot(
+  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
+  scope: { projectId: string; worktreeId: string },
+  caller: CanopyCallerDescriptor,
+): Promise<{
+  state: ChatStateSnapshot;
+  turnByChatId: Readonly<Record<string, CoreChatRuntimeTurn>>;
+}> {
+  await qualifyReviewScope(scope.projectId);
+  const snapshot = await dispatcher.query(
+    'core.chat.snapshot.get',
+    { scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId } },
+    { caller },
+  );
+  const turnByChatId: Record<string, CoreChatRuntimeTurn> = {};
+  for (const [chatId, runtime] of Object.entries(snapshot.runtimeByChatId))
+    if (runtime.turn) turnByChatId[chatId] = runtime.turn;
+  return { state: daemonChatSnapshot(snapshot), turnByChatId };
+}
+
+/**
  * The installed compatibility port on a daemon-owned build. IPC itself still
  * uses each window's caller, capture and delivery barriers. Direct port users
  * have no window identity, so use main's own principal and never invent one.
@@ -458,16 +523,14 @@ export function createDaemonChatStatePort(
 ): ChatStateCommandPort {
   const caller = desktopChatReader('chat-state-port');
   const port: ChatStateCommandPort = {
-    getState: async ({ projectId: workspaceId, worktreeId }) => {
-      await qualifyReviewScope(workspaceId);
-      return daemonChatSnapshot(
-        await dispatcher.query(
-          'core.chat.snapshot.get',
-          { scope: { workspaceId, worktreeId } },
-          { caller },
-        ),
-      );
-    },
+    getState: async ({ projectId, worktreeId }) =>
+      (
+        await readDaemonChatScopeSnapshot(
+          dispatcher,
+          { projectId, worktreeId },
+          caller,
+        )
+      ).state,
     getTranscriptPage: async ({
       projectId: workspaceId,
       worktreeId,
@@ -640,4 +703,11 @@ export function createDaemonChatStatePort(
     },
   };
   return port;
+}
+
+/** CAN-5727: a refusal's billed wallet, when it is within the wire bound. */
+function ownerOf(owner: unknown): { billingOwner?: string } {
+  return typeof owner === 'string' && owner.length > 0 && owner.length <= 80
+    ? { billingOwner: owner }
+    : {};
 }

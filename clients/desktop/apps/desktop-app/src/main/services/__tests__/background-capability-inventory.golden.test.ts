@@ -2300,7 +2300,12 @@ describe('CAN-9913 evict8: Collection entries fail closed for this computer’s 
       route =
         await import('../../canopy-runtime/daemon-collection-entry-route');
     });
-  });
+    // The route loads its receipt responder on first use, after the isolated
+    // registry above is gone, so that whole module graph loads again. Load it
+    // here, under this hook's own timeout, so the first receipt case doesn't
+    // spend its budget on a cold module load.
+    await import('../../canopy-runtime/collection-receipt-responder');
+  }, 60_000);
   afterAll(() => {
     jest.resetModules();
   });

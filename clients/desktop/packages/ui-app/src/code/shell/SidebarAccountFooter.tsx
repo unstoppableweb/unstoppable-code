@@ -1,11 +1,20 @@
 'use client';
 
 import { ControlButton } from '@canopy/ui-shared/components';
-import { SidebarAccountRowSurface } from '@canopy/ui-shared/components';
 import { Dot, type DotTone } from '@canopy/ui-shared/primitives/Badge';
-import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FocusEvent,
+  type JSX,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import {
   DisplayAvatar,
+  HoverCard,
   Menu,
   RailIconButton,
   Surface,
@@ -16,6 +25,24 @@ import {
   SettingsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  SidebarAccountUsageCard,
+  SidebarAccountUsageRow,
+} from './SidebarAccountUsage';
+import {
+  sidebarAccountUsageSummary,
+  sidebarUsagePoolAccountsWithoutUsage,
+  type SidebarAccountUsage,
+} from './sidebar-account-usage';
+
+/** Pointer rest before the usage card opens, and the grace to cross onto it. */
+const USAGE_CARD_OPEN_DELAY_MS = 300;
+const USAGE_CARD_CLOSE_GRACE_MS = 150;
+/**
+ * Focus landing on the account button this soon after its menu closed is the
+ * menu handing focus back, not a person tabbing in: the card stays closed.
+ */
+const MENU_FOCUS_RETURN_WINDOW_MS = 250;
 
 /**
  * The sidebar's bottom-pinned account footer — trigger row + upward menu —
@@ -62,6 +89,12 @@ export interface SidebarAccountFooterProps {
    * matches everything the row visibly says.
    */
   readonly subtitleLabel?: string;
+  /**
+   * Connected agent accounts and their usage (CAN-10774): a line of logos and
+   * percentages under the name, and a card above the row on hover or
+   * keyboard focus. Omitted, `null` or no accounts: the row is unchanged.
+   */
+  readonly usage?: SidebarAccountUsage | null;
   readonly attention?: SidebarAccountAttention | null;
   /** Compact icon actions rendered to the right of the row (desktop: Feedback, Settings). */
   readonly railActions?: ReactNode;
@@ -151,6 +184,7 @@ export function SidebarAccountRow({
   identity,
   subtitle,
   subtitleLabel,
+  usage = null,
   attention = null,
   railActions,
   menu,
@@ -167,11 +201,20 @@ export function SidebarAccountRow({
     : identity.name.trim() || signedOutLabel;
   // Literal placement, so the design-system lint can read the menu's width.
   const menuWidthClassName = menuWidth === 'compact' ? 'w-56' : 'w-64';
-  const [open, setOpen] = useState(false);
+  const [open, setMenuOpen] = useState(false);
+  const menuClosedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const setOpen = (next: boolean): void => {
+    if (!next) menuClosedAtRef.current = Date.now();
+    setMenuOpen(next);
+  };
   // The URL that failed to load, so a later, different URL still renders.
   const [failedImage, setFailedImage] = useState<string | null>(null);
   const rowRef = useRef<HTMLDivElement>(null);
+  const surfaceRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const usageAccounts = usage?.accounts ?? [];
+  const usageCard = useSidebarUsageCard(usageAccounts.length > 0 && !open);
+  useSidebarUsageReads(usage, usageCard.open);
   const menuId = useId();
   const labelId = useId();
   const attentionMask = attention
@@ -192,8 +235,10 @@ export function SidebarAccountRow({
     isDisplayableAvatarUrl(identity.image);
   // A person's name and avatar are private. An `aria-label` would carry a person's name as a recorded attribute, so
   // the trigger takes its name from a hidden label that is blocked for people.
+  const usageSummary =
+    usageAccounts.length > 0 ? sidebarAccountUsageSummary(usageAccounts) : null;
   const accessibleLabel = identity.signedIn
-    ? [displayName, subtitleLabel, attention?.label]
+    ? [displayName, subtitleLabel, usageSummary, attention?.label]
         .filter((part): part is string => !!part)
         .join(', ')
     : null;
@@ -204,21 +249,46 @@ export function SidebarAccountRow({
         ref={rowRef}
         className="group/sidebar-item flex w-full items-center gap-0"
       >
-        <SidebarAccountRowSurface
+        <div
+          className="min-w-0 flex-1"
+          ref={surfaceRef}
           data-testid={testIds?.listItem ?? 'sidebar-account-list-item'}
-          tall={Boolean(subtitle)}
+          onMouseEnter={usageCard.pointerEnter}
+          onMouseLeave={usageCard.pointerLeave}
         >
           <ControlButton
             ref={triggerRef}
-            onClick={() => setOpen((value) => !value)}
+            onClick={() => {
+              usageCard.close();
+              setOpen(!open);
+            }}
+            onFocus={(event) => {
+              if (
+                Date.now() - menuClosedAtRef.current >=
+                MENU_FOCUS_RETURN_WINDOW_MS
+              ) {
+                usageCard.focus(event);
+              }
+            }}
+            onBlur={usageCard.blur}
+            onKeyDown={usageCard.keyDown}
             data-testid={testIds?.row ?? 'sidebar-account-row'}
             {...rowAttributes}
             aria-expanded={open}
             aria-haspopup="menu"
             aria-controls={open ? menuId : undefined}
             aria-labelledby={accessibleLabel === null ? undefined : labelId}
-            aria-label={accessibleLabel === null ? signedOutLabel : undefined}
-            presentation="sidebar-account-picker"
+            aria-label={
+              accessibleLabel === null
+                ? [signedOutLabel, usageSummary]
+                    .filter((part): part is string => !!part)
+                    .join(', ')
+                : undefined
+            }
+            presentation="sidebar-nav"
+            appearance={{
+              height: subtitle || usageAccounts.length > 0 ? 'tall' : 'row',
+            }}
           >
             <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center fg-secondary">
               {identity.signedIn ? (
@@ -263,6 +333,9 @@ export function SidebarAccountRow({
                 {identity.signingIn ? 'Logging in…' : displayName}
               </span>
               {subtitle}
+              {usageAccounts.length > 0 ? (
+                <SidebarAccountUsageRow accounts={usageAccounts} />
+              ) : null}
             </span>
           </ControlButton>
           {accessibleLabel === null ? null : (
@@ -270,7 +343,7 @@ export function SidebarAccountRow({
               {accessibleLabel}
             </span>
           )}
-        </SidebarAccountRowSurface>
+        </div>
         {railActions === undefined ? null : (
           // The rail's buttons line up 2px in from the edge, in the same
           // column as every sidebar row's controls.
@@ -279,6 +352,40 @@ export function SidebarAccountRow({
           </span>
         )}
       </div>
+      {usage !== null && usageAccounts.length > 0 ? (
+        <HoverCard
+          open={usageCard.open}
+          anchorRef={surfaceRef}
+          placement="above"
+          interactive
+          onMouseEnter={usageCard.cardPointerEnter}
+          onMouseLeave={usageCard.cardPointerLeave}
+          elevation="menu"
+          surfacePadding="card"
+          surfaceWidth="preview-card"
+          dataTestId="sidebar-account-usage-hover-card"
+          content={
+            <SidebarAccountUsageCard
+              usage={{
+                ...usage,
+                onManage: () => {
+                  usageCard.close();
+                  usage.onManage();
+                },
+                ...(usage.onReconnect
+                  ? {
+                      onReconnect: (accountKey: string) => {
+                        usageCard.close();
+                        usage.onReconnect?.(accountKey);
+                      },
+                    }
+                  : {}),
+              }}
+              nowMs={usageCard.openedAt}
+            />
+          }
+        />
+      ) : null}
       <Menu
         id={menuId}
         open={open}
@@ -299,6 +406,134 @@ export function SidebarAccountRow({
       </Menu>
     </div>
   );
+}
+
+/**
+ * Asks the host for usage when the card opens, and when the row shows pool
+ * accounts with no share yet: on mount and each time that set changes
+ * (CAN-10871). The host decides whether a read is due.
+ */
+function useSidebarUsageReads(
+  usage: SidebarAccountUsage | null | undefined,
+  cardOpen: boolean,
+): void {
+  const latest = useRef(usage);
+  useEffect(() => {
+    latest.current = usage;
+  });
+  const withoutUsage = sidebarUsagePoolAccountsWithoutUsage(
+    usage?.accounts ?? [],
+  );
+  useEffect(() => {
+    if (withoutUsage !== '') latest.current?.onPoolUsageMissing?.();
+  }, [withoutUsage]);
+  useEffect(() => {
+    if (cardOpen) latest.current?.onOpen?.();
+  }, [cardOpen]);
+}
+
+interface SidebarUsageCardController {
+  readonly open: boolean;
+  /** When the card last opened; its relative times are read against it. */
+  readonly openedAt: number;
+  readonly pointerEnter: () => void;
+  readonly pointerLeave: () => void;
+  readonly cardPointerEnter: () => void;
+  readonly cardPointerLeave: () => void;
+  readonly focus: (event: FocusEvent<HTMLButtonElement>) => void;
+  readonly blur: () => void;
+  readonly keyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
+  readonly close: () => void;
+}
+
+/**
+ * Opens the usage card on pointer rest over the account row or keyboard
+ * focus on its button, and keeps it while the pointer crosses onto the card.
+ * The card is read-only for the keyboard: the button keeps Enter, Space and
+ * its menu state, and Escape closes the card. `enabled` false (no accounts,
+ * or the menu is open) closes it and keeps it closed.
+ */
+function useSidebarUsageCard(enabled: boolean): SidebarUsageCardController {
+  const [open, setOpen] = useState(false);
+  const [openedAt, setOpenedAt] = useState(() => Date.now());
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Only the card: a pointer resting on the row must not keep a card that
+  // keyboard focus opened once focus has moved on.
+  const pointerInCardRef = useRef(false);
+  const clearTimer = (): void => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = null;
+  };
+  const show = (): void => {
+    clearTimer();
+    if (!enabled) return;
+    setOpenedAt(Date.now());
+    setOpen(true);
+  };
+  const close = (): void => {
+    clearTimer();
+    setOpen(false);
+  };
+  useEffect(() => {
+    if (enabled) return;
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = null;
+    setOpen(false);
+  }, [enabled]);
+  useEffect(
+    () => (): void => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+  const shown = open && enabled;
+  // The card can close under the pointer (its own buttons, the menu), and
+  // then no mouseleave reaches it: a hidden card never holds the pointer.
+  useEffect(() => {
+    if (!shown) pointerInCardRef.current = false;
+  }, [shown]);
+  const pointerEnter = (): void => {
+    if (!enabled) return;
+    clearTimer();
+    if (open) return;
+    timerRef.current = setTimeout(show, USAGE_CARD_OPEN_DELAY_MS);
+  };
+  const pointerLeave = (): void => {
+    clearTimer();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      setOpen(false);
+    }, USAGE_CARD_CLOSE_GRACE_MS);
+  };
+  return {
+    open: shown,
+    openedAt,
+    pointerEnter,
+    pointerLeave,
+    cardPointerEnter: () => {
+      pointerInCardRef.current = true;
+      pointerEnter();
+    },
+    cardPointerLeave: () => {
+      pointerInCardRef.current = false;
+      pointerLeave();
+    },
+    focus: (event) => {
+      if (event.currentTarget.matches(':focus-visible')) show();
+    },
+    blur: () => {
+      // A press on the card's own buttons blurs the account button first;
+      // the pointer is over the card then, and the card stays for the click.
+      if (!pointerInCardRef.current) close();
+    },
+    keyDown: (event) => {
+      if (event.key === 'Escape' && open) {
+        event.stopPropagation();
+        close();
+      }
+    },
+    close,
+  };
 }
 
 /**
@@ -373,8 +608,6 @@ export function SidebarAccountRailActions({
       {onFeedback ? (
         <RailIconButton
           icon={RaisedHandIcon}
-          tone="secondary"
-          hoverSurface
           onClick={onFeedback}
           aria-label="Send feedback"
           aria-haspopup="dialog"
@@ -386,8 +619,6 @@ export function SidebarAccountRailActions({
       {onSettings ? (
         <RailIconButton
           icon={SettingsIcon}
-          tone="secondary"
-          hoverSurface
           onClick={onSettings}
           aria-label="Settings"
           aria-pressed={settingsOpen}

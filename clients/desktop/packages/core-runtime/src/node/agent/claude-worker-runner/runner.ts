@@ -7,6 +7,7 @@ import {
   CORE_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
   CORE_AGENT_CLAUDE_WORKER_STREAM_DEFINITIONS,
   WORKER_AGENT_CLAUDE_WORKER_ERRORS,
+  WORKER_AGENT_CLAUDE_WORKER_RETRYABLE_ERRORS,
   WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
@@ -47,6 +48,10 @@ import {
   parseStructuredOutputSchema,
   validateStructuredOutputReport,
 } from './schema-validation';
+import {
+  ClaudeWorkerSignInRefusedError,
+  type ClaudeWorkerSignInWork,
+} from './sign-in';
 import {
   ClaudeWorkerSpawnConfirmedNoTerminalError,
   ClaudeWorkerSpawnLifecycle,
@@ -98,14 +103,21 @@ const RESOURCE_EXHAUSTED_MESSAGE =
 
 type CoreErrorCode = `core.${string}.${string}`;
 
-type FailureReason =
-  | 'disabled'
-  | 'sign_in_required'
-  | 'launch_failed'
-  | 'startup_timeout'
-  | 'timeout'
-  | 'invalid_output'
-  | 'failed';
+const SIGN_IN_REFUSAL_CODES = {
+  sign_in_required: 'worker.agent.claudeWorkerSignInRequired',
+  sign_in_unchecked: 'worker.agent.claudeWorkerSignInUnchecked',
+  sign_in_unsupported: 'worker.agent.claudeWorkerSignInUnsupported',
+} as const;
+
+const [, SIGN_IN_UNCHECKED_MESSAGE] =
+  WORKER_AGENT_CLAUDE_WORKER_ERRORS['worker.agent.claudeWorkerSignInUnchecked'];
+const [, SIGN_IN_UNSUPPORTED_MESSAGE] =
+  WORKER_AGENT_CLAUDE_WORKER_ERRORS[
+    'worker.agent.claudeWorkerSignInUnsupported'
+  ];
+
+type FailureReason = NonNullable<CoreAgentClaudeWorkerSnapshot['reason']>;
+type FailureCause = FailureReason | ClaudeWorkerSignInRefusedError['reason'];
 
 type SettledOutcome = (
   | {
@@ -116,7 +128,7 @@ type SettledOutcome = (
     }
   | {
       readonly status: 'failure' | 'interrupted';
-      readonly reason: FailureReason;
+      readonly reason: FailureCause;
       readonly errorMessage: string;
       readonly finalText: string;
       readonly usage: WorkerAgentHelperUsage;
@@ -132,6 +144,7 @@ type SettledOutcome = (
 };
 
 interface StagedRun {
+  readonly signInWork: ClaudeWorkerSignInWork;
   readonly workerRunId: string;
   readonly ownerPrincipalId: string;
   readonly params: CoreAgentClaudeWorkerStageParams;
@@ -222,7 +235,11 @@ function workerCodedError(
     kind,
     code,
     message,
-    retry: { kind: 'never' },
+    retry: {
+      kind: WORKER_AGENT_CLAUDE_WORKER_RETRYABLE_ERRORS.has(code)
+        ? 'same_idempotency_key'
+        : 'never',
+    },
   });
 }
 
@@ -253,12 +270,13 @@ function coreError(
     | 'unavailable',
   code: CoreErrorCode | undefined,
   message: string,
+  retry: 'never' | 'same_idempotency_key' = 'never',
 ): CanopyOperationError {
   return new CanopyOperationError({
     kind,
     ...(code !== undefined && { code }),
     message,
-    retry: { kind: 'never' },
+    retry: { kind: retry },
   });
 }
 
@@ -421,12 +439,16 @@ function assembledCommandFits(
   return platform !== 'darwin' || total <= DARWIN_ARG_MAX_BYTES;
 }
 
-function failureMessageFor(reason: FailureReason): string {
+function failureMessageFor(reason: FailureCause): string {
   switch (reason) {
     case 'disabled':
       return 'Claude workers are turned off.';
     case 'sign_in_required':
       return 'Claude sign-in is required to run a worker.';
+    case 'sign_in_unchecked':
+      return SIGN_IN_UNCHECKED_MESSAGE;
+    case 'sign_in_unsupported':
+      return SIGN_IN_UNSUPPORTED_MESSAGE;
     case 'launch_failed':
       return 'The Claude worker could not start.';
     case 'startup_timeout':
@@ -602,11 +624,9 @@ export function createClaudeWorkerRunner(
     string,
     IdempotencyRecord<CoreAgentClaudeWorkerRetryResult>
   >();
-  // Request signal of each in-flight retry admission, for same-key replays.
-  const retryPendingOrigins = new WeakMap<
-    Promise<CoreAgentClaudeWorkerRetryResult>,
-    AbortSignal
-  >();
+  // Request signal of each in-flight run or retry admission, for same-key
+  // replays.
+  const pendingOrigins = new WeakMap<Promise<unknown>, AbortSignal>();
   // Evict oldest SETTLED retry keys only: a pending reservation must stay so
   // a same-key replay joins it instead of starting a second admission.
   const pruneSettledRetryKeys = (max: number): void => {
@@ -709,6 +729,22 @@ export function createClaudeWorkerRunner(
     }
   };
 
+  /**
+   * No run can use this stage again. Its keyed replay goes with it, so the
+   * same stage key stages a fresh run instead of replaying a spent id.
+   */
+  const spendStage = (staged: StagedRun): void => {
+    staged.consumed = true;
+    stagedByRunId.delete(staged.workerRunId);
+    if (staged.stageKey === undefined) return;
+    const replay = stageIdempotency.get(staged.stageKey);
+    if (
+      replay?.status === 'settled' &&
+      replay.result.workerRunId === staged.workerRunId
+    )
+      stageIdempotency.delete(staged.stageKey);
+  };
+
   const retainSettled = (record: WorkerRecord): void => {
     settledOrder.push(record);
     while (settledOrder.length > maxRetainedSettled) {
@@ -749,13 +785,19 @@ export function createClaudeWorkerRunner(
         finalText: truncateWorkerFinalText(outcome.finalText),
       };
     } else {
-      record.failureReason = outcome.reason;
+      // Version 1 has a closed reason set. Keep the specific login failure
+      // in the snapshot and event error text. Only a sign-out asks for login.
+      record.failureReason =
+        outcome.reason === 'sign_in_unchecked' ||
+        outcome.reason === 'sign_in_unsupported'
+          ? 'launch_failed'
+          : outcome.reason;
       record.errorMessage = outcome.errorMessage;
       wireResult = {
         workerRunId: record.workerRunId,
         workerId: record.workerId,
         status: outcome.status,
-        reason: outcome.reason,
+        reason: record.failureReason,
         usage: outcome.usage,
         finalText: truncateWorkerFinalText(outcome.finalText),
       };
@@ -1002,6 +1044,17 @@ export function createClaudeWorkerRunner(
     // This launch's own abort: an in-place restart gives the record a new one.
     const runAbort = record.runAbort;
     const runSignal = runAbort.signal;
+    const { signInWork } = record.staged;
+    const recheckOwnerAfterSpawn = options.policy?.recheckOwnerAfterSpawn;
+    // Do not approve tools or accept a result until the spawned worker's
+    // ownership has been confirmed. Desktop has no additional gate.
+    let ownerPending = recheckOwnerAfterSpawn !== undefined;
+    let finishOwnerCheck: (() => void) | undefined;
+    const ownerChecked = ownerPending
+      ? new Promise<void>((resolve) => {
+          finishOwnerCheck = resolve;
+        })
+      : undefined;
     const projectId = params.scope.projectId ?? 'claude-worker';
     const worktreeId = params.scope.worktreeId ?? record.workerId;
     const chatId = params.scope.chatId ?? record.workerId;
@@ -1107,12 +1160,13 @@ export function createClaudeWorkerRunner(
     // in-flight spawn, releases a late terminal, and removes the runtime
     // folder only after the terminal's exit is confirmed.
     let activeDispose: Promise<void> = Promise.resolve();
+    let exitConfirmed = true;
     const disposeAcquiredResources = (): Promise<void> => {
       const runDispose = async (): Promise<void> => {
         clearTimers();
         if (lifecycle) {
           try {
-            await lifecycle.dispose();
+            exitConfirmed = (await lifecycle.dispose()).terminalExitConfirmed;
           } catch {
             // Re-entrant or failed teardown hooks are isolated by the lifecycle.
           }
@@ -1138,7 +1192,11 @@ export function createClaudeWorkerRunner(
     const settleOnce = (
       kind:
         | { readonly type: 'success' }
-        | { readonly type: 'failure'; readonly reason: FailureReason }
+        | {
+            readonly type: 'failure';
+            readonly reason: FailureCause;
+            readonly detail?: string;
+          }
         | { readonly type: 'cancelled' },
     ): Promise<void> => {
       if (settlePromise) return settlePromise;
@@ -1149,6 +1207,7 @@ export function createClaudeWorkerRunner(
       // or synchronous `runAbort.abort()` so concurrent hooks/reports or a
       // re-entrant abort listener cannot mutate the settled outcome.
       settleStarted = true;
+      finishOwnerCheck?.();
       record.settleInFlight = true;
       runSignal.removeEventListener('abort', onAbort);
       clearTimers();
@@ -1166,7 +1225,7 @@ export function createClaudeWorkerRunner(
               ? {
                   status: 'failure',
                   reason: kind.reason,
-                  errorMessage: failureMessageFor(kind.reason),
+                  errorMessage: kind.detail ?? failureMessageFor(kind.reason),
                   finalText: frozenLastMessage,
                   usage: {},
                 }
@@ -1216,7 +1275,7 @@ export function createClaudeWorkerRunner(
             settledOutcome = {
               status: 'failure',
               reason: kind.reason,
-              errorMessage: failureMessageFor(kind.reason),
+              errorMessage: kind.detail ?? failureMessageFor(kind.reason),
               finalText,
               usage,
               transcriptJsonl,
@@ -1319,7 +1378,8 @@ export function createClaudeWorkerRunner(
         return;
       }
       const signedInNow = await raceAbort(
-        options.policy?.isSignedIn?.(runSignal) ?? Promise.resolve(true),
+        options.policy?.isSignedIn?.(runSignal, signInWork) ??
+          Promise.resolve(true),
         runSignal,
       );
       if (isEnding()) {
@@ -1489,6 +1549,7 @@ export function createClaudeWorkerRunner(
         body: ClaudeHookCallbackBody,
         hookSignal: AbortSignal,
       ): Promise<ClaudeHookReply | undefined> => {
+        if (ownerPending) await ownerChecked;
         if (isEnding()) {
           if (body.hookEventName === 'PreToolUse') {
             return {
@@ -1499,7 +1560,11 @@ export function createClaudeWorkerRunner(
               },
             };
           }
-          return undefined;
+          // An empty reply lets the prompt go out. Until the owner check has
+          // passed, stop the session instead: its process may not be gone yet.
+          return ownerPending
+            ? { continue: false, stopReason: 'Worker session has ended.' }
+            : undefined;
         }
 
         const maybeTranscript = extractStringField(
@@ -1652,7 +1717,7 @@ export function createClaudeWorkerRunner(
           structuredResult: {
             inputSchema: structuredSchema,
             report: (payload: unknown): ClaudeWorkerStructuredResultOutcome => {
-              if (isEnding()) {
+              if (ownerPending || isEnding()) {
                 return {
                   ok: false,
                   error: 'Worker session is already settling or ended.',
@@ -1778,6 +1843,22 @@ export function createClaudeWorkerRunner(
         return;
       }
 
+      // Preparing the launch took time: the sign-in may be gone since.
+      if (options.policy?.isStillSignedIn) {
+        const stillSignedIn = await raceAbort(
+          options.policy.isStillSignedIn(runSignal, signInWork),
+          runSignal,
+        );
+        if (isEnding()) {
+          await settleOnce({ type: 'cancelled' });
+          return;
+        }
+        if (!stillSignedIn) {
+          await settleOnce({ type: 'failure', reason: 'sign_in_required' });
+          return;
+        }
+      }
+
       // Last identity check immediately before the PTY is created.
       if (!(await checkoutUnchanged())) {
         await settleOnce({ type: 'failure', reason: 'launch_failed' });
@@ -1817,6 +1898,16 @@ export function createClaudeWorkerRunner(
         await settleOnce({ type: 'cancelled' });
         return;
       }
+      // A refused check goes through settleOnce and the spawn lifecycle,
+      // which stops the process tree and waits for exit before cleanup.
+      if (recheckOwnerAfterSpawn && !isEnding()) {
+        await raceAbort(
+          recheckOwnerAfterSpawn(signInWork, runSignal),
+          runSignal,
+        );
+        ownerPending = false;
+        finishOwnerCheck?.();
+      }
       record.terminalId = started.terminalId;
 
       // If cancel/timeout/Stop won while spawn() was pending, the lifecycle
@@ -1839,11 +1930,19 @@ export function createClaudeWorkerRunner(
       });
 
       await donePromise;
-    } catch {
+    } catch (error) {
       if (runSignal.aborted) {
         await settleOnce({ type: 'cancelled' });
       } else {
-        await settleOnce({ type: 'failure', reason: 'launch_failed' });
+        await settleOnce({
+          type: 'failure',
+          reason:
+            error instanceof ClaudeWorkerSignInRefusedError
+              ? error.reason
+              : 'launch_failed',
+          ...(error instanceof ClaudeWorkerSignInRefusedError &&
+            error.detail && { detail: error.detail }),
+        });
       }
     } finally {
       runSignal.removeEventListener('abort', onAbort);
@@ -1852,6 +1951,11 @@ export function createClaudeWorkerRunner(
       }
       await disposeAcquiredResources();
       resolveDone?.();
+      // After the last attempt: a process may still be using the login.
+      if (!exitConfirmed)
+        options.launchPorts.warn(
+          `Claude worker ${record.workerId} could not be confirmed stopped; its process may still be running.`,
+        );
     }
 
     function handleTerminalExit(exit: ClaudeWorkerTerminalExit): void {
@@ -1978,6 +2082,19 @@ export function createClaudeWorkerRunner(
 
     const executeStage =
       async (): Promise<CoreAgentClaudeWorkerStageResult> => {
+        const { projectId } = params.scope;
+        const signInWork: ClaudeWorkerSignInWork = {
+          ...(projectId !== undefined && { projectId }),
+          ...(options.policy?.ownerAtStage && {
+            ownerAtStage:
+              projectId === undefined
+                ? null
+                : ((await raceAbort(
+                    options.policy.ownerAtStage(projectId, signal),
+                    signal,
+                  )) ?? null),
+          }),
+        };
         let cwd: string;
         let cwdIdentity: string | undefined;
         try {
@@ -2012,6 +2129,7 @@ export function createClaudeWorkerRunner(
 
         const workerRunId = randomUUID();
         const staged: StagedRun = {
+          signInWork,
           workerRunId,
           ownerPrincipalId: caller.principalId,
           params,
@@ -2106,9 +2224,24 @@ export function createClaudeWorkerRunner(
         if (existing.fingerprint !== fingerprint) {
           throw workerCodedError('worker.agent.idempotencyKeyReused');
         }
-        return existing.status === 'pending'
-          ? await existing.promise
-          : existing.result;
+        if (existing.status === 'settled') return existing.result;
+        signal.throwIfAborted();
+        try {
+          return await raceAbort(existing.promise, signal);
+        } catch (error) {
+          // As for retry: the request this one joined was ended by its own
+          // signal before it admitted anything, so a live one admits itself.
+          if (
+            !signal.aborted &&
+            pendingOrigins.get(existing.promise)?.aborted === true
+          ) {
+            if (runIdempotency.get(scopedKey) === existing) {
+              runIdempotency.delete(scopedKey);
+            }
+            return handleRun(params, caller, idempotencyKey, signal);
+          }
+          throw error;
+        }
       }
     }
 
@@ -2126,7 +2259,46 @@ export function createClaudeWorkerRunner(
         throw workerCodedError('worker.agent.claudeWorkersDisabled');
       }
 
-      const signedIn = (await options.policy?.isSignedIn?.(signal)) ?? true;
+      // The launch this caller staged and nobody spent or cancelled. Another
+      // caller's looks like one that was never there.
+      const launchable = (): StagedRun | undefined => {
+        const found = stagedByRunId.get(params.workerRunId);
+        return found &&
+          !found.consumed &&
+          callerMatchesRecordOwner(caller, found.ownerPrincipalId) &&
+          found.params.kind === params.kind
+          ? found
+          : undefined;
+      };
+
+      // Desktop custody still checks its cached status first. A live policy
+      // would report a missing workspace for a launch that no longer exists.
+      const launch = launchable();
+      if (!launch && options.policy?.requiresStagedWork)
+        throw workerCodedError('worker.agent.claudeWorkerLaunchUnavailable');
+      let signedIn: boolean;
+      try {
+        signedIn =
+          (await options.policy?.isSignedIn?.(
+            signal,
+            // The staged worker's own workspace, never the one a caller names.
+            launch?.signInWork ?? {},
+          )) ?? true;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof ClaudeWorkerSignInRefusedError)) throw error;
+        // A launch that is not there has no sign-in to talk about.
+        const refused = launchable();
+        if (!refused)
+          throw workerCodedError('worker.agent.claudeWorkerLaunchUnavailable');
+        // No later run can pass, so the same stage key must stage afresh.
+        if (
+          error.reason === 'sign_in_unsupported' &&
+          refused.signInWork.ownerChanged
+        )
+          spendStage(refused);
+        throw workerCodedError(SIGN_IN_REFUSAL_CODES[error.reason]);
+      }
       signal.throwIfAborted();
       if (closed) {
         throw workerCodedError('worker.agent.claudeWorkersDisabled');
@@ -2139,13 +2311,8 @@ export function createClaudeWorkerRunner(
         throw workerResourceExhausted();
       }
 
-      const staged = stagedByRunId.get(params.workerRunId);
-      if (
-        !staged ||
-        staged.consumed ||
-        !callerMatchesRecordOwner(caller, staged.ownerPrincipalId) ||
-        staged.params.kind !== params.kind
-      ) {
+      const staged = launchable();
+      if (!staged) {
         throw workerCodedError('worker.agent.claudeWorkerLaunchUnavailable');
       }
       if (
@@ -2166,19 +2333,7 @@ export function createClaudeWorkerRunner(
         throw workerCodedError('worker.agent.claudeWorkerLaunchUnavailable');
       }
 
-      staged.consumed = true;
-      stagedByRunId.delete(params.workerRunId);
-      // A consumed stage is spent: its keyed replay goes with it, so the
-      // same stage key stages a fresh run instead of replaying a spent id.
-      if (staged.stageKey !== undefined) {
-        const replay = stageIdempotency.get(staged.stageKey);
-        if (
-          replay?.status === 'settled' &&
-          replay.result.workerRunId === staged.workerRunId
-        ) {
-          stageIdempotency.delete(staged.stageKey);
-        }
-      }
+      spendStage(staged);
 
       const workerId = randomUUID();
       const record: WorkerRecord = {
@@ -2233,6 +2388,7 @@ export function createClaudeWorkerRunner(
       fingerprint,
       promise: pendingPromise,
     };
+    pendingOrigins.set(pendingPromise, signal);
     runIdempotency.set(scopedKey, ownReservation);
     try {
       const admission = await pendingPromise;
@@ -2347,18 +2503,7 @@ export function createClaudeWorkerRunner(
           !staged.consumed &&
           staged.ownerPrincipalId === caller.principalId
         ) {
-          staged.consumed = true;
-          stagedByRunId.delete(params.workerRunId);
-          // Spent like a consumed stage: its keyed replay goes with it.
-          if (staged.stageKey !== undefined) {
-            const replay = stageIdempotency.get(staged.stageKey);
-            if (
-              replay?.status === 'settled' &&
-              replay.result.workerRunId === staged.workerRunId
-            ) {
-              stageIdempotency.delete(staged.stageKey);
-            }
-          }
+          spendStage(staged);
         }
       }
       throw coreError(
@@ -2489,7 +2634,7 @@ export function createClaudeWorkerRunner(
           // request's failure.
           if (
             !signal.aborted &&
-            retryPendingOrigins.get(existing.promise)?.aborted === true
+            pendingOrigins.get(existing.promise)?.aborted === true
           ) {
             if (retryIdempotency.get(scopedKey) === existing) {
               retryIdempotency.delete(scopedKey);
@@ -2569,17 +2714,37 @@ export function createClaudeWorkerRunner(
             'Claude workers are turned off.',
           );
         }
-        const signedIn =
-          policy?.isSignedIn !== undefined &&
-          (await policy.isSignedIn(signal)) === true;
-        throwIfAdmissionClosed();
-        if (!signedIn) {
-          throw coreError(
+        const signInRequired = (): CanopyOperationError =>
+          coreError(
             'failed_precondition',
             'core.agent.claudeWorker.signInRequired',
             'Claude sign-in is required to retry a worker.',
           );
+        let signedIn: boolean;
+        try {
+          signedIn =
+            policy?.isSignedIn !== undefined &&
+            (await policy.isSignedIn(signal, previous.staged.signInWork)) ===
+              true;
+        } catch (error) {
+          throwIfAdmissionClosed();
+          if (!(error instanceof ClaudeWorkerSignInRefusedError)) throw error;
+          if (error.reason === 'sign_in_required') throw signInRequired();
+          throw error.reason === 'sign_in_unchecked'
+            ? coreError(
+                'failed_precondition',
+                'core.agent.claudeWorker.signInUnchecked',
+                SIGN_IN_UNCHECKED_MESSAGE,
+                'same_idempotency_key',
+              )
+            : coreError(
+                'failed_precondition',
+                'core.agent.claudeWorker.signInUnsupported',
+                error.detail ?? SIGN_IN_UNSUPPORTED_MESSAGE,
+              );
         }
+        throwIfAdmissionClosed();
+        if (!signedIn) throw signInRequired();
         if (inPlace) {
           throwIfAdmissionClosed();
           if (!restartable()) {
@@ -2709,7 +2874,7 @@ export function createClaudeWorkerRunner(
     // Reserve the key synchronously so concurrent same-key calls join one
     // admission instead of enqueuing duplicates.
     const pendingPromise = executeRetry();
-    retryPendingOrigins.set(pendingPromise, signal);
+    pendingOrigins.set(pendingPromise, signal);
     retryIdempotency.set(scopedKey, {
       status: 'pending',
       fingerprint,

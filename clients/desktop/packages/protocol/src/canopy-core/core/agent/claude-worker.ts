@@ -389,6 +389,8 @@ export const CORE_AGENT_CLAUDE_WORKER_ERROR_CODES = [
   'core.agent.claudeWorker.notRetryable',
   'core.agent.claudeWorker.disabled',
   'core.agent.claudeWorker.signInRequired',
+  'core.agent.claudeWorker.signInUnchecked',
+  'core.agent.claudeWorker.signInUnsupported',
   'core.agent.claudeWorker.scopeUnavailable',
   'core.agent.claudeWorker.unavailable',
 ] as const;

@@ -10,17 +10,21 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import {
   cleanupDemoWorkspaces,
   seedDemoWorkspaces,
 } from './demoWorkspaces.mjs';
+import { startExternalOpenCapture } from './fixtures/external-open-capture.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { chatPanelLocator } from './panelHarness.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
@@ -406,7 +410,7 @@ const SIDE_DOCS = [
  * Two chats, each linking one committed doc. The docs are committed on the
  * base branch too, so they are not changes that would open the Activity rail.
  */
-function seedChatScopedDocs() {
+function seedWorktreeDocs() {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-file-side-view-'),
   );
@@ -509,26 +513,6 @@ async function liveGroups(window) {
   }));
 }
 
-/** The chat each persisted panel belongs to (`chatScope`), by panel id. */
-function persistedChatScopes(layoutPath) {
-  if (!existsSync(layoutPath)) return {};
-  const file = JSON.parse(readFileSync(layoutPath, 'utf8'));
-  const scopes = {};
-  const visit = (node) => {
-    if (!node) return;
-    if (Array.isArray(node.panels)) {
-      for (const panel of node.panels) {
-        if (panel.chatScope !== undefined) {
-          scopes[panel.panelId] = panel.chatScope;
-        }
-      }
-    }
-    for (const child of node.children ?? []) visit(child);
-  };
-  visit(file.grid?.root);
-  return scopes;
-}
-
 async function selectChat(window, chatTabId) {
   await window.getByTestId(`panel-tab-panel-chat-${chatTabId}`).click();
   await expect
@@ -563,13 +547,114 @@ async function openLinkedDoc(window, chatTabId, doc) {
   return panelId;
 }
 
+const EXTERNAL_CHAT_ID = 'external-deliverables-chat';
+const OBSIDIAN_LINK = 'obsidian://open?vault=Work&file=Q4%20plan';
+
+/**
+ * A chat whose reply links a file inside its folder and deliverables outside
+ * it (CAN-10318): a note with spaces in its folder and name, a missing file
+ * and a script, plus app links. The outside files live in their own
+ * temporary folder, never under the worktree or the app's data.
+ */
+function seedExternalDeliverables() {
+  const userDataDir = mkdtempSync(
+    path.join(os.tmpdir(), 'canopy-external-link-'),
+  );
+  const outsideRoot = realpathSync(
+    mkdtempSync(path.join(os.tmpdir(), 'canopy-outside-deliverables-')),
+  );
+  let demoSeed;
+  try {
+    demoSeed = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+    const root = demoSeed.workspaces[0].worktreePath;
+    const inside = {
+      relativePath: 'inside-docs/inside-note.md',
+      marker: 'can10318_inside_note',
+    };
+    mkdirSync(path.join(root, 'inside-docs'), { recursive: true });
+    writeFileSync(
+      path.join(root, inside.relativePath),
+      `# ${inside.marker}\n`,
+      'utf8',
+    );
+    const outsideFile = path.join(outsideRoot, 'My Notes', 'Q4 plan.md');
+    mkdirSync(path.dirname(outsideFile), { recursive: true });
+    writeFileSync(outsideFile, '# Q4 plan\n', 'utf8');
+    const script = path.join(outsideRoot, 'run.command');
+    writeFileSync(script, '#!/bin/sh\necho can10318\n', {
+      encoding: 'utf8',
+      mode: 0o755,
+    });
+    // A note-shaped name that is really the script: the real file decides.
+    // Windows needs extra rights for symlinks, so it runs without this one.
+    const scriptAlias =
+      process.platform === 'win32'
+        ? null
+        : path.join(outsideRoot, 'Totally a note.md');
+    if (scriptAlias !== null) symlinkSync(script, scriptAlias);
+    const chart = path.join(outsideRoot, 'chart.png');
+    // A 1x1 transparent PNG, so a load that shouldn't happen would succeed.
+    writeFileSync(
+      chart,
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+        'base64',
+      ),
+    );
+    const encoded = (absolute) =>
+      absolute.split(path.sep).map(encodeURIComponent).join('/');
+    const markdown = [
+      `[inside](./${inside.relativePath})`,
+      `[outside-encoded](${encoded(outsideFile)})`,
+      `[outside-spaced](<${outsideFile.split(path.sep).join('/')}>)`,
+      `[outside-file-url](${pathToFileURL(outsideFile).href})`,
+      `[outside-missing](${encoded(path.join(outsideRoot, 'gone.md'))})`,
+      `[outside-script](${encoded(script)})`,
+      ...(scriptAlias === null
+        ? []
+        : [`[outside-script-alias](${encoded(scriptAlias)})`]),
+      `[obsidian-note](${OBSIDIAN_LINK})`,
+      '[unsupported-action](obsidian://adv-uri?commandid=editor%3Adelete)',
+      // An image the reply names by file: URL never loads on its own, even
+      // a real one.
+      `![outside-image](${pathToFileURL(chart).href})`,
+    ].join('\n\n');
+    seedWorktreeChat({
+      userDataDir,
+      workspaceId: PROJECT_ID,
+      worktreeId: WORKTREE_ID,
+      providerType: 'claude',
+      tabs: [
+        {
+          id: EXTERNAL_CHAT_ID,
+          title: 'External deliverables',
+          blocks: [{ type: 'text', text: markdown }],
+        },
+      ],
+      activeTabId: EXTERNAL_CHAT_ID,
+    });
+    return {
+      userDataDir,
+      demoSeed,
+      outsideRoot,
+      inside,
+      hasScriptAlias: scriptAlias !== null,
+      outsideUrl: pathToFileURL(outsideFile).href,
+    };
+  } catch (error) {
+    cleanupDemoWorkspaces(demoSeed);
+    rmSync(userDataDir, { recursive: true, force: true });
+    rmSync(outsideRoot, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 test.describe('file tabs', () => {
   // Each case drives several opening routes and a complete process relaunch.
   test.setTimeout(180_000);
 
-  test("a side group follows the selected chat: it folds when the chat has nothing there and keeps each chat's files", async () => {
-    test.setTimeout(90_000);
-    const { userDataDir, demoSeed, layoutPath } = seedChatScopedDocs();
+  test('a worktree keeps its selected file and manual collapse across chat switches and restores legacy tabs', async () => {
+    const { userDataDir, demoSeed, layoutPath } = seedWorktreeDocs();
     let electronApp;
     try {
       ({ electronApp } = await launchCanopy({ userDataDir }));
@@ -585,7 +670,7 @@ test.describe('file tabs', () => {
           .locator('[data-testid^="panel-tab-panel-file-"]')
           .filter({ visible: true });
 
-      // A opens doc 1: it lands in a side group, scoped to A.
+      // A opens doc 1 in a separate group.
       await selectChat(window, CHAT_A);
       const docOne = await openLinkedDoc(window, CHAT_A, SIDE_DOCS[0]);
       const groupId = (await liveGroups(window)).find((group) =>
@@ -596,77 +681,188 @@ test.describe('file tabs', () => {
         .poll(async () => (await sideGroup(groupId)).collapsed)
         .toBe(null);
       await expectFileContent(window, SIDE_DOCS[0], SIDE_DOCS);
-      await expect
-        .poll(() => persistedChatScopes(layoutPath)[docOne])
-        .toBe(CHAT_A);
 
-      // B has nothing there: the group folds and A's file is not shown.
       await selectChat(window, CHAT_B);
-      await expect
-        .poll(async () => (await sideGroup(groupId)).collapsed)
-        .not.toBe(null);
-      await expect(
-        window.getByTestId(`panel-tab-${docOne}`).filter({ visible: true }),
-      ).toHaveCount(0);
-
-      // Back to A: the group opens on doc 1.
-      await selectChat(window, CHAT_A);
-      await expect
-        .poll(async () => {
-          const group = await sideGroup(groupId);
-          return [group.collapsed, group.activePanelId];
-        })
-        .toEqual([null, docOne]);
+      await expect(window.getByTestId(`panel-tab-${docOne}`)).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
       await expectFileContent(window, SIDE_DOCS[0], SIDE_DOCS);
-
-      // B opens doc 2: the group opens with only doc 2.
-      await selectChat(window, CHAT_B);
       const docTwo = await openLinkedDoc(window, CHAT_B, SIDE_DOCS[1]);
-      await expect
-        .poll(async () => {
-          const group = await sideGroup(groupId);
-          return [group.collapsed, group.activePanelId];
-        })
-        .toEqual([null, docTwo]);
-      await expect(shownFileTabs(groupId)).toHaveCount(1);
-      await expect(
-        window.getByTestId(`panel-tab-${docTwo}`).filter({ visible: true }),
-      ).toHaveCount(1);
+      await selectChat(window, CHAT_A);
+      await expect(shownFileTabs(groupId)).toHaveCount(2);
+      await expect(window.getByTestId(`panel-tab-${docTwo}`)).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
       await expectFileContent(window, SIDE_DOCS[1], SIDE_DOCS);
 
-      // B closes doc 2: B stays selected, the group folds, doc 1 stays A's.
+      const side = window.getByTestId('workspace-layout-side-panel-toggle');
+      await expect(side).toHaveAttribute('aria-pressed', 'true');
+      await side.click();
+      await expect
+        .poll(async () => (await sideGroup(groupId)).collapsed)
+        .not.toBeNull();
+      await selectChat(window, CHAT_B);
+      await expect(side).toHaveAttribute('aria-pressed', 'false');
+      await expect(shownFileTabs(groupId)).toHaveCount(0);
+      await side.click();
+      await expectFileContent(window, SIDE_DOCS[1], SIDE_DOCS);
       await window.getByTestId(`panel-tab-close-${docTwo}`).click();
-      await expect
-        .poll(async () => {
-          const groups = await liveGroups(window);
-          const chat = groups.find((group) => group.groupId === 'group-chat');
-          const side = groups.find((group) => group.groupId === groupId);
-          return {
-            selectedChat: chat.activePanelId,
-            folded: side.collapsed !== null,
-            panels: side.panels.map((panel) => panel.panelId),
-          };
-        })
-        .toEqual({
-          selectedChat: `panel-chat-${CHAT_B}`,
-          folded: true,
-          panels: [docOne],
-        });
-      await expect
-        .poll(() => persistedChatScopes(layoutPath)[docOne])
-        .toBe(CHAT_A);
-      await selectChat(window, CHAT_A);
-      await expect
-        .poll(async () => {
-          const group = await sideGroup(groupId);
-          return [group.collapsed, group.activePanelId];
-        })
-        .toEqual([null, docOne]);
+      await expect(shownFileTabs(groupId)).toHaveCount(1);
       await expectFileContent(window, SIDE_DOCS[0], SIDE_DOCS);
+      await expect(
+        window.getByTestId(`panel-tab-panel-chat-${CHAT_B}`),
+      ).toHaveAttribute('aria-selected', 'true');
+
+      await closeCanopy(electronApp, userDataDir, { keepUserData: true });
+      electronApp = undefined;
+      const saved = JSON.parse(readFileSync(layoutPath, 'utf8'));
+      const file = serializedLeaves(saved.grid.root)
+        .flatMap((leaf) => leaf.panels)
+        .find((panel) => panel.panelId === docOne);
+      expect(file).toBeDefined();
+      expect(file.chatScope).toBeUndefined();
+      file.chatScope = CHAT_A;
+      writeFileSync(layoutPath, JSON.stringify(saved));
+      ({ electronApp } = await launchCanopy({ userDataDir }));
+      const restored = await selectWorktree(electronApp);
+      await selectChat(restored, CHAT_B);
+      await expect(restored.getByTestId(`panel-tab-${docOne}`)).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      await expectFileContent(restored, SIDE_DOCS[0], SIDE_DOCS);
     } finally {
       if (electronApp) await closeCanopy(electronApp, userDataDir);
       else rmSync(userDataDir, { recursive: true, force: true });
       cleanupDemoWorkspaces(demoSeed);
+    }
+  });
+
+  test("a chat link outside the chat's folder opens in the default app only when the person asks, and supported app links reach their app (CAN-10318)", async () => {
+    test.setTimeout(90_000);
+    const seeded = seedExternalDeliverables();
+    const capture = await startExternalOpenCapture();
+    let electronApp;
+    try {
+      ({ electronApp } = await launchCanopy({
+        userDataDir: seeded.userDataDir,
+        env: capture.env,
+      }));
+      const window = await selectWorktree(electronApp);
+      await window
+        .getByTestId(`panel-tab-panel-chat-${EXTERNAL_CHAT_ID}`)
+        .click();
+      const chat = chatPanelLocator(window, EXTERNAL_CHAT_ID);
+      const fileLink = (name) =>
+        chat
+          .getByTestId('chat-local-file-link')
+          .and(window.getByRole('button', { name, exact: true }));
+      // A link and what it says beside it, once it has said something.
+      const linkGroup = (name) =>
+        chat.getByTestId('file-link-group').filter({
+          has: window.getByRole('button', { name, exact: true }),
+        });
+      const failureOf = (name) =>
+        linkGroup(name).getByTestId('file-link-status');
+      const openInDefaultApp = (name) =>
+        linkGroup(name).getByRole('button', {
+          name: 'Open in default app',
+          exact: true,
+        });
+      await expect(fileLink('inside')).toBeVisible();
+
+      // Rendering agent output loads no file: image and launches nothing.
+      await expect(chat.locator('img[src^="file:" i]')).toHaveCount(0);
+      await expect(
+        window.locator('link[rel="preload"][href^="file:" i]'),
+      ).toHaveCount(0);
+      // Every launch below goes through main's chat-link:open-in-default-app
+      // handler, which the E2E build points at the external-open capture
+      // instead of the OS.
+      await window.waitForTimeout(500);
+      expect(capture.opened).toEqual([]);
+
+      // Inside the chat's folder: the in-app viewer, as before.
+      await fileLink('inside').click();
+      await expectFileContent(window, seeded.inside, [seeded.inside]);
+      await window
+        .getByTestId(`panel-tab-panel-chat-${EXTERNAL_CHAT_ID}`)
+        .click();
+      expect(capture.opened).toEqual([]);
+
+      // Outside it, spelled encoded, with spaces in brackets, or as a file
+      // URL: the link says where the file is, and only the person's second
+      // click hands that exact file to its default app.
+      for (const name of [
+        'outside-encoded',
+        'outside-spaced',
+        'outside-file-url',
+      ]) {
+        await fileLink(name).click();
+        await expect(failureOf(name)).toHaveAttribute(
+          'data-file-link-failure',
+          'outside',
+        );
+        expect(capture.opened).toEqual([]);
+        await openInDefaultApp(name).click();
+        await expect.poll(() => capture.opened.length).toBe(1);
+        expect(capture.opened).toEqual([seeded.outsideUrl]);
+        capture.opened.length = 0;
+      }
+
+      // A file that isn't there, and a script, say so and offer nothing to
+      // open; neither reaches the OS.
+      for (const [name, failure] of [
+        ['outside-missing', 'missing'],
+        ['outside-script', 'not-allowed'],
+        ...(seeded.hasScriptAlias
+          ? [['outside-script-alias', 'not-allowed']]
+          : []),
+      ]) {
+        await fileLink(name).click();
+        await expect(failureOf(name)).toHaveAttribute(
+          'data-file-link-failure',
+          failure,
+        );
+        await expect(openInDefaultApp(name)).toHaveCount(0);
+      }
+      expect(capture.opened).toEqual([]);
+
+      // A supported app link opens its app on a click, or says no app on
+      // this computer opens it; an unsupported action stays plain text.
+      const handler = await electronApp.evaluate(
+        ({ app }, url) => app.getApplicationNameForProtocol(url),
+        OBSIDIAN_LINK,
+      );
+      const appLink = chat.getByTestId('chat-app-link');
+      await expect(appLink).toHaveCount(1);
+      await appLink.click();
+      if (handler === '') {
+        await expect(
+          chat
+            .getByTestId('file-link-group')
+            .filter({ has: window.getByTestId('chat-app-link') })
+            .getByTestId('file-link-status'),
+        ).toHaveAttribute('data-file-link-failure', 'no-handler');
+        expect(capture.opened).toEqual([]);
+      } else {
+        await expect.poll(() => capture.opened).toEqual([OBSIDIAN_LINK]);
+      }
+      await expect(chat.getByText('unsupported-action')).toBeVisible();
+      await expect(
+        chat.getByRole('link', { name: 'unsupported-action' }),
+      ).toHaveCount(0);
+      await expect(
+        chat.getByRole('button', { name: 'unsupported-action' }),
+      ).toHaveCount(0);
+    } finally {
+      if (electronApp) await closeCanopy(electronApp, seeded.userDataDir);
+      else rmSync(seeded.userDataDir, { recursive: true, force: true });
+      cleanupDemoWorkspaces(seeded.demoSeed);
+      rmSync(seeded.outsideRoot, { recursive: true, force: true });
+      await capture.close();
     }
   });
 

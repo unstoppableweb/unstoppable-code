@@ -21,7 +21,7 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
  * archives).
  *
  * Collapsed: the nav animates to ZERO width and unmounts its contents; the
- * corner overlay stays put, and {@link AppAdvisorTopBar}'s corner spacer
+ * corner overlay stays put, and the panel grid's leading spacer
  * provides the background beneath it — the main window's collapsed-sidebar
  * pattern. The main column is a sibling and never unmounts. The collapsed
  * state persists via `PreferencesData.appAdvisorNavCollapsed`; after the

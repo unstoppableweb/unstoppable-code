@@ -33,7 +33,11 @@ import type { SendWhileRunning } from '../remote-control/shell/input-delivery';
 import type { ProfileRoleId } from '../plugin-catalog';
 import type { ChatTabPluginSelections } from '../plugins/selections';
 import type { ReferenceEnrichmentMode } from '../reference-previews';
-import type { SidebarNavLayout, SidebarSectionLayout } from '../sidebar';
+import type {
+  SidebarNavLayout,
+  SidebarPinnedChatOrder,
+  SidebarSectionLayout,
+} from '../sidebar';
 import type { SuggestionsState } from '../suggestions';
 import type { TelemetryShareScope } from '../telemetry';
 import type { TerminalPreset, TerminalShellProfileId } from '../terminal';
@@ -658,7 +662,10 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   cursorEnabled?: boolean;
   /** App-local Google opt-out; leaves the native Google account signed in. */
   googleSubscriptionDisconnected?: boolean;
-  /** Written by the main process only; renderer saves drop it. */
+  /**
+   * Written by the main process, or by core-daemon's Copilot selection
+   * receipt where its Copilot switch is on (CAN-10637); renderer saves drop it.
+   */
   copilotEnabled?: boolean;
   opencodeEnabled?: boolean;
   /**
@@ -710,11 +717,15 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    */
   accountProxyLocalRoutingStrategy?: AccountProxyRoutingStrategy;
   /**
-   * The signed-in Copilot account pin. Written by the main process only;
-   * renderer saves that include it are rejected.
+   * The signed-in Copilot account pin. Written by the main process, or by
+   * core-daemon's Copilot selection receipt where its switch is on
+   * (CAN-10637); renderer saves that include it are rejected.
    */
   copilotAccount?: CopilotAccount;
-  /** Main-owned durable vault selection. Null is damaged authority, never legacy. */
+  /**
+   * The selection receipt's durable vault selection, main's or core-daemon's
+   * (CAN-10637). Null is damaged authority, never legacy.
+   */
   copilotVaultSelection?: CopilotHostSelection | null;
   /** Executable path for the local Cursor approval-check diagnostic. */
   cursorAgentPath?: string;
@@ -773,6 +784,12 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * `DEFAULT_SIDEBAR_SECTION_LAYOUT`. Normalized on read.
    */
   sidebarSectionLayout?: SidebarSectionLayout;
+  /**
+   * Cross-folder manual ordering for hoisted pinned chats in the Chats
+   * section, keyed by scoping context (`personal` or `org:<organizationId>`).
+   * Client-local; absent until the user reorders hoisted pinned chats.
+   */
+  sidebarPinnedChatOrder?: SidebarPinnedChatOrder;
   /**
    * The Bot ids in the order the person dragged them into in the Bots
    * section (CAN-10632). Client-local; absent until the person drags a Bot,

@@ -28,8 +28,7 @@ export interface BrowserPanelActivationTarget {
   originChatTabId?: string;
   /**
    * Browser whose page opened this one (a popup, a `target="_blank"` link or
-   * a new tab pressed in the page). The new tab opens beside it, for the
-   * chat it belongs to.
+   * a new tab pressed in the page). The new tab opens beside it.
    */
   openerBrowserId?: string;
   /** False for agent-driven background work that must preserve user focus. */
@@ -55,12 +54,6 @@ export interface BrowserPanelActivationTarget {
    * strips. An empty group is left alone, so a failed open can't remove it.
    */
   preserveSelection?: boolean;
-  /**
-   * Called when the page was kept, out of view, in the chat that asked for
-   * it because another chat is selected. It still completes as activated:
-   * the page is placed, just not on screen.
-   */
-  onKeptOutOfView?: () => void;
   /** Completes once the exact panel was selected/inserted, or insertion failed. */
   complete: (activated: boolean) => void;
 }
@@ -86,7 +79,6 @@ export function requestBrowserPanel(
     queue?: boolean;
     preserveSelection?: boolean;
     openerBrowserId?: string;
-    onKeptOutOfView?: () => void;
   },
 ): Promise<boolean> {
   if (listeners.size === 0 || !isInAppBrowserAvailable()) {
@@ -113,9 +105,6 @@ export function requestBrowserPanel(
         ...(options?.openerBrowserId === undefined
           ? {}
           : { openerBrowserId: options.openerBrowserId }),
-        ...(options?.onKeptOutOfView === undefined
-          ? {}
-          : { onKeptOutOfView: options.onKeptOutOfView }),
         complete,
       });
     });

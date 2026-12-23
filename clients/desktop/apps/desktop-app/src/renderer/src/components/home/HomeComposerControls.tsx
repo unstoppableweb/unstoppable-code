@@ -1451,7 +1451,6 @@ export function HomeComposerControls({
                   }}
                   onStop={(): void => void voice.stop()}
                   disabled={disabled}
-                  capsule
                   shortcut={DICTATION_SHORTCUT_LABEL}
                   preparing={speechModelPrompt.preparing}
                 />

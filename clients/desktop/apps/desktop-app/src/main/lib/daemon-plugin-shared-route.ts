@@ -163,6 +163,21 @@ async function initiatingCloudAccount(): Promise<string | null> {
 }
 
 /**
+ * Main's cloud account now, read as a call's initiating account is read
+ * (CAN-10585): an in-process send's last check that its captured credentials
+ * are still main's account. Signed out reads as null.
+ *
+ * It deliberately trusts main's held snapshot, exactly as the initiating
+ * read does, instead of reading the store again: the in-process and daemon
+ * paths then judge "same account" from the same source. Main replaces the
+ * snapshot on every sign-in, sign-out and switch, and main's other cached
+ * account reads also keep a held account when the store turns unreadable.
+ */
+export function currentCloudAccountId(): Promise<string | null> {
+  return initiatingCloudAccount();
+}
+
+/**
  * Whether main is still on the call's initiating account. A snapshot that is
  * not loaded (undefined) is no other account: the daemon call carries the
  * initiating account and every in-process credential is bound to it.

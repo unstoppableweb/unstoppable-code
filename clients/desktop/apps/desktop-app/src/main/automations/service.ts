@@ -80,7 +80,11 @@ import {
 import { subscribeCanopyCloudAccountChanges } from '../lib/canopy-cloud-account-store';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { normalizePipelineInputs } from '@canopy/pipeline-interop/normalize-pipeline';
-import { readStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
+import {
+  inspectStoredPipelineDocument,
+  readStoredPipelineDocument,
+} from '@canopy/execution-engine/pipelines/store-read';
+import { pipelineDefinitionChecksum } from '@canopy/core-runtime/node/pipeline';
 import { isUuid } from '@canopy/protocol/uuid';
 import { ownedPipelineToChatAction } from '@canopy/desktop-shared/lib/chat-automation-conversion';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
@@ -431,6 +435,25 @@ import {
   type BotRoutineRun,
   type UsageHoldProvider,
 } from './bot-routine-usage-hold';
+import {
+  creditsHoldIsCurrent,
+  creditsHoldWorkflowRevision,
+  creditsWorkOwner,
+  CreditsSpendability,
+  dropStaleCreditsHold,
+  executionOutOfAiCredits,
+  holdForCredits,
+  readCreditsSpendable,
+  contextOwner,
+  refusalBillingOwner,
+  refusedChatWallet,
+  refusedReply,
+  pausedRefusalOwner,
+  refusalSignInProvider,
+  refusingExecution,
+  watchCreditsAccount,
+} from './credits-hold';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
   botHomeChildWorkflowRefusal,
   botHomeScheduleBotId,
@@ -795,6 +818,17 @@ function actionMatchesSharedPipelineReviewOutcome(
     currentPin.distributionMode === outcome.installPin.distributionMode &&
     currentPin.packageDigest === outcome.installPin.packageDigest
   );
+}
+
+/**
+ * CAN-10697: the checksum of the workflow text stored now, as the Workflow
+ * page's read or save reported it (`PipelineInfo.textChecksum`).
+ */
+function storedWorkflowTextChecksum(pipelineId: string): string | null {
+  const stored = inspectStoredPipelineDocument(pipelineId);
+  return stored.kind === 'stored'
+    ? pipelineDefinitionChecksum(stored.rawContent)
+    : null;
 }
 
 function isPipelineModelAliasPreference(
@@ -2448,6 +2482,160 @@ async function rollBackOwnedPipeline(
   }
 }
 
+/**
+ * CAN-5727: a change to what a schedule runs, or for whom, ends its credits
+ * hold, and a refusal from a run started before it holds nothing. Only a held
+ * schedule or one with a run going has either to record; any other change
+ * leaves both alone. Returns whether it changed the schedule.
+ */
+function endCreditsHold(
+  activity: ScheduledActivity,
+  runs: readonly ScheduledActivityRun[],
+): boolean {
+  if (
+    activity.creditsHold === undefined &&
+    !runs.some(
+      (entry) => entry.activityId === activity.id && entry.status === 'running',
+    )
+  )
+    return false;
+  delete activity.creditsHold;
+  activity.creditsHoldResetAt = new Date().toISOString();
+  return true;
+}
+
+/** Read errors that may pass, so the read is tried again rather than lost. */
+const TRANSIENT_READ_ERRORS = new Set([
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'EAGAIN',
+  'EBUSY',
+  'ETIMEDOUT',
+]);
+
+/**
+ * CAN-5727: a saved execution, for reading how a run was refused. A missing
+ * or damaged record reads as missing, so the run falls back to its last
+ * send as a record from before the refusal was recorded does. A read that
+ * may pass throws, so settlement tries again instead of settling without it.
+ */
+function loadSavedExecution(
+  executionId: string,
+): Promise<ExecutionState | null> {
+  return loadExecutionState(
+    executionId,
+    join(getDataDir(), 'pipeline-executions'),
+  ).catch((error: unknown) => {
+    if (isTransientReadError(error)) throw error;
+    return null;
+  });
+}
+
+/** Whether `error` is a read error that may pass, so the read is retried. */
+function isTransientReadError(error: unknown): boolean {
+  const code =
+    error instanceof Error && 'code' in error ? error.code : undefined;
+  return typeof code === 'string' && TRANSIENT_READ_ERRORS.has(code);
+}
+
+/**
+ * CAN-5727: the wallet a run refused at a reply wait billed, from its
+ * execution: the watched chat's owner. Undefined when the execution doesn't
+ * say, so the caller falls back to the run's last send.
+ */
+async function refusalWallet(
+  activity: ScheduledActivity,
+  state: ExecutionState,
+): Promise<WorkOwner | undefined> {
+  const reply = refusedReply(state);
+  if (reply?.billingOwner) return reply.billingOwner;
+  return reply?.address
+    ? await refusedChatWallet(reply.address, contextOwner(activity))
+    : undefined;
+}
+
+/**
+ * CAN-5727: the wallet an archived run refused for credits billed and the
+ * provider whose sign-in also fixes it, read from its saved execution as live
+ * settlement reads them. Both undefined for any other run, or when the
+ * execution is gone.
+ */
+async function archivedRefusal(
+  activity: ScheduledActivity,
+  run: ScheduledActivityRun,
+): Promise<[WorkOwner | undefined, 'claude' | 'codex' | 'either' | undefined]> {
+  const executionId = run.result?.pipelineExecutionId;
+  if (run.failureReason !== 'no_credits' || executionId === undefined)
+    return [undefined, undefined];
+  // Recovery reads what it can; a read that failed leaves the schedule's
+  // own wallet, as a record from before the refusal was recorded does.
+  const refusing = await loadSavedExecution(executionId)
+    .then((state) =>
+      state ? refusingExecution(state, loadSavedExecution) : undefined,
+    )
+    .catch(() => undefined);
+  if (!refusing) return [undefined, undefined];
+  return [
+    await refusalWallet(activity, refusing),
+    refusalSignInProvider(refusing),
+  ];
+}
+
+/** CAN-5727: whether a person changed the schedule after `run` started. */
+function scheduleResetSince(
+  activity: ScheduledActivity,
+  run: ScheduledActivityRun,
+): boolean {
+  const reset = Date.parse(activity.creditsHoldResetAt ?? '');
+  return Number.isFinite(reset) && reset > Date.parse(run.startedAt);
+}
+
+/**
+ * CAN-5727: whether a run of the same schedule that started later already
+ * succeeded, so a refusal from an older run no longer says anything about
+ * the wallet. A newer run still going doesn't stop the refusal: on a
+ * schedule that fires faster than its workflow reaches the billed step, one
+ * always is. If it succeeds later, its success ends the hold.
+ */
+function hasNewerSuccess(
+  runs: readonly ScheduledActivityRun[],
+  run: ScheduledActivityRun,
+): boolean {
+  const started = Date.parse(run.startedAt);
+  return runs.some(
+    (entry) =>
+      entry.activityId === run.activityId &&
+      entry.id !== run.id &&
+      entry.status === 'success' &&
+      Date.parse(entry.startedAt) > started,
+  );
+}
+
+/**
+ * CAN-5727: whether a run of the same schedule that started later ran: one
+ * still going (paused for credits, say) or one that ended. A skipped or
+ * missed occurrence ran nothing, so it never decides a hold.
+ */
+function hasNewerDispatchedRun(
+  runs: readonly ScheduledActivityRun[],
+  run: ScheduledActivityRun,
+): boolean {
+  const started = Date.parse(run.startedAt);
+  return runs.some(
+    (entry) =>
+      entry.activityId === run.activityId &&
+      entry.id !== run.id &&
+      (entry.status === 'running' ||
+        entry.status === 'success' ||
+        entry.status === 'failure' ||
+        // A canceled run that reached its workflow may have set the hold.
+        (entry.status === 'canceled' &&
+          entry.result?.pipelineExecutionId !== undefined)) &&
+      Date.parse(entry.startedAt) > started,
+  );
+}
+
 function isActivityRunning(file: AutomationsFile, activityId: string): boolean {
   return file.recentRuns.some(
     (run) => run.activityId === activityId && automationRunHoldsActivity(run),
@@ -3179,6 +3367,26 @@ export class AutomationsService {
    * (deferred item 2), so the hold is logged once per automation.
    */
   private readonly unconvertedDueHoldsLogged = new Set<string>();
+  /** CAN-5727: workflows that paused for credits before their run linked. */
+  private readonly earlyCreditPauses = new Set<string>();
+  /**
+   * CAN-5727: the project workflow revision each run dispatched, by run id,
+   * so a hold names what the refused run ran, not a later edit. Memory
+   * only; a run from before a restart reads the checkout instead.
+   */
+  private readonly dispatchedWorkflowRevisions = new Map<string, string>();
+  /**
+   * CAN-5727: workflows saved since their schedules' credits holds last
+   * ended. Kept until that write commits; the next due pass tries a failed
+   * one again before any hold is read.
+   */
+  private readonly pendingCreditsHoldResets = new Set<string>();
+  /** CAN-5727: the balance answers schedules held for AI Credits read. */
+  private readonly creditsSpendability = new CreditsSpendability(
+    readCreditsSpendable,
+    watchCreditsAccount,
+  );
+
   private ifCommandAbortHandlers: Set<() => void> = new Set();
   /**
    * CAN-10252: how long a scheduled run whose workflow start the background
@@ -3597,6 +3805,16 @@ export class AutomationsService {
   }
 
   /** Records work this service does not await, so {@link dispose} waits for it. */
+  /** Read the owner's balance, then check the held schedule again. */
+  private recheckAfterCreditsRead(owner: WorkOwner, activityId: string): void {
+    this.inBackground(
+      this.creditsSpendability.refresh(owner).then(async () => {
+        // Scheduling may have stopped while the balance was read.
+        if (this.scheduling) await this.runDueCheck(new Set([activityId]));
+      }),
+    );
+  }
+
   private inBackground(work: Promise<unknown>): void {
     this.track(
       work.catch((error: unknown) =>
@@ -4830,6 +5048,8 @@ export class AutomationsService {
           continue;
         activity.executionContext = input.nextContext;
         activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
+        // CAN-5727: the previous owner's refusals no longer hold it.
+        endCreditsHold(activity, file.recentRuns);
         rebound.push(activity.id);
       }
       if (rebound.length > 0) {
@@ -7171,11 +7391,14 @@ export class AutomationsService {
       if (installRefusal) return { ok: false, error: installRefusal };
       // CAN-9833: a held routine stays a chat routine, and only the person's
       // own editor turns it on. CAN-10514: of the stored revision that editor
-      // showed (`reviewedRevision`). Refused before anything below writes.
+      // showed (`reviewedRevision`). CAN-10697: and of the workflow text it
+      // showed, read here under the workflow's schedule guard. Refused before
+      // anything below writes.
       const holdRefusal = reviewHoldUpdateRefusal(
         activity,
         request,
         trusted.personEditor === true,
+        storedWorkflowTextChecksum,
       );
       if (holdRefusal) return { ok: false, error: holdRefusal };
       // CAN-6183: the server record is authoritative for a cloud schedule,
@@ -7559,6 +7782,11 @@ export class AutomationsService {
         else if (effectiveGlobal)
           activity.executionContext = candidate.executionContext;
         if (request.name !== undefined) activity.name = request.name.trim();
+        // CAN-5727: a person's edit or switch ends a credits hold in this
+        // same write, and a refusal from a run started before it holds
+        // nothing. Only a held schedule or one with a run going has either
+        // to record; any other edit leaves both alone.
+        endCreditsHold(activity, file.recentRuns);
         const usageResumeEnabledValueChanged =
           usageResumeAction !== undefined &&
           (request.enabled !== undefined || sharedUpdateRebinds) &&
@@ -8444,6 +8672,9 @@ export class AutomationsService {
           Date.parse(activity.schedule.runAt) <= approvalTime.getTime());
       action.sharedPipeline.installPin = request.installPin;
       delete activity.sharedPipelineReview;
+      // CAN-5727: the approved revision may no longer bill AI Credits, and a
+      // run of the earlier one must not hold the schedule again.
+      endCreditsHold(activity, file.recentRuns);
       const existingNextRunAt = activity.nextRunAt;
       const existingNextRunTime = existingNextRunAt
         ? Date.parse(existingNextRunAt)
@@ -9090,8 +9321,18 @@ export class AutomationsService {
     const unconfirmed: AutomationDuePassResult['unconfirmed'] = [];
     try {
       await this.awaitUsageLockStartOnce();
+      if (this.earlyCreditPauses.size > 0) await this.retryCreditPauses();
+      if (this.pendingCreditsHoldResets.size > 0)
+        await this.retryCreditsHoldResets();
       const now = new Date();
       const usageChecks: DueUsageResumeCheck[] = [];
+      // CAN-5727: a pass a stop() overtook while it read a held schedule's
+      // workflow or sign-in leaves that schedule held and unrun.
+      const generation = this.startGeneration;
+      const wasScheduling = this.scheduling;
+      const stoppedSince = (): boolean =>
+        generation !== this.startGeneration ||
+        (wasScheduling && !this.scheduling);
       const due = await this.enqueueMutation(async () => {
         if (
           revision !== undefined &&
@@ -9115,6 +9356,7 @@ export class AutomationsService {
             if (only && !only.has(activity.id)) continue;
             if (!activity.enabled || !firesLocally(activity)) {
               if (dropStaleUsageWait(activity)) changed = true;
+              if (dropStaleCreditsHold(activity)) changed = true;
               continue;
             }
             const saved = activity.nextRunAt;
@@ -9122,6 +9364,7 @@ export class AutomationsService {
             // The daemon's clock reads the saved next run.
             if (activity.nextRunAt !== saved) changed = true;
             if (dropStaleUsageWait(activity)) changed = true;
+            if (dropStaleCreditsHold(activity)) changed = true;
             const scheduledFor = activity.nextRunAt;
             if (!scheduledFor || Date.parse(scheduledFor) > now.getTime()) {
               continue;
@@ -9187,6 +9430,76 @@ export class AutomationsService {
             // due (nothing advances) until it is stored off or released.
             if (this.isActivityHeldFailClosed(file.activities, activity))
               continue;
+            // A hold released after a later time already passed (a balance
+            // read, sign-in check or checkout edit after it) runs at the next time,
+            // never catching up this one: a held schedule's times pass.
+            const passedWhileHeld = (): boolean => {
+              const checkedAt = new Date();
+              if (
+                triggerForScheduledOccurrence(
+                  activity,
+                  scheduledFor,
+                  checkedAt,
+                ) !== 'catch_up'
+              )
+                return false;
+              activity.lastScheduledFor = scheduledFor;
+              activity.nextRunAt = computeNextAfterScheduledWindow(
+                activity,
+                scheduledFor,
+                checkedAt,
+              );
+              return true;
+            };
+            // CAN-5727: a schedule held for AI Credits runs at a due time
+            // only once a balance read finds credits. Until then the time
+            // passes without a run, as missed times are never made up.
+            // A project workflow edited in its checkout since the hold
+            // ends it: no save in the app saw the edit (CAN-5727).
+            const heldRevision = activity.creditsHold?.workflowRevision;
+            if (heldRevision !== undefined && creditsHoldIsCurrent(activity)) {
+              const current = await this.projectWorkflowRevision(activity);
+              if (stoppedSince()) continue;
+              if (current !== undefined && current !== heldRevision) {
+                endCreditsHold(activity, file.recentRuns);
+                changed = true;
+                if (passedWhileHeld()) continue;
+              }
+            }
+            // A refusal the provider's own sign-in also fixes ends once that
+            // provider is signed in, as one funded wallet does.
+            const signInProvider = activity.creditsHold?.signInProvider;
+            const signedIn =
+              signInProvider !== undefined &&
+              creditsHoldIsCurrent(activity) &&
+              (await this.signInRemedied(signInProvider));
+            if (stoppedSince()) continue;
+            if (signedIn) {
+              endCreditsHold(activity, file.recentRuns);
+              changed = true;
+              if (passedWhileHeld()) continue;
+            }
+            if (creditsHoldIsCurrent(activity)) {
+              const owner = creditsWorkOwner(activity);
+              const spendable = this.creditsSpendability.peek(owner);
+              if (spendable === undefined) {
+                this.recheckAfterCreditsRead(owner, activity.id);
+                continue;
+              }
+              if (!spendable) {
+                activity.lastScheduledFor = scheduledFor;
+                activity.nextRunAt = computeNextAfterScheduledWindow(
+                  activity,
+                  scheduledFor,
+                  now,
+                );
+                changed = true;
+                continue;
+              }
+              delete activity.creditsHold;
+              changed = true;
+              if (passedWhileHeld()) continue;
+            }
             // CAN-9815 rule H: a Bot routine whose provider is locked stays
             // due at this occurrence (nothing advances) until the release.
             const heldOn =
@@ -10749,6 +11062,19 @@ export class AutomationsService {
         );
       }
       if (!notified) this.notifyRunWatchers(run);
+      // CAN-5727: its workflow paused for credits before this link saved.
+      if (this.earlyCreditPauses.has(executionId)) {
+        try {
+          await this.holdLinkedRunForCredits(file, run);
+          this.earlyCreditPauses.delete(executionId);
+        } catch (error) {
+          // Kept: the next due pass tries again.
+          logMainProcessError(
+            'Failed to hold a schedule that ran out of credits',
+            error,
+          );
+        }
+      }
       if (!early || !earlyOutcome) {
         this.earlyWorkflowEnds.delete(executionId);
         return cloneRun(run);
@@ -10874,6 +11200,92 @@ export class AutomationsService {
    * the one place such a run ends. Only its first terminal state counts, so
    * a repeated event changes nothing.
    */
+  /**
+   * CAN-5727: a scheduled workflow paused because its AI Credits ran out
+   * holds its schedule, so the next due time doesn't start another run that
+   * pauses the same way. The paused run itself waits to be resumed.
+   */
+  async holdForCreditsPausedWorkflow(executionId: string): Promise<void> {
+    await this.enqueueMutation(async (): Promise<void> => {
+      // Kept until the hold saves, before anything that can fail: the run's
+      // link, a failed read or save's retry on the next due pass, or startup
+      // recovery applies it.
+      this.earlyCreditPauses.add(executionId);
+      for (const id of this.earlyCreditPauses) {
+        if (this.earlyCreditPauses.size <= EARLY_WORKFLOW_ENDS_MAX) break;
+        this.earlyCreditPauses.delete(id);
+      }
+      const file = await this.ensureFile();
+      const run = file.recentRuns.find(
+        (entry) =>
+          automationRunAwaitsWorkflow(entry) &&
+          entry.result?.pipelineExecutionId === executionId,
+      );
+      if (!run) return;
+      try {
+        await this.holdLinkedRunForCredits(file, run);
+      } catch (error) {
+        // Reload what was saved; the next due pass tries again.
+        this.discardLiveState();
+        throw error;
+      }
+      this.earlyCreditPauses.delete(executionId);
+    });
+  }
+
+  /** Try again the credit pauses whose hold hasn't saved yet. */
+  private async retryCreditPauses(): Promise<void> {
+    for (const executionId of Array.from(this.earlyCreditPauses))
+      await this.holdForCreditsPausedWorkflow(executionId).catch(
+        (error: unknown) =>
+          logMainProcessError(
+            'Failed to hold a schedule that ran out of credits',
+            error,
+          ),
+      );
+  }
+
+  /** Holds the schedule of a linked run whose workflow paused for credits. */
+  private async holdLinkedRunForCredits(
+    file: AutomationsFile,
+    run: ScheduledActivityRun,
+  ): Promise<void> {
+    const activity = file.activities.find(
+      (entry) => entry.id === run.activityId,
+    );
+    // A Run now refusal tests nothing about the schedule's own due times.
+    // A run that started later and already succeeded decides.
+    if (
+      !activity ||
+      run.manual ||
+      scheduleResetSince(activity, run) ||
+      hasNewerSuccess(file.recentRuns, run)
+    )
+      return;
+    // A workflow paused for credits stopped at one of its agent steps, or a
+    // child workflow's: the wallet that step billed is the one to read again.
+    const executionId = run.result?.pipelineExecutionId;
+    const state =
+      executionId === undefined ? null : await loadSavedExecution(executionId);
+    // A workflow resumed since its pause (a retried hold) isn't refused.
+    if (state && !executionOutOfAiCredits(state)) return;
+    const billed = state
+      ? await pausedRefusalOwner(activity, state, loadSavedExecution)
+      : refusalBillingOwner(activity, 'agent_step');
+    if (
+      !holdForCredits(
+        activity,
+        billed,
+        new Date(),
+        await this.refusedWorkflowRevision(activity, run),
+        run.startedAt,
+      )
+    )
+      return;
+    this.creditsSpendability.forget(billed);
+    await this.persistAndNotify(file);
+  }
+
   async settleWorkflowRun(
     executionId: string,
     end: ExecutionState | 'missing' | 'discarded',
@@ -10942,6 +11354,12 @@ export class AutomationsService {
       Number.isFinite(endedAt) ? endedAt : Date.now(),
     ).toISOString();
     const sent = state ? lastChatSendRunResult(state) : undefined;
+    // CAN-5727: a run refused for AI Credits, at one of its own reply waits
+    // or in a child workflow, says so, and holds its schedule.
+    const refusing =
+      outcome.status === 'failure' && state !== null
+        ? await refusingExecution(state, loadSavedExecution)
+        : undefined;
     // CAN-10634: a workflow that succeeded without updating the artifact its
     // automation keeps up to date fails the run, with why. The workflow's own
     // failure or cancel keeps its own outcome.
@@ -10959,6 +11377,7 @@ export class AutomationsService {
     const settled: ScheduledActivityRun = {
       ...cloneRun(run),
       status: ended.status,
+      ...(refusing ? { failureReason: 'no_credits' } : {}),
       completedAt,
       durationMs: Math.max(
         0,
@@ -10996,7 +11415,14 @@ export class AutomationsService {
       const activity = saved.activities.find(
         (entry) => entry.id === run.activityId,
       );
-      if (activity) await this.applySettledRunResult(activity, settled);
+      if (activity)
+        await this.applySettledWorkflowRun(
+          activity,
+          settled,
+          saved.recentRuns,
+          refusing ? await refusalWallet(activity, refusing) : undefined,
+          refusing ? refusalSignInProvider(refusing) : undefined,
+        );
       await this.writeFile(saved, undefined, {
         live: file,
         settled,
@@ -11040,6 +11466,131 @@ export class AutomationsService {
   }
 
   /**
+   * A workflow run's result, with its effect on a credits hold (CAN-5727): a
+   * run refused for credits holds its schedule and a success ends the hold,
+   * but only from the run that started last, and a refusal only when the
+   * schedule still runs what it ran when the run started.
+   */
+  private async applySettledWorkflowRun(
+    activity: ScheduledActivity,
+    run: ScheduledActivityRun,
+    runs: readonly ScheduledActivityRun[],
+    /** From the run's execution: the wallet its refused chat billed. */
+    billed?: WorkOwner,
+    /** From the run's execution: a provider whose sign-in also fixes it. */
+    signInProvider?: 'claude' | 'codex' | 'either',
+  ): Promise<void> {
+    await this.applySettledRunResult(activity, run);
+    // A success ends the hold only from the run that started last (still
+    // going, or ended). A refusal holds unless a later run already
+    // succeeded: a later run still going may never reach the billed step
+    // first, and its success ends the hold anyway.
+    if (run.status === 'success') {
+      if (!hasNewerDispatchedRun(runs, run)) delete activity.creditsHold;
+    } else if (
+      run.failureReason === 'no_credits' &&
+      !run.manual &&
+      !scheduleResetSince(activity, run) &&
+      !hasNewerSuccess(runs, run)
+    ) {
+      // A terminal refusal is a chat reply's (an agent step pauses).
+      const held = holdForCredits(
+        activity,
+        // The watched chat's wallet when the execution says; a record from
+        // before that is read by its last send.
+        billed ??
+          refusalBillingOwner(
+            activity,
+            run.result?.appAdvisorChatId !== undefined ||
+              (run.result?.projectId !== undefined &&
+                isBotProjectId(run.result.projectId))
+              ? 'bot_chat_reply'
+              : 'chat_reply',
+          ),
+        new Date(),
+        await this.refusedWorkflowRevision(activity, run),
+        run.startedAt,
+        signInProvider,
+      );
+      // A funded answer read before the refusal no longer counts.
+      if (held) this.creditsSpendability.forget(creditsWorkOwner(activity));
+    }
+  }
+
+  /**
+   * CAN-5727: whether `provider`'s own account is confirmed signed in on this
+   * computer. An inconclusive probe (a timeout, a missing binary) is not a
+   * sign-in here, so the hold falls through to its balance check.
+   */
+  /**
+   * CAN-5727: whether the sign-in a hold names is confirmed: that provider's,
+   * or, for `either`, Claude's or Codex's.
+   */
+  private async signInRemedied(
+    provider: 'claude' | 'codex' | 'either',
+  ): Promise<boolean> {
+    if (provider !== 'either') return this.providerSignedIn(provider);
+    return (
+      (await this.providerSignedIn('claude')) ||
+      (await this.providerSignedIn('codex'))
+    );
+  }
+
+  private async providerSignedIn(
+    provider: 'claude' | 'codex',
+  ): Promise<boolean> {
+    const {
+      getCachedClaudeAuthStatusObserved,
+      getCachedCodexAuthStatusObserved,
+    } = await import('../auth/provider-auth-state');
+    try {
+      const status =
+        provider === 'claude'
+          ? await getCachedClaudeAuthStatusObserved('credits-hold')
+          : await getCachedCodexAuthStatusObserved('credits-hold');
+      return status.probeFailed !== true && status.authenticated === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * CAN-5727: the project workflow revision `run` ran: the one recorded when
+   * it dispatched, else the checkout's now (a run from before a restart).
+   */
+  private async refusedWorkflowRevision(
+    activity: ScheduledActivity,
+    run: ScheduledActivityRun,
+  ): Promise<string | undefined> {
+    return (
+      this.dispatchedWorkflowRevisions.get(run.id) ??
+      (await this.projectWorkflowRevision(activity))
+    );
+  }
+
+  /**
+   * CAN-5727: the fingerprint of the project workflow a schedule runs, as
+   * read from its checkout now; undefined for any other schedule or when it
+   * can't be read.
+   */
+  private async projectWorkflowRevision(
+    activity: ScheduledActivity,
+  ): Promise<string | undefined> {
+    // A schedule with no source runs a project workflow when its fire finds
+    // one, as dispatch does; `scheduleProjectPipeline` reads it the same way.
+    if (
+      activity.action.type !== 'worktree_pipeline' ||
+      (activity.action.pipelineSource !== undefined &&
+        activity.action.pipelineSource !== 'project')
+    )
+      return undefined;
+    const pipeline = await this.scheduleProjectPipeline(activity);
+    return pipeline === undefined
+      ? undefined
+      : creditsHoldWorkflowRevision(pipeline);
+  }
+
+  /**
    * End the runs whose workflow ended while nothing told this service: the
    * app was closed, or the startup sweep finished an interrupted execution,
    * which reports no event. Does nothing until `start()` has loaded the
@@ -11060,7 +11611,11 @@ export class AutomationsService {
           executionId,
           join(getDataDir(), 'pipeline-executions'),
         );
-        if (state || options.missingEnds)
+        // CAN-5727: a workflow that paused for credits while nothing heard
+        // it still holds its schedule.
+        if (state?.status === 'paused' && executionOutOfAiCredits(state))
+          await this.holdForCreditsPausedWorkflow(executionId);
+        else if (state || options.missingEnds)
           await this.settleWorkflowRun(executionId, state ?? 'missing');
       } catch (error) {
         logMainProcessError('Failed to read how a workflow ended', error);
@@ -12202,6 +12757,18 @@ export class AutomationsService {
           background,
           this.runNowBotModeOrigins.get(runId),
         );
+        // CAN-5727: what this run runs, for a hold its refusal may set.
+        const dispatchedRevision = await this.projectWorkflowRevision(activity);
+        if (dispatchedRevision !== undefined) {
+          this.dispatchedWorkflowRevisions.set(runId, dispatchedRevision);
+          for (const id of this.dispatchedWorkflowRevisions.keys()) {
+            if (
+              this.dispatchedWorkflowRevisions.size <= EARLY_WORKFLOW_ENDS_MAX
+            )
+              break;
+            this.dispatchedWorkflowRevisions.delete(id);
+          }
+        }
         if (target.kind === 'global')
           return await this.executeGlobalPipelineAction(
             activity,
@@ -14068,10 +14635,27 @@ export class AutomationsService {
       );
       // Its watchers were told when it started its workflow.
       if (automationRunAwaitsWorkflow(hotRun)) {
-        if (activity) await this.applySettledRunResult(activity, terminalRun);
+        if (activity)
+          await this.applySettledWorkflowRun(
+            activity,
+            terminalRun,
+            reconciled.recentRuns,
+            ...(await archivedRefusal(activity, terminalRun)),
+          );
         continue;
       }
-      if (activity) this.applyRunResult(activity, terminalRun);
+      // A workflow run whose link never saved still settles as one, so a
+      // refusal for credits holds its schedule (CAN-5727).
+      if (activity) {
+        if (terminalRun.result?.pipelineExecutionId !== undefined)
+          await this.applySettledWorkflowRun(
+            activity,
+            terminalRun,
+            reconciled.recentRuns,
+            ...(await archivedRefusal(activity, terminalRun)),
+          );
+        else this.applyRunResult(activity, terminalRun);
+      }
       // The crash happened before the normal post-persist notification.
       const pending = this.workflowNotifications.get(terminalRun.id);
       if (pending === 'reported') continue;
@@ -14415,8 +14999,11 @@ export class AutomationsService {
     } catch (error) {
       this.discardLiveState();
       if (
-        error instanceof CanopyOperationError &&
-        ['unavailable', 'conflict'].includes(error.payload.kind)
+        (error instanceof CanopyOperationError &&
+          ['unavailable', 'conflict'].includes(error.payload.kind)) ||
+        // CAN-5727: a saved execution read that may pass (see
+        // `loadSavedExecution`) settles again against fresh state.
+        isTransientReadError(error)
       )
         this.retrySettlementLater(key, retry);
       throw error;
@@ -14688,6 +15275,8 @@ export class AutomationsService {
 
       // The record stops firing here before the server can fire it.
       activity.executionLocation = 'cloud';
+      // CAN-5727: the cloud runs it now; this computer's hold no longer does.
+      delete activity.creditsHold;
       activity.cloudSchedule = {
         accountId,
         movedAt: new Date().toISOString(),
@@ -15139,6 +15728,47 @@ export class AutomationsService {
       await this.persistAndNotify(file);
       return { ok: true, activity: cloneActivity(activity) };
     });
+  }
+
+  /**
+   * CAN-5727: a saved workflow may no longer bill AI Credits (a model
+   * change, say), so the schedules that run it stop waiting for credits.
+   * Every save of a user pipeline calls it, whoever wrote it.
+   */
+  async endCreditsHoldsForPipeline(pipelineId: string): Promise<void> {
+    // Kept until the write below commits, so a failed one is tried again.
+    this.pendingCreditsHoldResets.add(pipelineId);
+    await this.enqueueMutation(async (): Promise<void> => {
+      const file = await this.ensureFile();
+      let changed = false;
+      for (const activity of file.activities)
+        if (
+          activity.action.type === 'worktree_pipeline' &&
+          activity.action.pipelineId === pipelineId &&
+          endCreditsHold(activity, file.recentRuns)
+        )
+          changed = true;
+      try {
+        if (changed) await this.persistAndNotify(file);
+      } catch (error) {
+        // Reload what was saved; the next due pass tries again.
+        this.discardLiveState();
+        throw error;
+      }
+      this.pendingCreditsHoldResets.delete(pipelineId);
+    });
+  }
+
+  /** Try again the workflow saves whose credits holds haven't ended yet. */
+  private async retryCreditsHoldResets(): Promise<void> {
+    for (const pipelineId of Array.from(this.pendingCreditsHoldResets))
+      await this.endCreditsHoldsForPipeline(pipelineId).catch(
+        (error: unknown) =>
+          logMainProcessError(
+            "Failed to end a saved workflow's credits holds",
+            error,
+          ),
+      );
   }
 
   /**

@@ -1,4 +1,3 @@
-import { ControlButton } from '@canopy/ui-shared/components';
 import { MemoryEvidenceQuote } from '@canopy/ui-shared/components';
 import { memo, type JSX } from 'react';
 import type {
@@ -7,7 +6,7 @@ import type {
 } from '@canopy/protocol/settings/organization-memory';
 import { withPrivacyClass } from '../account/privacy-class';
 import { useSettingsPrivacy } from '../host';
-import { Stack, Surface } from '@canopy/ui-shared/components';
+import { ListRow, ListRowStatic } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
 
 interface FactCardProps {
@@ -26,36 +25,38 @@ function isRanked(
 // callers pass a stable onSelect (see the useCallback in fact-corpus-view).
 function FactCardComponent({ fact, onSelect }: FactCardProps): JSX.Element {
   const { blockClassName } = useSettingsPrivacy();
-  const content = (
-    <Stack gap="item">
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge tone={fact.liveness === 'live' ? 'success' : 'warning'}>
-          {fact.liveness === 'live' ? 'LIVE' : 'SUPERSEDED'}
-        </Badge>
-        <Badge>{fact.evidenceType}</Badge>
-        {isRanked(fact) && (
-          <span className="ml-auto tabular-nums fg-secondary">
-            score {fact.score.toFixed(3)}
-          </span>
-        )}
-      </div>
-      <Stack gap="inline">
-        <p
+  const badges = (
+    <span className="flex flex-wrap items-center gap-2 text-xs">
+      <Badge tone={fact.liveness === 'live' ? 'success' : 'warning'}>
+        {fact.liveness === 'live' ? 'LIVE' : 'SUPERSEDED'}
+      </Badge>
+      <Badge>{fact.evidenceType}</Badge>
+      {isRanked(fact) && (
+        <span className="ml-auto tabular-nums fg-secondary">
+          score {fact.score.toFixed(3)}
+        </span>
+      )}
+    </span>
+  );
+  const body = (
+    <span className="flex flex-col gap-3 pt-1.5 pb-0.5 whitespace-normal">
+      <span className="flex flex-col gap-2">
+        <span
           className={withPrivacyClass(
             'line-clamp-4 text-s leading-6 fg-primary',
             blockClassName,
           )}
         >
           {fact.factText}
-        </p>
+        </span>
         {fact.evidenceQuote !== null && (
           <MemoryEvidenceQuote compact blockReplay={blockClassName !== ''}>
             “{fact.evidenceQuote}”
           </MemoryEvidenceQuote>
         )}
-      </Stack>
+      </span>
       {fact.entities.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
+        <span className="flex flex-wrap gap-1.5">
           {fact.entities.map((entity) => (
             <span
               key={entity.id}
@@ -64,39 +65,28 @@ function FactCardComponent({ fact, onSelect }: FactCardProps): JSX.Element {
               <Badge>{entity.canonicalName}</Badge>
             </span>
           ))}
-        </div>
+        </span>
       )}
-      <time dateTime={fact.createdAt} className="block text-xs fg-tertiary">
+      <time dateTime={fact.createdAt} className="block fg-tertiary">
         {new Date(fact.createdAt).toLocaleString()}
       </time>
-    </Stack>
+    </span>
   );
 
   return (
-    <Surface
-      as="article"
-      variant="base"
-      corner="16"
-      interactive={onSelect !== undefined}
-      padding="default"
-      data-testid={`memory-fact-${fact.id}`}
-    >
+    <article data-testid={`memory-fact-${fact.id}`}>
       {onSelect === undefined ? (
-        <div className="w-full text-left">{content}</div>
+        <ListRowStatic description={body}>{badges}</ListRowStatic>
       ) : (
-        // Keep the original line-box inset below the button. Its content
-        // stack has a different baseline from the original block children.
-        <div className="pb-0.5">
-          <ControlButton
-            data-settings-control="row"
-            presentation="memory-fact-open"
-            onClick={() => onSelect(fact.id)}
-          >
-            {content}
-          </ControlButton>
-        </div>
+        <ListRow
+          data-settings-control="row"
+          description={body}
+          onClick={() => onSelect(fact.id)}
+        >
+          {badges}
+        </ListRow>
       )}
-    </Surface>
+    </article>
   );
 }
 

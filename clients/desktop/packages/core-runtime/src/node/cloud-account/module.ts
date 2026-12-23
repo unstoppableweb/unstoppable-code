@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
 import {
+  CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
   CloudAccountRedactedEntrySchema,
   CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS,
+  CORE_CLOUD_ACCOUNT_SIGN_IN_QUERY_DEFINITIONS,
   type CloudAccountCustodyView,
   type CoreCloudAccountProvisionResult,
   type CoreCloudAccountSignInMethodsGetResult,
+  type CoreCloudAccountStatusGetResult,
 } from '@canopy/protocol/canopy-core';
 import {
   canopyAccountRefreshFields,
+  normalizeCanopyOrganizationSummaries,
   parseCanopyAccountSnapshot,
 } from '@canopy/protocol/canopy-server/account-snapshot';
 import {
@@ -102,16 +106,21 @@ function inactive(): CanopyOperationError {
   });
 }
 
+/**
+ * The read a refused caller can make: provision's callers hold the trusted
+ * grant; disconnect's login callers may only read status (CAN-10811).
+ */
+type FenceRead =
+  | 'core.integration.cloudAccount.custody.get'
+  | 'core.integration.cloudAccount.status.get';
+
 /** A custody write without the generation it observed could undo a newer one. */
-function fenceRequired(): CanopyOperationError {
+function fenceRequired(resource: FenceRead): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
     code: 'core.integration.cloudAccount.fenceRequired',
     message: 'Read the account and send its credential generation.',
-    retry: {
-      kind: 'after_refresh',
-      resource: 'core.integration.cloudAccount.custody.get',
-    },
+    retry: { kind: 'after_refresh', resource },
   });
 }
 
@@ -142,6 +151,9 @@ function failed(
     kind: 'unavailable',
     code: 'core.integration.cloudAccount.storageUnavailable',
     message: 'The account service could not complete the request.',
+    // CAN-10811: the closed custody reason, so a login client can say what
+    // blocks a write; status cannot, as an empty storage reads as no account.
+    details: { reason: failure.reason },
     retry:
       codes === 'publishedKeyed' &&
       (failure.reason === 'locked' || failure.reason === 'unavailable')
@@ -177,6 +189,92 @@ function connectError(
       ? { kind: 'same_idempotency_key', delayMs: 1_000 }
       : { kind: 'never' },
   });
+}
+
+/**
+ * CAN-10811: a login without `replace` never swaps out another account the
+ * daemon holds; the same key reconnects, and a guest answers guestProtected.
+ */
+function accountHeld(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: 'core.integration.cloudAccount.accountHeld',
+    message: 'An account is already logged in. Log out first, or replace it.',
+    retry: { kind: 'never' },
+  });
+}
+
+function holdsAnotherAccount(
+  record: CloudAccountRecord | null,
+  apiKey: string,
+): boolean {
+  return (
+    hasCloudAccountCredential(record) &&
+    !isGuestCloudAccount(record) &&
+    record.apiKey.trim() !== apiKey
+  );
+}
+
+const text = (value: unknown, max: number): string | null =>
+  typeof value === 'string' && value.length > 0 ? value.slice(0, max) : null;
+
+/** Custody admits longer ids than status carries; a cut id would be wrong. */
+const opaqueId = (value: string | null | undefined): string | null =>
+  value && value.length <= 512 ? value : null;
+
+/** `status.get`: the account without its key, digest or entry (CAN-10811). */
+export function cloudAccountStatusView(
+  read: CloudAccountAuthorityRead,
+  baseUrl: string | null,
+): CoreCloudAccountStatusGetResult {
+  const record = read.kind === 'ok' ? read.record : null;
+  const held = hasCloudAccountCredential(record) ? record : null;
+  const account: unknown = held?.entry.account;
+  const field = (name: string): unknown =>
+    typeof account === 'object' && account !== null
+      ? Reflect.get(account, name)
+      : undefined;
+  return {
+    baseUrl,
+    custody:
+      read.kind === 'unavailable'
+        ? { state: 'unavailable', unavailableReason: read.reason }
+        : { state: read.kind === 'ok' ? 'active' : 'inactive' },
+    kind: summary(held).kind,
+    // An inactive custody is cleared at generation 0, as provision fences it.
+    credentialGeneration:
+      read.kind === 'ok'
+        ? read.credentialGeneration
+        : read.kind === 'inactive'
+          ? 0
+          : null,
+    sessionExpired: read.kind === 'ok' && read.sessionExpired,
+    // No held key, nothing refused, even while a refusal's write is pending.
+    credentialRefused:
+      held !== null && read.kind === 'ok' && read.credentialRefused === true,
+    accountId: opaqueId(held?.accountId),
+    email: text(field('email'), 512),
+    name: text(field('name'), 512),
+    personalOrganizationId: opaqueId(held?.personalOrganizationId),
+    organizations: normalizeCanopyOrganizationSummaries(
+      held?.entry.organizations,
+    )
+      .filter(
+        (organization) =>
+          organization.id.length > 0 && organization.id.length <= 512,
+      )
+      .slice(0, 500)
+      .map((organization) => ({
+        organizationId: organization.id,
+        name: organization.name.slice(0, 256),
+        role:
+          organization.role === 'OWNER' ||
+          organization.role === 'ADMIN' ||
+          organization.role === 'MEMBER'
+            ? organization.role
+            : null,
+      })),
+  };
 }
 
 function summary(record: CloudAccountRecord | null): {
@@ -328,6 +426,7 @@ export function createCloudAccountModule(
       queries: {
         ...CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
         ...CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS,
+        ...CORE_CLOUD_ACCOUNT_SIGN_IN_QUERY_DEFINITIONS,
       },
       instructions: CLOUD_ACCOUNT_SERVED_INSTRUCTIONS,
       streams: {},
@@ -342,6 +441,14 @@ export function createCloudAccountModule(
           options.signInMethods
             ? options.signInMethods(signal)
             : { kind: 'legacy' as const },
+        'core.integration.cloudAccount.status.get': async () => {
+          const read = await authority.read({ settleMutations: true });
+          // As custody.get: queue contention is retryable, not unreadable
+          // custody, so a login client never reports storage as broken.
+          if (read.kind === 'unavailable' && read.reason === 'busy')
+            throw failed(read, 'published');
+          return cloudAccountStatusView(read, options.baseUrl ?? null);
+        },
       },
       streams: {},
       instructions: {
@@ -355,7 +462,8 @@ export function createCloudAccountModule(
           },
           { signal },
         ) => {
-          if (expectedCredentialGeneration === undefined) throw fenceRequired();
+          if (expectedCredentialGeneration === undefined)
+            throw fenceRequired('core.integration.cloudAccount.custody.get');
           const status = provisioned(
             endpointAuthority === options.endpointAuthority
               ? await authority.provision(
@@ -402,7 +510,7 @@ export function createCloudAccountModule(
           };
         },
         'core.integration.cloudAccount.connectWithKey': async (
-          { apiKey },
+          { apiKey, replace },
           context,
         ) => {
           const key = apiKey.trim();
@@ -412,6 +520,13 @@ export function createCloudAccountModule(
             throw canopyInvalidArgumentError('The key is not a valid API key.');
           if (options.endpointAuthority === null)
             throw connectError('providerUnreachable', false);
+          // CAN-10811: the launching desktop's trusted connection keeps v1's
+          // replace; every other caller asks for it.
+          const mayReplace =
+            replace === true ||
+            context.caller.grants.includes(
+              CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+            );
           const outcome = await authority.connectVerified({
             commandId: createHash('sha256')
               .update(
@@ -424,10 +539,17 @@ export function createCloudAccountModule(
               )
               .digest('hex'),
             credentialDigest: cloudAccountCredentialDigest(key),
+            // The idempotency key binds the effective replace with the key.
+            replace: mayReplace,
             signal: context.signal,
+            // After a completed receipt replays its success, before any
+            // receipt or probe; verify checks again after a re-read.
+            admit: (before) => mayReplace || !holdsAnotherAccount(before, key),
             // Joined callers share this probe, so it runs on the command's
             // lifetime, not on this caller's request.
             verify: async (before, generation, sessionProbe, commandSignal) => {
+              if (!mayReplace && holdsAnotherAccount(before, key))
+                throw accountHeld();
               const refuseHeld = async (
                 outcome: 'rejected' | 'forbidden' | 'unknown',
               ): Promise<void> => {
@@ -463,6 +585,7 @@ export function createCloudAccountModule(
               return built.entry;
             },
           });
+          if (outcome.kind === 'refused') throw accountHeld();
           if (outcome.kind === 'guest-protected')
             throw connectError('guestProtected');
           if (outcome.kind === 'superseded') throw connectError('superseded');
@@ -480,15 +603,14 @@ export function createCloudAccountModule(
           { expectedCredentialGeneration },
           { signal },
         ) => {
-          if (expectedCredentialGeneration === undefined) throw fenceRequired();
+          const recovery = 'core.integration.cloudAccount.status.get';
+          if (expectedCredentialGeneration === undefined)
+            throw fenceRequired(recovery);
           const superseded = (): CanopyOperationError =>
             new CanopyOperationError({
               kind: 'conflict',
               message: 'The account changed before disconnect completed.',
-              retry: {
-                kind: 'after_refresh',
-                resource: 'core.integration.cloudAccount.custody.get',
-              },
+              retry: { kind: 'after_refresh', resource: recovery },
             });
           // Queued: an in-flight write is waited for, not reported unavailable.
           const observed = await authority.read({ settleMutations: true });

@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isCoworkChatTarget } from '@/lib/cowork';
 import type { WorkspaceLayoutMode } from '@canopy/desktop-shared/types';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -274,6 +276,20 @@ function splitKey(worktreeKey: string): {
   };
 }
 
+// A code worktree or Bot keeps its saved grid, including previously folded panes.
+// Its tab strip can now arrange that grid directly without a mode switch.
+function layoutPolicy(worktreeKey: string, mode: unknown): WorkspaceLayoutMode {
+  const { projectId } = splitKey(worktreeKey);
+  if (isBotProjectId(projectId)) return 'advanced';
+  if (
+    !isCoworkChatTarget(projectId) &&
+    !isPairedComputerId(projectId) &&
+    !isWebCoreScope(projectId)
+  )
+    return 'advanced';
+  return mode === 'minimal' ? 'minimal' : 'advanced';
+}
+
 /** Reads the worktree's own saved mode; a missing file means Advanced. */
 export async function loadOwnWorktreeLayoutMode(
   worktreeKey: string,
@@ -283,7 +299,7 @@ export async function loadOwnWorktreeLayoutMode(
     isWebCoreScope(scope.projectId) || isPairedComputerId(scope.projectId)
       ? webCorePanelLayouts.loadMode(scope)
       : await window.api.panelLayout.loadWorktreeMode(scope);
-  return response.mode === 'minimal' ? 'minimal' : 'advanced';
+  return layoutPolicy(worktreeKey, response.mode);
 }
 
 async function saveOwnWorktreeLayoutMode(
@@ -350,8 +366,10 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
           ? undefined
           : worktreeModeReadAhead(worktreeKey);
       if (readAhead !== undefined) {
-        const mode: WorkspaceLayoutMode =
-          readAhead.mode === 'minimal' ? 'minimal' : 'advanced';
+        const mode: WorkspaceLayoutMode = layoutPolicy(
+          worktreeKey,
+          readAhead.mode,
+        );
         setPanelLayoutFixedTopology(worktreeKey, mode === 'minimal');
         set((state) => ({
           entries: {

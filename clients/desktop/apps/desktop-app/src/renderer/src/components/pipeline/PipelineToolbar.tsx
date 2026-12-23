@@ -16,7 +16,6 @@ import type {
 import { Tooltip } from '@canopy/ui-shared';
 import {
   Button,
-  ControlButton,
   SegmentedControl,
   type SegmentedControlOption,
 } from '@canopy/ui-shared/components';
@@ -143,16 +142,18 @@ export function PipelineSettingsToggle({
 }: PipelineSettingsToggleProps): JSX.Element {
   return (
     <Tooltip label="Workflow settings" delay="long">
-      <ControlButton
-        presentation="icon-toggle"
-        appearance={{ pressed: open }}
+      <Button
+        variant="ghost"
+        size="sm"
+        iconOnly
+        iconShape="nested"
         aria-pressed={open}
         aria-label="Workflow settings"
         onClick={onToggle}
         data-testid="pipeline-editor-settings-toggle"
       >
-        {<AppCatalogSettingsIcon size="sm" />}
-      </ControlButton>
+        <AppCatalogSettingsIcon size="sm" />
+      </Button>
     </Tooltip>
   );
 }

@@ -36,9 +36,15 @@ export type GitRepositoryWrite =
   /**
    * `fetch origin`, as main's worktree repair fetches before reading branch
    * facts, within the origin fetch refspec; non-interactive and bounded at
-   * 10 seconds (CAN-10303).
+   * 10 seconds (CAN-10303). With `askpass: 'off'`, which the admission's
+   * existing-branch check (CAN-10863) and an origin base's resolution
+   * (CAN-10904) set, no askpass helper runs, as main's same fetches run.
    */
-  | { readonly kind: 'fetch-origin-bounded'; readonly prune?: true }
+  | {
+      readonly kind: 'fetch-origin-bounded';
+      readonly prune?: true;
+      readonly askpass?: 'off';
+    }
   /** `check-ref-format --branch <name>` */
   | { readonly kind: 'check-branch-name'; readonly name: string }
   /** `for-each-ref --format=%(refname) refs/heads/<name>/` */
@@ -61,6 +67,25 @@ export type GitRepositoryWrite =
   | { readonly kind: 'delete-branch'; readonly branch: string }
   /** Effect: `branch -D <branch>`; never killed once started. */
   | { readonly kind: 'force-delete-branch'; readonly branch: string }
+  /**
+   * Effect: `-c core.abbrev=<hashLength> branch -D <branch>` in the C
+   * locale, so its output names the full object id it deleted (CAN-10710);
+   * never killed once started.
+   */
+  | {
+      readonly kind: 'force-delete-branch-reporting';
+      readonly branch: string;
+      readonly hashLength: 40 | 64;
+    }
+  /**
+   * Effect: `branch --no-track <branch> <commit>`, which Git refuses when
+   * the branch exists (CAN-10710); never killed once started.
+   */
+  | {
+      readonly kind: 'create-branch-at';
+      readonly branch: string;
+      readonly commit: string;
+    }
   /**
    * Effect: `update-ref -d refs/heads/<branch> <tip>`, `tip` a full object
    * ID; never killed once started.

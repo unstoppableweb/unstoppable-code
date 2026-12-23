@@ -207,8 +207,8 @@ async function teardownWorktree(
 }
 
 /**
- * Launches with a logging Git shim and selects the worktree, its header pinned
- * to an open PR so live PR polling cannot replace the branch-sync action.
+ * Launches with a logging Git shim and opens Activity in the worktree.
+ * An open PR keeps live PR polling from replacing the branch-sync action.
  */
 async function openWorktree({ userDataDir, branch, commandLogPath }) {
   const shimPath = writeLoggingGitShim({
@@ -280,6 +280,11 @@ async function finishOpenWorktree(electronApp, { userDataDir, branch }) {
       ],
     },
   });
+  const activity = window.getByTestId('worktree-activity-card-toggle');
+  if ((await activity.getAttribute('aria-expanded')) !== 'true') {
+    await activity.click();
+  }
+  await expect(window.getByTestId('activity-card-row-actions')).toBeVisible();
   return window;
 }
 
@@ -297,7 +302,7 @@ function subcommands(commands, names) {
 
 /**
  * CAN-4108 PR0: Pull's preflight fetch must surface its failure. The worktree
- * is behind its origin, so the header offers Pull, and then the origin goes
+ * is behind its origin, so Actions offers Pull, and then the origin goes
  * offline. Before the fix the failed fetch was swallowed and Pull went on from
  * the stale origin/* refs (pulling, or reporting nothing to pull); now the
  * repository fails on the fetch and nothing is pulled from stale refs.

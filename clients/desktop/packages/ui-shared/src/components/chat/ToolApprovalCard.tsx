@@ -246,7 +246,8 @@ function ApprovalFileTarget({
           aria-expanded={open}
           aria-controls={open ? fullPathId : undefined}
           onClick={(): void => setOpen((value) => !value)}
-          presentation="approval-path"
+          presentation="ledger-file"
+          className="min-w-0"
         >
           <span
             data-testid="tool-approval-file-target-label"

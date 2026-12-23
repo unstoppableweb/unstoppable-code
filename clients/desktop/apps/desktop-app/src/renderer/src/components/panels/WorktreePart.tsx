@@ -25,7 +25,22 @@ import {
 } from '@/lib/local-platform';
 import type { PanelHostState } from '@/lib/panels/panel-host-context';
 import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
-import { WorktreeTopBar } from '@/components/panels/WorktreeTopBar';
+import { WorktreeActivityProvider, WorkingFolder } from '@canopy/ui-app';
+import { PrStatusBar } from '@/components/github/PrStatusBar';
+import { WorktreeLaunchButton } from '@/components/activity/WorktreeLaunchButton';
+import { OpenDropdown } from '../worktree/OpenDropdown';
+import {
+  WorkspaceLayoutControls,
+  TerminalActivityAction,
+} from './WorkspaceLayoutControls';
+import { openContentPanel } from '@/lib/panels/chat-panel-sync';
+import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
+import { useActiveWorktreeCwd } from '@/hooks/useActiveWorktreeCwd';
+import {
+  ArchivedChatsControl,
+  ArchivedChatsAction,
+} from '@/components/chat/ArchivedChatsControl';
+import { DesktopLiveShareButton } from '@/live-share/DesktopLiveShareButton';
 import { AuxPanelWindow } from '@/components/panels/AuxPanelWindow';
 import { PanelContentRoot } from '@/components/panels/PanelContentRoot';
 import { PanelGridSurface } from '@/components/panels/PanelGridSurface';
@@ -35,6 +50,11 @@ import { PairedWorktreeTopBar } from '@/paired-computers/PairedWorktreeTopBar';
 import { ChatStateNotices } from '@/components/chat/ChatStateNotices';
 import { useChatStore } from '@/stores/chatStore';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+
+function ActiveFolder(): JSX.Element | null {
+  const path = useActiveWorktreeCwd();
+  return path ? <WorkingFolder path={path} /> : null;
+}
 
 const HomeSurface = lazy(async () => {
   const mod = await import('@/components/home/HomeSurface');
@@ -84,9 +104,11 @@ function PairedChatLoadNotice({
       (state.worktreeChats[`${projectId}/${worktreeId}`]?.tabs.length ?? 0) > 0,
   );
   return hasChats ? null : (
-    <ComposerNoticeStack data-testid="paired-task-state-notices">
-      <ChatStateNotices projectId={projectId} worktreeId={worktreeId} />
-    </ComposerNoticeStack>
+    <div className="px-3">
+      <ComposerNoticeStack data-testid="paired-task-state-notices">
+        <ChatStateNotices projectId={projectId} worktreeId={worktreeId} />
+      </ComposerNoticeStack>
+    </div>
   );
 }
 
@@ -197,36 +219,77 @@ export function WorktreePart({
 
   return (
     <Surface
+      data-worktree-grid={topBarShown ? '' : undefined}
       data-testid="worktree-part"
       as="section"
       variant="workspace-panel"
       className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
     >
-      {/* Persistent worktree chrome: PR/branch status + worktree-level
-          controls (archived chats, launch, layout), full content-region
-          width, always visible while a worktree is selected — independent of
-          the grid's arrangement below. */}
       {topBarShown && (
-        <>
-          <WorktreeTopBar
-            projectId={projectId}
-            worktreeId={worktreeId}
-            viewModeReady={viewModeReady}
-            pinnedActions={pinnedActions}
-          />
-          {/* A failed git or PR action sits under the bar, never inside its
-              46px frame. */}
-          <WorktreeGitActionError
-            projectId={projectId}
-            worktreeId={worktreeId}
-          />
-        </>
+        <WorktreeGitActionError projectId={projectId} worktreeId={worktreeId} />
       )}
-      <PanelGridSurface
-        projectId={projectId}
-        worktreeId={worktreeId}
-        hostState={hostState}
-      />
+      <ArchivedChatsControl scope={{ projectId, worktreeId }} primarySurface>
+        <PrStatusBar
+          projectId={projectId}
+          worktreeId={worktreeId}
+          viewModeReady={viewModeReady}
+          renderWorkspace={({ gitActions, ...environment }) => (
+            <WorktreeActivityProvider
+              worktreeId={worktreeId}
+              {...environment}
+              location="Local"
+              onViewChanges={() => {
+                void openContentPanel(
+                  makeWorktreePanelKey(projectId, worktreeId),
+                  {
+                    kind: 'activity-card',
+                    panelId: 'panel-activity-card-changed-files',
+                    title: 'Changes',
+                    instance: { sectionId: 'changed-files' },
+                  },
+                );
+              }}
+              folder={<ActiveFolder />}
+              pins={pinnedActions}
+              actions={
+                <>
+                  {gitActions}
+                  <OpenDropdown
+                    card
+                    projectId={projectId}
+                    worktreeId={worktreeId}
+                  />
+                  <TerminalActivityAction
+                    projectId={projectId}
+                    worktreeId={worktreeId}
+                  />
+                  <WorktreeLaunchButton
+                    projectId={projectId}
+                    worktreeId={worktreeId}
+                    card
+                  />
+                  <DesktopLiveShareButton
+                    projectId={projectId}
+                    worktreeId={worktreeId}
+                  />
+                  <ArchivedChatsAction />
+                </>
+              }
+            >
+              <WorkspaceLayoutControls
+                projectId={projectId}
+                worktreeId={worktreeId}
+              >
+                <PanelGridSurface
+                  projectId={projectId}
+                  worktreeId={worktreeId}
+                  hostState={hostState}
+                />
+              </WorkspaceLayoutControls>
+            </WorktreeActivityProvider>
+          )}
+        />
+      </ArchivedChatsControl>
       {auxWindowHosts}
     </Surface>
   );

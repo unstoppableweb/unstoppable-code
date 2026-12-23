@@ -270,6 +270,12 @@ const PROJECT_SHARE_LINKS_FILE = '.project-share-links.json';
 const VAULT_DATABASE_FILE = /^vault\.sqlite(?:-wal|-shm)?$/;
 const GITHUB_CREDENTIAL_FENCE_FILE = 'github-pat-fence.json';
 const WORKFLOW_VAULT_KEYS_CONFLICT_FILE = 'workflow-vault-keys.conflict';
+// CAN-10781: the headless server key file and its install-time selection.
+const SECRET_PROTECTION_SELECTION_FILE =
+  /^(?:vault-protection\.json|\.vault-protection\.json\..+\.tmp)$/;
+const SERVER_KEY_FOLDER = 'vault-key';
+const SERVER_KEY_FILE =
+  /^(?:[a-z0-9][a-z0-9-]{0,63}\.key|\.[a-z0-9][a-z0-9-]{0,63}\.key\.[a-f0-9]{16}\.tmp)$/;
 const NATIVE_ARTIFACT_FILES = new Set([
   'owner.json',
   'core-secret-protection.node',
@@ -281,6 +287,9 @@ const APPROVALS_ROOTS = ['workspaces', 'app-workspaces'];
 const WORKSPACE_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   [APPROVALS_FILE, 'workspace_approvals'],
   [WORK_ENTRIES_FILE, 'work_entries'],
+  // The Cowork derived folder (CAN-9912 L6): core-daemon's
+  // cowork-derived-dir.ts alone creates it once the agent host rows flip.
+  ['derived', 'workspace_derived'],
 ]);
 // `terminal-presentation.json` left these rows (CAN-9905): no module writes
 // it: the drawer layout is the daemon terminal record's.
@@ -656,6 +665,22 @@ function isLiveShareHostGrantsPath(
     : parent === fold(resolve(dataRoot, 'live-share'));
 }
 
+/**
+ * The Remote Control host list of a computer without the desktop app,
+ * `<data>/remote-control/host.json` (CAN-10761): core-daemon's host store
+ * alone writes it.
+ */
+function isRemoteControlHostPath(
+  target: string,
+  dataRoot: string | null,
+): boolean {
+  if (basename(target).toLowerCase() !== 'host.json') return false;
+  const parent = fold(dirname(target));
+  return dataRoot === null
+    ? basename(parent) === 'remote-control'
+    : parent === fold(resolve(dataRoot, 'remote-control'));
+}
+
 // The diagnostics log folders (CAN-9905 S1): core-daemon's diagnostics log
 // alone appends, prunes and purges them and their `{}.jsonl` day files.
 const DIAGNOSTICS_FOLDERS: ReadonlyMap<string, AdmittedStorageNamespace> =
@@ -806,6 +831,7 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     labsFileRow(target, null) !== undefined ||
     ledgerRow(target, null) !== undefined ||
     isLiveShareHostGrantsPath(target, null) ||
+    isRemoteControlHostPath(target, null) ||
     diagnosticsLogRow(target, null) !== undefined ||
     isLiveShareCommentsPath(target, null) ||
     isExternalProjectImportsLockPath(target, null) ||
@@ -821,6 +847,10 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     isBotMemoryPath(target, null) ||
     name === GITHUB_CREDENTIAL_FENCE_FILE ||
     name === WORKFLOW_VAULT_KEYS_CONFLICT_FILE ||
+    SECRET_PROTECTION_SELECTION_FILE.test(name) ||
+    name === SERVER_KEY_FOLDER ||
+    (basename(dirname(target)).toLowerCase() === SERVER_KEY_FOLDER &&
+      SERVER_KEY_FILE.test(name)) ||
     isNativeArtifactPath(target, null) ||
     name === 'vault' ||
     (basename(dirname(target)).toLowerCase() === 'vault' &&
@@ -888,6 +918,7 @@ function fileRowForPath(
   if (ledger !== undefined) return ledger;
   if (isLiveShareHostGrantsPath(target, dataRoot))
     return 'live_share_host_grants';
+  if (isRemoteControlHostPath(target, dataRoot)) return 'remote_control_host';
   const diagnostics = diagnosticsLogRow(target, dataRoot);
   if (diagnostics !== undefined) return diagnostics;
   if (isLiveShareCommentsPath(target, dataRoot)) return 'live_share_comments';
@@ -911,6 +942,22 @@ function fileRowForPath(
     (secureRoot === null || parent === fold(secureRoot))
   )
     return 'daemon_workflow_vault_keys_conflict';
+  if (
+    secureRoot !== undefined &&
+    SECRET_PROTECTION_SELECTION_FILE.test(name) &&
+    (secureRoot === null || parent === fold(secureRoot))
+  )
+    return 'vault_protection_selection';
+  if (
+    secureRoot !== undefined &&
+    ((name === SERVER_KEY_FOLDER &&
+      (secureRoot === null || parent === fold(secureRoot))) ||
+      (SERVER_KEY_FILE.test(name) &&
+        (secureRoot === null
+          ? basename(parent) === SERVER_KEY_FOLDER
+          : parent === fold(resolve(secureRoot, SERVER_KEY_FOLDER)))))
+  )
+    return 'daemon_vault_key_file';
   if (
     secureRoot !== undefined &&
     ((name === 'vault' &&

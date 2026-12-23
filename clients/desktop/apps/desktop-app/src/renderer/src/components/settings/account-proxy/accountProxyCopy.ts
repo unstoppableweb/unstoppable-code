@@ -10,6 +10,7 @@ import type {
   AccountProxyAccount,
   AccountProxyErrorCode,
   AccountProxyLimit,
+  AccountProxyRoutingStrategy,
   AccountProxyStatus,
 } from '@canopy/desktop-shared/types/account-proxy';
 
@@ -25,6 +26,15 @@ export const ACCOUNT_PROXY_SETTINGS_TITLE = 'Multi-account proxy';
 
 /** What Automatic uses for a Claude chat that can also use its Claude login. */
 export const ACCOUNT_PROXY_AUTOMATIC_DEFAULT = 'Default: multi-account proxy';
+
+/** The proxy's `routing.strategy` as Settings and the sidebar's usage card name it. */
+export const ACCOUNT_PROXY_ROUTING_STRATEGY_LABELS: Readonly<
+  Record<AccountProxyRoutingStrategy, string>
+> = {
+  'round-robin': 'Round robin',
+  'weighted-round-robin': 'Weighted round robin',
+  'fill-first': 'Fill first',
+};
 
 /** Marks an account, or its limits, as reached through the account proxy. */
 export const ACCOUNT_PROXY_VIA_LABEL = 'Via account proxy';

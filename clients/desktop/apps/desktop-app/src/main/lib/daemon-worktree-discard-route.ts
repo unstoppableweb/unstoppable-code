@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
@@ -19,6 +20,9 @@ import {
 import {
   CORE_WORKTREE_DISCARD_GRANTS,
   type CanopyCallerDescriptor,
+  type CoreWorktreeDiscardDescribeParams,
+  type WorkspaceRemovalTarget,
+  type WorkspaceRemovalReply,
 } from '@canopy/protocol/canopy-core';
 import {
   getElectronDaemonConnections,
@@ -30,17 +34,21 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { acquireWorkspaceDeletionLease } from '../services/split-lock-service';
-import { inFlightDestructiveOperationIds } from './w5-destructive-recovery';
+import {
+  discardInspectionOperationIds,
+  inFlightDestructiveOperationIds,
+} from './w5-destructive-recovery';
 
 /*
  * CAN-9912 L6: Electron main's daemon route for:
  * - `workspace:delete-discard-describe` -> `core.workspace.delete.discard.describe` (Path B wired)
- * - `worktree:discard-describe` -> `core.worktree.discard.describe` (Path C ready)
- * - `worktree:discard` -> `core.worktree.discard` (Path C ready)
+ * - `worktree:discard-describe` -> `core.worktree.discard.describe` (wired)
+ * - `worktree:discard` -> `core.worktree.discard`
  *
- * All three operations run on `core-daemon` as the launching desktop's proven
+ * The descriptions and removal commands run on `core-daemon` as the launching desktop's proven
  * peer across macOS, Linux, and Windows (`win32: true`) with zero in-process
- * fallback.
+ * fallback. The originating lease supplies only the W5 effects
+ * for its own request and keeps the original host refusal on failure.
  */
 
 export const DAEMON_WORKTREE_DISCARD_PLATFORMS: Readonly<
@@ -188,9 +196,12 @@ export async function describeWorktreeDiscardThroughDaemon(
   options: {
     readonly retainedArchives?: boolean;
     readonly ignoreInterruptedDeletion?: boolean;
+    readonly review?: CoreWorktreeDiscardDescribeParams['review'];
   } = {},
 ): Promise<WorktreeDiscardDescription> {
-  const inFlightOperationIds = Array.from(inFlightDestructiveOperationIds());
+  const inFlightOperationIds = Array.from(
+    discardInspectionOperationIds(workspaceId),
+  );
   const connection = await acquireWorktreeDiscardClient([
     CORE_WORKTREE_DISCARD_GRANTS.describe,
   ]);
@@ -204,6 +215,7 @@ export async function describeWorktreeDiscardThroughDaemon(
         ...(options.retainedArchives === true
           ? { retainedArchives: true }
           : {}),
+        ...(options.review ? { review: options.review } : {}),
         ...(options.ignoreInterruptedDeletion === true
           ? { ignoreInterruptedDeletion: true }
           : {}),
@@ -216,32 +228,203 @@ export async function describeWorktreeDiscardThroughDaemon(
   }
 }
 
-export async function discardWorktreeThroughDaemon(request: {
-  readonly workspaceId: string;
-  readonly worktreeId: string;
-  readonly confirmation: string;
-  readonly retainedArchives?: boolean;
-}): Promise<WorktreeDiscardResult> {
-  const inFlightOperationIds = Array.from(inFlightDestructiveOperationIds());
-  const connection = await acquireWorktreeDiscardClient([
-    CORE_WORKTREE_DISCARD_GRANTS.execute,
+type RemovalStep = WorkspaceRemovalReply['step'];
+
+// Keep the originating async context (W5 attempt, deletion lease and journal)
+// until any dispatched host work settles, even if the command socket drops.
+// No automatic retries. A host error must keep its identity for W5 refusal
+// classification, and a known commit must not become a second attempt.
+async function runRemoval<T>(
+  target: WorkspaceRemovalTarget,
+  command: (
+    client: WorktreeDiscardConnection['client'],
+    signal: AbortSignal,
+  ) => Promise<T>,
+  runStep: (step: RemovalStep) => Promise<WorkspaceRemovalReply>,
+): Promise<T> {
+  const { client } = await acquireWorktreeDiscardClient(
+    target.kind === 'delete'
+      ? [CORE_WORKTREE_DISCARD_GRANTS.execute, 'core.workspace.write']
+      : [CORE_WORKTREE_DISCARD_GRANTS.execute],
+  );
+  const controller = new AbortController();
+  const signal = AbortSignal.any([
+    controller.signal,
+    AbortSignal.timeout(30 * 60_000),
   ]);
-  const signal = AbortSignal.timeout(DAEMON_WORKTREE_DISCARD_CALL_TIMEOUT_MS);
+  const opened = await client
+    .instruction(
+      'core.workspace.removal.hostStep',
+      { request: { kind: 'open', target } },
+      { signal: AbortSignal.timeout(DAEMON_WORKTREE_DISCARD_CALL_TIMEOUT_MS) },
+    )
+    .catch(handleRpcError);
+  if (opened.kind !== 'opened') throw unavailableError();
+  const { sessionId } = opened;
+  let failure: { error: unknown } | undefined;
+  async function serve(): Promise<void> {
+    let reply: WorkspaceRemovalReply | undefined;
+    while (!signal.aborted) {
+      const action = await client.instruction(
+        'core.workspace.removal.hostStep',
+        { request: { kind: 'next', sessionId, ...(reply && { reply }) } },
+        { signal },
+      );
+      if (signal.aborted || action.kind === 'done') return;
+      if (action.kind === 'opened') throw unavailableError();
+      try {
+        reply = await runStep(action.kind);
+      } catch (error) {
+        failure = { error };
+        throw error;
+      }
+    }
+  }
+  const host = serve().catch((error: unknown) => {
+    if (!signal.aborted) {
+      failure ??= { error };
+      controller.abort();
+    }
+  });
+  const result = await Promise.resolve()
+    .then(() => command(client, signal))
+    .then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+  controller.abort();
+  await host;
+  if (!result.ok || failure) {
+    await client
+      .instruction(
+        'core.workspace.removal.hostStep',
+        { request: { kind: 'close', sessionId } },
+        { signal: AbortSignal.timeout(2000) },
+      )
+      .catch(() => undefined);
+  }
+  if (failure) throw failure.error;
+  if (!result.ok) handleRpcError(result.error);
+  return result.value;
+}
+
+export async function discardWorktreeThroughDaemon(
+  request: {
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+    readonly confirmation: string;
+    readonly retainedArchives?: boolean;
+  },
+  execute: () => Promise<WorktreeDiscardResult>,
+): Promise<WorktreeDiscardResult> {
+  const { workspaceId, worktreeId, confirmation } = request;
+  const retainedArchives = request.retainedArchives === true;
+  let completed: WorktreeDiscardResult | undefined;
+  let started = false;
   try {
-    return await connection.client.instruction(
-      'core.worktree.discard',
+    return await runRemoval(
       {
-        workspaceId: request.workspaceId,
-        worktreeId: request.worktreeId,
-        confirmation: request.confirmation,
-        ...(request.retainedArchives === true
-          ? { retainedArchives: true }
-          : {}),
-        ...(inFlightOperationIds.length > 0 ? { inFlightOperationIds } : {}),
+        kind: 'discard',
+        workspaceId,
+        worktreeId,
+        confirmation,
+        retainedArchives,
       },
-      { signal },
+      (client, signal) => {
+        const inFlightOperationIds = Array.from(
+          discardInspectionOperationIds(workspaceId),
+        );
+        return client.instruction(
+          'core.worktree.discard',
+          {
+            workspaceId,
+            worktreeId,
+            confirmation,
+            ...(retainedArchives && { retainedArchives }),
+            ...(inFlightOperationIds.length > 0 && { inFlightOperationIds }),
+          },
+          { signal },
+        );
+      },
+      async (step) => {
+        if (step !== 'discard' || started) throw unavailableError();
+        started = true;
+        completed = await execute();
+        return { step, result: completed };
+      },
     );
   } catch (error) {
-    handleRpcError(error);
+    if (completed) return completed;
+    throw error;
   }
+}
+
+export async function deleteWorkspaceThroughDaemon<T>(
+  request: {
+    workspaceId: string;
+    expectedRevision?: number;
+    idempotencyKey?: string;
+  },
+  facts: {
+    projectKind: 'single-repo' | 'multi-repo' | 'other';
+    userDeletion: boolean;
+  },
+  effects: {
+    fence(): Promise<void>;
+    archive(): Promise<void>;
+    remove(): Promise<T>;
+  },
+): Promise<T> {
+  const {
+    workspaceId,
+    expectedRevision = 0,
+    idempotencyKey = randomUUID(),
+  } = request;
+  let completed: { value: T } | undefined;
+  let fenced = false;
+  let archived = false;
+  const needsArchive = facts.userDeletion && facts.projectKind !== 'other';
+  try {
+    await runRemoval(
+      {
+        kind: 'delete',
+        workspaceId,
+        key: idempotencyKey,
+        expectedRevision,
+        ...facts,
+      },
+      (client, signal) =>
+        client.instruction(
+          'core.workspace.delete',
+          {
+            workspaceId,
+            expectedRevision,
+            _meta: { idempotencyKey },
+          },
+          { signal },
+        ),
+      async (step) => {
+        if (step === 'discard') throw unavailableError();
+        if (step === 'fence' && !fenced) {
+          await effects.fence();
+          fenced = true;
+        } else if (step === 'archive' && fenced && needsArchive && !archived) {
+          await effects.archive();
+          archived = true;
+        } else if (
+          step === 'remove' &&
+          fenced &&
+          archived === needsArchive &&
+          !completed
+        ) {
+          completed = { value: await effects.remove() };
+        } else throw unavailableError();
+        return { step };
+      },
+    );
+  } catch (error) {
+    if (!completed) throw error;
+  }
+  if (!completed) throw unavailableError();
+  return completed.value;
 }

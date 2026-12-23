@@ -182,26 +182,88 @@ function leftoverGlobals(environment: Environment): unknown[] {
   return leftovers;
 }
 
-/**
- * Replaces the function of each test and hook in a finished describe block,
- * nested blocks included, with a no-op, so Jest's record of them no longer
- * holds what they closed over.
- */
-function releaseDescribeFunctions(block: DescribeBlock): void {
+function recordFailureStacks(
+  errors: unknown,
+  failureStacks: Set<unknown>,
+  field: string,
+): void {
+  if (!Array.isArray(errors)) {
+    throw new Error(
+      `jest-circus no longer lists ${field} in an array; update jestFileScopedTimersEnvironment.`,
+    );
+  }
+  for (const error of errors) {
+    if (Array.isArray(error)) failureStacks.add(error[1]);
+  }
+}
+
+function recordTestFailureStacks(
+  block: DescribeBlock,
+  failureStacks: Set<unknown>,
+): void {
+  for (const child of block.children ?? []) {
+    if (typeof child !== 'object' || child === null) continue;
+    const type: unknown = Reflect.get(child, 'type');
+    if (type === 'test') {
+      recordFailureStacks(
+        Reflect.get(child, 'errors'),
+        failureStacks,
+        'test errors',
+      );
+      recordFailureStacks(
+        Reflect.get(child, 'retryReasons'),
+        failureStacks,
+        'test retry reasons',
+      );
+    } else if (type === 'describeBlock') {
+      recordTestFailureStacks(child, failureStacks);
+    }
+  }
+}
+
+function formatFinishedStack(
+  entry: object,
+  failureStacks: ReadonlySet<unknown>,
+): void {
+  if (!Reflect.has(entry, 'asyncError')) {
+    throw new Error(
+      'jest-circus no longer stores definition stacks in asyncError; update jestFileScopedTimersEnvironment.',
+    );
+  }
+  const error: unknown = Reflect.get(entry, 'asyncError');
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    !failureStacks.has(error)
+  ) {
+    Reflect.get(error, 'stack');
+  }
+}
+
+function releaseDescribeFunctions(
+  block: DescribeBlock,
+  failureStacks: ReadonlySet<unknown>,
+): void {
   if (block.children === undefined || block.hooks === undefined) {
     throw new Error(
       'jest-circus describe blocks no longer list children and hooks; update jestFileScopedTimersEnvironment.',
     );
   }
   for (const hook of block.hooks) {
-    if (typeof hook === 'object' && hook !== null)
+    if (typeof hook === 'object' && hook !== null) {
+      formatFinishedStack(hook, failureStacks);
       Reflect.set(hook, 'fn', noop);
+    }
   }
   for (const child of block.children) {
     if (typeof child !== 'object' || child === null) continue;
     const type: unknown = Reflect.get(child, 'type');
-    if (type === 'test') Reflect.set(child, 'fn', noop);
-    else if (type === 'describeBlock') releaseDescribeFunctions(child);
+    if (type === 'test') {
+      formatFinishedStack(child, failureStacks);
+      Reflect.set(child, 'fn', noop);
+    } else if (type === 'describeBlock') {
+      releaseDescribeFunctions(child, failureStacks);
+    }
   }
 }
 
@@ -315,9 +377,9 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
     /*
      * Opt-in, with the docblock `@jest-environment-options
      * {"releaseFinishedTests": true}`, for a file that relaunches main with
-     * `jest.resetModules()` in test after test. Three things held each
+     * `jest.resetModules()` in test after test. These references held each
      * relaunched module set, a few hundred megabytes, after the test that
-     * made it ended, so one golden outgrew a worker's heap (CAN-9907):
+     * made it ended, so goldens outgrew a worker's heap (CAN-9907, CAN-10767):
      * - a module singleton's real timer, such as a retry that re-arms for
      *   half an hour: cancel the real timers a test armed, its hooks
      *   included, once it ends, and the rest as each top-level describe ends;
@@ -326,7 +388,10 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
      *   file ends: forget those once each test ends;
      * - each finished test's and hook's function, which Jest keeps until the
      *   file ends and which closes over its describe's module handles: drop
-     *   them once their describe ends, after its last retry.
+     *   them once their describe ends, after its last retry;
+     * - each finished test's and hook's lazy definition stack, which keeps
+     *   the describe callback alive: format it unless Jest still needs to
+     *   set its message for a recorded failure (CAN-10767).
      * Two limits follow. A timer a test armed doesn't outlive it, not even
      * into its describe's `afterAll`, and not when a module loaded in
      * `beforeAll` armed it lazily and keeps its handle, so a guard such as
@@ -347,10 +412,10 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
     }
     if (options['releaseFinishedTests'] !== true) return;
     const leftovers = leftoverGlobals(this);
-    const releaseFinished = (event: {
-      name: string;
-      describeBlock?: DescribeBlock;
-    }): void => {
+    const releaseFinished = (
+      event: { name: string; describeBlock?: DescribeBlock },
+      state: { unhandledErrors?: unknown },
+    ): void => {
       if (event.name === 'test_start') {
         if (armedByTest.current !== null) {
           throw new Error(
@@ -379,7 +444,14 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
       }
       const block = event.describeBlock;
       if (event.name !== 'run_describe_finish' || block === undefined) return;
-      releaseDescribeFunctions(block);
+      const failureStacks = new Set<unknown>();
+      recordFailureStacks(
+        state.unhandledErrors,
+        failureStacks,
+        'unhandled errors',
+      );
+      recordTestFailureStacks(block, failureStacks);
+      releaseDescribeFunctions(block, failureStacks);
       // Only Jest's root block has no parent.
       if (block.parent === undefined || block.parent.parent !== undefined)
         return;

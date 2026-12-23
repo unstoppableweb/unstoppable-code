@@ -1,10 +1,14 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MCP_REMOVAL_GRANT } from '@canopy/protocol/canopy-core';
+import {
+  MCP_REMOVAL_GRANT,
+  mcpRemovalSavesHeldDetails,
+} from '@canopy/protocol/canopy-core';
 import type {
   ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
   McpRemovalCandidatesResult,
+  McpRemovalSavesHeldCause,
   McpRemovalSourceIdentity,
 } from '@canopy/protocol/mcp-removal';
 import type { PreferencesData } from '@canopy/protocol/preferences';
@@ -47,6 +51,21 @@ export interface DaemonMcpRemovalPreferences {
    */
   admitWrite(): void;
   update(updater: PreferencesUpdater<PreferencesData>): Promise<unknown>;
+  /** The document's hold on client saves. Absent: it never holds them. */
+  readonly saves?: DaemonMcpRemovalSaves;
+}
+
+export interface DaemonMcpRemovalSaves {
+  /** Why client saves are held now; undefined once they are open. */
+  heldBy(): McpRemovalSavesHeldCause | undefined;
+  /** As `read`, but it never restores a damaged document: it writes nothing. */
+  readStored(): ReturnType<DaemonMcpRemovalPreferences['read']>;
+  /**
+   * Resolves when saves open or its bounded wait ends, and at once when
+   * `signal` aborts or the daemon stops. `stopping` only for that last one.
+   * It takes no lock and never rejects.
+   */
+  waitUntilOpen(signal?: AbortSignal): Promise<'settled' | 'stopping'>;
 }
 
 /**
@@ -67,11 +86,15 @@ type PendingUninstalls = NonNullable<
   PreferencesData['pendingInstalledItemUninstalls']
 >;
 
-function removalUnavailable(message: string): CanopyOperationError {
+function removalUnavailable(
+  message: string,
+  heldBy?: McpRemovalSavesHeldCause,
+): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
     code: 'core.catalog.mcpServer.removalUnavailable',
     message,
+    ...(heldBy && { details: mcpRemovalSavesHeldDetails(heldBy) }),
     retry: { kind: 'never' },
   });
 }
@@ -87,6 +110,8 @@ async function authoritativePendingUninstalls(
   if (read === undefined || read.authority === 'unreadable')
     throw removalUnavailable(
       "The app's settings can't be read right now, so this server can't be removed safely. Nothing was removed.",
+      // Held saves also hold back the restore that could make them readable.
+      preferences.saves?.heldBy(),
     );
   return read.preferences.pendingInstalledItemUninstalls ?? [];
 }
@@ -316,6 +341,7 @@ export function createDaemonMcpRemovalHost(
       } catch {
         throw removalUnavailable(
           "The app's background service isn't saving settings yet, so this server's uninstall can't be finished. Nothing was removed.",
+          preferences.saves?.heldBy() ?? 'starting',
         );
       }
       // Admitted now, so the bind after preparation is admitted too.
@@ -333,6 +359,59 @@ export function createDaemonMcpRemovalHost(
       throw removalUnavailable(
         "This server's uninstall can't be finished by the app's background service yet. Nothing was removed.",
       );
+  };
+
+  /**
+   * A daemon serves from 1 s after its start, even while it still takes
+   * preferences over, so a removal that must save its pointer can arrive
+   * before saves open (CAN-9911). It waits here, outside the server's lock and
+   * before it spends its inspection; every check then runs on fresh state, and
+   * `assertPointerBindable` still refuses if saves stayed held. A force that
+   * saves nothing never waits.
+   */
+  const waitForSaves = async (
+    request: ForceMcpRemovalRequest,
+    signal: AbortSignal | undefined,
+  ): Promise<void> => {
+    const { serverId, recoveryId, finishUninstall } = request;
+    const saves = options.preferences?.()?.saves;
+    if (!saves?.heldBy()) return;
+    const done = new AbortController();
+    const opened = saves.waitUntilOpen(
+      signal ? AbortSignal.any([signal, done.signal]) : done.signal,
+    );
+    // Raced, not awaited first: the read can queue behind the very save the
+    // wait is for, which a cancel and the bound must both cut short.
+    const needsNoSave = saves.readStored().then(
+      ({ authority, preferences }) =>
+        authority !== 'unreadable' &&
+        // A finishing force's pointer is already bound, or it is refused.
+        (finishUninstall === true ||
+          !pointerWriteNeeded(
+            preferences.pendingInstalledItemUninstalls ?? [],
+            serverId,
+            recoveryId,
+          )),
+      () => false,
+    );
+    try {
+      const ended = await Promise.race([
+        opened,
+        needsNoSave.then((skip) => (skip ? ('settled' as const) : opened)),
+      ]);
+      if (signal?.aborted)
+        throw new CanopyOperationError({
+          kind: 'cancelled',
+          message: 'The removal was cancelled. Nothing was removed.',
+          retry: { kind: 'never' },
+        });
+      if (ended === 'stopping')
+        throw removalUnavailable(
+          "The app's background service is stopping. Nothing was removed.",
+        );
+    } finally {
+      done.abort();
+    }
   };
 
   return {
@@ -405,8 +484,9 @@ export function createDaemonMcpRemovalHost(
       return answer;
     },
 
-    force(request) {
+    async force(request, _caller, signal) {
       const { serverId } = request;
+      await waitForSaves(request, signal);
       return repository.withServerMutation(serverId, async () => {
         let receipt: McpRemovalReceipt | undefined;
         let custodyAttempted = false;

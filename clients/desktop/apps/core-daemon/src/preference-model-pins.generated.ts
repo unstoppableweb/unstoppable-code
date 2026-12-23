@@ -20,11 +20,23 @@ export const DAEMON_PREFERENCE_MODEL_PINS: DaemonPreferenceModelPins = {
     {
       id: 'opus[1m]',
       harness: 'claude',
+      thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      gatewayRoutable: true,
+    },
+    {
+      id: 'claude-opus-5-5',
+      harness: 'claude',
       thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       gatewayRoutable: true,
     },
     {
       id: 'sonnet',
+      harness: 'claude',
+      thinkingLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+      gatewayRoutable: true,
+    },
+    {
+      id: 'claude-sonnet-5-5',
       harness: 'claude',
       thinkingLevels: ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
       gatewayRoutable: true,
@@ -153,12 +165,12 @@ export const DAEMON_PREFERENCE_MODEL_PINS: DaemonPreferenceModelPins = {
   aliases: {
     'claude-haiku-4-5': 'claude-haiku-4-5-20251001',
     'claude-haiku-5-5': 'haiku',
-    'claude-opus-5-5': 'opus[1m]',
+    'claude-opus-5-6': 'opus[1m]',
     'claude-sonnet-4-5': 'sonnet',
     'claude-sonnet-4-5-20250514': 'sonnet',
     'claude-sonnet-4-5-20250929': 'sonnet',
     'claude-sonnet-4-6': 'sonnet',
-    'claude-sonnet-5-5': 'sonnet',
+    'claude-sonnet-5-6': 'sonnet',
     fable: 'claude-fable-5-2',
     'fable[1m]': 'claude-fable-5-2',
     'gpt-5.4': 'gpt-6-sol',

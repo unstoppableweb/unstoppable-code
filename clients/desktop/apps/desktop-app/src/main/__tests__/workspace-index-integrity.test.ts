@@ -112,6 +112,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { CanopyClientError, createCanopyClient } from '@canopy/core-client';
 import {
   CanopyOperationError,
+  createCanopyDispatcher,
   createRuntimeProfileGraph,
   type PlatformByteStream,
   type PlatformOperatingSystem,
@@ -148,7 +149,11 @@ import {
   workEntryRepository,
 } from '../lib/work-entry-repository';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  CoreWorkspacePersonalUpgradeListResultSchema,
+  type CoreWorkspacePersonalUpgradeProject,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
 import { remoteBridgeCaller } from '../canopy-runtime/desktop-ipc-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
@@ -212,6 +217,7 @@ import {
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
   getArchivedContainerManifestPath,
+  getDataDir,
   getWorktreeDiscoveryFilePath,
   getWorkspaceConfigPath,
   getWorkspaceDir,
@@ -229,7 +235,8 @@ import {
   setBeforeProjectPluginDefaultsChangeHandler,
   updateWorkspaceOwnership,
 } from '../lib/workspace-persistence';
-import { readPersonalProjectPreviewRows } from '../services/personal-project-preview-rows';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { createDaemonPersonalUpgradeListModule } from '../../../../core-daemon/src/personal-upgrade-list';
 import { getPrimaryProjectConfigFilePath } from '../lib/canopy-json';
 import { withPersonalProjectPreviewDeadline } from '../services/personal-project-preview';
 import { flushPreferencesWrites } from '../lib/preferences-store';
@@ -385,6 +392,37 @@ async function addUnknownIndexData(): Promise<void> {
       2,
     ),
   );
+}
+
+// Exercise the daemon's metadata reader against the same W5 files and locks.
+async function readPersonalProjectPreviewRows(
+  signal: AbortSignal,
+): Promise<CoreWorkspacePersonalUpgradeProject[]> {
+  const { definitions, handlers } = createDaemonPersonalUpgradeListModule({
+    dataRoot: getDataDir(),
+    os: hostPlatformOperatingSystem(),
+  });
+  const dispatcher = createCanopyDispatcher({
+    profile: 'core+worker',
+    definitions,
+    handlers,
+  });
+  const operation = 'core.workspace.personalUpgrade.list';
+  const result = await dispatcher.query(
+    operation,
+    {},
+    {
+      signal,
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:personal-upgrade-list',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['core.workspace.read'],
+      },
+    },
+  );
+  return CoreWorkspacePersonalUpgradeListResultSchema.parse(result).projects;
 }
 
 // These tests do real filesystem and git work. Under a loaded multi-worker

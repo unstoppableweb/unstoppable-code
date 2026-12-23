@@ -217,6 +217,7 @@ export {
   getActiveChatIds,
   getActiveSessionInfos,
   getAllActiveSessionInfos,
+  getChatSessionLiveness,
   getChatTurnConcurrencySnapshot,
   getChildToolLiveness,
   getLiveBackgroundTasksForChat,

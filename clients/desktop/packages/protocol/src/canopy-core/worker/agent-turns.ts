@@ -1,3 +1,7 @@
+import {
+  subagentRunParamsSchema,
+  WorkerAgentSubagentOutputSchema,
+} from './agent-subagent-dispatch';
 import { z } from 'zod';
 import { CODEX_SPEEDS } from '../../automations';
 import { CHAT_STEER_BLOCKED_REASONS } from '../../remote-control/shell/input-delivery';
@@ -342,10 +346,29 @@ export const WorkerAgentTurnRunParamsSchema = z.strictObject({
    * own process staged, and refuses any other with `worker.agent.runLaunchUnavailable`.
    */
   launch: WorkerAgentTurnLaunchSchema.optional(),
+  /**
+   * The receipt of the send a daemon chat host admitted for this turn
+   * (CAN-9909). Only a run carrying one is forwarded to core-daemon, which
+   * matches it to the attempt it minted.
+   */
+  admission: z
+    .strictObject({ attemptRef: id, admissionGeneration: positive })
+    .optional(),
 });
 export type WorkerAgentTurnRunParams = z.output<
   typeof WorkerAgentTurnRunParamsSchema
 >;
+
+// The desktop owner cannot stage closures in another process. The daemon
+// separately checks this projection against the admitted send and its intent.
+export const DesktopAgentTurnRunParamsSchema =
+  WorkerAgentTurnRunParamsSchema.extend({
+    launch: WorkerAgentTurnLaunchSchema,
+    admission: WorkerAgentTurnRunParamsSchema.shape.admission.unwrap(),
+  }).refine(({ turnId, launch }) => launch.prompt.messageId === turnId, {
+    path: ['launch', 'prompt', 'messageId'],
+    message: 'The prompt must belong to this turn.',
+  });
 
 const turnBase = { turnRunId: id, eventCount: count };
 export const WorkerAgentTurnRunResultSchema = z.discriminatedUnion('status', [
@@ -641,32 +664,10 @@ export type WorkerAgentSubagentLaunch = z.output<
   typeof WorkerAgentSubagentLaunchSchema
 >;
 
-export const WorkerAgentSubagentRunParamsSchema = z
-  .strictObject({
-    subagentRunId: id,
-    delegationId: id,
-    /** Generations start at 1 when the broker spawns a delegate. */
-    runGeneration: positive,
-    harnessId: z.string().min(1).max(64),
-    scope: WorkerAgentTurnScopeSchema,
-    /** A `worker.catalog.materialize` result (CAN-4123) for the child's overlay; null or absent until a launch carries one. */
-    materializationId: id.nullable().optional(),
-    /**
-     * The portable launch (CAN-9114). Absent, the worker serves only a run its
-     * own process staged, and refuses any other with `worker.agent.runLaunchUnavailable`.
-     */
-    launch: WorkerAgentSubagentLaunchSchema.optional(),
-  })
-  .refine(
-    ({ delegationId, runGeneration, launch }) =>
-      !launch ||
-      (launch.delegation.delegationId === delegationId &&
-        launch.delegation.runGeneration === runGeneration),
-    {
-      message:
-        "A launch must name the run's own delegation id and run generation.",
-    },
-  );
+export const WorkerAgentSubagentRunParamsSchema = subagentRunParamsSchema(
+  WorkerAgentTurnScopeSchema,
+  WorkerAgentSubagentLaunchSchema,
+);
 export type WorkerAgentSubagentRunParams = z.output<
   typeof WorkerAgentSubagentRunParamsSchema
 >;
@@ -674,7 +675,12 @@ export type WorkerAgentSubagentRunParams = z.output<
 export const WorkerAgentSubagentRunResultSchema = z.discriminatedUnion(
   'status',
   [
-    z.strictObject({ subagentRunId: id, status: z.literal('completed') }),
+    z.strictObject({
+      subagentRunId: id,
+      status: z.literal('completed'),
+      /** A daemon-served child's answer (CAN-9909); absent from a staged run. */
+      output: WorkerAgentSubagentOutputSchema.optional(),
+    }),
     z.strictObject({
       subagentRunId: id,
       status: z.literal('failed'),
@@ -682,6 +688,7 @@ export const WorkerAgentSubagentRunResultSchema = z.discriminatedUnion(
         code: z.literal(WORKER_AGENT_SUBAGENT_FAILED_CODE),
         message: z.string().min(1).max(1_024),
       }),
+      output: WorkerAgentSubagentOutputSchema.optional(),
     }),
     z.strictObject({ subagentRunId: id, status: z.literal('cancelled') }),
   ],
@@ -695,7 +702,22 @@ export const WorkerAgentRunErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyKeyedRetryDirectiveSchema,
 });
 
-export const WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS =
+export const WORKER_AGENT_TURN_RUN_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('worker', {
+    'worker.agent.turn.run': defineCanopyInstruction({
+      plane: 'worker',
+      domain: 'agent',
+      version: 1,
+      placement: 'target-selectable',
+      idempotency: 'keyed',
+      requiredGrants: [WORKER_AGENT_GRANTS.execute],
+      params: WorkerAgentTurnRunParamsSchema,
+      result: WorkerAgentTurnRunResultSchema,
+      error: WorkerAgentRunErrorSchema,
+    }),
+  });
+
+export const WORKER_AGENT_SUBAGENT_RUN_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.agent.subagent.run': defineCanopyInstruction({
       plane: 'worker',
@@ -710,17 +732,12 @@ export const WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS =
         code: z.enum(WORKER_AGENT_RUN_ERROR_CODES).optional(),
       }),
     }),
-    'worker.agent.turn.run': defineCanopyInstruction({
-      plane: 'worker',
-      domain: 'agent',
-      version: 1,
-      placement: 'target-selectable',
-      idempotency: 'keyed',
-      requiredGrants: [WORKER_AGENT_GRANTS.execute],
-      params: WorkerAgentTurnRunParamsSchema,
-      result: WorkerAgentTurnRunResultSchema,
-      error: WorkerAgentRunErrorSchema,
-    }),
+  });
+
+export const WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('worker', {
+    ...WORKER_AGENT_SUBAGENT_RUN_INSTRUCTION_DEFINITIONS,
+    ...WORKER_AGENT_TURN_RUN_INSTRUCTION_DEFINITIONS,
   });
 
 /*

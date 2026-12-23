@@ -102,8 +102,8 @@ function removalIncompleteCode(
  * The code an unfinished device removal reports at this step of the running
  * operation. A daemon delete removes the server before main clears its
  * sign-ins (CAN-10242), so a delete's `signInNotCleared` means "removed;
- * sign-in not cleared"; an in-process clear that fails first removed
- * nothing and reports `deleteIncomplete`.
+ * sign-in not cleared"; any other unfinished step reports
+ * `deleteIncomplete`.
  */
 export function mcpRemovalIncompleteCode(
   phase: McpRefRewritePhase,

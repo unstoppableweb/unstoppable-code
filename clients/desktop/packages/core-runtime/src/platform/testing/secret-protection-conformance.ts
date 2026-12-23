@@ -41,6 +41,7 @@ const BACKENDS: Readonly<Record<PlatformSecretProtectionBackend, true>> = {
   windows_credential_manager: true,
   windows_dpapi: true,
   linux_secret_service: true,
+  server_file: true,
 };
 
 const UNAVAILABLE_REASONS: Readonly<

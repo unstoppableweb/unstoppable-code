@@ -383,8 +383,6 @@ function SleepPausedPillAfter(): JSX.Element {
           <div className="pointer-events-none absolute right-3 bottom-3 z-10 flex items-center justify-end [&>*]:pointer-events-auto">
             <WakeLockIndicatorView
               state={DEMO_WAKE_LOCK_STATE}
-              collapsed={false}
-              statusBar
               onClick={noop}
             />
           </div>

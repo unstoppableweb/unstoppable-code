@@ -1,4 +1,4 @@
-import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import { BOT_MODE_LABELS, type BotMode } from '@canopy/protocol/bots/bot-mode';
 
 /**
  * The Bot mode instructions (CAN-10153): the only place a mode's guidance is
@@ -6,12 +6,7 @@ import type { BotMode } from '@canopy/protocol/bots/bot-mode';
  * the Bot's effective mode at the start of each turn. Guidance only: the
  * enforcement slices decide what a mode actually allows.
  */
-export const BOT_MODE_LABELS: Readonly<Record<BotMode, string>> = {
-  'read-only': 'Read-only',
-  'asks-first': 'Asks first',
-  'decides-small-things': 'Decides small things',
-  autopilot: 'Autopilot',
-};
+export { BOT_MODE_LABELS };
 
 export const BOT_MODE_INSTRUCTIONS: Readonly<Record<BotMode, string>> = {
   'read-only':

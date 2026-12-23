@@ -8,6 +8,8 @@
 // (DropOverlay.positionOverlay / doPositionOverlay geometry only — no DOM).
 // Upstream commit c4632cac (2026-06-30).
 
+import type { PanelRootDropEdge } from './registry-types';
+
 /**
  * The five drop targets of the editor-group drop overlay. VS Code models this
  * as `GroupDirection (UP/DOWN/LEFT/RIGHT) | undefined` where `undefined` means
@@ -231,4 +233,129 @@ export function computeDropTarget(
   }
 
   return { direction, overlayBox: OVERLAY_BOXES[direction] };
+}
+
+type DragKind = 'source' | 'incoming' | 'group';
+
+export interface DropRegion {
+  id: string;
+  rect: DOMRect;
+  body: DOMRect;
+}
+
+/** Include the inset between adjacent cards. The two sides of a divider
+ * meet halfway, so crossing it never tears down the current preview. */
+export function workspaceRegionAt<Region extends DropRegion>(
+  regions: readonly Region[],
+  bounds: DOMRect,
+  x: number,
+  y: number,
+): Region | null {
+  if (
+    x < bounds.left ||
+    x >= bounds.right ||
+    y < bounds.top ||
+    y >= bounds.bottom
+  )
+    return null;
+  let closest: Region | null = null;
+  let distance = 9;
+  for (const region of regions) {
+    const { left, right, top, bottom } = region.rect;
+    const gap = Math.max(left - x, x - right, top - y, y - bottom, 0);
+    if (gap < distance) {
+      closest = region;
+      distance = gap;
+      if (!gap) break;
+    }
+  }
+  // The actual strip owns tab insertion, even when crossing from above.
+  return closest && y >= closest.body.top ? closest : null;
+}
+
+/** The source keeps a generous neutral center. Over another panel every
+ * direction can split, while a whole panel still swaps in the middle.
+ * Compare relative distances so the corners work in narrow sidebars too. */
+export function tabSplitEdge(
+  { width, height }: DropTargetBounds,
+  { x, y }: DropTargetPointer,
+  held: PanelRootDropEdge | null,
+  kind: DragKind = 'group',
+): PanelRootDropEdge | null {
+  if (width <= 0 || height <= 0 || x < 0 || x >= width || y >= height || y < 0)
+    return null;
+  // Leave room to drift below the strip while sorting tabs in their row.
+  if (kind === 'source' && y < Math.min(held ? 12 : 34, height * 0.14))
+    return null;
+  const divisor = kind === 'source' ? 4 : SPLIT_THRESHOLD_DIVISOR;
+  const sides = width / divisor;
+  const ends = height / divisor;
+  let nearest: PanelRootDropEdge | null = null;
+  let best = kind === 'incoming' ? Infinity : 1;
+  function consider(
+    edge: PanelRootDropEdge,
+    distance: number,
+    reach: number,
+  ): void {
+    const score = (distance - (held === edge ? 7 : 0)) / reach;
+    if (score < best) {
+      nearest = edge;
+      best = score;
+    }
+  }
+  consider('left', x, sides);
+  consider('right', width - x, sides);
+  consider('top', y, ends);
+  consider('bottom', height - y, ends);
+  return nearest;
+}
+
+/** Shared body-relative zones for dragging a tab or its entire group.
+ * Reserve the outer part of a split for a full row or column only when
+ * it can extend beyond this panel. Tab bars keep their sorting gestures. */
+export function workspaceSplitTarget(
+  body: DOMRect,
+  panel: DOMRect,
+  grid: DOMRect,
+  x: number,
+  y: number,
+  held: PanelRootDropEdge | null,
+  allowRoot: boolean,
+  kind: DragKind,
+  heldRoot?: boolean,
+): { edge: PanelRootDropEdge; root: boolean } | null {
+  // A point in a gutter belongs to the nearest pixel inside its card.
+  const edge = tabSplitEdge(
+    body,
+    {
+      x: Math.max(0, Math.min(body.width - 1, x - body.left)),
+      y: Math.min(body.height - 1, y - body.top),
+    },
+    held,
+    kind,
+  );
+  if (!edge) return null;
+  const vertical = edge === 'top' || edge === 'bottom';
+  const span = vertical ? 'width' : 'height';
+  // The group is inset a few pixels from its grid cell. Never promote
+  // a split at an interior divider, even in a very small panel.
+  const atBoundary = Math.abs(panel[edge] - grid[edge]) <= 8;
+  const axis = vertical ? body.height : body.width;
+  const distance = Math.abs((vertical ? y : x) - body[edge]);
+  // Keep the full-width and local splits reachable below the strip.
+  const fraction = edge !== 'top' ? 0.14 : kind === 'source' ? 0.19 : 0.22;
+  const reach = Math.min(96, axis * fraction);
+  // A small return threshold prevents a local and full-span preview
+  // from alternating when the hand rests on their boundary.
+  const drift = Math.min(5, axis * 0.02);
+  const bias =
+    held !== edge || heldRoot === undefined ? 0 : heldRoot ? drift : -drift;
+  return {
+    edge,
+    root:
+      allowRoot &&
+      atBoundary &&
+      panel[span] < grid[span] - 16 &&
+      distance < reach + bias,
+  };
 }

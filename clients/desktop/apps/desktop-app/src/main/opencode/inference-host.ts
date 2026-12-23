@@ -40,6 +40,11 @@ import {
   LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
   subscribeLocalModelGatewayChanges,
 } from '../lib/local-model-gateway-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import {
+  isModelGatewayDeviceRoute,
+  subscribeModelGatewayDeviceChanges,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { accountUsesDeviceModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import { getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
@@ -140,7 +145,11 @@ export async function openOpenCodeInferenceLease(options: {
   // device gateway instead, and ends once an account names a Personal org.
   const deviceGateway =
     funding === 'org-gateway' &&
-    (await isLocalModelGatewayOrganizationId(entry.organizationId));
+    (await (
+      MODEL_GATEWAY_OWNED_CUSTODY
+        ? isModelGatewayDeviceRoute
+        : isLocalModelGatewayOrganizationId
+    )(entry.organizationId));
   const leaseIdentity = (
     account: CanopyCloudAccountEntry | null,
   ): string | undefined =>
@@ -178,7 +187,11 @@ export async function openOpenCodeInferenceLease(options: {
   // are checked per token read by `assertRoute`, as for hosted gateways.
   const deviceRoute = `${entry.organizationId ?? ''}|${normalizeModelGatewayBaseUrl(entry.baseUrl) ?? ''}`;
   if (deviceGateway)
-    unsubscribeDevice = subscribeLocalModelGatewayChanges((config) => {
+    unsubscribeDevice = (
+      MODEL_GATEWAY_OWNED_CUSTODY
+        ? subscribeModelGatewayDeviceChanges
+        : subscribeLocalModelGatewayChanges
+    )((config) => {
       if (
         config?.enabled &&
         `${config.organizationId}|${normalizeModelGatewayBaseUrl(config.baseUrl) ?? ''}` ===

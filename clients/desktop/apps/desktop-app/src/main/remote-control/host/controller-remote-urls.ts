@@ -606,6 +606,9 @@ const OUT_ONLY_URL_FIELDS: Readonly<Record<string, readonly string[]>> = {
     PLUGINS_CHANNELS.SET_CODEX_COMPAT_DISABLED,
     PLUGINS_CHANNELS.UPDATE,
     IPC_CHANNELS.appAdvisorGetState,
+    // A Bot work item's links (https only, but a query can still carry a
+    // token): web Remote Control's read-only Work panel.
+    IPC_CHANNELS.botWorkRead,
   ],
   // An in-app browser page in the resource monitor.
   displayUrl: [

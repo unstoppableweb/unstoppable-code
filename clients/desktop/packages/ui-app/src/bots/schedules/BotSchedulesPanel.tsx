@@ -12,7 +12,7 @@
  * - Times name the computer's zone (`timeZone`), never the viewer's, and the
  *   foot says which zone that is.
  */
-import { useMemo, type JSX, type ReactNode } from 'react';
+import { Fragment, useMemo, type JSX, type ReactNode } from 'react';
 import type { BotScheduleRow } from '@canopy/protocol/bots/bot-schedules';
 import { describeSchedule } from '@canopy/ui-shared/lib/schedule-presets';
 import { formatRelativeTime } from '@canopy/ui-shared/lib/format-relative-time';
@@ -25,6 +25,7 @@ import {
   SettingsRowsSection,
   Skeleton,
   Stack,
+  StatusLabel,
 } from '@canopy/ui-shared/components';
 import { ScheduleIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
@@ -240,13 +241,16 @@ function whenLine(row: BotScheduleRow, zone: string | null): ReactNode {
   }
 }
 
-/** Whether it runs, why not, when next and how it last went. */
+/**
+ * Whether it runs, why not, when next and how it last went. A wait the
+ * person must act on (credits, CAN-5727) takes the attention ink.
+ */
 function statusLine(
   row: BotScheduleRow,
   now: number,
   zone: string | null,
-): string {
-  const parts: string[] = [];
+): ReactNode {
+  const parts: ReactNode[] = [];
   const { status } = row;
   switch (status.kind) {
     case 'held':
@@ -258,6 +262,13 @@ function statusLine(
       break;
     case 'waiting-for-usage-limit':
       parts.push(COPY.waitingForUsageLimit);
+      break;
+    case 'waiting-for-credits':
+      parts.push(
+        <StatusLabel key="credits" tone="attention">
+          {COPY.waitingForCredits}
+        </StatusLabel>,
+      );
       break;
     case 'on':
       parts.push(COPY.statusOn);
@@ -271,5 +282,9 @@ function statusLine(
     const age = formatRelativeTime(row.lastResult.completedAt, now);
     parts.push(COPY.lastRun[row.lastResult.status](age));
   }
-  return parts.join(' · ');
+  return parts.flatMap((part, index) =>
+    index === 0
+      ? [part]
+      : [<Fragment key={`sep-${String(index)}`}> · </Fragment>, part],
+  );
 }

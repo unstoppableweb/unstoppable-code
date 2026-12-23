@@ -48,8 +48,8 @@ export function SidebarMoreRow({
   return (
     <ControlButton
       type="button"
-      presentation="sidebar-more-row"
-      appearance={{ touchTarget: !!touchTarget }}
+      presentation="sidebar-nav"
+      appearance={{ grid: 'list', touchTarget }}
       aria-expanded={expanded}
       aria-label={ariaLabel}
       data-testid={testId}

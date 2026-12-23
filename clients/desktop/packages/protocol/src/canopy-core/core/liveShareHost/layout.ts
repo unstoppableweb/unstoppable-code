@@ -108,12 +108,54 @@ export const LiveShareOwnerLayoutNodeSchema = ownerNodeSchema(
   LIVE_SHARE_LAYOUT_MAX_DEPTH,
 );
 
+const checkStatus = z.enum([
+  'passing',
+  'failing',
+  'pending',
+  'neutral',
+  'none',
+]);
+const count = z.number().int().min(0).max(1_000_000_000);
+
+/**
+ * The entry's context row as the owner's sidebar row shows it (CAN-10739):
+ * its pull request with CI and review state, and its lines changed. Only
+ * these facts cross: no PR title, body or link. `label` is one of the row's
+ * own forms ("PR #123", "2 PRs", "Pull request").
+ */
+export const LiveShareEntryContextSchema = z.strictObject({
+  pullRequest: z
+    .strictObject({
+      label: z
+        .string()
+        .regex(/^(?:PR #\d{1,10}|\d{1,4} PRs?|Pull request)$/)
+        .optional(),
+      state: z.enum(['open', 'merged', 'closed', 'draft']),
+      checkStatus: checkStatus.optional(),
+      ciStatus: checkStatus.optional(),
+      reviewStatus: z
+        .enum(['approved', 'changes_requested', 'pending', 'none'])
+        .optional(),
+      isMergeReady: z.boolean().optional(),
+      hasConflicts: z.boolean().optional(),
+      inMergeQueue: z.boolean().optional(),
+      unresolvedCommentCount: count.optional(),
+    })
+    .nullable(),
+  diff: z.strictObject({ insertions: count, deletions: count }).nullable(),
+});
+export type LiveShareEntryContext = z.output<
+  typeof LiveShareEntryContextSchema
+>;
+
 /** The owner's main window grid for one entry. Popped-out windows aren't sent. */
 export const LiveShareOwnerLayoutSchema = z.strictObject({
   root: LiveShareOwnerLayoutNodeSchema,
   orientation,
   activeGroupId: groupId.nullable(),
   maximizedGroupId: groupId.nullable(),
+  /** The entry's context row, when the owner's window knows it. */
+  context: LiveShareEntryContextSchema.optional(),
 });
 export type LiveShareOwnerLayout = z.output<typeof LiveShareOwnerLayoutSchema>;
 
@@ -224,6 +266,12 @@ export const LiveShareLayoutSchema = z.strictObject({
   orientation,
   activeGroupId: viewerId.nullable(),
   maximizedGroupId: viewerId.nullable(),
+  /**
+   * The entry's context row (CAN-10739). Only a session whose hello asked
+   * for the `context` feature gets it: an earlier viewer's strict schema
+   * would refuse the whole frame.
+   */
+  context: LiveShareEntryContextSchema.optional(),
 });
 export type LiveShareLayout = z.output<typeof LiveShareLayoutSchema>;
 

@@ -13,7 +13,7 @@ import { readRemoteControlContext } from '@/stores/remoteControlStore';
 
 /** Native file actions have no route in a window showing another computer. */
 export function isLocalFileActionAvailable(
-  action: 'showInFinder' | 'openExternalFile',
+  action: 'showInFinder' | 'openExternalFile' | 'openChatLinkInDefaultApp',
 ): boolean {
   return (
     typeof window !== 'undefined' &&

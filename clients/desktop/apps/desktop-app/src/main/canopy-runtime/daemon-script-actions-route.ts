@@ -12,7 +12,7 @@ import {
 import {
   ScriptActionsError,
   type ScriptTerminalShell,
-} from '@canopy/core-runtime/node/script-actions';
+} from '@canopy/core-runtime/node/script-actions/service';
 import {
   CORE_SCRIPT_ACTIONS_GRANTS,
   CoreScriptActionsAddReceiptSchema,

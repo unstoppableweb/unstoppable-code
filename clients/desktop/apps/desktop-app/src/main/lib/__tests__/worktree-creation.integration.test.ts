@@ -17,6 +17,7 @@ import { refuseAbandonedWorktreeCreation } from '@canopy/desktop-shared/node/w5-
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { W5_UNREACHABLE_READ_MESSAGE } from '@canopy/core-runtime/node/w5/file-store';
 import { toAppError } from '@canopy/protocol/app-errors';
+import { FETCH_TIMEOUT_MS } from '@canopy/core-platform/git-write/host';
 import {
   startPolling,
   stopPolling,
@@ -122,7 +123,8 @@ import {
   setArchivedContainerGitIoExecutorForTests,
 } from '../archived-container-git';
 import { markWorkspaceTargetRemovalPending } from '../workspace-target-exclusion';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { canonicalizePossiblyMissingPath } from '../worktree-registration-removal';
 import { registerWorkspaceTypes } from '../workspace-registry';
 import { spawnTerminalForRenderer } from '../../services/terminal-service';
@@ -143,9 +145,11 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import * as worktreeGit from '../git';
+import { readBranchFactsAfterFetch } from '../worktree-create-ports';
 import * as workspacePersistence from '../workspace-persistence';
 import * as worktreeGitSetup from '../worktree-git-setup';
 import * as adhocMultiRepoWorkspaces from '../adhoc-multi-repo-workspaces';
+import * as workerGitWorktreeAdapter from '../../canopy-runtime/worker-git-worktree-adapter';
 import * as worktreeCreationDecisionPort from '../worktree-creation-decision-port';
 import { isWorktreeSetupCancellationRequested } from '../worktree-setup-cancellation';
 import { createGitBranch } from '@canopy/core-runtime/node/git';
@@ -468,6 +472,34 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
     finalDecisionFailure = undefined;
     finalDecisionAttempts = 0;
     publicationFailure = undefined;
+    // CAN-6995: the compiled rows hand chats to core-daemon, so an archive's
+    // chat wipe runs in the daemon's scope fence. No daemon runs here, so the
+    // route names it and the stub daemon answers its fence and wipe, as
+    // worktree-archive-confirmed-branch.golden.test.ts does.
+    const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    const { createChatScopeRoute } =
+      await import('../../canopy-runtime/daemon-chat-scope-route');
+    const { stubDaemonChatScopeWrite } =
+      await import('../../__tests__/helpers/chat-state-service-fixture');
+    setChatScopeDeletionForTests(
+      createChatScopeDeletion({
+        route: () =>
+          createChatScopeRoute({
+            route: () => 'daemon',
+            workspaceType: (id) =>
+              id === SINGLE
+                ? 'single-repo'
+                : id === MULTI
+                  ? 'multi-repo'
+                  : null,
+            registryComplete: () => true,
+            hasCodeReviewRow: () => false,
+            daemon: stubDaemonChatScopeWrite,
+          }),
+        revokeScopeSecrets: () => Promise.resolve(),
+      }),
+    );
     closeW5Store = await installRoutedW5GoldenStore({
       onStore: (store) => {
         routedStore = store;
@@ -517,6 +549,9 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
 
   afterEach(async () => {
     await closeW5Store?.();
+    const { setChatScopeDeletionForTests } =
+      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+    setChatScopeDeletionForTests();
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = originalDataDir;
   });
@@ -3232,6 +3267,17 @@ exec git "$@"
   });
 
   describe('multi-repository', () => {
+    // Queue admission uses the sidebar registry even with a stub daemon fence.
+    const registerArchiveFixtures = (): void =>
+      registerWorkspaceTypes(
+        new Map([
+          [SINGLE, 'single-repo'],
+          [MULTI, 'multi-repo'],
+        ]),
+      );
+    beforeEach(registerArchiveFixtures);
+    afterEach(() => registerWorkspaceTypes(new Map()));
+
     it(
       'persists per-repository bases',
       async () => {
@@ -3318,6 +3364,671 @@ exec git "$@"
           ),
         );
         expect(repos).toEqual(['web']);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10719, CAN-10699: the shared create checks what it admitted again,
+    // before its reservation and before promotion.
+    it(
+      'refuses a project that became organization-owned before the reservation, and frees the key',
+      async () => {
+        const read = workspacePersistence.readWorkspaceOwnership;
+        let calls = 0;
+        // The readiness check and admission read it first; the conversion
+        // lands before the reservation's read.
+        const ownership = jest
+          .spyOn(workspacePersistence, 'readWorkspaceOwnership')
+          .mockImplementation(async (workspaceId) => {
+            calls += 1;
+            const current = await read(workspaceId);
+            return calls > 2 && current.authority === 'ok'
+              ? {
+                  ...current,
+                  owner: {
+                    type: 'organization',
+                    organizationId: 'org-1',
+                    projectId: 'project-1',
+                    instanceId: 'instance-1',
+                    bindingGeneration: 1,
+                  },
+                }
+              : current;
+          });
+        const request = {
+          workspaceId: MULTI,
+          workspaceKind: 'multi-repo',
+          branch: { kind: 'new', branchName: 'converted' },
+          base: { kind: 'repository-default' },
+          idempotencyKey: 'converted-mid-create',
+        } as const;
+        try {
+          await expect(
+            createWorktreeFromSelection(request),
+          ).rejects.toMatchObject({ reason: 'configuration-unavailable' });
+          expect(calls).toBe(3);
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+          expect(git(apiRepo, ['branch', '--list', 'converted'])).toBe('');
+        } finally {
+          ownership.mockRestore();
+        }
+        // The key was freed: the same key creates.
+        const outcome = await createWorktreeFromSelection(request);
+        expect(outcome.status).toBe('created');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // #15456 review 1: after the checkouts, an unreadable ownership leaves
+    // the row recovery-required, untyped; a typed refusal would claim no effect.
+    it(
+      'leaves the row recovery-required, untyped, when ownership turns unreadable before promotion',
+      async () => {
+        const read = workspacePersistence.readWorkspaceOwnership;
+        let calls = 0;
+        // The readiness check, admission and the reservation read it first.
+        const ownership = jest
+          .spyOn(workspacePersistence, 'readWorkspaceOwnership')
+          .mockImplementation(async (workspaceId) => {
+            calls += 1;
+            return calls > 3 ? { authority: 'unreadable' } : read(workspaceId);
+          });
+        let failure: unknown;
+        try {
+          await createWorktreeFromSelection({
+            workspaceId: MULTI,
+            workspaceKind: 'multi-repo',
+            branch: { kind: 'new', branchName: 'owner-after-checkout' },
+            base: { kind: 'repository-default' },
+            idempotencyKey: 'owner-after-checkout',
+          }).catch((error: unknown) => {
+            failure = error;
+          });
+        } finally {
+          ownership.mockRestore();
+        }
+        expect(calls).toBeGreaterThanOrEqual(4);
+        expect(failure).toBeInstanceOf(Error);
+        expect(failure).not.toHaveProperty('reason');
+        const rows = await readWorkspaceWorktrees(MULTI);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].setupPhase).not.toBe('git-ready');
+        expect(rows[0].creation?.state).toBe('recovery-required');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // #15432 review F1: an all-repositories create also catches one added.
+    it.each([
+      ['removed', ['api']],
+      ['added', ['api', 'web', 'docs']],
+    ] as const)(
+      'leaves the row recovery-required when a repository is %s before promotion',
+      async (change, ids) => {
+        const paths: Record<string, string> = {
+          api: apiRepo,
+          web: webRepo,
+          docs: singleRepo,
+        };
+        const add = workerGitWorktreeAdapter.addCreatedWorktree;
+        const config = getWorkspaceConfigPath(MULTI);
+        const spy = jest
+          .spyOn(workerGitWorktreeAdapter, 'addCreatedWorktree')
+          .mockImplementation(async (...args) => {
+            const added = await add(...args);
+            // The change commits while the create runs.
+            await writeJson(config, {
+              version: 1,
+              type: 'multi-repo',
+              repos: ids.map((id) => ({ id, name: id, repoPath: paths[id] })),
+            });
+            return added;
+          });
+        try {
+          await expect(
+            createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'new', branchName: `member-${change}` },
+              base: { kind: 'repository-default' },
+            }),
+          ).rejects.toThrow("This project's repositories changed");
+        } finally {
+          spy.mockRestore();
+        }
+        const rows = await readWorkspaceWorktrees(MULTI);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].setupPhase).not.toBe('git-ready');
+        expect(rows[0].creation?.state).toBe('recovery-required');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'never creates an existing branch again from the default when it is deleted before its checkout',
+      async () => {
+        const branch = `shared-${randomUUID().slice(0, 8)}`;
+        git(apiRepo, ['branch', branch]);
+        git(webRepo, ['commit', '-q', '--allow-empty', '-m', 'web only']);
+        git(webRepo, ['branch', branch]);
+        git(webRepo, ['reset', '-q', '--hard', 'HEAD~1']);
+        const fetch = worktreeGit.fetchOrigin;
+        let webFetches = 0;
+        const spy = jest
+          .spyOn(worktreeGit, 'fetchOrigin')
+          .mockImplementation(async (repoPath, ...rest) => {
+            // The delete lands after admission's fetch (CAN-10709), before
+            // web's checkout fetches again.
+            if (
+              path.resolve(repoPath) === path.resolve(webRepo) &&
+              ++webFetches === 2
+            )
+              git(webRepo, ['branch', '-D', branch]);
+            return fetch(repoPath, ...rest);
+          });
+        try {
+          await expect(
+            createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'existing', branchName: branch },
+              base: { kind: 'repository-default' },
+            }),
+          ).rejects.toThrow('is gone now');
+        } finally {
+          spy.mockRestore();
+        }
+        expect(git(webRepo, ['branch', '--list', branch])).toBe('');
+        const rows = await readWorkspaceWorktrees(MULTI);
+        expect(rows).toHaveLength(1);
+        expect(rows[0].creation?.state).toBe('recovery-required');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10906: the repair probe sees a failed fetch through the shared
+    // fetch, so two probes of one repository run one fetch, not one each,
+    // and both report what that one fetch did.
+    it.each([
+      ['succeeds', 'exec git-upload-pack "$@"', true],
+      ['fails', 'exit 1', false],
+    ] as const)(
+      'runs one origin fetch for concurrent branch probes of a repository when it %s',
+      async (_outcome, finish, originRefreshed) => {
+        const logDir = await mkdtemp(path.join(root, 'upload-pack-'));
+        const log = path.join(logDir, 'starts');
+        const release = path.join(logDir, 'release');
+        const script = path.join(logDir, 'upload-pack.sh');
+        await writeFile(
+          script,
+          `#!/bin/sh\necho start >> '${log}'\nwhile [ ! -f '${release}' ]; do sleep 0.05; done\n${finish}\n`,
+          { mode: 0o755 },
+        );
+        // Quoted: Git runs the configured upload-pack through the shell.
+        git(webRepo, ['config', 'remote.origin.uploadpack', `'${script}'`]);
+        const probes: Promise<unknown>[] = [];
+        try {
+          const first = readBranchFactsAfterFetch(webRepo, 'main');
+          probes.push(first);
+          // Bounded: a first probe that settled, or a deadline, ends the wait.
+          let settled = false;
+          void first.then(
+            () => (settled = true),
+            () => (settled = true),
+          );
+          const deadline = Date.now() + 10_000;
+          while (!existsSync(log) && !settled && Date.now() < deadline)
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(existsSync(log)).toBe(true);
+          const second = readBranchFactsAfterFetch(webRepo, 'main');
+          probes.push(second);
+          // Timing-based, not signalled: the second probe resolves the
+          // repository and origin before it joins the shared fetch, and
+          // nothing outside git.ts can observe the join. 2 s leaves room
+          // for that on a loaded runner.
+          await new Promise((resolve) => setTimeout(resolve, 2_000));
+          await writeFile(release, '');
+          const facts = { local: true, remote: true, originRefreshed };
+          await expect(Promise.all([first, second])).resolves.toEqual([
+            facts,
+            facts,
+          ]);
+          const starts = await readFile(log, 'utf8');
+          expect(starts.trim().split('\n')).toEqual(['start']);
+        } finally {
+          // Never leave a probe waiting, nor the override behind.
+          await writeFile(release, '');
+          await Promise.allSettled(probes);
+          git(webRepo, ['config', '--unset', 'remote.origin.uploadpack']);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10709: without a source, the desktop decides an existing branch
+    // before the key, as core-daemon does.
+    it(
+      'refuses an existing branch no repository has before the key, and frees it',
+      async () => {
+        const branch = `nowhere-${randomUUID().slice(0, 8)}`;
+        const request = {
+          workspaceId: MULTI,
+          workspaceKind: 'multi-repo',
+          branch: { kind: 'existing', branchName: branch },
+          base: { kind: 'repository-default' },
+          idempotencyKey: `missing-${branch}`,
+        } as const;
+        await expect(
+          createWorktreeFromSelection(request),
+        ).rejects.toMatchObject({ reason: 'branch-not-found' });
+        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+        for (const repo of [apiRepo, webRepo])
+          expect(git(repo, ['branch', '--list', branch])).toBe('');
+        // The key was freed: once api has the branch, the same key creates.
+        git(apiRepo, ['branch', branch]);
+        const outcome = await createWorktreeFromSelection(request);
+        if (outcome.status !== 'created') throw new Error('Expected a create');
+        expect(outcome.record.branchName).toBe(branch);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'refuses an existing branch with no origin to refresh, bounded as core-daemon',
+      async () => {
+        const branch = `offline-${randomUUID().slice(0, 8)}`;
+        const fetch = jest
+          .spyOn(worktreeGit, 'fetchOrigin')
+          .mockRejectedValue(new Error('offline'));
+        try {
+          await expect(
+            createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'existing', branchName: branch },
+              base: { kind: 'repository-default' },
+            }),
+          ).rejects.toMatchObject({
+            reason: 'branch-not-found',
+            message: `Branch "${branch}" was not found, and origin could not be refreshed`,
+          });
+          // One fetch per repository, prompts off, core-daemon's bound.
+          expect(fetch).toHaveBeenCalledTimes(2);
+          for (const [, options] of fetch.mock.calls)
+            expect(options).toMatchObject({
+              nonInteractive: true,
+              timeoutMs: FETCH_TIMEOUT_MS,
+            });
+        } finally {
+          fetch.mockRestore();
+        }
+        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "creates from the refs present when a repository's fetch outlasts its bound",
+      async () => {
+        const branch = `slow-${randomUUID().slice(0, 8)}`;
+        git(apiRepo, ['branch', branch]);
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        // The bound is core-daemon's; the test only shortens the wait.
+        const timer = jest
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementation((ms) =>
+            timeout(ms === FETCH_TIMEOUT_MS ? 20 : ms),
+          );
+        const fetchOrigin = worktreeGit.fetchOrigin;
+        const fetch = jest
+          .spyOn(worktreeGit, 'fetchOrigin')
+          .mockImplementation(async (repoPath, options) => {
+            const signal = options?.signal;
+            if (options?.timeoutMs !== FETCH_TIMEOUT_MS || !signal)
+              return fetchOrigin(repoPath, options);
+            // A remote that never answers: only the bound ends the fetch.
+            return new Promise<void>((_, reject) =>
+              signal.addEventListener('abort', () =>
+                reject(new Error('fetch timed out', { cause: signal.reason })),
+              ),
+            );
+          });
+        let outcome: Awaited<ReturnType<typeof createWorktreeFromSelection>>;
+        try {
+          outcome = await createWorktreeFromSelection({
+            workspaceId: MULTI,
+            workspaceKind: 'multi-repo',
+            branch: { kind: 'existing', branchName: branch },
+            base: { kind: 'repository-default' },
+          });
+          expect(timer).toHaveBeenCalledWith(FETCH_TIMEOUT_MS);
+        } finally {
+          fetch.mockRestore();
+          timer.mockRestore();
+        }
+        if (outcome.status !== 'created') throw new Error('Expected a create');
+        const checkout = getWorkspaceWorktreeRepoDir(
+          MULTI,
+          outcome.record.worktreeId,
+          'api',
+        );
+        expect(git(checkout, ['rev-parse', 'HEAD'])).toBe(
+          git(apiRepo, ['rev-parse', branch]),
+        );
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10863: admission's fetch runs with no askpass helper, configured or
+    // inherited, as core-daemon's does. With origin asking for credentials it
+    // fails at once, and the create decides from the refs present.
+    it(
+      'refuses an existing branch no repository has without running any askpass helper when origin asks for credentials',
+      async () => {
+        const branch = `askpass-${randomUUID().slice(0, 8)}`;
+        const ran = path.join(root, 'askpass-ran');
+        const askpass = (name: string): string => {
+          const script = path.join(root, `${name}-askpass.sh`);
+          writeFileSync(
+            script,
+            `#!/bin/sh\necho ${name} >> '${ran}'\necho secret\n`,
+            { mode: 0o755 },
+          );
+          return script;
+        };
+        let requests = 0;
+        const server = createServer((_request, response) => {
+          requests += 1;
+          response.writeHead(401, {
+            'WWW-Authenticate': 'Basic realm="golden"',
+          });
+          response.end();
+        });
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve),
+        );
+        const address = server.address();
+        const port =
+          typeof address === 'object' && address !== null ? address.port : 0;
+        const globalConfig = path.join(root, 'askpass-empty-gitconfig');
+        writeFileSync(globalConfig, '');
+        const inherited = {
+          GIT_ASKPASS: askpass('git'),
+          SSH_ASKPASS: askpass('ssh'),
+          SSH_ASKPASS_REQUIRE: 'force',
+          GIT_CONFIG_GLOBAL: globalConfig,
+          GIT_CONFIG_NOSYSTEM: '1',
+        };
+        const saved = Object.fromEntries(
+          Object.keys(inherited).map((name) => [name, process.env[name]]),
+        );
+        for (const repo of [apiRepo, webRepo])
+          git(repo, ['config', 'core.askPass', askpass('config')]);
+        git(apiRepo, [
+          'remote',
+          'set-url',
+          'origin',
+          `http://127.0.0.1:${port}/api.git`,
+        ]);
+        // web's origin is SSH, through a command that records what OpenSSH
+        // would be told about askpass, then fails as an unreachable host.
+        const sshSeen = path.join(root, 'ssh-askpass-require');
+        const ssh = path.join(root, 'record-ssh.sh');
+        writeFileSync(
+          ssh,
+          `#!/bin/sh\necho "$SSH_ASKPASS_REQUIRE" >> '${sshSeen}'\nexit 255\n`,
+          { mode: 0o755 },
+        );
+        git(webRepo, ['config', 'core.sshCommand', ssh]);
+        git(webRepo, [
+          'remote',
+          'set-url',
+          'origin',
+          'ssh://git@golden.invalid/web.git',
+        ]);
+        Object.assign(process.env, inherited);
+        try {
+          await expect(
+            createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'existing', branchName: branch },
+              base: { kind: 'repository-default' },
+            }),
+          ).rejects.toMatchObject({
+            reason: 'branch-not-found',
+            message: `Branch "${branch}" was not found, and origin could not be refreshed`,
+          });
+        } finally {
+          for (const [name, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+          for (const repo of [apiRepo, webRepo]) {
+            git(repo, ['config', '--unset', 'core.askPass']);
+            git(repo, ['remote', 'set-url', 'origin', `${repo}.git`]);
+          }
+          git(webRepo, ['config', '--unset', 'core.sshCommand']);
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+        expect(requests).toBeGreaterThan(0);
+        expect(existsSync(ran)).toBe(false);
+        // OpenSSH is told never to run an askpass helper, its own included,
+        // on every connection Git makes to web's origin.
+        const seen = readFileSync(sshSeen, 'utf8').trim().split('\n');
+        expect(seen.length).toBeGreaterThan(0);
+        expect(new Set(seen)).toEqual(new Set(['never']));
+        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10904: the fetch for a base that names an origin ref runs no
+    // askpass helper either, as core-daemon's does: one case per form. With
+    // origin asking for credentials it fails at once, and the create starts
+    // from the origin ref already present. A bare name or a 40-hex base keeps
+    // the helpers, as before, because a failed fetch there falls through to a
+    // same-named tag or commit.
+    it.each([
+      ['an origin/ base', 'origin/develop', false],
+      ['an exact remote base', 'remote:develop', false],
+      ['a qualified remote base', 'refs/remotes/origin/develop', true],
+    ] as const)(
+      'resolves %s from the refs present without running any askpass helper when origin asks for credentials',
+      async (_form, baseBranch, qualified) => {
+        const originRef = 'refs/remotes/origin/develop';
+        // Its own record per case, so one case's helper never fails another.
+        const ran = path.join(root, `base-askpass-ran-${randomUUID()}`);
+        const askpass = (name: string): string => {
+          const script = path.join(root, `base-${name}-askpass.sh`);
+          writeFileSync(
+            script,
+            `#!/bin/sh\necho ${name} >> '${ran}'\necho secret\n`,
+            { mode: 0o755 },
+          );
+          return script;
+        };
+        let requests = 0;
+        const server = createServer((_request, response) => {
+          requests += 1;
+          response.writeHead(401, {
+            'WWW-Authenticate': 'Basic realm="golden"',
+          });
+          response.end();
+        });
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve),
+        );
+        const address = server.address();
+        const port =
+          typeof address === 'object' && address !== null ? address.port : 0;
+        const globalConfig = path.join(root, 'base-askpass-empty-gitconfig');
+        writeFileSync(globalConfig, '');
+        const inherited = {
+          GIT_ASKPASS: askpass('git'),
+          SSH_ASKPASS: askpass('ssh'),
+          SSH_ASKPASS_REQUIRE: 'force',
+          GIT_CONFIG_GLOBAL: globalConfig,
+          GIT_CONFIG_NOSYSTEM: '1',
+        };
+        const saved = Object.fromEntries(
+          Object.keys(inherited).map((name) => [name, process.env[name]]),
+        );
+        // origin/develop gets a commit of its own, so the create is shown to
+        // start from the origin ref, not from main or the local develop.
+        const savedOriginBase = git(singleRepo, ['rev-parse', originRef]);
+        const presentBase = git(singleRepo, [
+          'commit-tree',
+          'main^{tree}',
+          '-p',
+          savedOriginBase,
+          '-m',
+          'Distinct origin base',
+        ]);
+        git(singleRepo, ['update-ref', originRef, presentBase]);
+        expect(presentBase).not.toBe(git(singleRepo, ['rev-parse', 'main']));
+        expect(presentBase).not.toBe(
+          git(singleRepo, ['rev-parse', 'refs/heads/develop']),
+        );
+        git(singleRepo, ['config', 'core.askPass', askpass('config')]);
+        git(singleRepo, [
+          'remote',
+          'set-url',
+          'origin',
+          `http://127.0.0.1:${port}/app.git`,
+        ]);
+        Object.assign(process.env, inherited);
+        let worktreeId: string;
+        try {
+          ({
+            record: { worktreeId },
+          } = await createWorktreeFromSelection({
+            workspaceId: SINGLE,
+            workspaceKind: 'single-repo',
+            branch: {
+              kind: 'new',
+              branchName: `base-askpass-${randomUUID().slice(0, 8)}`,
+            },
+            base: { kind: 'branch', baseBranch },
+            ...(qualified && { baseBranchIsQualified: true }),
+          }));
+        } finally {
+          for (const [name, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+          git(singleRepo, ['config', '--unset', 'core.askPass']);
+          git(singleRepo, ['remote', 'set-url', 'origin', `${singleRepo}.git`]);
+          git(singleRepo, ['update-ref', originRef, savedOriginBase]);
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+        expect(requests).toBeGreaterThan(0);
+        expect(existsSync(ran)).toBe(false);
+        expect(
+          git(getWorktreeDir(SINGLE, worktreeId), ['rev-parse', 'HEAD']),
+        ).toBe(presentBase);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10863 r5: an askpass-off (admission) fetch that fails, where an
+    // ordinary fetch succeeds through the askpass helper, keeps the ordinary
+    // fetch's freshness, so the background refresh still waits out its TTL.
+    it(
+      'keeps the ordinary fetch freshness when an askpass-off fetch fails',
+      async () => {
+        const logDir = await mkdtemp(path.join(root, 'freshness-'));
+        const log = path.join(logDir, 'starts');
+        const script = path.join(logDir, 'upload-pack.sh');
+        // Only the askpass-off fetch is told SSH_ASKPASS_REQUIRE=never: it
+        // fails, as against an origin only an askpass helper can answer.
+        writeFileSync(
+          script,
+          `#!/bin/sh\necho "\${SSH_ASKPASS_REQUIRE:-ordinary}" >> '${log}'\n[ "$SSH_ASKPASS_REQUIRE" = never ] && exit 1\nexec git-upload-pack "$@"\n`,
+          { mode: 0o755 },
+        );
+        git(webRepo, ['config', 'remote.origin.uploadpack', `'${script}'`]);
+        const starts = async (): Promise<string[]> =>
+          (await readFile(log, 'utf8')).trim().split('\n');
+        try {
+          // An ordinary fetch, which always runs and records its freshness.
+          await worktreeGit.fetchOrigin(webRepo);
+          await expect(
+            worktreeGit.fetchOrigin(webRepo, {
+              nonInteractive: true,
+              timeoutMs: FETCH_TIMEOUT_MS,
+              signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+              dropAskpass: true,
+            }),
+          ).rejects.toThrow();
+          // Still fresh: no second ordinary fetch.
+          await worktreeGit.fetchOrigin(webRepo, { ttlMs: 60_000 });
+          expect(await starts()).toEqual(['ordinary', 'never']);
+        } finally {
+          git(webRepo, ['config', '--unset', 'remote.origin.uploadpack']);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'refuses an existing branch another worktree has checked out, before the key',
+      async () => {
+        const branch = `held-${randomUUID().slice(0, 8)}`;
+        const held = path.join(root, `held-${branch}`);
+        git(webRepo, ['worktree', 'add', '-q', '-b', branch, held]);
+        try {
+          await expect(
+            createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'existing', branchName: branch },
+              base: { kind: 'repository-default' },
+            }),
+          ).rejects.toMatchObject({ reason: 'branch-checked-out' });
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+          expect(git(apiRepo, ['branch', '--list', branch])).toBe('');
+        } finally {
+          git(webRepo, ['worktree', 'remove', '--force', held]);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-10709: the readiness check reads ownership first, then admission.
+    it.each([
+      ['the readiness check', 1],
+      ['admission', 2],
+    ] as const)(
+      'refuses unreadable ownership at %s as configuration-unavailable, and frees the key',
+      async (_site, unreadableAt) => {
+        const read = workspacePersistence.readWorkspaceOwnership;
+        let calls = 0;
+        const ownership = jest
+          .spyOn(workspacePersistence, 'readWorkspaceOwnership')
+          .mockImplementation(async (workspaceId) => {
+            calls += 1;
+            return calls === unreadableAt
+              ? { authority: 'unreadable' }
+              : read(workspaceId);
+          });
+        const request = {
+          workspaceId: MULTI,
+          workspaceKind: 'multi-repo',
+          branch: { kind: 'new', branchName: `owner-${unreadableAt}` },
+          base: { kind: 'repository-default' },
+          idempotencyKey: `unreadable-owner-${unreadableAt}`,
+        } as const;
+        try {
+          await expect(
+            createWorktreeFromSelection(request),
+          ).rejects.toMatchObject({ reason: 'configuration-unavailable' });
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+        } finally {
+          ownership.mockRestore();
+        }
+        const outcome = await createWorktreeFromSelection(request);
+        expect(outcome.status).toBe('created');
       },
       TEST_TIMEOUT_MS,
     );
@@ -3612,6 +4323,44 @@ exec git "$@"
       });
       afterEach(() => setDeleteBranchOnArchive(false));
 
+      // The request must match at admission. Simulate a repository change
+      // at the locked recheck so the failed archive still cancels the setup.
+      async function failAfterCancellation(
+        worktreeId: string,
+        deleteBranch: boolean | undefined,
+        onCancellation?: () => Promise<void>,
+      ): Promise<void> {
+        const { createdAt } = await persistedRow(SINGLE, worktreeId);
+        const ref = { workspaceId: SINGLE, worktreeId, createdAt };
+        const readConfig = workspacePersistence.readWorkspaceConfig;
+        const spy = jest
+          .spyOn(workspacePersistence, 'readWorkspaceConfig')
+          .mockImplementation(async (id) => {
+            if (id !== SINGLE || !isWorktreeSetupCancellationRequested(ref))
+              return readConfig(id);
+            spy.mockRestore();
+            await onCancellation?.();
+            return { ...(await readConfig(id)), repoPath: apiRepo };
+          });
+        try {
+          await expect(
+            archiveSingleRepoWorktree({
+              workspaceId: SINGLE,
+              worktreeId,
+              retainAsArchivedContainer: false,
+              deleteBranch,
+              repoPath: singleRepo,
+            }),
+          ).rejects.toThrow('requested repository does not match');
+        } finally {
+          spy.mockRestore();
+          // The failed archive rebuilds the workspace registry from the
+          // fixture's sidebar, which lists neither project; register them
+          // again for the next archive's queue admission.
+          registerArchiveFixtures();
+        }
+      }
+
       /**
        * Archives the create while its add on `holdRepo` is held, then lets it
        * run; `deleteBranch` is the archive request's own choice. With
@@ -3621,6 +4370,9 @@ exec git "$@"
        * setup has cleaned up and before the row removal, right after the row
        * write, or after the row removal has committed. `afterSetupCleanup`
        * runs once the setup has cleaned up, before the archive's row removal.
+       * `afterAdd` runs once a held add has made its checkout, with the
+       * repository and the branch it added. `withoutAddCommit` drops the
+       * commit the add reports for a branch it made.
        */
       async function archiveDuringAdd({
         workspaceKind,
@@ -3631,6 +4383,8 @@ exec git "$@"
         failedKeepFirst = false,
         archiveFails,
         afterSetupCleanup,
+        afterAdd,
+        withoutAddCommit = false,
       }: {
         workspaceKind: 'single-repo' | 'multi-repo';
         holdRepo: string;
@@ -3644,6 +4398,8 @@ exec git "$@"
           | 'after-row-write'
           | 'after-row-removal';
         afterSetupCleanup?: () => void;
+        afterAdd?: (repoPath: string, branch: string) => void;
+        withoutAddCommit?: boolean;
       }): Promise<{
         settled: string;
         added: string[];
@@ -3676,7 +4432,22 @@ exec git "$@"
           .spyOn(worktreeGit, 'createWorktree')
           .mockImplementation(async (...args) => {
             await hold(args[0]);
-            return createWorktree(...args);
+            const [repoPath, worktreePath, name, options = {}] = args;
+            const { onAdded } = options;
+            const branch = await createWorktree(
+              repoPath,
+              worktreePath,
+              name,
+              withoutAddCommit && onAdded
+                ? {
+                    ...options,
+                    onAdded: (added): void =>
+                      onAdded({ branch: added.branch, created: added.created }),
+                  }
+                : options,
+            );
+            afterAdd?.(repoPath, branch);
+            return branch;
           });
         const addExisting = worktreeGit.createWorktreeForExistingBranch;
         const addExistingSpy = jest
@@ -3715,18 +4486,8 @@ exec git "$@"
               throw new Error(`Git setup settled ${early} before the held add`);
             }),
           ]);
-          if (failedKeepFirst) {
-            // Only the single-repo archive takes the repository it expects.
-            await expect(
-              archiveSingleRepoWorktree({
-                workspaceId,
-                worktreeId: outcome.record.worktreeId,
-                retainAsArchivedContainer: false,
-                deleteBranch: false,
-                repoPath: path.join(root, 'not-the-project-repository'),
-              }),
-            ).rejects.toThrow('requested repository does not match');
-          }
+          if (failedKeepFirst)
+            await failAfterCancellation(outcome.record.worktreeId, false);
           const failure = new Error('Simulated archive failure');
           if (archiveFails === 'after-setup-cleanup' || afterSetupCleanup) {
             // The setup cancels and cleans up while the archive is still
@@ -3903,6 +4664,66 @@ exec git "$@"
         TEST_TIMEOUT_MS,
       );
 
+      // CAN-10710: the cancelled setup deletes a branch only while it still
+      // points at the commit its add made it at. A branch another writer
+      // moved after the add is no longer the setup's, even when `branch -d`
+      // would take it as merged.
+      it(
+        "keeps a branch moved after its add to a merged commit, comparing the add's own commit",
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const repo = createRepository(path.join(root, 'repos'), 'moved-tip');
+          // A merged commit that isn't the add's start: origin's main moves
+          // on, and the add starts there.
+          const earlier = git(repo, ['rev-parse', 'HEAD']).trim();
+          git(repo, ['commit', '-q', '--allow-empty', '-m', 'later']);
+          git(repo, ['push', '-q', 'origin', 'main']);
+          await writeJson(getWorkspaceConfigPath(SINGLE), {
+            version: 1,
+            type: 'single-repo',
+            repoPath: repo,
+          });
+          const branchName = 'feature/moved-after-add';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'single-repo',
+            holdRepo: repo,
+            branchName,
+            afterAdd: (repoPath, branch) =>
+              git(repoPath, ['update-ref', `refs/heads/${branch}`, earlier]),
+          });
+          expect(settled).toBe('cancelled');
+          expect(deleted).toEqual([]);
+          expect(
+            git(repo, ['rev-parse', `refs/heads/${branchName}`]).trim(),
+          ).toBe(earlier);
+          expect(git(repo, ['worktree', 'list'])).not.toContain(branchName);
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      // CAN-10710: a branch the add made without answering its commit (an
+      // unreadable start point, or a daemon's short-named start point before
+      // this fix) is kept, never compared with its tip at cleanup instead.
+      it(
+        'keeps a branch its add made without answering the commit it made it at',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/added-without-commit';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'single-repo',
+            holdRepo: singleRepo,
+            branchName,
+            withoutAddCommit: true,
+          });
+          expect(settled).toBe('cancelled');
+          expect(deleted).toEqual([]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toContain(
+            branchName,
+          );
+        },
+        TEST_TIMEOUT_MS,
+      );
+
       it(
         'drops the keep of an archive that failed, so a later archive follows the preference',
         async () => {
@@ -3988,8 +4809,6 @@ exec git "$@"
           let holdNextRemoval = false;
           const createWorktree = worktreeGit.createWorktree;
           const withRemovalLock = worktreeGit.withWorktreeRemovalLock;
-          const readConfig = workspacePersistence.readWorkspaceConfig;
-          let cancelled: () => boolean = () => false;
           const spies = [
             jest
               .spyOn(worktreeGit, 'createWorktree')
@@ -4012,19 +4831,6 @@ exec git "$@"
                 }
                 return withRemovalLock(repoPath, operation);
               }),
-            // The first archive, once it has cancelled the setup, waits for
-            // the setup's cleanup to start, then fails before any effect.
-            jest
-              .spyOn(workspacePersistence, 'readWorkspaceConfig')
-              .mockImplementation(async (...args) => {
-                if (cancelled()) {
-                  cancelled = (): boolean => false;
-                  holdNextRemoval = true;
-                  releaseAdd();
-                  await cleanupHolding;
-                }
-                return readConfig(...args);
-              }),
           ];
           let settle: (outcome: string) => void = () => {};
           const settled = new Promise<string>((resolve) => {
@@ -4042,22 +4848,12 @@ exec git "$@"
             if (outcome.status !== 'created')
               throw new Error('Expected a create');
             const { worktreeId } = outcome.record;
-            const { createdAt } = await persistedRow(SINGLE, worktreeId);
             await addHolding;
-            cancelled = (): boolean =>
-              isWorktreeSetupCancellationRequested({
-                workspaceId: SINGLE,
-                worktreeId,
-                createdAt,
-              });
-            await expect(
-              archiveSingleRepoWorktree({
-                workspaceId: SINGLE,
-                worktreeId,
-                retainAsArchivedContainer: false,
-                repoPath: path.join(root, 'not-the-project-repository'),
-              }),
-            ).rejects.toThrow('requested repository does not match');
+            await failAfterCancellation(worktreeId, undefined, async () => {
+              holdNextRemoval = true;
+              releaseAdd();
+              await cleanupHolding;
+            });
             await archiveSingleRepoWorktree({
               workspaceId: SINGLE,
               worktreeId,

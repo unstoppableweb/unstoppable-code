@@ -1,4 +1,5 @@
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
+import { CanopyClientError } from '@canopy/core-client';
 import {
   canopyDaemonRefusal,
   canopyLaunchDetails,
@@ -11,7 +12,8 @@ import type { ElectronDaemonSetupPhase } from './electron-daemon-connection';
 /**
  * The allowlisted app-error source for a failed daemon setup:
  * `daemon.<reason>[.<refusal | claim cause | privacy cause | endpoint recovery
- * refusal | native stage | root cause | pre_spawn>][.holder_<guard holder>][.exit_<n>][.<SIGNAL>][.<ERRNO>]
+ * refusal | native stage | root cause | launch step | error kind>]
+ * [.holder_<guard holder>][.exit_<n>][.<SIGNAL>][.<ERRNO>]
  * [.setup_<timeout phase>]`. Every token is a closed value, so no message,
  * path, SID or native diagnostic can reach telemetry.
  */
@@ -42,8 +44,13 @@ export function daemonSetupFailureSource(
       recovery ??
       nativeStage ??
       rootCause ??
-      // Any other failed pre-spawn step, such as the W5 preparation.
-      (operation === 'pre_spawn' ? operation : undefined),
+      // The step that failed, such as `read_token` or `pre_spawn`.
+      operation ??
+      // No step either, as for a refused handshake: its kind tells a
+      // malformed reply (`internal`) from a rejected or incompatible client.
+      (reason === 'start_failed' && error instanceof CanopyClientError
+        ? error.payload.kind
+        : undefined),
     // CAN-8679: separates a live or uninspectable holder from a legacy strand.
     guardHolder && `holder_${guardHolder}`,
     exitCode === undefined ? undefined : `exit_${exitCode}`,

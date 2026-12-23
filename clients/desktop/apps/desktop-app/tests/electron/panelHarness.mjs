@@ -597,15 +597,17 @@ export async function seedVisibleBrowserPanel(
 
 /** Reveals the default terminal through a user gesture and awaits its spawn. */
 export async function spawnPanelTerminal(window, { timeout = 20_000 } = {}) {
-  const expand = window.locator(
-    `[data-testid="panel-group-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible, ` +
-      `[data-testid="panel-branch-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible`,
-  );
-  if ((await expand.count()) > 0) {
-    await expand.first().click();
-  } else {
-    await window.getByTestId(`panel-tab-${DEFAULT_PANEL_IDS.terminal}`).click();
-  }
+  // The layout can hydrate before the chat strip mounts. Wait for the
+  // available reveal control, including layouts with an already open tab.
+  await window
+    .locator(
+      '[data-testid="workspace-layout-terminal-toggle"][aria-pressed="false"]:visible, ' +
+        `[data-testid="panel-group-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible, ` +
+        `[data-testid="panel-branch-expand-${DEFAULT_GROUP_IDS.terminal}"]:visible, ` +
+        `[data-testid="panel-tab-${DEFAULT_PANEL_IDS.terminal}"]:visible`,
+    )
+    .first()
+    .click();
 
   const surface = window.getByTestId('terminal-panel-surface');
   await expect(surface).toBeVisible();

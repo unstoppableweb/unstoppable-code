@@ -64,7 +64,9 @@ import { projectedSourceCompositionCommands } from '../canopy-runtime/source-com
 import { isMultiRepoWorkspace } from '../lib/workspace-registry';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { guardBotEntry } from '../bots/bot-entry-guard';
+import { isDaemonSelfCustodyHelperError } from '../canopy-runtime/daemon-agent-custody';
 import { routeBranchNamingToDaemon } from '../lib/daemon-branch-naming-route';
+import { logMainProcessInfo } from '../lib/main-process-logging';
 import { checkWorktreeRemovalAdmissionInDaemon } from '../lib/daemon-worktree-removal-admission';
 import {
   BACKGROUND_HELPER_PRIORITIES,
@@ -78,6 +80,7 @@ import {
   archiveTeardownOption,
   archiveWorktree,
 } from '../lib/worktree-archive';
+import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { assertMutuallyExclusiveWorktreeBaseSources } from './worktree-create-validation';
 import {
@@ -392,6 +395,13 @@ export function registerWorktreeHandlers(
           await routeBranchNamingToDaemon({ request, getWindow });
         },
       }).catch((error: unknown) => {
+        // Nobody asked for this name, so its absence is no error (CAN-10760).
+        if (isDaemonSelfCustodyHelperError(error)) {
+          logMainProcessInfo(
+            '[branch-naming] Skipped: the background service runs on its own',
+          );
+          return;
+        }
         reportMainAppError(error, { source: 'worktree.branch_naming' });
       });
     },
@@ -553,6 +563,7 @@ export function registerWorktreeHandlers(
                     { telemetryParent: 'inherit' },
                   ),
               ),
+            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)

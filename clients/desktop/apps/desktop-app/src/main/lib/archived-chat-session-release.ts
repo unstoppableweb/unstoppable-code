@@ -16,8 +16,8 @@ interface ArchivedChatTarget {
 }
 
 /**
- * The chat-state reads behind the release decision, supplied by the archiving
- * caller from the chat state it already holds; this module acquires none.
+ * The in-process archive caller supplies its existing chat state. A daemon
+ * archive instead reads a fresh routed snapshot at each idle check.
  */
 export interface ArchivedChatStateReads {
   readCompatibilityArchive(
@@ -40,7 +40,7 @@ export interface ArchivedChatStateReads {
  */
 export function releaseArchivedChatSessionWhenIdle(
   target: ArchivedChatTarget,
-  chatState: ArchivedChatStateReads,
+  chatState: ArchivedChatStateReads | 'daemon',
 ): void {
   agentSessionRuntime().releaseChatSessionWhenIdle(target, () =>
     confirmArchivedChatRelease(target, chatState),
@@ -49,9 +49,10 @@ export function releaseArchivedChatSessionWhenIdle(
 
 async function confirmArchivedChatRelease(
   target: ArchivedChatTarget,
-  chatState: ArchivedChatStateReads,
+  chatState: ArchivedChatStateReads | 'daemon',
 ): Promise<IdleChatSessionReleaseDecision> {
   if (deferredToolsReloadCoordinator.hasActiveReload(target)) return 'wait';
+  if (chatState === 'daemon') return confirmDaemonArchiveRelease(target);
   // An accepted send not yet handed to the session host.
   if (chatState.isDispatchInFlight(target)) return 'wait';
   const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
@@ -67,5 +68,48 @@ async function confirmArchivedChatRelease(
   });
   if (live.tabs.some((tab) => tab.id === target.chatId)) return 'retain';
   if (archived.tab.pendingPlanExit !== undefined) return 'wait';
+  return 'release';
+}
+
+/** One revision covers the archive, open tabs and accepted work. The daemon
+ * refuses an archive with a pending plan exit at commit. */
+async function confirmDaemonArchiveRelease(
+  target: ArchivedChatTarget,
+): Promise<IdleChatSessionReleaseDecision> {
+  const { desktopChatReader, readChatSnapshot } =
+    await import('./chat-snapshot-reader');
+  const { projectId, worktreeId, chatId } = target;
+  const snapshot = await readChatSnapshot(
+    { projectId, worktreeId },
+    desktopChatReader('archived-chat-release'),
+    chatId,
+  );
+  if (
+    snapshot.workspaceId !== projectId ||
+    snapshot.worktreeId !== worktreeId ||
+    snapshot.readOnly ||
+    !snapshot.archives.some((entry) => entry.chatId === chatId) ||
+    snapshot.tabs.items.some((tab) => tab.chatId === chatId)
+  )
+    return 'retain';
+
+  const runtime = snapshot.runtimeByChatId[chatId];
+  if (
+    deferredToolsReloadCoordinator.hasActiveReload(target) ||
+    runtime?.activeTurnId ||
+    runtime?.queuedMessageIds.length ||
+    (runtime &&
+      [
+        'queued',
+        'starting',
+        'streaming',
+        'awaiting_input',
+        'completing',
+      ].includes(runtime.status)) ||
+    snapshot.queue.some(
+      (row) => row.chatId === chatId && row.entries.length > 0,
+    )
+  )
+    return 'wait';
   return 'release';
 }

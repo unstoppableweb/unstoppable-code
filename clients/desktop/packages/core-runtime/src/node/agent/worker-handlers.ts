@@ -8,6 +8,7 @@ import {
   type SignInExecutionWorker,
   type WorkerAgentSignInHandlers,
 } from './sign-in/worker-sign-in';
+import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
 import type { TurnEventSink } from './turns/core-chat-turn-runs';
 import {
   createWorkerAgentRunHandlers,
@@ -51,7 +52,24 @@ export function createWorkerHelperHandlers(
   return createWorkerAgentHelperHandlers(worker);
 }
 
+/**
+ * Turns another worker owns. Ownership is decided before any dispatch, from
+ * the run itself: a run this process staged or serves is never forwarded,
+ * and a forwarded run is never retried in process after a refusal.
+ */
+export interface WorkerAgentTurnForwarder {
+  /** A run with a portable launch that this process neither staged nor serves. */
+  ownsRun(params: WorkerAgentTurnRunParams): Promise<boolean>;
+  /** A run this forwarder is carrying now; its steers and controls follow it. */
+  ownsLiveRun(turnRunId: string): boolean;
+  run: WorkerAgentRunHandlers['instructions']['worker.agent.turn.run'];
+  steer: WorkerAgentTurnControlHandlers['instructions']['worker.agent.turn.steer'];
+  control: WorkerAgentTurnControlHandlers['instructions']['worker.agent.turn.control'];
+}
+
 export function createWorkerAgentHandlers(options: {
+  /** The turns a remote worker owns, including their live controls. */
+  forwardTurns?: WorkerAgentTurnForwarder;
   loadHelpers: () => Promise<HelperExecutionWorker>;
   loadSignInWorker: () => Promise<SignInExecutionWorker>;
   loadRuns: () => Promise<{
@@ -89,6 +107,7 @@ export function createWorkerAgentHandlers(options: {
           ...createWorkerAgentTurnControlHandlers({ controls }).instructions,
         },
       })));
+  const forward = options.forwardTurns;
   return {
     instructions: {
       'worker.agent.helper.run': async (params, context) =>
@@ -102,19 +121,31 @@ export function createWorkerAgentHandlers(options: {
           context,
         ),
       'worker.agent.turn.run': async (params, context) =>
-        (await runs()).instructions['worker.agent.turn.run'](params, context),
+        forward && (await forward.ownsRun(params))
+          ? forward.run(params, context)
+          : (await runs()).instructions['worker.agent.turn.run'](
+              params,
+              context,
+            ),
       'worker.agent.subagent.run': async (params, context) =>
         (await runs()).instructions['worker.agent.subagent.run'](
           params,
           context,
         ),
       'worker.agent.turn.steer': async (params, context) =>
-        (await runs()).instructions['worker.agent.turn.steer'](params, context),
+        forward?.ownsLiveRun(params.turnRunId)
+          ? forward.steer(params, context)
+          : (await runs()).instructions['worker.agent.turn.steer'](
+              params,
+              context,
+            ),
       'worker.agent.turn.control': async (params, context) =>
-        (await runs()).instructions['worker.agent.turn.control'](
-          params,
-          context,
-        ),
+        forward?.ownsLiveRun(params.turnRunId)
+          ? forward.control(params, context)
+          : (await runs()).instructions['worker.agent.turn.control'](
+              params,
+              context,
+            ),
     },
   };
 }

@@ -56,6 +56,10 @@ jest.mock('../ipc/worktree-discovery', () => ({
 // The two-workspace cases spawn about 20 git commands; under CI load they pass 5 s.
 jest.setTimeout(30_000);
 
+import { CanopyOperationError } from '@canopy/core-runtime';
+import * as daemonConnection from '../canopy-runtime/electron-daemon-connection';
+import * as daemonGitEnvironment from '../canopy-runtime/daemon-git-environment';
+import { markUnreachable } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { registerDesktopDaemonWorktreeRepairRoute } from '../canopy-runtime/electron-daemon-worktree-repair-access';
 import {
@@ -898,6 +902,35 @@ describe('repair through workspace:repair-worktree, pinned before the move (CAN-
     expect(savedRow('existing-gone')).toEqual(READY);
   });
 
+  // CAN-10906: with origin unreachable, a branch absent here can't be told
+  // apart from one only origin has, so the repair refuses rather than make
+  // it new from HEAD. With origin reachable, a branch only origin has is
+  // checked out; with no origin, the named branch is made (the row above).
+  it("refuses to make an existing branch new when origin couldn't be checked", async () => {
+    const shared = seed('existing-offline', ['a'], true);
+    git(shared, ['remote', 'add', 'origin', join(data, 'missing-origin.git')]);
+    await expect(
+      repairWith('existing-offline', { existingBranch: 'feature' }),
+    ).rejects.toThrow(
+      'Couldn\'t check origin for branch "feature" in "a". Try again when origin is reachable.',
+    );
+    expect(existsSync(checkoutOf('existing-offline', 'a'))).toBe(false);
+    expect(git(shared, ['branch', '--list', 'task'])).toBe('');
+  });
+
+  it('checks out an existing branch only origin has', async () => {
+    const shared = seed('existing-remote', ['a'], true);
+    const origin = join(data, 'existing-remote-origin.git');
+    git(shared, ['init', '-q', '--bare', origin]);
+    git(shared, ['remote', 'add', 'origin', origin]);
+    git(shared, ['push', '-q', 'origin', 'HEAD:refs/heads/remote-only']);
+    git(shared, ['update-ref', '-d', 'refs/remotes/origin/remote-only']);
+    await repairWith('existing-remote', { existingBranch: 'remote-only' });
+    expect(
+      git(checkoutOf('existing-remote', 'a'), ['branch', '--show-current']),
+    ).toBe('remote-only');
+  });
+
   it("starts a member's new branch at its tracked base", async () => {
     const shared = seed('tracked-base', ['a'], true);
     git(shared, ['checkout', '-qb', 'base']);
@@ -1168,4 +1201,374 @@ it('routes workspace:repair-worktree and workspace:remove-repo-from-worktree to 
     closeRemove();
     closeRepair();
   }
+});
+
+describe("a window's routed repair names its outcome (CAN-10428)", () => {
+  const identity = { workspaceId: 'peer-repair', worktreeId: UUID };
+  const sender = { sender: { id: 42 } };
+  const request = { ...identity, branchName: 'task' };
+  const completion = {
+    ...identity,
+    branchName: 'task',
+    createdAt: 'c2',
+    completedBranchName: 'ready',
+  };
+  /** A served daemon peer answering each send in turn, keeping its keys. */
+  function peer(
+    answers: (() => Promise<unknown>)[],
+    signal: AbortSignal = new AbortController().signal,
+  ): {
+    readonly keys: string[];
+    readonly session: () => Promise<DaemonWorktreeRepoMembershipClient>;
+  } {
+    const keys: string[] = [];
+    const keyOf = (params: unknown): string => {
+      if (typeof params === 'object' && params !== null && '_meta' in params) {
+        const meta: unknown = params._meta;
+        if (
+          typeof meta === 'object' &&
+          meta !== null &&
+          'idempotencyKey' in meta &&
+          typeof meta.idempotencyKey === 'string'
+        )
+          return meta.idempotencyKey;
+      }
+      throw new Error('A repair was sent without a key.');
+    };
+    const instruction = jest
+      .fn()
+      .mockImplementation(
+        (_operation: unknown, params: unknown): Promise<unknown> => {
+          keys.push(keyOf(params));
+          return (
+            answers.shift() ?? (() => Promise.reject(new Error('extra')))
+          )();
+        },
+      );
+    return {
+      keys,
+      session: () =>
+        Promise.resolve({
+          manifest: { has: () => true },
+          signal,
+          instruction,
+        }),
+    };
+  }
+  const readyEvents = (): unknown[] =>
+    mockSent.filter(({ channel }) => channel === IPC_CHANNELS.worktreeGitReady);
+
+  function repairHandler(): (
+    event: unknown,
+    request: unknown,
+  ) => Promise<unknown> {
+    const handler = mockHandlers.get(IPC_CHANNELS.workspaceRepairWorktree);
+    if (!handler) throw new Error('missing worktree IPC');
+    return handler;
+  }
+
+  function routeWith(
+    session: () => Promise<DaemonWorktreeRepoMembershipClient>,
+  ): () => void {
+    // Earlier Git preference reads can latch the daemon as unavailable.
+    getElectronDaemonHealth().observe({ kind: 'reached' });
+    mockSent.length = 0;
+    return registerDesktopDaemonWorktreeRepairRoute(jest.fn(), session);
+  }
+
+  it('refuses before the send, effects none, when the daemon is unreachable or does not serve repair', async () => {
+    const instruction = jest.fn();
+    const close = routeWith(() =>
+      Promise.reject(
+        markUnreachable(new Error('no daemon'), 'connect_timeout'),
+      ),
+    );
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.worktree.repair.daemonUnavailable',
+          details: { reason: 'connect_timeout', effects: 'none' },
+        },
+      });
+    } finally {
+      close();
+    }
+    const closeUnserved = routeWith(() =>
+      Promise.resolve({
+        manifest: { has: () => false },
+        signal: new AbortController().signal,
+        instruction,
+      }),
+    );
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.worktree.repair.daemonUnavailable',
+          details: { reason: 'operation_unadvertised', effects: 'none' },
+        },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(readyEvents()).toEqual([]);
+    } finally {
+      closeUnserved();
+    }
+  });
+
+  const lostReply = (): Promise<unknown> =>
+    Promise.reject(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'The connection closed.',
+        retry: { kind: 'never' },
+      }),
+    );
+
+  it('answers a lost reply as possibly done, retrying nothing itself, and a later repair goes under a new key', async () => {
+    const { keys, session } = peer([
+      lostReply,
+      (): Promise<unknown> => Promise.resolve(completion),
+    ]);
+    const close = routeWith(session);
+    try {
+      const lost: unknown = await repairHandler()(sender, request).catch(
+        (error: unknown) => error,
+      );
+      expect(keys).toHaveLength(1);
+      expect(lost).toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.worktree.repair.outcomeUnknown',
+          details: { idempotencyKey: keys[0], effects: 'unknown' },
+          retry: { kind: 'after_refresh' },
+        },
+      });
+      expect(readyEvents()).toEqual([]);
+      await expect(repairHandler()(sender, request)).resolves.toMatchObject({
+        createdAt: 'c2',
+      });
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).not.toBe(keys[0]);
+      expect(readyEvents()).toEqual([
+        {
+          channel: IPC_CHANNELS.worktreeGitReady,
+          payload: {
+            projectId: identity.workspaceId,
+            worktreeId: UUID,
+            branchName: 'ready',
+          },
+        },
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it('announces ready once when a later repair settles the deferred create a lost answer left pending (CAN-10720)', async () => {
+    const plain = { ...identity, branchName: 'task' };
+    gitSetup.beginWorktreeGitSetup(identity.workspaceId, UUID);
+    const held = gitSetup.waitForWorktreeGitSetup(identity.workspaceId, UUID);
+    const { keys, session } = peer([
+      lostReply,
+      (): Promise<unknown> => Promise.resolve(plain),
+      (): Promise<unknown> => Promise.resolve(plain),
+    ]);
+    const close = routeWith(session);
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toMatchObject({
+        payload: { code: 'core.worktree.repair.outcomeUnknown' },
+      });
+      expect(readyEvents()).toEqual([]);
+      // A plain answer under a new key: the create completed in the lost call.
+      await repairHandler()(sender, request);
+      expect(keys).toHaveLength(2);
+      const ready = {
+        channel: IPC_CHANNELS.worktreeGitReady,
+        payload: {
+          projectId: identity.workspaceId,
+          worktreeId: UUID,
+          branchName: 'task',
+        },
+      };
+      expect(readyEvents()).toEqual([ready]);
+      await expect(held).resolves.toBe('ready');
+      // Nothing is pending any more, so a later repair announces nothing.
+      await repairHandler()(sender, request);
+      expect(readyEvents()).toEqual([ready]);
+    } finally {
+      gitSetup.endWorktreeGitSetup(identity.workspaceId, UUID);
+      close();
+    }
+  });
+
+  it('announces no ready for a plain repair with nothing pending, and one for a completion (CAN-10720)', async () => {
+    const plain = { ...identity, branchName: 'task' };
+    const { session } = peer([
+      (): Promise<unknown> => Promise.resolve(plain),
+      (): Promise<unknown> => Promise.resolve(completion),
+      (): Promise<unknown> => Promise.resolve(plain),
+    ]);
+    const close = routeWith(session);
+    try {
+      await repairHandler()(sender, request);
+      expect(readyEvents()).toEqual([]);
+      gitSetup.beginWorktreeGitSetup(identity.workspaceId, UUID);
+      await repairHandler()(sender, request);
+      await repairHandler()(sender, request);
+      expect(readyEvents()).toEqual([
+        {
+          channel: IPC_CHANNELS.worktreeGitReady,
+          payload: {
+            projectId: identity.workspaceId,
+            worktreeId: UUID,
+            branchName: 'ready',
+          },
+        },
+      ]);
+    } finally {
+      gitSetup.endWorktreeGitSetup(identity.workspaceId, UUID);
+      close();
+    }
+  });
+
+  it('answers a lease fenced after admission as possibly done', async () => {
+    const { session } = peer([
+      (): Promise<unknown> =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            message: 'The client lease expired.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+    ]);
+    const close = routeWith(session);
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toMatchObject({
+        payload: {
+          code: 'core.worktree.repair.outcomeUnknown',
+          details: { effects: 'unknown' },
+        },
+      });
+    } finally {
+      close();
+    }
+  });
+
+  it("passes on the daemon's definite answers, a refusal before admission included, as its own", async () => {
+    const leaseRequired = new CanopyOperationError({
+      kind: 'not_found',
+      message:
+        'This operation requires a live client lease on this connection.',
+      retry: { kind: 'never' },
+    });
+    const refused = new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: 'core.worktree.invalidState',
+      message: 'Refused.',
+      retry: { kind: 'never' },
+    });
+    const { session } = peer([
+      (): Promise<unknown> => Promise.reject(leaseRequired),
+      (): Promise<unknown> => Promise.reject(refused),
+    ]);
+    const close = routeWith(session);
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toBe(
+        leaseRequired,
+      );
+      await expect(repairHandler()(sender, request)).rejects.toBe(refused);
+    } finally {
+      close();
+    }
+  });
+
+  it('answers a call the session refused before forwarding as unavailable, even with its transport closing', async () => {
+    const refusals = new Set<unknown>();
+    const spy = jest
+      .spyOn(daemonConnection, 'isElectronDaemonPreForwardRefusal')
+      .mockImplementation((error: unknown): boolean => refusals.has(error));
+    const closing = new AbortController();
+    const { session } = peer(
+      [
+        (): Promise<unknown> => {
+          const error = new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'Desktop daemon is not accepting this call now.',
+            retry: { kind: 'never' },
+          });
+          refusals.add(error);
+          closing.abort();
+          return Promise.reject(error);
+        },
+      ],
+      closing.signal,
+    );
+    const close = routeWith(session);
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toMatchObject({
+        payload: {
+          code: 'core.worktree.repair.daemonUnavailable',
+          details: { reason: 'not_forwarded', effects: 'none' },
+          retry: { kind: 'same_request' },
+        },
+      });
+    } finally {
+      spy.mockRestore();
+      close();
+    }
+  });
+
+  it("passes on main's own Git environment refusal, nothing sent, as its app error (CAN-10721, CAN-10730)", async () => {
+    const { toIpcRejection } = await import('../ipc/app-error-rejection');
+    const { decodeIpcAppError, formatIpcLegacyError } =
+      await import('@canopy/protocol/app-errors/ipc-rejection');
+    const refusal = new daemonGitEnvironment.DaemonGitEnvironmentError();
+    const spy = jest
+      .spyOn(daemonGitEnvironment, 'daemonGitRequestExecution')
+      .mockImplementation(() => {
+        throw refusal;
+      });
+    const { keys, session } = peer([
+      (): Promise<unknown> => Promise.resolve(completion),
+    ]);
+    const close = routeWith(session);
+    try {
+      await expect(repairHandler()(sender, request)).rejects.toBe(refusal);
+      expect(keys).toEqual([]);
+      expect(readyEvents()).toEqual([]);
+      // What the renderer decodes from the channel's real IPC rejection,
+      // under stable policy. Its legacy text is what a paired controller's
+      // bridge relays for a code outside the remote display set.
+      const appErrorPolicy = await import('../ipc/app-error-policy');
+      const stable = jest
+        .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
+        .mockReturnValue(false);
+      const channel = IPC_CHANNELS.workspaceRepairWorktree;
+      let rejection: Error;
+      try {
+        rejection = toIpcRejection(channel, refusal);
+      } finally {
+        stable.mockRestore();
+      }
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      const title = "Couldn't run this Git action.";
+      const description =
+        "The app's environment variables are too many or too large to pass to Git, so nothing ran. Remove unused ones or shorten long values, then restart the app.";
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.git_environment_too_large',
+        copy: { title, description },
+      });
+      expect(decoded?.legacy).toBe(`Error: ${title} ${description}`);
+    } finally {
+      spy.mockRestore();
+      close();
+    }
+  });
 });

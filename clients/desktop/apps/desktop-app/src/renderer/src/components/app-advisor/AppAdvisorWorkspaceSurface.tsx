@@ -1,6 +1,5 @@
 import { OrchestratorOverlay } from '@canopy/ui-app/orchestrator/OrchestratorOverlay';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { APP_ADVISOR_DOCK_EDGE_ROOM_PX } from '@/lib/appAdvisorDockEdgeRoom';
 import { hasUnsentChatDraft } from '@/stores/chat/tab-utils';
 import {
   desktopFileSessionController,
@@ -17,7 +16,7 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
  * `(app-advisor, <workEntryId>)` chats.
  *
  * Layout: {@link AppAdvisorNav} (collapsible, width-only) beside a persistent
- * main column of {@link AppAdvisorTopBar}, {@link PanelGridSurface} keyed
+ * main column of {@link AppAdvisorPanelGrid} keyed
  * `(app-advisor, activeWorkEntryId)`, and the shared {@link CoworkArchiveOverlay}.
  * Ask-user questions ask in the chat's composer (see `ChatInput`).
  *
@@ -42,7 +41,9 @@ import {
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
+import type { PanelTabBarProps } from '@canopy/ui-shared/components/panels';
 import { subscribeToChatEvents } from '@/lib/chatEventFanout';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -58,14 +59,21 @@ import {
 import { placeActiveStandaloneChatInGroup } from '@/lib/panels/startChatInGroup';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { useProjectsStore } from '@/stores/projectsStore';
-import { PanelGridSurface } from '@/components/panels/PanelGridSurface';
+import { AppAdvisorPanelGrid } from './AppAdvisorPanelGrid';
 import type { PanelHostState } from '@/lib/panels/panel-host-context';
 import { CoworkArchiveOverlay } from '@/components/standalone-chat/CoworkArchiveOverlay';
 import { AppAdvisorNav } from '@/components/app-advisor/AppAdvisorNav';
 import { AppAdvisorTitlebarCorner } from '@/components/app-advisor/AppAdvisorTitlebarCorner';
-import { AppAdvisorTopBar } from '@/components/app-advisor/AppAdvisorTopBar';
 import { BotUpdateHost } from '@/components/bots/share/BotUpdateHost';
-import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
+import { BotConversationTabBar } from '@/components/bots/BotConversationTabBar';
+import {
+  startBotChatBesidePrimary,
+  useBotConversationStripShown,
+} from '@/components/bots/useBotStripConversations';
+import {
+  useActiveCustomBot,
+  useActivePrimaryPresentationBot,
+} from '@/components/bots/useBotWorkspace';
 import { WorktreeGitActionError } from '@/components/github/WorktreeGitActionError';
 import { AppAdvisorFloatingSurface } from '@/components/app-advisor/AppAdvisorFloatingSurface';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
@@ -74,6 +82,11 @@ import { subscribeBrowserPanelActivation } from '@/lib/browserPanelActivation';
 import { initBrowserPanelActivation } from '@/lib/panels/browser-panel-activation';
 import { ensureWorktreePanelLayout } from '@/lib/panels/persistence-bridge';
 import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
+
+/** The docked Bot page's chat strip; one function, so its identity never changes. */
+const renderBotChatGroupTabBar = (props: PanelTabBarProps): ReactNode => (
+  <BotConversationTabBar bar={props} />
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -126,10 +139,7 @@ export function AppAdvisorWorkspaceSurface({
     (chatState) => chatState?.tabs.find((tab) => tab.kind !== 'file')?.id,
   );
 
-  // The archived-container viewer is page-like: while it is open for this
-  // popout, the entry-scoped top bar must not render above it (Code-page
-  // parity — the viewer covers WorktreeTopBar there). The viewer overlay
-  // itself renders its own titlebar drag spacer in the top bar's place.
+  // The archive viewer covers the grid and its entry-specific actions.
   const containerViewerOpen = useArchivedContainersStore(
     // The shown Bot's archive viewer (BOTS-09).
     (s) => s.viewer !== null && s.viewer.workspaceId === botProjectId,
@@ -221,6 +231,20 @@ export function AppAdvisorWorkspaceSurface({
       });
     },
     [startNewChat, botProjectId],
+  );
+  // The docked Bot page's `+`: a new chat always starts beside the Bot's
+  // Primary chat, whichever conversation shows (bot conversation tabs).
+  const stripBot = useActivePrimaryPresentationBot();
+  const handleDockedTabStripNewChat = useCallback(
+    (groupId: string): void => {
+      if (stripBot === null) {
+        handleTabStripNewChat(groupId);
+        return;
+      }
+      // Whichever group's + started it, the chat shows as a strip tab.
+      void startBotChatBesidePrimary();
+    },
+    [stripBot, handleTabStripNewChat],
   );
 
   const hostState = useMemo<PanelHostState>(
@@ -395,6 +419,9 @@ export function AppAdvisorWorkspaceSurface({
   // the main sidebar, under the main window's top bar for it. It draws only
   // the panel grid, in the main window's card layout.
   const docked = useAppAdvisorStore((s) => s.layout === 'docked');
+  // The window's chords (⌘T, ⌘W) follow the Bot strip while the docked page
+  // shows a Bot.
+  useBotConversationStripShown(docked && stripBot !== null);
   // The archive views (the archived overview, its viewer, and the Empty
   // trash confirmation) only render in the full window, so one opened while
   // the person uses the floating panel expands App Advisor there. An open
@@ -536,9 +563,6 @@ export function AppAdvisorWorkspaceSurface({
     );
   }
   if (docked) {
-    // The main window's frame: the same inset cards as a worktree or cowork
-    // chat under its top bar (`data-main-frame='split'` in globals.css). The
-    // top bar, sidebar and window material are the main window's own.
     return (
       <div
         className="relative flex h-full min-h-0 w-full flex-1 overflow-hidden"
@@ -549,7 +573,6 @@ export function AppAdvisorWorkspaceSurface({
         <main
           className="relative flex min-w-0 flex-1 flex-col"
           data-main-frame="split"
-          data-main-frame-under-host-bar=""
         >
           {ready && !containerViewerOpen && (
             <>
@@ -568,33 +591,26 @@ export function AppAdvisorWorkspaceSurface({
             </>
           )}
           <section
+            data-worktree-grid=""
             className="relative flex min-h-55 min-w-0 flex-1 flex-col overflow-hidden"
-            // The host's slot starts this far above the cards' place, so
-            // their top edge line is inside this view and not clipped.
-            style={{ paddingTop: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
           >
-            {/* That room covers the bottom of the main window's top bar,
-                where the window drags: it drags here too. */}
-            <div
-              aria-hidden="true"
-              className="electron-drag absolute inset-x-0 top-0"
-              style={{ height: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
-              data-testid="app-advisor-dock-edge-drag"
-            />
             {gridReady ? (
               <>
-                <PanelGridSurface
+                <AppAdvisorPanelGrid
+                  reserveCorner={false}
+                  onOpenSettings={onOpenSettings}
                   key={`${botProjectId}/${activeWorkEntryId}`}
                   projectId={botProjectId}
                   worktreeId={activeWorkEntryId}
                   hostState={hostState}
                   includeAuxWindowContent={true}
-                  onNewChatTab={handleTabStripNewChat}
-                  // The top bar above is the main window's, in another
-                  // renderer: the Activity button rides the tab strip, and
-                  // so does the restore of this Task's archived chats.
-                  activityToggleInTabStrip={true}
-                  archivedChatsInTabStrip={true}
+                  onNewChatTab={handleDockedTabStripNewChat}
+                  // The Bot's conversations ride the chat strip's ⌄, only
+                  // while the page shows a Bot: without one the strip and
+                  // its close rules stay the grid's own.
+                  {...(stripBot === null
+                    ? {}
+                    : { renderChatGroupTabBar: renderBotChatGroupTabBar })}
                 />
                 <CoworkArchiveOverlay surface="app-advisor" />
               </>
@@ -613,7 +629,7 @@ export function AppAdvisorWorkspaceSurface({
   }
   return (
     <div
-      // The main window's inset layout (globals.css): the nav and top bar sit
+      // The main window's inset layout (globals.css): the nav and grid sit
       // on the window material and each panel group below is its own card.
       className="app-window-material relative flex h-full min-h-0 w-full flex-1 overflow-hidden"
       data-testid="app-advisor-workspace-surface"
@@ -629,7 +645,6 @@ export function AppAdvisorWorkspaceSurface({
       >
         {ready && !containerViewerOpen && (
           <>
-            <AppAdvisorTopBar navCollapsed={navCollapsed} />
             {/* CAN-9529: a shared Bot copy's "Update available". */}
             {activeCustomBot !== null && (
               <BotUpdateHost
@@ -650,7 +665,9 @@ export function AppAdvisorWorkspaceSurface({
         <OrchestratorOverlay extent="workspace" testId="app-advisor-content">
           {gridReady ? (
             <>
-              <PanelGridSurface
+              <AppAdvisorPanelGrid
+                reserveCorner={navCollapsed}
+                onOpenSettings={onOpenSettings}
                 key={`${botProjectId}/${activeWorkEntryId}`}
                 projectId={botProjectId}
                 worktreeId={activeWorkEntryId}

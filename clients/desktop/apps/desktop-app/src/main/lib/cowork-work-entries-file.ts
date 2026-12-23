@@ -71,6 +71,7 @@ export function parseWorkEntryCount(raw: string): number {
 
 export interface WorkEntrySidebarSummary {
   count: number;
+  pinnedCount: number;
   /** Latest persisted activity across every entry in the workspace. */
   lastActivityAt?: string;
 }
@@ -83,6 +84,7 @@ export function parseWorkEntrySidebarSummary(
   raw: string,
 ): WorkEntrySidebarSummary {
   const { entries } = parseWorkEntryRegistry(raw);
+  let pinnedCount = 0;
   let latestActivityMs: number | undefined;
   const record = (value: unknown): void => {
     if (typeof value !== 'string') return;
@@ -96,6 +98,7 @@ export function parseWorkEntrySidebarSummary(
   };
 
   for (const entry of entries) {
+    if (entry.pinned === true) pinnedCount += 1;
     record(entry.createdAt);
     record(entry.lastTouchedAt);
     if (isRecord(entry.summary)) {
@@ -105,6 +108,7 @@ export function parseWorkEntrySidebarSummary(
 
   return {
     count: entries.length,
+    pinnedCount,
     ...(latestActivityMs === undefined
       ? {}
       : { lastActivityAt: new Date(latestActivityMs).toISOString() }),
@@ -495,9 +499,9 @@ export async function readWorkEntrySidebarSummary(
   const filePath = getWorkspaceWorkEntriesFilePath(workspaceId);
   try {
     const read = await workEntrySidebarSummaries.read(filePath);
-    return read.state === 'present' ? read.value : { count: 0 };
+    return read.state === 'present' ? read.value : { count: 0, pinnedCount: 0 };
   } catch {
-    return { count: 0 };
+    return { count: 0, pinnedCount: 0 };
   }
 }
 

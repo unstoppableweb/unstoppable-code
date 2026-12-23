@@ -85,6 +85,7 @@ export interface StoreOpenOptions {
   readonly existingFileOnly?: boolean;
   readonly expectedIncarnation?: string;
   readonly expectedToken?: string;
+  readonly checkLive?: () => void;
   readonly commitToken?: boolean | 'read';
   readonly takeIdentityGrant?: (
     file: string,
@@ -613,20 +614,24 @@ function finishDurability(
   db: DatabaseSync,
   proof: StoreDurability,
   rotate: boolean,
+  checkLive?: () => void,
 ): StoreDurability {
   if (proof.creationId !== undefined && !rotate) return proof;
   const sql = createStatementCache(db);
+  checkLive?.();
   const result = runStoreTransaction(db, () => {
     requireSameProof(proof, readDurability(sql), false);
     let value: StoreDurability;
     if (rotate) {
       const token = randomUUID();
+      checkLive?.();
       writeCommitToken(db, token);
       value = { ...proof, token };
     } else {
       value = initializeDurability(db, false);
     }
     requireSameProof(value, readDurability(sql), false);
+    checkLive?.();
     return { value, commit: true };
   });
   requireIdleStoreWorker(db);
@@ -647,6 +652,7 @@ export async function openSqliteStore(
     createFor,
     expectedIncarnation,
     expectedToken,
+    checkLive: checkOwner,
     commitToken,
   } = options;
   refuseUnsupportedPlatform(platform);
@@ -905,6 +911,7 @@ export async function openSqliteStore(
     await original('live_open', checkBeforeWrite);
     db = await original('live_open', (): Promise<DatabaseSync> => {
       recoveryGateNow();
+      checkOwner?.();
       return Promise.resolve(
         new DatabaseSync(url, {
           readOnly: false,
@@ -914,6 +921,7 @@ export async function openSqliteStore(
     });
     const live = db;
     await original('live_open', checkBeforeWrite);
+    checkOwner?.();
     if (needsCreation) {
       setSynchronous(live, 'FULL');
       proof = writeOwnershipMark(live, definition, batched);
@@ -932,6 +940,7 @@ export async function openSqliteStore(
       (): Promise<void> => {
         runOpenPrefix(live, definition, batched, {
           beforeBegin: (): void => {
+            checkOwner?.();
             if (recovered) {
               recoveryGateNow();
             } else if (!needsCreation) {
@@ -951,9 +960,10 @@ export async function openSqliteStore(
             requireSameProof(admittedProof, metadata.durability, recovered);
           },
           afterCommit: (): void => {
+            checkOwner?.();
             setSynchronous(live, 'FULL');
           },
-          beforeTransaction: (): void => undefined,
+          beforeTransaction: (): void => checkOwner?.(),
         });
         return Promise.resolve();
       },
@@ -972,6 +982,7 @@ export async function openSqliteStore(
       db,
       admittedProof,
       commitToken === true && !needsCreation,
+      checkOwner,
     );
     if (admitted.creationId === undefined) throw incarnationUnconfirmed();
     const writableDb = db;

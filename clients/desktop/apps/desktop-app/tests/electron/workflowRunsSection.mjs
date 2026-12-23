@@ -54,7 +54,7 @@ export async function openActivitySectionTab(page, sectionId) {
         nodes.map((node) => node.getAttribute('data-testid')),
       );
   const existing = new Set(await addTabIds());
-  await page.getByTestId(`panel-group-menu-${chatGroupId}`).click();
+  await page.getByTestId(`panel-group-title-${chatGroupId}`).press('Enter');
   await page.getByTestId(`panel-group-split-${chatGroupId}-right`).click();
   let addTabId = null;
   await expect

@@ -1094,11 +1094,12 @@ describe('CAN-6995 chat writer authority', () => {
           ownershipRows: daemonRows(),
         }),
       ).toEqual(['chat_storage_v2', 'electron_main', 'daemon_owned']);
-      // No chat row (today's compiled table): the daemon is refused.
+      // The compiled table (CAN-6995 Path 2): the chat row is legacy, with
+      // Electron main as a current writer, so the daemon is refused.
       expect(await open({ writerPrincipal: 'daemon' })).toEqual([
         'chat_storage_v2',
         'daemon',
-        'unknown_namespace',
+        'unlisted_writer',
       ]);
       // The same for the entry points that write without a writer.
       await expect(

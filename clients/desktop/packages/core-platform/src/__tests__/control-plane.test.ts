@@ -5569,6 +5569,7 @@ describe('owner lease (CAN-10553)', () => {
   function lease(
     flavor: 'uid' | 'pipe' = 'uid',
     graceMs: number | null = GRACE,
+    probed = false,
   ): CanopyOwnerHandover {
     const subject = createCanopyOwnerHandover({
       secret: randomBytes(32),
@@ -5577,6 +5578,9 @@ describe('owner lease (CAN-10553)', () => {
       ...(flavor === 'uid' ? { uid: 7 } : { windowsPipe: true as const }),
       inspectProcess: (pid) =>
         Promise.resolve(states.get(pid) ?? { state: 'absent' }),
+      ...(probed && {
+        processPresent: (pid: number): boolean => states.has(pid),
+      }),
       ...(graceMs !== null && { leaseGraceMs: graceMs }),
       now: () => clock,
     });
@@ -5820,6 +5824,164 @@ describe('owner lease (CAN-10553)', () => {
     await expect(claim(subject, DESKTOP)).resolves.toEqual({
       ownerGeneration: 1,
     });
+  });
+
+  // CAN-10787: a service daemon starts vacant, with no handoff.
+  function vacant(flavor: 'uid' | 'pipe' = 'uid'): CanopyOwnerHandover {
+    const subject = createCanopyOwnerHandover({
+      vacant: true,
+      dataRootHash: HASH,
+      ...(flavor === 'uid' ? { uid: 7 } : { windowsPipe: true as const }),
+      inspectProcess: (pid) =>
+        Promise.resolve(states.get(pid) ?? { state: 'absent' }),
+      leaseGraceMs: GRACE,
+      now: () => clock,
+    });
+    subjects.push(subject);
+    return subject;
+  }
+
+  it.each(['uid', 'pipe'] as const)(
+    '(vacant) %s: verifies no secret, takes the first authorized claim, keeps a live owner, and returns to vacant once its lease lapses',
+    async (flavor) => {
+      const subject = vacant(flavor);
+      expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+      // No secret verifies before a claim, the all-zero one included.
+      for (const secret of [Buffer.alloc(32), randomBytes(32)]) {
+        expect(
+          subject.verifier.verify(
+            'c',
+            createCanopyOwnerProof(secret, 'c', HASH),
+          ),
+        ).toBe(false);
+        expect(
+          subject.verifier.verifyPeer(
+            'c',
+            createCanopyDesktopPeerProof(secret, 'c', HASH),
+          ),
+        ).toBe(false);
+      }
+      // Another user, or no peer read at all, is refused while vacant.
+      await expect(
+        subject.claim({
+          peer:
+            flavor === 'uid'
+              ? { uid: 8, pid: DESKTOP }
+              : {
+                  pipe: {
+                    ...WINDOWS_PEER,
+                    trust: 'foreign-user',
+                    pid: DESKTOP,
+                  },
+                },
+          secret: randomBytes(32).toString('hex'),
+        }),
+      ).rejects.toMatchObject(
+        refusedWith(CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused),
+      );
+      await expect(
+        subject.claim({
+          peer: undefined,
+          secret: randomBytes(32).toString('hex'),
+        }),
+      ).rejects.toMatchObject(
+        refusedWith(CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused),
+      );
+      expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+      const desktopSecret = randomBytes(32);
+      await expect(
+        subject.claim({
+          peer:
+            flavor === 'uid'
+              ? { uid: 7, pid: DESKTOP }
+              : { pipe: { ...WINDOWS_PEER, pid: DESKTOP } },
+          secret: desktopSecret.toString('hex'),
+        }),
+      ).resolves.toEqual({ ownerGeneration: 1 });
+      expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 1 });
+      expect(
+        subject.verifier.verify(
+          'c',
+          createCanopyOwnerProof(desktopSecret, 'c', HASH),
+        ),
+      ).toBe(true);
+      // A live owner is never displaced.
+      const connected = subject.ownerConnected();
+      clock += GRACE * 100;
+      await expect(claim(subject, DECOY, flavor)).rejects.toMatchObject(
+        refusedWith(OWNER_ALIVE),
+      );
+      expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 1 });
+      // The owner leaves: held through the grace, vacant after it.
+      connected();
+      clock += GRACE - 1;
+      expect(subject.state().owner).toBe('held');
+      clock += 1;
+      expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 1 });
+      await expect(claim(subject, DECOY, flavor)).resolves.toEqual({
+        ownerGeneration: 2,
+      });
+      expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 2 });
+    },
+  );
+
+  it('(vacant) a dead claimant pid is refused, and a disposed handover takes no claim', async () => {
+    const subject = vacant();
+    states.delete(DESKTOP);
+    await expect(claim(subject, DESKTOP)).rejects.toMatchObject(
+      refusedWith(CORE_RUNTIME_CLAIM_OWNER_CODES.invalidState),
+    );
+    expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+    subject.dispose();
+    await expect(claim(subject, DECOY)).rejects.toMatchObject(
+      refusedWith(CORE_RUNTIME_CLAIM_OWNER_CODES.invalidState),
+    );
+  });
+
+  it('a spawn owner reports held by its pid rule until its lease lapses', () => {
+    const subject = lease();
+    clock = GRACE * 100;
+    expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 0 });
+    subject.ownerConnected()();
+    clock += GRACE;
+    expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+  });
+
+  // CAN-10787: health never reports held an owner a claim would take over.
+  it('reports an owner whose process is gone vacant at once, inside its pid rule or grace, as claim admission judges it', async () => {
+    const subject = lease('uid', GRACE, true);
+    clock = GRACE * 100;
+    expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 0 });
+    states.delete(SPAWN.pid);
+    expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+    await expect(claim(subject, DESKTOP)).resolves.toEqual({
+      ownerGeneration: 1,
+    });
+    subject.ownerConnected()();
+    clock += GRACE - 1;
+    expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 1 });
+    states.delete(DESKTOP);
+    expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 1 });
+    // Death is final: a process reusing the pid does not revive the owner.
+    states.set(DESKTOP, { state: 'running', startIdentity: 'reused' });
+    expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 1 });
+    await expect(claim(subject, DECOY)).resolves.toEqual({
+      ownerGeneration: 2,
+    });
+    expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 2 });
+    // A claim that proves the owner's pid reused stays proven, even though
+    // that claim then fails on its own dead claimant.
+    states.set(DECOY, { state: 'running', startIdentity: 'reused' });
+    states.delete(DESKTOP);
+    await expect(claim(subject, DESKTOP)).rejects.toMatchObject(
+      refusedWith(CORE_RUNTIME_CLAIM_OWNER_CODES.invalidState),
+    );
+    expect(subject.state()).toEqual({ owner: 'vacant', ownerGeneration: 2 });
+    states.set(DESKTOP, { state: 'running', startIdentity: 'desktop' });
+    await expect(claim(subject, DESKTOP)).resolves.toEqual({
+      ownerGeneration: 3,
+    });
+    expect(subject.state()).toEqual({ owner: 'held', ownerGeneration: 3 });
   });
 
   it('defaults the grace to 10 s, under the desktop claim budget', async () => {

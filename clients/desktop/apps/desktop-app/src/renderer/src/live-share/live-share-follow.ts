@@ -223,7 +223,16 @@ export function applyLiveShareLayout(
     width: size.width,
     height: size.height,
   });
-  if (file === null) return false;
+  if (file === null) {
+    // An explicit empty projection withdraws the previous view. Let the
+    // grid show its fallback chat or empty state while still following.
+    applied.delete(grantId);
+    if (existing) store.disposeLayout(key);
+    useLiveShareFollowStore.setState((state) => ({
+      tabs: without(state.tabs, grantId),
+    }));
+    return false;
+  }
   useLiveShareFollowStore.setState((state) => ({
     tabs: { ...state.tabs, [grantId]: tabsOf(layout) },
   }));

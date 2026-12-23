@@ -21,6 +21,7 @@ import {
 } from '@canopy/execution-engine/model-catalog';
 import type { StandardThinkingLevel } from '@canopy/protocol/thinking';
 import { buildRtkClaudeHooks } from '@canopy/execution-engine/node/rtk/claude-hooks';
+import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '@canopy/execution-engine/node/claude-session-title';
 import {
   mapThinkingToReasoningEffort,
   type CodexThreadOptions,
@@ -1048,7 +1049,10 @@ export function buildQueryOptions(input: QueryOptionInput): Options {
     // The Claude CLI and the tools it runs inherit everything this action
     // has except the aggregate of configured values, which is for this
     // action's own masking only (`withoutAgentSecretValues`).
-    env: withoutAgentSecretValues(process.env),
+    env: {
+      ...withoutAgentSecretValues(process.env),
+      ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
+    },
     maxTurns: input.maxTurns,
     persistSession: input.persistSession ?? false,
     sandbox: {

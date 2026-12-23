@@ -23,7 +23,7 @@ import {
   mintPullRequestId,
   mintRepositoryId,
   type RecordedRepositoryRef,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
   runInGitHubProjection,
   type PullRequestListCapture,

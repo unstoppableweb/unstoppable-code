@@ -1,3 +1,4 @@
+import { countActivityPullRequests } from '@canopy/protocol/pull-requests';
 import {
   ActivitySectionChromeContext,
   PanelSection,
@@ -25,6 +26,7 @@ import {
 } from '@/stores/chatStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useHooksStore } from '@/stores/hooksStore';
+import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useScriptsStore } from '@/stores/scriptsStore';
 import {
@@ -442,6 +444,22 @@ function SharedActivityPanelAdapterContents({
   const summaryRefreshable = usePairedSummaryRefresh(chromeScope.projectId);
   const summaryRefreshEnabled =
     pairedReads === 'local' ? worktreeSummaryEnabled : summaryRefreshable;
+  // The generating flag also clears on a cancellation or a skipped run.
+  // Only a failed attempt newer than the displayed summary needs recovery.
+  const summaryGenerationFailed = useObservabilityStore((state) => {
+    if (layout !== 'card' || !summaryRefreshEnabled || pairedReads !== 'local')
+      return false;
+    const latest = state.recentEntries.find(
+      (entry) =>
+        entry.eventType === 'worktree_summary' &&
+        entry.projectId === chromeScope.projectId &&
+        entry.worktreeId === chromeScope.worktreeId,
+    );
+    return (
+      latest?.status === 'failure' &&
+      (!summary || latest.startedAt > summary.generatedAt)
+    );
+  });
   usePairedSummaryLoad(chromeScope.projectId, chromeScope.worktreeId);
   // Its pull request, read-only from that computer (CAN-7778).
   usePairedPullRequestLoad(chromeScope.projectId, chromeScope.worktreeId);
@@ -573,7 +591,10 @@ function SharedActivityPanelAdapterContents({
     headerSubtitle: changedFilesHeaderSubtitle,
     totalFileCount: changedFilesTotalFileCount,
     ...changedFilesSection
-  } = useChangedFilesSectionHostModel(chromeScope);
+  } = useChangedFilesSectionHostModel({
+    ...chromeScope,
+    card: layout === 'card',
+  });
   // hasProject/headerAction are desktop-only model fields: the shared rail
   // renders section chrome itself, so strip them before the ActivityPanel
   // prop and merge the pause-all control into this adapter's header chrome.
@@ -598,7 +619,11 @@ function SharedActivityPanelAdapterContents({
   ) : null;
   const hooksHeaderAction =
     hooksPauseAllAction || hooksGearAction ? (
-      <div className="flex items-center gap-0.5">
+      <div
+        className={
+          layout === 'card' ? 'flex flex-col' : 'flex items-center gap-0.5'
+        }
+      >
         {hooksPauseAllAction}
         {hooksGearAction}
       </div>
@@ -648,6 +673,7 @@ function SharedActivityPanelAdapterContents({
     // A paired task's first generation shows too, with no Refresh card.
     summary:
       summary !== undefined ||
+      summaryGenerationFailed ||
       pairedNeedsUpdate ||
       (summaryGenerating && pairedReads !== 'local'),
     'changed-files': changedFilesHeaderHasContent({
@@ -860,11 +886,8 @@ function SharedActivityPanelAdapterContents({
   };
   // An older paired computer serves no pull request: say so, not "0".
   const pairedPrReads = usePairedPullRequestReads(chromeScope.projectId);
-  const prCount = useGitHubStore(
-    (state) =>
-      state.prStatuses[worktreeKey]?.repos.filter(
-        (repo) => repo.status !== null,
-      ).length ?? 0,
+  const prCount = useGitHubStore((state) =>
+    countActivityPullRequests(state.prStatuses[worktreeKey]?.repos ?? []),
   );
   // The worktree's line counts, from the same Git stats the sidebar shows.
   const diffStats = useProjectsStore((state) =>
@@ -959,6 +982,13 @@ function SharedActivityPanelAdapterContents({
         keepBodyMountedWhenCollapsed:
           rendered.definition.id === 'pipeline-runs',
         expandRequest: sectionExpandRequests?.[rendered.definition.id],
+        // Cost belongs to the worktree. A settled empty scope takes
+        // precedence over an old total remembered by the incoming chat.
+        hidden:
+          layout === 'card' &&
+          rendered.definition.id === 'cost' &&
+          costActivity?.value != null &&
+          !costActivity.hasContent,
         hasContent: sectionHasContent[rendered.definition.id],
         hasAction: sectionHasAction[rendered.definition.id],
         onAction: sectionActions[rendered.definition.id],
@@ -1154,6 +1184,7 @@ function SharedActivityPanelAdapterContents({
       todoLists={todoLists}
       summaryRefreshEnabled={summaryRefreshEnabled}
       summaryGenerating={summaryGenerating}
+      summaryGenerationFailed={summaryGenerationFailed}
       scriptsSection={scriptsSection}
       hooksSection={hooksSection}
       changedFilesSection={changedFilesSection}

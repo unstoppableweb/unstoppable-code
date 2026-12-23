@@ -1,3 +1,4 @@
+import { readPullRequestActivity } from '@canopy/protocol/pull-requests';
 import type {
   CheckDetail,
   PrStatusData,
@@ -137,6 +138,7 @@ function prStatus(value: unknown): PrStatusData | null {
     prUrl.host === 'github.com' &&
     new RegExp(`^/[^/]+/[^/]+/pull/${prNumber}/?$`).test(prUrl.pathname);
   const status: PrStatusData = {
+    ...readPullRequestActivity(value, prNumber),
     prNumber,
     prUrl: link ? prUrl.href : '',
     state,
@@ -163,8 +165,6 @@ function prStatus(value: unknown): PrStatusData | null {
   if (body !== null) status.body = body;
   for (const field of [
     'unresolvedReviewThreadCount',
-    'additions',
-    'deletions',
     'changedFiles',
   ] as const) {
     const fieldCount = count(value[field]);

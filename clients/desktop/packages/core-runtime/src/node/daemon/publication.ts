@@ -48,6 +48,8 @@ export interface CanopyDaemonPublicationOptions {
   readonly startIdentity: string;
   readonly buildVersion: string;
   readonly protocolRange: { readonly min: number; readonly max: number };
+  /** CAN-10787: published so the app never stops a service daemon. */
+  readonly lifetime?: 'service';
 }
 
 export interface CanopyDaemonPublication {
@@ -140,6 +142,7 @@ export async function publishCanopyDaemon(
     protocolRange: { ...options.protocolRange },
     tokenRef: tokenPath,
     endpoint: { kind: 'socket', path: descriptorPath },
+    ...(options.lifetime === 'service' && { lifetime: 'service' }),
   });
   assertStorageWriteAllowed(
     'daemon_runtime_descriptor',

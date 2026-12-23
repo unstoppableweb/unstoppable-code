@@ -7,6 +7,7 @@ import {
   WorkerPipelineStartSetupSchema,
   WorkerPipelinePluginSelectionsSchema,
   WorkerPipelineSurvivalAssessmentSchema,
+  resolveGatewayPipelineModel,
   resolveNativePipelineModel,
   resolvePipelineGovernedModelId,
   pipelineModelCatalogIdentity,
@@ -28,6 +29,13 @@ import {
   prepareManagedPipelineOwnerRun,
   type ManagedPipelineOwnerPorts,
 } from './managed-owner';
+import {
+  isGatewayPipelineEvidence,
+  prepareGatewayPipelineOwnerRun,
+  type GatewayPipelineOwnerPorts,
+  type GatewayPipelineOwnerPreparation,
+} from './gateway-survival';
+import { assessedPipelineRoutes } from './survival-assessment';
 import {
   preparePipelineOwnerSetupLeases,
   type PipelineOwnerSetupLease,
@@ -247,6 +255,14 @@ export async function prepareNativePipelineSurvival(
     configDir: string | undefined,
     signal: AbortSignal,
   ) => Promise<boolean>,
+  /**
+   * The daemon's AI gateway ports (CAN-10602), composed independently of the
+   * Cloud account: `gateway: 'required'` evidence is admitted only from
+   * them. Without them such evidence pauses on `gateway`, as before.
+   */
+  gateway?: GatewayPipelineOwnerPorts & {
+    readonly onBlockers?: (blockers: readonly SurvivalBlockerCode[]) => void;
+  },
 ): Promise<PipelineOwnerRunAuthority | undefined> {
   const decline = (reason: WorkerPipelineSetupFailure): undefined => {
     onDecline?.(reason);
@@ -274,6 +290,24 @@ export async function prepareNativePipelineSurvival(
       .update(pipelineModelCatalogIdentity(start.launch.modelCatalog))
       .digest('hex') !== evidence.catalogFingerprint ||
     evidence.routes.some((route) => {
+      // A gateway model isn't native: its catalog route names its slug, and
+      // the daemon's own index judges it again at admission (CAN-10602).
+      if (route.effectiveRoute === 'gateway') {
+        const gateway =
+          route.selection === null
+            ? undefined
+            : resolveGatewayPipelineModel(
+                route.selection,
+                start.launch.modelCatalog,
+              );
+        return (
+          !gateway ||
+          gateway.requestModel !== route.requestModel ||
+          gateway.runtimeModel !== route.runtimeModel ||
+          route.source !== 'ai-gateway'
+        );
+      }
+      if (route.gateway !== undefined) return true;
       const resolved =
         route.selection === null
           ? undefined
@@ -513,7 +547,47 @@ export async function prepareNativePipelineSurvival(
       expectedPreferencesVersion: preferences.version,
     });
   let native: PreparedModelAnswers;
-  if (managed && isManagedPipelineEvidence(evidence)) {
+  if (gateway && isGatewayPipelineEvidence(evidence)) {
+    const catalog = start.launch.modelCatalog;
+    const prepared = catalog
+      ? await prepareGatewayPipelineOwnerRun(
+          identity,
+          evidence,
+          catalog,
+          gateway,
+          { isConfigurationCurrent, signal },
+        )
+      : ({ kind: 'pauses', blockers: ['gateway'] } satisfies Extract<
+          GatewayPipelineOwnerPreparation,
+          { kind: 'pauses' }
+        >);
+    if (prepared.kind !== 'gateway-model-answers') {
+      gateway.onBlockers?.(prepared.blockers);
+      return undefined;
+    }
+    native = {
+      authority: prepared.authority,
+      routes: evidence.routes,
+      credentialFamilies: [
+        ...new Set(
+          evidence.routes.flatMap((route) =>
+            route.effectiveRoute === 'native' &&
+            route.authentication !== 'unknown'
+              ? [route.authentication]
+              : [],
+          ),
+        ),
+      ],
+      // V1 observers reject new credential families: the gateway keys this
+      // service leased at admission are recorded by version only.
+      epochs: prepared.credentialVersions.map((version) => ({
+        authority: 'model-gateway-credential',
+        version,
+      })),
+      assumption:
+        'AI gateway steps use routes this service opened with the gateway key it holds; their children never receive the key. The gateway, its key and organization policy are checked again before every request, and an unavailable or blocking answer pauses the run.',
+    };
+  } else if (managed && isManagedPipelineEvidence(evidence)) {
     const prepared = await prepareManagedPipelineOwnerRun(
       identity,
       evidence,
@@ -640,7 +714,7 @@ export async function prepareNativePipelineSurvival(
     identity,
     assessedAt: new Date().toISOString(),
     disposition: 'continues',
-    routes: native.routes,
+    routes: assessedPipelineRoutes(native.routes),
     credentialFamilies: native.credentialFamilies,
     coveredOwnerKinds: [
       'model.invocation',

@@ -37,6 +37,14 @@ export function isStoredSecretValue(
   );
 }
 
+/** Whether a secret field holds a value: a stored-secret ref or non-empty text. */
+export function hasSecretValue(value: SecretValueInput | undefined): boolean {
+  return (
+    isStoredSecretValue(value) ||
+    (typeof value === 'string' && value.length > 0)
+  );
+}
+
 export function isStoredSecretErrorCode(
   value: unknown,
 ): value is StoredSecretErrorCode {

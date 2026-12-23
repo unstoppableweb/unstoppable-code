@@ -39,12 +39,22 @@ export interface SessionEventTurn {
 // even if the owner's connection closes after emit but before consumption.
 const WINDOW = 64;
 const MAX_TURNS = 32;
+export type TransientRetrySessionEvent = Extract<
+  WorkerAgentSessionEvent,
+  { kind: 'transientRetry' }
+>;
+export interface AgentSessionEventHubOptions {
+  /** Every admitted retry signal, in arrival order (CAN-9908). */
+  readonly onTransientRetry?: (event: TransientRetrySessionEvent) => void;
+}
 export class AgentSessionEventHub {
   private readonly turns = new Map<string, Turn>();
   private readonly queue: Entry[] = [];
   private sequence = 0;
   private waiting?: Batch;
   private sent?: { seq: number; count: number };
+
+  constructor(private readonly options: AgentSessionEventHubOptions = {}) {}
 
   get pending(): number {
     return this.queue.length;
@@ -153,6 +163,14 @@ export class AgentSessionEventHub {
       this.queue.push(entry);
       turn.held++;
       this.flush();
+      // CAN-9908: the daemon's own retry scheduler reads each admitted
+      // retry signal in process, whether or not an owner is connected.
+      if (event.kind === 'transientRetry' && this.options.onTransientRetry)
+        try {
+          this.options.onTransientRetry(event);
+        } catch {
+          // An observer never refuses or drops the owner's delivery.
+        }
       return true;
     };
     return {

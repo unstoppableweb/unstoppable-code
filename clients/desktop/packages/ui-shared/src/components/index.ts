@@ -89,6 +89,7 @@ export * from '../primitives/Progress';
 export * from './ChartParts';
 export * from './ActivityHeatmapCell';
 export * from './UsageIndicator';
+export { formatUsagePercent } from './usage-indicator-meter';
 export * from './UsageAccountRouting';
 export * from './CodexContextWindowControl';
 export * from '../primitives/PageHeader';
@@ -656,7 +657,7 @@ export * from './WorktreeControlSurfaces';
 export * from './DesktopSettingsSurfaces';
 export * from './TerminalTabSurfaces';
 export { DiffFileStatusMarker } from './diff/DiffFileTree';
-export { FileTreeEditorRow, WorkflowNavJobRow } from './DiagramNodeSurface';
+export { FileTreeEditorRow } from './DiagramNodeSurface';
 export * from './WorkflowSurfaces';
 export * from './FileDiffSurfaces';
 
@@ -666,3 +667,15 @@ export * from './ProjectlessChatOption';
 export * from './AttachmentItemRow';
 export * from './MediaViewer';
 export * from './onboarding';
+
+export { PR_STATUS_LINES } from './pr-status-glyph';
+export { AlignmentFeedbackContext } from './AlignmentFeedbackContext';
+export {
+  WorkspaceChrome,
+  type WorkspaceLayouts,
+} from './panels/WorkspaceChrome';
+export { WorkspaceLayoutTools } from './panels/WorkspaceLayoutTools';
+export {
+  WorkspacePanelToggles,
+  type WorkspacePanelOptions,
+} from './WorkspacePanelToggles';

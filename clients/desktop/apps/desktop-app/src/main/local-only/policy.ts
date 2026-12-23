@@ -51,9 +51,14 @@ export type AutomaticCallId =
   | 'telemetry.sync'
   | 'telemetry.usage-analytics-optout'
   | 'dictation.speech-model-update'
-  | 'slack.thread-updates-wake';
+  | 'slack.thread-updates-wake'
+  | 'automations.credits-hold-balance';
 
 export const AUTOMATIC_CALLS = {
+  // CAN-5727: a schedule held for AI Credits reads its wallet's balance at
+  // its due times. Off, a hold lasts until the schedule is edited or
+  // switched.
+  'automations.credits-hold-balance': 'off',
   // Startup flush of queued turn feedback and shared-item subscriptions to
   // the hosted service.
   'cloud.startup-outbox-flush': 'off',
@@ -112,6 +117,8 @@ export const AUTOMATIC_CALLS = {
  * local-only) and copies its local-only disposition.
  */
 export const SELF_HOST_AUTOMATIC_CALLS = {
+  // Goes only to the configured server's AI Credits balance.
+  'automations.credits-hold-balance': 'on',
   'cloud.startup-outbox-flush': 'on',
   'cloud.blueprint-prefetch': 'on',
   'skills.audit': AUTOMATIC_CALLS['skills.audit'],

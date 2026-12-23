@@ -1,6 +1,9 @@
+import { createDaemonSubagentHarness } from './subagent-harness';
 import type { ChildProcess } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { ConnectedExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
+import type { CanopyAgentCustodyMode } from '@canopy/protocol/canopy-core';
+import { CodexCapabilityStore } from '../../codex-runtime/capability-store';
 import {
   createDaemonAgentHostCodexRuntime,
   type DaemonAgentHostCodexRuntime,
@@ -48,6 +51,8 @@ export interface InProcessDaemonAgentHostOptions {
   readonly channel: ConnectedExecutionHostChannel;
   /** The daemon's data root: the Codex runtime's capability store. */
   readonly dataRoot: string;
+  /** The daemon's resolved secure data root, which its Codex sandbox denies parts of. */
+  readonly secureDataRoot?: string;
   readonly os: 'darwin' | 'linux' | 'win32';
   /** The filtered agent env the daemon launched this host with. */
   readonly environment: Readonly<Record<string, string>>;
@@ -62,6 +67,8 @@ export interface InProcessDaemonAgentHostOptions {
   readonly claudeHarness?: NonNullable<
     DaemonAgentHostServeOptions['claudeHarness']
   >;
+  /** Whose login the helpers run on; missing, they are held to `daemon`'s. */
+  readonly agentCustody?: CanopyAgentCustodyMode;
   /** Tests only: the helper runners in place of the provider ones. */
   readonly helpers?: DaemonAgentHelperHarness;
   /** Tests only: what serves the channel in place of the production host. */
@@ -86,19 +93,27 @@ export function startInProcessDaemonAgentHost(
   const children = new Set<ChildProcess>();
   const codex =
     options.codex ??
-    createDaemonAgentHostCodexRuntime({ dataRoot: options.dataRoot });
+    createDaemonAgentHostCodexRuntime({
+      dataRoot: options.dataRoot,
+      ...(options.secureDataRoot !== undefined && {
+        secureDataRoot: options.secureDataRoot,
+      }),
+    });
   const base =
     options.helpers ??
     createDaemonHelperHarness({
-      claude: createClaudeHelperHarness({
-        environment: options.environment,
-        os: options.os,
-        track: (child) => {
-          children.add(child);
-          child.once('exit', () => children.delete(child));
+      claude: createClaudeHelperHarness(
+        {
+          environment: options.environment,
+          os: options.os,
+          track: (child) => {
+            children.add(child);
+            child.once('exit', () => children.delete(child));
+          },
+          ...(options.spawn && { spawn: options.spawn }),
         },
-        ...(options.spawn && { spawn: options.spawn }),
-      }),
+        options.agentCustody,
+      ),
       codex: createCodexHelperHarness(() =>
         restrictCodexHelperRuntime(codex.acquire()),
       ),
@@ -137,6 +152,11 @@ export function startInProcessDaemonAgentHost(
         runtime: () => codex.acquire(),
         environment: options.environment,
         resolveCwd,
+        // The store the host's Codex runtime keeps its leases in.
+        threadCapabilitySnapshot: (threadId) =>
+          new CodexCapabilityStore(options.dataRoot)
+            .readLease(threadId)
+            .then((lease) => lease?.snapshotId ?? null),
       }));
   const harness: DaemonAgentTurnHarness | undefined = turns && {
     ...(turns.refusal && { refusal: turns.refusal.bind(turns) }),
@@ -186,7 +206,10 @@ export function startInProcessDaemonAgentHost(
   };
   (options.serve ?? serveDaemonAgentHost)(served, {
     helpers,
-    ...(harness && { harness }),
+    ...(harness && {
+      harness,
+      subagents: createDaemonSubagentHarness(harness),
+    }),
     ...(claudeHarness && { claudeHarness }),
     signal: lifetime.signal,
   });

@@ -18,10 +18,10 @@ import { createRequire, registerHooks } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  CODE_GRAPH_RUNTIME_MODULES,
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
   DAEMON_EXECUTION_HOST_ENTRIES,
   DAEMON_SECRET_PROTECTION_MEMBERS,
+  STAGED_RUNTIME_MODULES,
 } from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
 import { WINDOWS_PIPE_SECURITY_FILE } from '../../packages/core-platform/src/endpoints/windows-pipe.ts';
 import {
@@ -29,7 +29,10 @@ import {
   DAEMON_W5_WORKER_FILE,
 } from '../../apps/core-daemon/src/w5-worker-file.ts';
 import { parsePipelineText } from '../../packages/pipeline-interop/src/parse-pipeline.ts';
-import { isSourceMapFile } from './code-graph-runtime-staging.mjs';
+import {
+  isSourceMapFile,
+  stagedRuntimeFilter,
+} from './staged-runtime-subset.mjs';
 import {
   DAEMON_NODE_PTY_DIRECTORY,
   DAEMON_NODE_PTY_MANIFEST,
@@ -404,18 +407,21 @@ export function buildWin32Arm64PublishPlan({
       collectDirectoryPlan(cgSrc, noMaps),
       codeGraphOpts,
     ),
-    ...CODE_GRAPH_RUNTIME_MODULES.map((mod) =>
-      mkTree(
+    ...STAGED_RUNTIME_MODULES.map((mod) => {
+      const source = join(root, 'node_modules', ...mod.split('/'));
+      return mkTree(
         outRoot,
         outRole,
         `node_modules/${mod}`,
-        collectDirectoryPlan(
-          join(root, 'node_modules', ...mod.split('/')),
-          noMaps,
-        ),
+        collectDirectoryPlan(source, {
+          filter: stagedRuntimeFilter(
+            mod,
+            existsSync(source) ? realpathSync(source) : source,
+          ),
+        }),
         codeGraphOpts,
-      ),
-    ),
+      );
+    }),
   ];
   const files = staging
     ? mapFiles(

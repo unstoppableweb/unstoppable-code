@@ -229,12 +229,15 @@ function turnsStop(
     // when its chat is closed, which also ends crons living in the provider
     // process. The transcript stays and the chat resumes on its next send.
     stop: async () => {
-      const [{ stopChatForUser }, { getMainWindow }, { getChatQueueService }] =
-        await Promise.all([
-          import('../ipc/chat'),
-          import('../lib/main-window-focus'),
-          import('../services/chat-queue-service'),
-        ]);
+      const [
+        { stopChatForUser },
+        { getMainWindow },
+        { getChatQueueService, isMainChatQueueAdmitted },
+      ] = await Promise.all([
+        import('../ipc/chat'),
+        import('../lib/main-window-focus'),
+        import('../services/chat-queue-service'),
+      ]);
       for (const info of live()) {
         const request = {
           projectId: info.projectId,
@@ -250,7 +253,9 @@ function turnsStop(
           request.worktreeId,
           request.chatId,
         );
-        getChatQueueService().onTurnTerminal(request, 'cancelled');
+        // Under the daemon route main has no queue to release (CQ-1).
+        if (isMainChatQueueAdmitted())
+          getChatQueueService().onTurnTerminal(request, 'cancelled');
       }
     },
     commit: noop,

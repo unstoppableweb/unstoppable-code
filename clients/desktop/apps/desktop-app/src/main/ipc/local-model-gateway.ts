@@ -25,6 +25,11 @@ import {
   readLocalModelGatewayMigrationChoice,
 } from '../services/local-model-gateway-migration';
 import { readDeviceGatewayOnDaemon } from '../canopy-runtime/daemon-local-model-gateway-route';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import {
+  readModelGatewayDeviceSnapshot,
+  updateModelGatewayDevice,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { sendToAllWindows } from '../lib/window-send';
 import { registerIpcHandler } from './register';
 
@@ -51,7 +56,16 @@ async function settle<T>(
 export function registerLocalModelGatewayHandlers(): void {
   registerIpcHandler(
     IPC_CHANNELS.localModelGatewayRead,
-    (): Promise<LocalModelGatewayState> => readDeviceGatewayOnDaemon(),
+    async (): Promise<LocalModelGatewayState> => {
+      if (!MODEL_GATEWAY_OWNED_CUSTODY) return readDeviceGatewayOnDaemon();
+      // CAN-10598 (G-2c): the custody's device record, not the legacy file.
+      const device = await readModelGatewayDeviceSnapshot();
+      return {
+        organizationId: device.organizationId,
+        gateway: device.gateway,
+        gatewayKind: device.gatewayKind,
+      };
+    },
   );
 
   registerIpcHandler(
@@ -63,7 +77,11 @@ export function registerLocalModelGatewayHandlers(): void {
       settle(async () => {
         await requireDeviceAiGatewaySettings();
         await requireDeviceGatewayScope();
-        const gateway = await updateLocalModelGateway(input);
+        const gateway = await (
+          MODEL_GATEWAY_OWNED_CUSTODY
+            ? updateModelGatewayDevice
+            : updateLocalModelGateway
+        )(input);
         // A removal deleted the device key: key rows and banners re-read.
         if (gateway.baseUrl === null)
           sendToAllWindows(

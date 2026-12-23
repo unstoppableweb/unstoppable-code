@@ -163,7 +163,11 @@ function PlanCard({
       {/* The native button gives the card a keyboard target. Pointer events
           reach the card from its content, including the imported path title. */}
       {onOpen ? (
-        <ControlButton presentation="plan-card" aria-labelledby={titleId} />
+        <ControlButton
+          presentation="card-open"
+          appearance={{ passThrough: true }}
+          aria-labelledby={titleId}
+        />
       ) : null}
       {!readOnly && (
         <div className="absolute right-2 top-2 opacity-0 transition-opacity focus-within:opacity-100 group-hover/plan:opacity-100">

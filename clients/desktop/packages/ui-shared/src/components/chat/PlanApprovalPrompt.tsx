@@ -215,7 +215,6 @@ export function PlanApprovalPrompt({
                   )}
                   {onOpenPlan && (
                     <ComposerIconButton
-                      capsule
                       autoWidth
                       tone="strong"
                       aria-label="Open plan"

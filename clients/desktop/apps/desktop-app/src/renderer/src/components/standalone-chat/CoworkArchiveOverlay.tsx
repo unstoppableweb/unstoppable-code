@@ -148,7 +148,7 @@ export function CoworkArchiveOverlay({
         data-testid="cowork-archive-overlay"
       >
         {surface === 'app-advisor' && (
-          // The popout's AppAdvisorTopBar unmounts while this viewer is open;
+          // The viewer covers the popout's tab strip.
           // reserve its 43px titlebar row (window-drag region + the strip the
           // persistent AppAdvisorTitlebarCorner controls sit over when the
           // nav is collapsed) so the viewer header stays clear of window

@@ -8,6 +8,7 @@ import {
   LEDGER_OPEN_STATUS_OPTIONS,
   LEDGER_STATUS_LABELS,
 } from '../../lib/ledger-display';
+import { ledgerStatusBadgeTone } from '../../primitives/control-button-shared';
 import { Picker } from '../../primitives/Picker';
 import {
   PickerOption,
@@ -116,7 +117,7 @@ export function LedgerStatusControl({
           data-status={status}
           onClick={onTriggerClick}
           presentation="ledger-status-trigger"
-          appearance={{ status }}
+          appearance={{ tone: ledgerStatusBadgeTone(status) }}
         >
           <LedgerStatusGlyph status={status} />
           {LEDGER_STATUS_LABELS[status]}

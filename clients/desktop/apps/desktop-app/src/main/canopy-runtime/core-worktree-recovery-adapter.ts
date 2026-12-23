@@ -3,7 +3,12 @@ import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { isArchiveRecoveryReviewer } from './archive-recovery-reviewer';
-import { listWorktreeRecoveryInDaemon } from '../lib/daemon-worktree-recovery-route';
+import {
+  finishWorktreeRecoveryInDaemon,
+  listWorktreeRecoveryInDaemon,
+  resolveWorktreeRecoveryInDaemon,
+  setAsideWorktreeRecoveryInDaemon,
+} from '../lib/daemon-worktree-recovery-route';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 
@@ -27,9 +32,7 @@ export function createCoreWorktreeRecoveryAdapter(): DesktopDomainAdapter {
           });
         validateId(params.workspaceId, 'workspaceId');
         assertWritableScope(params.workspaceId);
-        const result = await (
-          await import('../lib/worktree-archive-resolution')
-        ).resolveWorktreeArchive(params);
+        const result = await resolveWorktreeRecoveryInDaemon(params);
         await refreshRecoveryJournals().catch(() => undefined);
         return result;
       },
@@ -40,10 +43,9 @@ export function createCoreWorktreeRecoveryAdapter(): DesktopDomainAdapter {
             message: 'Archive Finish requires a user review.',
             retry: { kind: 'never' },
           });
-        const result = await (
-          await import('../lib/worktree-recovery-finish')
-        ).finishWorktreeRecovery(params);
-        // Re-enumerate the cold aggregate, retaining unrelated log/file/journal incidents.
+        validateId(params.workspaceId, 'workspaceId');
+        assertWritableScope(params.workspaceId);
+        const result = await finishWorktreeRecoveryInDaemon(params);
         await refreshRecoveryJournals().catch(() => undefined);
         return result;
       },
@@ -56,9 +58,7 @@ export function createCoreWorktreeRecoveryAdapter(): DesktopDomainAdapter {
           });
         validateId(params.workspaceId, 'workspaceId');
         assertWritableScope(params.workspaceId);
-        const result = await (
-          await import('../lib/worktree-recovery-set-aside')
-        ).setAsideWorktreeRecovery(params);
+        const result = await setAsideWorktreeRecoveryInDaemon(params);
         await refreshRecoveryJournals().catch(() => undefined);
         return result;
       },

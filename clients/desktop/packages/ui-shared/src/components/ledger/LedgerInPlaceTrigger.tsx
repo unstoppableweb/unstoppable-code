@@ -7,23 +7,20 @@ import { ChevronDownIcon } from '../../icons/AppIcons';
 export type LedgerInPlaceTriggerProps = Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
   'type' | 'className'
-> & { extent?: 'content' | 'container' | 'flush-owner' };
+>;
 
 /** An entry's owner, changed in place on the first line of its row. */
 export const LedgerInPlaceTrigger = forwardRef<
   HTMLButtonElement,
   LedgerInPlaceTriggerProps
->(function LedgerInPlaceTrigger(
-  { children, extent = 'content', ...props },
-  ref,
-): JSX.Element {
+>(function LedgerInPlaceTrigger({ children, ...props }, ref): JSX.Element {
   return (
     <ControlButton
       {...props}
       ref={ref}
       type="button"
-      presentation="ledger-in-place"
-      appearance={{ extent }}
+      presentation="bar-picker"
+      appearance={{ extent: 'line' }}
     >
       {children}
       <ChevronDownIcon

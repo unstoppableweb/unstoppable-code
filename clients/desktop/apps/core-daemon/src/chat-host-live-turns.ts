@@ -31,6 +31,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import {
   assertDerivedChatStorageConfined,
+  isStoredQuestionList,
   translateChatReadError,
 } from './chat-host-reads';
 import type { DaemonChatSearchEngine } from './chat-host-search';
@@ -83,6 +84,9 @@ const QUESTION_ANSWER_SHAPE_MESSAGE =
   'Send answers keyed by question ID, or dismissed: true.';
 const SECRET_REQUEST_MESSAGE =
   'Answer this secret request in its form on this computer.';
+// Main's REMOTE_QUESTION_ANSWER_REFUSAL (CAN-7865), word for word.
+const PERSON_HERE_MESSAGE =
+  'This question needs someone at the computer running the chat.';
 const STALE_ROW =
   'The message changed. Review its current status before trying again.';
 
@@ -209,6 +213,42 @@ function isWorkflowScope(scope: ScopeKey): boolean {
   );
 }
 
+/**
+ * CAN-7865, fail closed: on this daemon only the computer's own desktop
+ * settles a chat question. Electron main refuses a remote controller's answer
+ * before it sends one (`respondDaemonChatQuestion`), and `core.chat.write`
+ * is the launching desktop's alone; this refusal holds in the handler itself
+ * whatever the grants, before any storage is read.
+ */
+function refuseUnlessThisComputer(context: CanopyHandlerContext): void {
+  if (context.caller.interfaceKind === 'desktop') return;
+  throw new CanopyOperationError({
+    kind: 'permission_denied',
+    message: PERSON_HERE_MESSAGE,
+    details: { reason: 'person_here_required' },
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * Whether a stored question settles only through its own form on this
+ * computer (CAN-9055): a secret prompt or request, or an item this handler
+ * cannot classify, which is never settled as if it were neither.
+ */
+function settlesOnlyInItsForm(question: PendingQuestion): boolean {
+  const items: unknown = question.questions;
+  if (!Array.isArray(items)) return true;
+  return items.some((item: unknown) => {
+    if (typeof item !== 'object' || item === null || Array.isArray(item))
+      return true;
+    const secret: unknown = Reflect.get(item, 'secret');
+    return (
+      (secret !== undefined && secret !== false) ||
+      Object.prototype.hasOwnProperty.call(item, 'secretRequest')
+    );
+  });
+}
+
 function questionError(
   kind: 'not_found' | 'failed_precondition',
   code: 'core.chat.question.notFound' | 'core.chat.question.invalidState',
@@ -295,6 +335,7 @@ export function createDaemonChatLiveTurnModule(
     context: CanopyHandlerContext,
   ): Promise<QuestionResult> => {
     requireDaemonOwner();
+    refuseUnlessThisComputer(context);
     const { chatId, questionId, answers, dismissed } = params;
     const shapeValid =
       dismissed === true
@@ -349,8 +390,17 @@ export function createDaemonChatLiveTurnModule(
     }
     const { question } = found;
     // CAN-9055: a secret prompt or request settles only through its own form.
-    if (question.questions.some((q) => q.secret || 'secretRequest' in q))
+    if (settlesOnlyInItsForm(question))
       throw canopyInvalidArgumentError(SECRET_REQUEST_MESSAGE);
+    // CAN-7865 (Codex p6 I3): a row whose questions aren't questions is
+    // neither answered nor dismissed (a dismissal deletes the row); it stays.
+    if (!isStoredQuestionList(question.questions))
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        code: 'core.chat.question.invalidState',
+        message: 'This question could not be read.',
+        retry: { kind: 'never' },
+      });
     if (question.answeredAt !== undefined)
       throw questionError(
         'failed_precondition',

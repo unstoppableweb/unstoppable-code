@@ -1,4 +1,4 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type {
   CanopyJsonScriptsView,
@@ -43,6 +43,16 @@ function isLinkLoop(error: unknown): boolean {
     'code' in error &&
     (error.code === 'ELOOP' || error.code === 'EMLINK')
   );
+}
+
+/** Whether an entry sits at `path`, which read as absent. */
+async function isDanglingLink(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isSymbolicLink();
+  } catch (error) {
+    if (isMissingFile(error)) return false;
+    throw error;
+  }
 }
 
 /**
@@ -138,6 +148,46 @@ export const daemonHookCanopyJsonSource: CanopyJsonSourcePort = {
   },
   repoEntry: (rootFile, repoId) =>
     rootFile.repos?.find((repo) => repo.id === repoId),
+};
+
+/**
+ * CAN-10760 R7a: canopy.json as the approval rules read it, now on every tool
+ * check of a daemon chat turn. Bounded and nonblocking as
+ * {@link daemonHookCanopyJsonSource}, so a repository can't stall or exhaust
+ * the shared daemon with a device or a huge file. A link to a regular file is
+ * still followed, so its committed denies keep applying. A file that is there
+ * but can't be read, a dangling link or a folder that can't be searched is
+ * `invalid`, never `missing`: it may hide a deny.
+ */
+export const daemonApprovalCanopyJsonSource: CanopyJsonSourcePort = {
+  ...daemonHookCanopyJsonSource,
+  async read(dirPath) {
+    if (dirPath === '') return { kind: 'missing' };
+    for (const candidate of getProjectConfigFileCandidates(dirPath)) {
+      try {
+        const raw = await readRegularFileIfPresent(candidate);
+        if (raw !== null)
+          return {
+            kind: 'valid',
+            path: candidate,
+            file: parseCanopyJson(raw, candidate),
+          };
+        if (await isDanglingLink(candidate))
+          return {
+            kind: 'invalid',
+            path: candidate,
+            message: 'The repository canopy.json links to a missing file.',
+          };
+      } catch (error) {
+        return {
+          kind: 'invalid',
+          path: candidate,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    return { kind: 'missing' };
+  },
 };
 
 /**

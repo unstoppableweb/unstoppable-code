@@ -1,5 +1,4 @@
 import type { ComponentPropsWithRef, JSX, ReactNode } from 'react';
-import { Surface } from '../primitives/Surface';
 import { OPERATIONAL_STATUS_COLORS } from '../lib/operational-status-colors';
 
 type DiagramChange = 'added' | 'removed' | 'changed';
@@ -142,26 +141,6 @@ export function WorkflowEditorJobHeader(
       {...props}
       className="flex cursor-pointer items-center gap-2 bg-secondary/50 px-3 py-2"
     />
-  );
-}
-
-export function WorkflowNavJobRow({
-  active,
-  matrix,
-  children,
-}: {
-  readonly active: boolean;
-  readonly matrix: boolean;
-  readonly children: ReactNode;
-}): JSX.Element {
-  return (
-    <Surface
-      variant={active ? 'workflow-nav-current' : 'workflow-nav-job'}
-      padding={matrix ? 'workflow-nav-leading' : 'none'}
-      className="relative w-full"
-    >
-      {children}
-    </Surface>
   );
 }
 

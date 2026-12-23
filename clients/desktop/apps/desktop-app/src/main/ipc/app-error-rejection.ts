@@ -46,6 +46,8 @@ import {
 import { operationFailurePresentation } from '@canopy/protocol/app-errors/operation-codes';
 import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
+  ORGANIZATION_WORK_UNSERVED_MESSAGE,
+  UNKNOWN_SEND_OWNER_MESSAGE,
   CanopyErrorReferenceIdSchema,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -54,6 +56,10 @@ import {
 } from '../remote-control/transport/rpc-peer';
 import { ProjectsReloadRequiredError } from '../lib/sidebar-save-errors';
 import { W5DaemonHandoffError } from '../lib/w5-handoff-store';
+import {
+  isDaemonSelfCustodyHelperError,
+  SELF_CUSTODY_HELPER_MESSAGE,
+} from '../canopy-runtime/daemon-agent-custody';
 import { ipcShowsRawErrorDetail } from './app-error-policy';
 import { findInIpcErrorChain } from './error-chain';
 import { carriedDaemonError } from '../canopy-runtime/daemon-error-carrier';
@@ -168,6 +174,19 @@ export const WORKTREE_CREATE_UNCERTAIN_WRITE = {
 } as const;
 
 /**
+ * A window's worktree repair main sent to core-daemon without a definite
+ * answer (CAN-10428): fixed check-first copy, since the repair may have
+ * landed and main keeps no key to replay it.
+ */
+export const WORKTREE_REPAIR_UNCERTAIN_WRITE = {
+  code: 'core.worktree.repair.outcomeUnknown',
+  copy: {
+    title: 'The worktree may have been repaired.',
+    description: 'Check the worktree before trying again.',
+  },
+} as const;
+
+/**
  * A retired chat scope's fixed copy, when its own classification presents
  * the rejection: the catalog's input copy would ask the person to check what
  * they entered, and nothing they enter brings the scope back.
@@ -188,6 +207,33 @@ function retiredScopeCopy(
   )
     return undefined;
   return retiredChatScopeCopy(retired);
+}
+
+function custodyRefusalCopy(
+  channel: string,
+  thrown: unknown,
+): AppError['copy'] | undefined {
+  if (
+    channel === IPC_CHANNELS.githubGenerateCommitMessages &&
+    isDaemonSelfCustodyHelperError(thrown)
+  )
+    return { title: SELF_CUSTODY_HELPER_MESSAGE };
+  if (
+    channel === IPC_CHANNELS.chatSendMessage &&
+    thrown instanceof CanopyOperationError &&
+    thrown.payload.code === 'core.chat.turn.launch.refused' &&
+    safeErrorProperty(thrown.payload.details, 'reason') ===
+      'model_policy_unavailable'
+  ) {
+    if (
+      safeErrorProperty(thrown.payload.details, 'organizationWorkUnserved') ===
+      true
+    )
+      return { title: ORGANIZATION_WORK_UNSERVED_MESSAGE };
+    if (safeErrorProperty(thrown.payload.details, 'sendOwnerUnknown') === true)
+      return { title: UNKNOWN_SEND_OWNER_MESSAGE };
+  }
+  return undefined;
 }
 
 function legacyCopyText(copy: AppError['copy']): string {
@@ -582,11 +628,15 @@ export function toIpcRejection(
               ? MCP_ACCOUNT_SIGN_IN_REQUIRED.copy
               : operationFailure?.code === WORKTREE_CREATE_UNCERTAIN_WRITE.code
                 ? WORKTREE_CREATE_UNCERTAIN_WRITE.copy
-                : (retiredScopeCopy(thrown, error.code) ??
-                  (thrown instanceof IpcReplyTooLargeError
-                    ? IpcReplyTooLargeError.copy
-                    : undefined) ??
-                  getAppErrorDefinition(error.code).copy);
+                : operationFailure?.code ===
+                    WORKTREE_REPAIR_UNCERTAIN_WRITE.code
+                  ? WORKTREE_REPAIR_UNCERTAIN_WRITE.copy
+                  : (custodyRefusalCopy(channel, thrown) ??
+                    retiredScopeCopy(thrown, error.code) ??
+                    (thrown instanceof IpcReplyTooLargeError
+                      ? IpcReplyTooLargeError.copy
+                      : undefined) ??
+                    getAppErrorDefinition(error.code).copy);
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy

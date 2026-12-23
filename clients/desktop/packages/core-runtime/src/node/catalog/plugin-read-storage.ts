@@ -189,7 +189,7 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 /** Extracts `owner/repo` from GitHub URLs or `owner/repo` shorthand. */
-function parseGitHubRepoString(input: string): string | null {
+export function parseGitHubRepoString(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
   const sshMatch = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(
@@ -1413,7 +1413,7 @@ async function scanDirectorySkills(
   return results;
 }
 
-async function readDaemonInstalledSkills(
+export async function readDaemonInstalledSkills(
   dataRoot: string,
   options: PluginReadStorageOptions = {},
 ): Promise<StoredSkillSummary[]> {
@@ -1578,7 +1578,7 @@ type PortableMatch =
       readonly displaySource: string;
     };
 
-async function matchPortableRef(
+export async function matchPortableRef(
   ref: ShareablePluginRef,
   catalog: {
     readonly skills: readonly StoredSkillSummary[];
@@ -2063,7 +2063,7 @@ async function readCollectionSelectionMembers(
 } | null> {
   if (!/^[a-f0-9-]+$/.test(collectionId)) return null;
   const current = await readJsonFileIfExists(
-    join(dataRoot, 'collections', `${collectionId}.json`),
+    join(dataRoot, 'collections', `collection-${collectionId}.json`),
   );
   let collection =
     isRecord(current) && isRecord(current.collection)
@@ -2074,7 +2074,7 @@ async function readCollectionSelectionMembers(
     !(await fileExists(join(dataRoot, 'collections', 'index.json')))
   ) {
     const legacy = await readJsonFileIfExists(
-      join(dataRoot, 'bundles', `${collectionId}.json`),
+      join(dataRoot, 'bundles', `bundle-${collectionId}.json`),
     );
     if (isRecord(legacy) && isRecord(legacy.bundle)) {
       collection = legacy.bundle;

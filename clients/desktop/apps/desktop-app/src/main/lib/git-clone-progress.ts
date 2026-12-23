@@ -1,5 +1,4 @@
 import { repositoryNameFromCloneUrl } from '@canopy/protocol/remote-control/shell';
-import type { CloneJobPhase } from '@canopy/desktop-shared/types';
 
 import { parseGitCloneProgressLine } from '@canopy/core-runtime/node/git';
 export {
@@ -19,27 +18,6 @@ export function isGitCloneProgressLine(line: string): boolean {
     parseGitCloneProgressLine(trimmed) !== null ||
     /^remote: (?:Total|Enumerating|Counting|Compressing)\b/.test(trimmed)
   );
-}
-
-// Share of the overall bar each phase occupies. Receiving dominates wall time
-// for large repositories, so it gets the widest band.
-const PHASE_BANDS: Record<CloneJobPhase, readonly [number, number]> = {
-  starting: [0, 0],
-  counting: [0, 5],
-  compressing: [5, 10],
-  receiving: [10, 80],
-  resolving: [80, 92],
-  checkout: [92, 99],
-  finishing: [99, 99],
-};
-
-/** Estimate overall clone progress (0-99) from a phase and its percentage. */
-export function estimateClonePercent(
-  phase: CloneJobPhase,
-  phasePercent: number | null,
-): number {
-  const [start, end] = PHASE_BANDS[phase];
-  return start + ((end - start) * (phasePercent ?? 0)) / 100;
 }
 
 /**

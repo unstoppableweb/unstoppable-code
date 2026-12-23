@@ -735,8 +735,12 @@ export function createUsageLimitedChatsStore(
 export {
   RESUME_QUEUE_FILE,
   ResumeQueueCorruptError,
+  ResumeQueueFullError,
   createResumeQueueStore,
+  type ResumeQueueEnqueueRequest,
+  type ResumeQueueEnqueueResult,
   type ResumeQueueStore,
   type ResumeQueueStoreOptions,
+  type StoredResumeQueueItem,
   type StoredResumeQueueSnapshot,
 } from '../resume-queue/store';

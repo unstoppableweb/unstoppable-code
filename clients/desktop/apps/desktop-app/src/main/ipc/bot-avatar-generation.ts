@@ -1,6 +1,6 @@
 /**
  * Generate a Bot avatar from a description (CAN-9946): the routes of this
- * computer's own app windows. The model call itself is in
+ * computer's own app windows. The daemon request is built in
  * `bots/avatar-generation.ts`, loaded on first use.
  *
  * - The sender must be the live main frame of one of this computer's app
@@ -89,6 +89,7 @@ export function createBotAvatarGenerationHandlers(
       timeoutMs,
       'Bot avatar generation failed',
       (controller) => generateSvg(parsed.data.description, controller),
+      { settleOnAbort: true },
     );
     if (typeof outcome === 'string') return { ok: false, reason: outcome };
     return typeof outcome.value === 'string'

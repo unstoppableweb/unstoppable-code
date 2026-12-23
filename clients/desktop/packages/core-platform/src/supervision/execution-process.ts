@@ -15,6 +15,7 @@ import type {
   PlatformExecutionProcess,
   PlatformExecutionProcessServices,
   PlatformExecutionRequest,
+  PlatformExecutionRootExit,
   PlatformOperatingSystem,
   PlatformStopMode,
 } from '@canopy/core-runtime';
@@ -779,6 +780,10 @@ export function createExecutionProcessServices(
     const outcome = new Promise<PlatformExecutionOutcome>((resolve) => {
       settleOutcome = resolve;
     });
+    let rootExited: (exit: PlatformExecutionRootExit) => void = () => undefined;
+    const exited = new Promise<PlatformExecutionRootExit>((resolve) => {
+      rootExited = resolve;
+    });
 
     const stdout = new CreditedOutput(started.stdout, window, () => check());
     const stderr = new CreditedOutput(started.stderr, window, () => check());
@@ -815,6 +820,14 @@ export function createExecutionProcessServices(
       stderr.close();
       stdin?.close();
       retire();
+      // A `lost` outcome never observed the root's exit; it settles both.
+      rootExited(
+        Object.freeze({
+          kind: result.kind,
+          code: result.code,
+          signal: result.signal,
+        }),
+      );
       settleOutcome(Object.freeze(result));
     }
 
@@ -831,13 +844,11 @@ export function createExecutionProcessServices(
     watch(
       (code, signal) => {
         exit = { code, signal };
+        const kind = classify(os, cancelled, code, signal);
+        rootExited(Object.freeze({ kind, code, signal }));
         const empty = settle();
         try {
-          ops.onRootTreeEmpty?.(empty, {
-            kind: classify(os, cancelled, code, signal),
-            code,
-            signal,
-          });
+          ops.onRootTreeEmpty?.(empty, { kind, code, signal });
         } catch {
           // Evidence observers do not change process custody or results.
         }
@@ -896,6 +907,7 @@ export function createExecutionProcessServices(
       stdout,
       stderr: request.stderr === 'discard' ? null : stderr,
       outcome,
+      exited,
       terminate,
     });
   }

@@ -2,10 +2,10 @@
 
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -16,23 +16,22 @@ import {
 } from 'react';
 import {
   DndContext,
-  DragOverlay,
   KeyboardSensor,
-  MeasuringStrategy,
   PointerSensor,
   closestCenter,
-  pointerWithin,
+  useDndContext,
   useSensor,
   useSensors,
   type CollisionDetection,
   type DragEndEvent,
-  type DropAnimation,
-  type DropAnimationSideEffects,
+  type DragOverEvent,
+  type DragStartEvent,
+  type KeyboardCoordinateGetter,
   type Modifier,
 } from '@dnd-kit/core';
 import {
   SortableContext,
-  sortableKeyboardCoordinates,
+  hasSortableData,
   useSortable,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
@@ -40,6 +39,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { isKeyboardDragListener } from './SortableSection';
 import {
   ActivityCardLayoutContext,
+  AlignmentFeedbackContext,
   ControlButton,
   ActivityItemDensityContext,
   DEFAULT_MENU_ROW_STYLE,
@@ -50,7 +50,6 @@ import {
   MenuItemIcon,
   MenuRowStyleProvider,
   Menu,
-  PanelSectionHeaderActionSlotContext,
   type MenuRowStyle,
   HeaderActionDefaultToneContext,
   HeaderActionIconStyleContext,
@@ -62,7 +61,6 @@ import {
 import {
   ChevronRightIcon,
   DragHandleIcon,
-  MoreHorizontalIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
 /**
@@ -87,6 +85,26 @@ export type ActivityCardRowGroup = 'work' | 'setup' | 'add';
 export const ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT = {
   distance: 4,
 } as const;
+
+// dnd-kit reports the origin as the first target. Only give feedback
+// when a pointer actually moves a section to a different position.
+export function useSectionAlignment(): {
+  onDragStart: (event: DragStartEvent) => void;
+  onDragOver: (event: DragOverEvent) => void;
+} {
+  const onAlign = useContext(AlignmentFeedbackContext);
+  const last = useRef<DragStartEvent['active']['id'] | null>(null);
+  return {
+    onDragStart({ active, activatorEvent }: DragStartEvent): void {
+      last.current = activatorEvent.type === 'pointerdown' ? active.id : null;
+    },
+    onDragOver({ over }: DragOverEvent): void {
+      if (!over || last.current === null || over.id === last.current) return;
+      last.current = over.id;
+      onAlign?.();
+    },
+  };
+}
 
 export interface ActivityCardRow {
   readonly key: string;
@@ -135,15 +153,6 @@ export interface ActivityCardViewProps {
   readonly onRunAction?: (key: string) => void;
   /** More opened, so the host can load the bodies its actions live in. */
   readonly onMoreOpen?: () => void;
-  /**
-   * An open section's header action slot appeared or went away. A body the
-   * host renders outside the card (a retained body's portal) lifts its header
-   * action into this element.
-   */
-  readonly onHeaderActionSlotChange?: (
-    key: string,
-    slot: HTMLElement | null,
-  ) => void;
   /**
    * What the card says when no section has content, for a scope that shows
    * only some sections. Absent, it says nothing has happened here yet.
@@ -198,7 +207,7 @@ export function ActivityCardStyle({
 }
 
 // One curve and length for everything that moves during a drag: the sections
-// making room, the card rising under the picked-up header, and the header
+// making room, the card rising under the picked-up section, and the section
 // settling into its slot on release.
 const DRAG_DURATION_MS = 200;
 const DRAG_EASING = 'cubic-bezier(0.2, 0, 0, 1)';
@@ -207,93 +216,54 @@ const DRAG_TRANSITION = {
   easing: DRAG_EASING,
 } as const;
 
-/**
- * Marks the lifted header's card: a layer behind the header that fades in
- * and grows from 98% to full size, so the card appears to rise under the row
- * while the row itself never scales.
- */
-const LIFT_SURFACE_ATTRIBUTE = 'data-drag-lift';
-
 const LIFT_AT_REST: Keyframe = { opacity: 0, transform: 'scale(0.98)' };
-
-/** How far the card has risen right now, so a quick drop lands from there. */
-function currentLift(surface: Element): Keyframe {
-  const style = getComputedStyle(surface);
-  return {
-    opacity: style.opacity,
-    transform: style.transform === 'none' ? 'scale(1)' : style.transform,
-  };
-}
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-/**
- * Lifting: the header's card and shadow fade in under it and grow from 98%
- * instead of appearing at once.
- */
-function animateLift(surface: HTMLElement | null): void {
-  // React can attach the ref twice (Strict Mode). A second run would read
-  // the first one's opening frame as the target and hold the card invisible.
-  if (!surface || surface.getAnimations().length > 0) return;
-  if (prefersReducedMotion()) return;
-  surface.animate(
-    [LIFT_AT_REST, { opacity: 1, transform: 'scale(1)' }],
-    DRAG_TRANSITION,
-  );
-}
-
-/**
- * Landing: the header keeps its card while it glides into its slot, so it
- * never shows through the sections moving out of its way, and fades the card
- * out only over the last stretch, once it is over its own slot. The section
- * itself stays hidden until the floating copy is gone: dnd-kit marks the drag
- * as over the moment you let go, which would otherwise draw the section in
- * its slot under the copy still on its way there.
- */
-const settleIntoSlot: DropAnimationSideEffects = ({ active, dragOverlay }) => {
-  const timing = { ...DRAG_TRANSITION, fill: 'forwards' } as const;
-  const surface = dragOverlay.node.querySelector(`[${LIFT_SURFACE_ATTRIBUTE}]`);
-  if (surface) {
-    const from = currentLift(surface);
-    for (const lift of surface.getAnimations()) lift.cancel();
-    // Held at rest until the overlay is removed, so the card never returns.
-    surface.animate(
-      [
-        { ...from, offset: 0 },
-        { ...from, offset: 0.6 },
-        { ...LIFT_AT_REST, offset: 1 },
-      ],
-      { ...timing, easing: 'linear' },
-    );
+// Compare the moving edge with the middle of the next section. A tall
+// section can then move down one row without dragging its header all the
+// way past its own body.
+const sectionCollision: CollisionDetection = (args) => {
+  const { active, collisionRect, droppableRects } = args;
+  const start = droppableRects.get(active.id);
+  if (!start) return closestCenter(args);
+  const down = collisionRect.top > start.top;
+  let target = active.id;
+  let boundary = down ? start.bottom : start.top;
+  for (const [id, rect] of droppableRects) {
+    const middle = rect.top + rect.height / 2;
+    if (
+      down
+        ? middle > boundary && middle <= collisionRect.bottom
+        : middle < boundary && middle >= collisionRect.top
+    ) {
+      target = id;
+      boundary = middle;
+    }
   }
-  // An animation outranks the inline style React writes when the drag ends.
-  const hidden = active.node.animate(
-    [{ opacity: '0' }, { opacity: '0' }],
-    timing,
-  );
-  return (): void => {
-    // The overlay goes away now; show the section in its slot in the same
-    // frame so nothing blinks.
-    active.node.style.opacity = '1';
-    hidden.cancel();
+  return [{ id: target }];
+};
+
+// One arrow press moves one slot, even if several short sections fit
+// inside the expanded section. Align the edge facing the destination.
+const sectionCoordinates: KeyboardCoordinateGetter = (event, { context }) => {
+  if (event.code !== 'ArrowUp' && event.code !== 'ArrowDown') return;
+  event.preventDefault();
+  const { active, over, droppableRects, collisionRect } = context;
+  if (!hasSortableData(active) || !collisionRect) return;
+  const { items, index } = active.data.current.sortable;
+  const current = hasSortableData(over)
+    ? over.data.current.sortable.index
+    : index;
+  const next = current + (event.code === 'ArrowUp' ? -1 : 1);
+  const target = droppableRects.get(items[next]);
+  if (!target) return;
+  return {
+    x: target.left,
+    y: next > index ? target.bottom - collisionRect.height : target.top,
   };
-};
-
-const DROP_ANIMATION: DropAnimation = {
-  ...DRAG_TRANSITION,
-  sideEffects: settleIntoSlot,
-};
-
-/**
- * The section the pointer is over, by the sections' resting places; between
- * sections (on a divider) the nearest one. Centre-only matching picks the
- * wrong slot when an open section is much taller than its neighbours.
- */
-const pointerFirst: CollisionDetection = (args) => {
-  const hits = pointerWithin(args);
-  return hits.length > 0 ? hits : closestCenter(args);
 };
 
 /** Sections move up and down only. */
@@ -304,7 +274,7 @@ const lockToVerticalAxis: Modifier = ({ transform }) => ({
 
 /**
  * Sections only move up and down, so a drag scrolls its containers only
- * vertically. The grip sits at the left edge, where the default would
+ * vertically. A grip at the right edge can otherwise
  * scroll sideways.
  */
 export const VERTICAL_AUTO_SCROLL = { threshold: { x: 0, y: 0.2 } };
@@ -322,19 +292,11 @@ function isSpanPointerHandler(
   return typeof listener === 'function';
 }
 
-/**
- * True inside the header that floats under the cursor while dragging, and
- * inside the section just dropped until the mouse moves again. The browser
- * does not count the dropped section as hovered until the mouse moves, so
- * without this it would flash its resting look (value, no handle) and then
- * its hover look the moment you nudge the mouse.
- */
-type Lifted = false | 'overlay' | 'held';
-const LiftedContext = createContext<Lifted>(false);
+const LiftedContext = createContext(false);
 
 /** The hover chevron: tertiary, 1px to the right while hovered. */
 const CHEVRON_CLASS =
-  'shrink-0 fg-tertiary transition-transform duration-150 ease-out group-hover/list-row:translate-x-px motion-reduce:transition-none';
+  'inline-flex shrink-0 items-center fg-tertiary transition-transform duration-150 ease-out group-hover/activity-header:translate-x-px motion-reduce:transition-none';
 
 /**
  * One right-pointing chevron that turns down as its section opens, on the
@@ -350,96 +312,47 @@ function SectionChevron({ open }: { readonly open: boolean }): JSX.Element {
   );
 }
 
-/**
- * The header's leading slot. At rest it shows the section's icon; hovered or
- * focused, a sortable section shows its drag grip there (the chevron moves
- * after the title), so header actions sit at the right edge with no room
- * kept for a handle. Lifted for a drag, the grip stays under the cursor.
- */
-function HeaderLeading({
+const REVEAL_HEADER_CONTROL =
+  'invisible group-hover/activity-header:visible group-has-[:focus-visible]/activity-header:visible';
+
+/** The right edge is reserved for reordering, even with an open section. */
+function HeaderGrip({
   sectionKey,
-  icon,
-  open,
 }: {
   readonly sectionKey: string;
-  readonly icon: ReactNode;
-  readonly open: boolean;
-}): JSX.Element {
-  const handle = useContext(DragHandleContext);
-  const lifted = useContext(LiftedContext);
-  const grip = <DragHandleIcon size="xs" />;
-  if (lifted !== false) {
-    return <span className="inline-flex fg-tertiary">{grip}</span>;
-  }
-  const hoverSwap =
-    'group-hover/list-row:hidden group-focus-visible/list-row:hidden';
-  const hoverShow =
-    'hidden group-hover/list-row:inline-flex group-focus-visible/list-row:inline-flex';
-  return (
-    <>
-      <span className={`inline-flex fg-tertiary ${hoverSwap}`}>{icon}</span>
-      {handle ? (
-        <span
-          aria-hidden="true"
-          data-testid={`activity-card-drag-${sectionKey}`}
-          onPointerDown={handle.onPointerDown}
-          // The 4px padding (offset by the negative margin) widens what you
-          // can grab without moving the grip off the icon's spot.
-          className={`relative z-10 -m-1 cursor-grab touch-none items-center p-1 fg-tertiary active:cursor-grabbing ${hoverShow}`}
-        >
-          {grip}
-        </span>
-      ) : (
-        <span className={`${hoverShow} ${CHEVRON_CLASS}`}>
-          <SectionChevron open={open} />
-        </span>
-      )}
-    </>
-  );
-}
-
-/**
- * The open/close chevron beside the title of a sortable section while it is
- * hovered: its leading slot holds the drag grip then.
- */
-function TitleChevron({
-  open,
-}: {
-  readonly open: boolean;
 }): JSX.Element | null {
   const handle = useContext(DragHandleContext);
   const lifted = useContext(LiftedContext);
-  if (!handle && lifted === false) return null;
+  const grip = <DragHandleIcon size="xs" />;
+  if (!handle) return null;
   return (
     <span
-      className={`shrink-0 items-center ${
-        lifted === false
-          ? `hidden group-hover/list-row:inline-flex group-focus-visible/list-row:inline-flex ${CHEVRON_CLASS}`
-          : 'inline-flex fg-tertiary'
-      }`}
+      aria-hidden="true"
+      data-testid={`activity-card-drag-${sectionKey}`}
+      onPointerDown={handle.onPointerDown}
+      className={`inline-flex cursor-grab touch-none items-center p-1 fg-tertiary active:cursor-grabbing ${lifted ? '' : REVEAL_HEADER_CONTROL}`}
     >
+      {grip}
+    </span>
+  );
+}
+
+function TitleChevron({ open }: { readonly open: boolean }): JSX.Element {
+  const lifted = useContext(LiftedContext);
+  return (
+    <span className={`${CHEVRON_CLASS} ${lifted ? '' : REVEAL_HEADER_CONTROL}`}>
       <SectionChevron open={open} />
     </span>
   );
 }
 
-/**
- * The header's value at the right end. An open section with header actions
- * shows the actions in its place, as the mock does, so the title keeps its
- * room.
- */
-function HeaderTrailing({
-  sectionKey,
-  value,
-  besideActions,
-  pending = false,
+/** Let long values truncate before the section name. */
+function HeaderValue({
+  row,
 }: {
-  readonly sectionKey: string;
-  readonly value: ReactNode;
-  readonly besideActions: boolean;
-  readonly pending?: boolean;
+  readonly row: ActivityCardRow;
 }): JSX.Element | null {
-  if (besideActions) return null;
+  const { key: sectionKey, value, pending } = row;
   if ((value === undefined || value === null) && pending) {
     // Only a slow answer shows the bar; a quick one never flashes it.
     return (
@@ -455,10 +368,10 @@ function HeaderTrailing({
       </span>
     );
   }
-  if (value === undefined || value === null) return null;
+  if (value === undefined || value === null || value === '') return null;
   return (
     <span
-      className="inline-flex min-w-0 items-center truncate text-right tabular-nums fg-tertiary"
+      className="min-w-0 truncate text-xs tabular-nums fg-tertiary"
       data-testid={`activity-card-value-${sectionKey}`}
     >
       {value}
@@ -506,121 +419,42 @@ function CardLoading(): JSX.Element {
   );
 }
 
-/**
- * A section's title row. It opens and closes the section below it. It draws
- * no hover fill, so it never reads as one of the rows it holds: hovering
- * swaps the icon for the drag grip (or a chevron); the title keeps its ink.
- */
+/** Only the label and its value belong on the disclosure row. */
 function SectionHeader({
   row,
   expanded,
   bodyId,
   onActivate,
-  actionSlotRef,
 }: {
   readonly row: ActivityCardRow;
   readonly expanded: boolean;
   readonly bodyId?: string;
   readonly onActivate: () => void;
-  /**
-   * Where a section body lifts its own header control (Add attachments, Add
-   * plugins): a body that owns that control's dialog portals it here, beside
-   * the header's own action.
-   */
-  readonly actionSlotRef?: (element: HTMLElement | null) => void;
 }): JSX.Element {
-  const lifted = useContext(LiftedContext);
-  const showActions = expanded && !lifted;
-  const [slotFilled, setSlotFilled] = useState(false);
-  const slotRef = useCallback(
-    (element: HTMLElement | null): void => {
-      actionSlotRef?.(element);
-    },
-    [actionSlotRef],
-  );
-  const hasOwnAction =
-    row.headerAction !== undefined && row.headerAction !== null;
-  const hasActions = showActions && (hasOwnAction || slotFilled);
-  const slot = <SlotWatcher slotRef={slotRef} onFilledChange={setSlotFilled} />;
   return (
-    // A header with no action of its own keeps the body's slot out of the
-    // row, so an empty slot takes no room and the value stays put as the
-    // section opens; a filled slot hides the value it would cover.
-    <div className="relative">
+    <div className="group/activity-header relative flex items-center pr-6">
       <ListRow
         hoverFill={false}
         aria-expanded={expanded}
         aria-controls={expanded ? bodyId : undefined}
         data-testid={`activity-card-row-${row.key}`}
         onClick={onActivate}
-        icon={
-          <HeaderLeading sectionKey={row.key} icon={row.icon} open={expanded} />
-        }
-        trailing={
-          <HeaderTrailing
-            sectionKey={row.key}
-            value={row.value}
-            besideActions={hasActions}
-            pending={row.pending === true}
-          />
-        }
-        actions={
-          showActions && hasOwnAction ? (
-            <>
-              {row.headerAction}
-              {slot}
-            </>
-          ) : undefined
-        }
-        actionsReveal={false}
       >
-        {/* 12px from the icon: the row's 8px gap plus the slot's spare 3px and
-            this 1px. */}
-        <span className="ml-px flex min-w-0 items-center gap-1">
-          <span className="block truncate text-xs fg-primary">{row.title}</span>
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="max-w-full shrink-0 truncate text-xs fg-primary">
+              {row.title}
+            </span>
+            <HeaderValue row={row} />
+          </span>
           <TitleChevron open={expanded} />
         </span>
       </ListRow>
-      {showActions && !hasOwnAction ? (
-        <span className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center gap-0.5 pr-1 [&>*]:pointer-events-auto">
-          {slot}
-        </span>
-      ) : null}
+      <span className="absolute right-1 inline-flex w-5 justify-center">
+        <HeaderGrip sectionKey={row.key} />
+      </span>
     </div>
   );
-}
-
-/**
- * The slot a section body portals its header control into. It reports
- * whether something is in it, so the header leaves the handle its room.
- */
-function SlotWatcher({
-  slotRef,
-  onFilledChange,
-}: {
-  readonly slotRef: (element: HTMLElement | null) => void;
-  readonly onFilledChange: (filled: boolean) => void;
-}): JSX.Element {
-  const [element, setElement] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    slotRef(element);
-    return (): void => slotRef(null);
-  }, [element, slotRef]);
-  useEffect(() => {
-    if (!element) {
-      onFilledChange(false);
-      return undefined;
-    }
-    const update = (): void => onFilledChange(element.childElementCount > 0);
-    update();
-    const observer = new MutationObserver(update);
-    observer.observe(element, { childList: true });
-    return (): void => {
-      observer.disconnect();
-      onFilledChange(false);
-    };
-  }, [element, onFilledChange]);
-  return <span ref={setElement} className="inline-flex empty:hidden" />;
 }
 
 /**
@@ -634,34 +468,23 @@ function CardSection({
   expanded,
   divided,
   sortable,
-  held,
-  dragging,
+  landing,
   onActivate,
-  onHeaderActionSlotChange,
 }: {
   readonly row: ActivityCardRow;
   readonly expanded: boolean;
   /**
    * Draw the hairline above the section. It sits in the section's top
-   * margin, outside the box that drags, so the floating header lines up with
+   * margin, outside the box that drags, so the moving section lines up with
    * its slot and lands on it without a jump.
    */
   readonly divided: boolean;
   /** The section can be dragged to any place in the card. */
   readonly sortable: boolean;
-  /** Keep the dragging look: this section was just dropped. */
-  readonly held: boolean;
-  /** This section is the one being dragged, so its body folds away. */
-  readonly dragging: boolean;
+  readonly landing: boolean;
   readonly onActivate: () => void;
-  readonly onHeaderActionSlotChange?: ActivityCardViewProps['onHeaderActionSlotChange'];
 }): JSX.Element {
   const bodyId = useId();
-  const [actionSlot, setActionSlot] = useState<HTMLElement | null>(null);
-  const rowKey = row.key;
-  useEffect(() => {
-    onHeaderActionSlotChange?.(rowKey, actionSlot);
-  }, [onHeaderActionSlotChange, rowKey, actionSlot]);
   const {
     attributes,
     listeners,
@@ -670,17 +493,73 @@ function CardSection({
     transform,
     transition,
     isDragging,
+    node,
+    index,
   } = useSortable({
     id: row.key,
     disabled: !sortable,
     transition: DRAG_TRANSITION,
   });
-  // While dragging, the section's slot stays open but empty: the only copy
-  // you see is the one under the cursor.
+  // Browsers can reset a scrolling element when React moves its parent in
+  // the DOM. Restore the offset before the first paint in the new position.
+  const viewport = useRef<HTMLDivElement>(null);
+  const scrollTop = useRef(0);
+  useLayoutEffect(() => {
+    if (!expanded) scrollTop.current = 0;
+    else if (viewport.current) viewport.current.scrollTop = scrollTop.current;
+  }, [expanded, index]);
+
+  // Keep the expanded section mounted. Limit its movement to the sortable
+  // list (above More) after dnd-kit adds the scroll delta. Otherwise the
+  // section extends the scroll range and auto-scroll chases its own overflow.
+  const { containerNodeRect: list, droppableRects } = useDndContext();
+  const sectionRect = isDragging ? droppableRects.get(row.key) : undefined;
+  const position =
+    sectionRect && list && transform
+      ? {
+          ...transform,
+          y: Math.max(
+            list.top - sectionRect.top,
+            Math.min(transform.y, list.bottom - sectionRect.bottom),
+          ),
+        }
+      : transform;
+
+  // Settle from the visible position, even if the pointer left the card.
+  const top = sectionRect && position ? sectionRect.top + position.y : null;
+  const lastTop = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (top !== null) lastTop.current = top;
+  }, [top]);
+
+  const lifted = isDragging || landing;
+  const surface = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const section = node.current;
+    const background = surface.current;
+    if (!section || !background || prefersReducedMotion()) return;
+    if (isDragging) {
+      background.animate(
+        [LIFT_AT_REST, { opacity: 1, transform: 'scale(1)' }],
+        DRAG_TRANSITION,
+      );
+    } else if (landing && lastTop.current !== null) {
+      const distance = lastTop.current - section.getBoundingClientRect().top;
+      const settle = section.animate(
+        [{ transform: `translateY(${distance}px)` }, { transform: 'none' }],
+        DRAG_TRANSITION,
+      );
+      background.animate([{ opacity: 1, offset: 0.6 }, LIFT_AT_REST], {
+        ...DRAG_TRANSITION,
+        fill: 'forwards',
+        easing: 'linear',
+      });
+      return (): void => settle.cancel();
+    }
+  }, [isDragging, landing, node]);
   const style: CSSProperties = {
-    transform: CSS.Translate.toString(transform),
-    transition,
-    opacity: isDragging ? 0 : 1,
+    transform: CSS.Translate.toString(position),
+    transition: landing ? undefined : transition,
   };
   const pointerDown = listeners?.onPointerDown;
   const keyDown = listeners?.onKeyDown;
@@ -688,16 +567,25 @@ function CardSection({
     isKeyboardDragListener(keyDown)
       ? (event): void => keyDown(event)
       : undefined;
-  const open = expanded && !dragging;
   return (
     <div
       ref={setNodeRef}
       style={style}
       // The divider block: 4px, the hairline, 4px.
-      className={`relative ${divided ? 'mt-[calc(8px+var(--border-hairline))]' : ''}`}
+      className={`relative ${lifted ? 'isolate z-10' : ''} ${divided ? 'mt-[calc(8px+var(--border-hairline))]' : ''}`}
       data-testid={`activity-card-item-${row.key}`}
     >
-      {divided ? (
+      {lifted ? (
+        <div
+          ref={surface}
+          data-drag-lift=""
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 -z-10 grid"
+        >
+          <Surface variant="floating" corner="row" />
+        </div>
+      ) : null}
+      {divided && !lifted ? (
         <div className="absolute inset-x-2 -top-1 -translate-y-full">
           <Divider tone="subtle" />
         </div>
@@ -705,7 +593,7 @@ function CardSection({
       {sortable ? (
         <ControlButton
           ref={setActivatorNodeRef}
-          presentation="section-keyboard-reorder"
+          presentation="panel-keyboard-drag"
           {...attributes}
           aria-label={`Reorder ${row.label}`}
           onKeyDown={onKeyDown}
@@ -724,17 +612,16 @@ function CardSection({
             : null
         }
       >
-        <LiftedContext.Provider value={held ? 'held' : false}>
+        <LiftedContext.Provider value={lifted}>
           <SectionHeader
             row={row}
-            expanded={open}
+            expanded={expanded}
             bodyId={bodyId}
             onActivate={onActivate}
-            actionSlotRef={setActionSlot}
           />
         </LiftedContext.Provider>
       </DragHandleContext.Provider>
-      {open ? (
+      {expanded ? (
         // Full width: the section's rows line up with its header, so they
         // read as its content by placement, without an indent or a box. A
         // long section scrolls under its header instead of growing past
@@ -745,20 +632,29 @@ function CardSection({
         // padding (pb-1): a last row sits 4px above the line, like the 4px
         // below it, and a cut body runs into the line with no empty band.
         <OverlayScrollArea
+          viewportRef={viewport}
           className="-mb-1"
-          viewportClassName={SECTION_BODY_MAX_HEIGHT_CLASS}
+          viewportClassName={
+            row.key === 'actions' ? 'max-h-80' : SECTION_BODY_MAX_HEIGHT_CLASS
+          }
           edgeFadeSize={SECTION_BODY_FADE_PX}
           contentClassName="pb-1"
           keyboardScrollLabel={row.label}
           viewportProps={{
             id: bodyId,
+            onScroll: (event): void => {
+              scrollTop.current = event.currentTarget.scrollTop;
+            },
             'data-testid': 'activity-card-detail',
             'data-section': row.key,
           }}
         >
-          <PanelSectionHeaderActionSlotContext.Provider value={actionSlot}>
-            {row.renderBody()}
-          </PanelSectionHeaderActionSlotContext.Provider>
+          {row.renderBody()}
+          {row.headerAction && (
+            <HeaderActionIconStyleContext.Provider value="row">
+              {row.headerAction}
+            </HeaderActionIconStyleContext.Provider>
+          )}
         </OverlayScrollArea>
       ) : null}
     </div>
@@ -796,11 +692,6 @@ function MoreMenu({
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         data-testid="activity-card-more"
-        icon={
-          <span className="inline-flex fg-tertiary">
-            <MoreHorizontalIcon aria-hidden="true" />
-          </span>
-        }
         onClick={(): void => {
           if (!open) onOpen?.();
           setOpen(!open);
@@ -808,8 +699,13 @@ function MoreMenu({
       >
         {/* With no hover fill, the label dims to say it's pointed at; only
             More does this, the sections' titles stay put. */}
-        <span className="ml-px block truncate text-xs fg-primary group-hover/list-row:fg-secondary">
-          More
+        <span className="group/activity-header flex min-w-0 items-center gap-1">
+          <span className="truncate text-xs fg-primary group-hover/list-row:fg-secondary">
+            More
+          </span>
+          <span className={CHEVRON_CLASS}>
+            <SectionChevron open={open} />
+          </span>
         </span>
       </ListRow>
       <Menu
@@ -844,30 +740,6 @@ function MoreMenu({
 }
 
 /**
- * The section just dropped keeps its dragging look until the mouse moves.
- * Moves during the landing are ignored: the floating copy is still over the
- * section then, so the browser could not hover it yet.
- */
-function useHeldAfterDrop(): readonly [
-  string | null,
-  (key: string | null) => void,
-] {
-  const [held, setHeld] = useState<string | null>(null);
-  useEffect(() => {
-    if (held === null) return undefined;
-    const release = (): void => setHeld(null);
-    const timer = window.setTimeout(() => {
-      window.addEventListener('pointermove', release, { once: true });
-    }, DRAG_DURATION_MS);
-    return (): void => {
-      window.clearTimeout(timer);
-      window.removeEventListener('pointermove', release);
-    };
-  }, [held]);
-  return [held, setHeld];
-}
-
-/**
  * The Activity card's content: one list of sections, what happened in this
  * worktree (summary, changes, pull request, runs) and then what the agent
  * works with (servers, scripts, hooks, plugins), a hairline between each. A
@@ -882,20 +754,27 @@ export function ActivityCardView({
   onReorder,
   onRunAction,
   onMoreOpen,
-  onHeaderActionSlotChange,
   emptyTitle = 'Nothing has happened here yet.',
   loading = false,
 }: ActivityCardViewProps): JSX.Element {
+  const alignment = useSectionAlignment();
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
     }),
     useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
+      coordinateGetter: sectionCoordinates,
     }),
   );
-  const [dragging, setDragging] = useState<string | null>(null);
-  const [held, setHeld] = useHeldAfterDrop();
+  const [landingKey, setLandingKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (!landingKey) return;
+    const timer = window.setTimeout(
+      () => setLandingKey(null),
+      DRAG_DURATION_MS,
+    );
+    return (): void => window.clearTimeout(timer);
+  }, [landingKey]);
   // More offers what an empty section can do, and choosing one only runs it:
   // the section joins the card once it has content. An empty section with no
   // action has nothing to offer there.
@@ -915,10 +794,12 @@ export function ActivityCardView({
   // Sections with something to show, in the person's order: any section can
   // move anywhere, so the card shows exactly the order they set.
   const listed = rows.filter((row) => row.group !== 'add');
-  const dragged = listed.find((row) => row.key === dragging);
-  const handleDragEnd = ({ active, over }: DragEndEvent): void => {
-    setDragging(null);
-    setHeld(String(active.id));
+  const settle = ({ active }: DragEndEvent): void => {
+    if (!prefersReducedMotion()) setLandingKey(String(active.id));
+  };
+  const handleDragEnd = (event: DragEndEvent): void => {
+    settle(event);
+    const { active, over } = event;
     if (!over || !onReorder) return;
     const activeKey = String(active.id);
     const overKey = String(over.id);
@@ -947,18 +828,16 @@ export function ActivityCardView({
           <div className="flex flex-col" data-testid="activity-card-overview">
             <DndContext
               sensors={sensors}
-              collisionDetection={pointerFirst}
-              // Folding the dragged section's body changes every rect below
-              // it.
-              measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
+              collisionDetection={sectionCollision}
               modifiers={[lockToVerticalAxis]}
               autoScroll={VERTICAL_AUTO_SCROLL}
-              onDragStart={({ active }): void => setDragging(String(active.id))}
-              onDragEnd={handleDragEnd}
-              onDragCancel={({ active }): void => {
-                setDragging(null);
-                setHeld(String(active.id));
+              onDragStart={(event): void => {
+                alignment.onDragStart(event);
+                setLandingKey(null);
               }}
+              onDragOver={alignment.onDragOver}
+              onDragEnd={handleDragEnd}
+              onDragCancel={settle}
             >
               <SortableContext
                 items={listed.map((row) => row.key)}
@@ -971,45 +850,17 @@ export function ActivityCardView({
                     expanded={expandedKeys.has(row.key)}
                     divided={index > 0}
                     sortable={onReorder !== undefined}
-                    held={held === row.key}
-                    dragging={dragging === row.key}
+                    landing={landingKey === row.key}
                     onActivate={(): void => activate(row)}
-                    onHeaderActionSlotChange={onHeaderActionSlotChange}
                   />
                 ))}
               </SortableContext>
-              {/* The header under the cursor. On release it glides into the
-                  slot the placeholder holds instead of jumping there. */}
-              <DragOverlay dropAnimation={DROP_ANIMATION}>
-                {dragged ? (
-                  <div className="relative cursor-grabbing">
-                    <div
-                      ref={animateLift}
-                      {...{ [LIFT_SURFACE_ATTRIBUTE]: '' }}
-                      aria-hidden="true"
-                      className="absolute inset-0 grid"
-                    >
-                      <Surface variant="floating" corner="row" />
-                    </div>
-                    <div className="relative">
-                      <LiftedContext.Provider value="overlay">
-                        <SectionHeader
-                          row={dragged}
-                          expanded={expandedKeys.has(dragged.key)}
-                          onActivate={(): void => undefined}
-                        />
-                      </LiftedContext.Provider>
-                    </div>
-                  </div>
-                ) : null}
-              </DragOverlay>
             </DndContext>
           </div>
         )}
         {add.length > 0 ? (
           <>
-            {/* Inset to the rows' 8px padding, so it starts at their icons
-                and ends with their labels; 4px of space above and below. */}
+            {/* Match the rows' 8px padding on both sides. */}
             <div className="px-2 py-1">
               <Divider tone="subtle" />
             </div>

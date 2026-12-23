@@ -17,10 +17,12 @@ import {
 import {
   assembleInteractiveClaudeTerminalLaunch,
   CLAUDE_APPROVAL_HOOK_TIMEOUT_SECONDS,
-  type ClaudeLaunchBrand,
-  type ClaudeLaunchFileRole,
-  type ClaudeLaunchPlatform,
-  type StagedClaudeLaunchFile,
+} from '@canopy/core-runtime/node/agent/claude-worker-launch/assemble';
+import type {
+  ClaudeLaunchBrand,
+  ClaudeLaunchFileRole,
+  ClaudeLaunchPlatform,
+  StagedClaudeLaunchFile,
 } from '@canopy/core-runtime/node/agent/claude-worker-launch';
 import {
   getBundledClaudeBinaryPath,
@@ -296,6 +298,7 @@ export async function buildClaudeTerminalLaunchConfig(
     runtimeDir: input.runtimeDir,
     sessionKey: input.sessionKey,
     authToken: input.authToken,
+    ...(input.authTokenByReference && { authTokenByReference: true }),
     sdkSessionId: input.sdkSessionId,
     resumeExistingSession: input.resumeExistingSession,
     ...(input.planMode !== undefined && { planMode: input.planMode }),

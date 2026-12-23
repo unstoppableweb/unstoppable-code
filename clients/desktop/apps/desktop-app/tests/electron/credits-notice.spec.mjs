@@ -202,7 +202,7 @@ async function showWorktree(window, app) {
 /**
  * Seed one chat on `model` that hit Claude's usage limit, launch signed out
  * of the cloud, save this device's gateway with a key that offers only
- * Gateway Sonnet 5.5, and open the chat's worktree.
+ * Gateway Sonnet 5.6, and open the chat's worktree.
  */
 async function openGatewayChat({ prefix, model }) {
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), `canopy-${prefix}-`));
@@ -262,9 +262,9 @@ async function openGatewayChat({ prefix, model }) {
         enabled: true,
         models: [
           {
-            id: 'gateway-sonnet-5-5',
-            gatewayId: 'anthropic/claude-sonnet-5.5',
-            label: 'Gateway Sonnet 5.5',
+            id: 'gateway-sonnet-5-6',
+            gatewayId: 'anthropic/claude-sonnet-5.6',
+            label: 'Gateway Sonnet 5.6',
             harness: 'claude',
             contextWindow: 200_000,
             supportedThinkingLevels: [],
@@ -572,7 +572,7 @@ test.describe('Credits notice', () => {
       // no equivalent route: the row switches model.
       await expect(
         dialog.getByTestId('provider-choice-detail-gateway'),
-      ).toHaveText('Switches to Gateway Sonnet 5.5');
+      ).toHaveText('Switches to Gateway Sonnet 5.6');
       // Rows group by what they can do: the gateway is ready now, and
       // credits, which need buying, are not.
       const ready = dialog.getByTestId('provider-choice-group-ready');
@@ -594,14 +594,14 @@ test.describe('Credits notice', () => {
       await use.click();
       await expect(dialog).toHaveCount(0);
       await expect(panel.getByTestId('chat-model-picker')).toContainText(
-        'Gateway Sonnet 5.5',
+        'Gateway Sonnet 5.6',
         { timeout: 30_000 },
       );
       // The gateway pays: the turn reached it under the model's gateway id.
       await expectTurnOnGateway({
         window,
         panel,
-        gatewayId: 'anthropic/claude-sonnet-5.5',
+        gatewayId: 'anthropic/claude-sonnet-5.6',
         reply: 'Continued on the gateway.',
       });
     } finally {
@@ -611,8 +611,8 @@ test.describe('Credits notice', () => {
 
   test("a gateway route for the chat's own model stays on it and holds the only primary", async () => {
     test.setTimeout(180_000);
-    // Claude's Sonnet runs on the gateway as `anthropic/claude-sonnet-5.5`,
-    // which the gateway lists under its own id `gateway-sonnet-5-5`.
+    // Claude's Sonnet runs on the gateway as `anthropic/claude-sonnet-5.6`,
+    // which the gateway lists under its own id `gateway-sonnet-5-6`.
     const fixture = await openGatewayChat({
       prefix: 'credits-notice-gateway-same-model',
       model: 'sonnet',
@@ -631,7 +631,7 @@ test.describe('Credits notice', () => {
       // reads as "Stays on", with no context-window copy (CAN-6965).
       await expect(
         dialog.getByTestId('provider-choice-detail-gateway'),
-      ).toHaveText('Stays on Sonnet 5.5');
+      ).toHaveText('Stays on Sonnet 5.6');
       // A row that keeps the chat's model beats ones that switch it, so the
       // gateway, not Codex, holds the only primary button.
       const recommended = dialog.locator('[data-recommended="true"]');
@@ -645,13 +645,13 @@ test.describe('Credits notice', () => {
       await expect(dialog).toHaveCount(0);
       // Continue sent the gateway's own route id, not the chat's `sonnet`.
       await expect(panel.getByTestId('chat-model-picker')).toContainText(
-        'Gateway Sonnet 5.5',
+        'Gateway Sonnet 5.6',
         { timeout: 30_000 },
       );
       await expectTurnOnGateway({
         window,
         panel,
-        gatewayId: 'anthropic/claude-sonnet-5.5',
+        gatewayId: 'anthropic/claude-sonnet-5.6',
         reply: 'Stayed on Sonnet through the gateway.',
       });
     } finally {

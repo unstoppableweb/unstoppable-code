@@ -39,6 +39,9 @@ export interface RemoteControlPullRequestSectionModel {
  */
 type RemoteControlPrStatusFields = Pick<
   RemoteControlPullRequestRepoStatus,
+  | 'additions'
+  | 'deletions'
+  | 'relatedPullRequests'
   | 'number'
   | 'url'
   | 'state'
@@ -179,6 +182,9 @@ function toSectionStatus(
   const checkDetails = toSectionCheckDetails(fields.checkDetails);
   return {
     prNumber: fields.number,
+    additions: fields.additions,
+    deletions: fields.deletions,
+    relatedPullRequests: fields.relatedPullRequests,
     // Absent URL stays '' — the shared body hides its GitHub links for the
     // empty string instead of rendering a self-navigating anchor.
     prUrl: fields.url ?? '',

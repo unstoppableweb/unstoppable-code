@@ -70,11 +70,22 @@ export interface SqliteStoreMigration {
   readonly rewritesData?: boolean;
 }
 
-/** Full flush: one transaction per write, resolved after its COMMIT. */
-export type SqliteStoreWriteMode = { readonly kind: 'full' };
+export type SqliteStoreWriteMode =
+  | { readonly kind: 'full' }
+  | {
+      readonly kind: 'batched';
+      readonly flushIntervalMs: number;
+      readonly maxPendingCalls: number;
+    };
+
+const MIN_FLUSH_INTERVAL_MS = 10;
+const MAX_FLUSH_INTERVAL_MS = 60_000;
+const DEFAULT_READ_CONSISTENCY = 'committed';
+const DEFAULT_BATCHED = false;
 
 /** A call the worker has parsed and can run. */
 export interface SqliteStorePreparedCall {
+  readonly batchKey?: string;
   /**
    * The parsed arguments; for a keyed write, a detached canonical copy.
    * The record check rejects internal state that Node's type checks detect.
@@ -93,6 +104,7 @@ type BindStoreCall = <Args>(
 
 export interface SqliteStoreReadMethod {
   readonly kind: 'read';
+  readonly consistency?: 'committed' | 'flushed';
   readonly timeoutMs: number | undefined;
   /** Throws when the arguments do not parse. */
   readonly prepare: (args: unknown) => SqliteStorePreparedCall;
@@ -100,6 +112,7 @@ export interface SqliteStoreReadMethod {
 
 export interface SqliteStoreWriteMethod {
   readonly kind: 'write';
+  readonly batched?: boolean;
   /** Requires an idempotency key and stores a receipt. */
   readonly keyed: boolean;
   readonly timeoutMs: number | undefined;
@@ -130,6 +143,7 @@ function methodTimeout(timeoutMs: number | undefined): number | undefined {
 }
 
 export function readMethod<Args, Result>(spec: {
+  readonly consistency?: 'committed' | 'flushed';
   readonly parse: (args: unknown) => Args;
   /** Synchronous: a thenable result is refused. */
   readonly run: (
@@ -140,6 +154,7 @@ export function readMethod<Args, Result>(spec: {
 }): SqliteStoreReadMethod {
   return {
     kind: 'read',
+    consistency: spec.consistency ?? DEFAULT_READ_CONSISTENCY,
     timeoutMs: methodTimeout(spec.timeoutMs),
     prepare(args: unknown): SqliteStorePreparedCall {
       const parsed = spec.parse(args);
@@ -185,20 +200,31 @@ export function writeMethod<Args, Result>(spec: {
     args: Args,
   ) => Result extends PromiseLike<unknown> ? never : Result;
   readonly keyed?: boolean;
+  readonly batchKey?: (args: Args) => string;
   readonly timeoutMs?: number;
 }): SqliteStoreWriteMethod {
   const keyed = spec.keyed ?? false;
+  const batchKey = spec.batchKey;
+  if (batchKey !== undefined && typeof batchKey !== 'function') {
+    throw new TypeError('A batch key must be a function');
+  }
   return {
     kind: 'write',
     keyed,
+    batched: batchKey !== undefined,
     timeoutMs: methodTimeout(spec.timeoutMs),
     prepare(
       args: unknown,
       bind = keyed ? bindKeyedCall : bindCall,
     ): SqliteStorePreparedCall {
-      return bind(spec.parse(args), (context, input): unknown =>
+      const parsed = spec.parse(args);
+      const call = bind(parsed, (context, input): unknown =>
         spec.run(context, input),
       );
+      if (batchKey === undefined) return call;
+      const key = batchKey(parsed);
+      if (typeof key !== 'string') throw new TypeError('Invalid batch key');
+      return { ...call, batchKey: key };
     },
   };
 }
@@ -296,17 +322,34 @@ function methodCopy(
     invalid(id, `method ${name} needs a prepare function`);
   }
   if (kind === 'read') {
+    const consistency: unknown = Reflect.get(entry, 'consistency');
+    if (
+      consistency !== undefined &&
+      consistency !== 'committed' &&
+      consistency !== 'flushed'
+    ) {
+      invalid(id, `method ${name} has invalid read consistency`);
+    }
     const read: SqliteStoreReadMethod = {
       kind: 'read',
+      consistency: consistency ?? DEFAULT_READ_CONSISTENCY,
       timeoutMs: checkedTimeout,
       prepare: (args): SqliteStorePreparedCall => prepare.call(entry, args),
     };
     return Object.freeze(read);
   }
-  const keyed = Reflect.get(entry, 'keyed') === true;
+  const keyed: unknown = Reflect.get(entry, 'keyed');
+  const batched: unknown = Reflect.get(entry, 'batched');
+  if (
+    (keyed !== undefined && typeof keyed !== 'boolean') ||
+    (batched !== undefined && typeof batched !== 'boolean')
+  ) {
+    invalid(id, `method ${name} has an invalid write flag`);
+  }
   const write: SqliteStoreWriteMethod = {
     kind: 'write',
-    keyed,
+    keyed: keyed === true,
+    batched: batched ?? DEFAULT_BATCHED,
     timeoutMs: checkedTimeout,
     prepare(args: unknown, bind = bindKeyedCall): SqliteStorePreparedCall {
       if (!keyed) return prepare.call(entry, args, bindCall);
@@ -333,12 +376,41 @@ function methodCopy(
 function checkMethods(
   id: string,
   methods: Readonly<Record<string, SqliteStoreMethod>>,
+  mode: SqliteStoreWriteMode,
 ): void {
-  for (const name of Object.keys(methods)) {
+  for (const [name, method] of Object.entries(methods)) {
     if (!METHOD_NAME_PATTERN.test(name)) {
       invalid(id, `method name ${JSON.stringify(name)} is not valid`);
     }
+    if (method.kind !== 'write') continue;
+    if (mode.kind === 'batched' && method.keyed) {
+      invalid(id, `batched method ${name} cannot be keyed`);
+    }
+    if (mode.kind === 'full' && method.batched) {
+      invalid(id, `full method ${name} cannot have a batch key`);
+    }
   }
+}
+
+function frozenWriteMode(
+  id: string,
+  mode: SqliteStoreWriteMode,
+): SqliteStoreWriteMode {
+  const { kind } = mode;
+  if (kind === 'full') return Object.freeze({ kind });
+  if (kind !== 'batched') invalid(id, 'the write mode is not valid');
+  const { flushIntervalMs, maxPendingCalls } = mode;
+  if (
+    !Number.isSafeInteger(flushIntervalMs) ||
+    flushIntervalMs < MIN_FLUSH_INTERVAL_MS ||
+    flushIntervalMs > MAX_FLUSH_INTERVAL_MS
+  ) {
+    invalid(id, 'the flush interval is out of range');
+  }
+  if (!Number.isSafeInteger(maxPendingCalls) || maxPendingCalls < 1) {
+    invalid(id, 'maxPendingCalls must be a positive integer');
+  }
+  return Object.freeze({ kind, flushIntervalMs, maxPendingCalls });
 }
 
 /**
@@ -399,7 +471,8 @@ export function defineSqliteStore(
       ]),
     ),
   );
-  checkMethods(id, methods);
+  const writeMode = frozenWriteMode(id, input.writeMode);
+  checkMethods(id, methods, writeMode);
   const cacheSizeKiB = input.cacheSizeKiB ?? DEFAULT_CACHE_SIZE_KIB;
   if (
     !Number.isSafeInteger(cacheSizeKiB) ||
@@ -408,8 +481,6 @@ export function defineSqliteStore(
   ) {
     invalid(id, 'the cache size is out of range');
   }
-  const mode = input.writeMode.kind;
-  if (mode !== 'full') invalid(id, 'only full-flush writes are supported');
   const autoVacuum = input.autoVacuum ?? 'none';
   if (autoVacuum !== 'none' && autoVacuum !== 'incremental') {
     invalid(id, 'the auto-vacuum mode is not valid');
@@ -419,7 +490,7 @@ export function defineSqliteStore(
     namespaceId,
     schemaVersion,
     migrations,
-    writeMode: Object.freeze({ kind: mode }),
+    writeMode,
     autoVacuum,
     cacheSizeKiB,
     methods,

@@ -157,7 +157,8 @@ export function ChatAssetImage({
     <div className="pt-1" data-testid="chat-asset-image">
       {image.src && (
         <ControlButton
-          presentation="attachment-image-open"
+          presentation="message-attachment-tile"
+          appearance={{ kind: 'picture' }}
           disabled={!interaction?.onOpenImage}
           onClick={() => interaction?.onOpenImage?.(reference)}
         >

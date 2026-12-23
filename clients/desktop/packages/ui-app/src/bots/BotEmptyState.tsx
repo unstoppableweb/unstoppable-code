@@ -2,9 +2,10 @@
 
 /**
  * A Bot's empty chat (CAN-10615): instead of the generic placeholder, the
- * Bot's setup. Its avatar, name and job, then a grid of tiles (its job, every
- * way it starts, where it works, its mode), each with a pencil where it
- * can be changed, then a hint. Presentational, for
+ * Bot's setup. Its avatar, name and job (with a pencil where it can be
+ * changed), then a grid of tiles (every way it starts, where it works, its
+ * mode), each with a pencil where it can be changed, then a hint. The job
+ * shows once, under the name (CAN-10885). Presentational, for
  * desktop and the web Portal alike: hosts pass what they read and, where the
  * Bot can be changed there, what each pencil opens.
  */
@@ -12,7 +13,6 @@ import type { JSX, ReactNode } from 'react';
 import { Surface } from '@canopy/ui-shared/components';
 import type { AppIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
-  AgentIcon,
   ChatIcon,
   FolderIcon,
   ScheduleIcon,
@@ -25,7 +25,6 @@ import { BotStartsWhenList, type BotStartsWhen } from './bot-starts-when';
 
 export const BOT_EMPTY_STATE_COPY = {
   edit: 'Edit in settings',
-  job: 'Job',
   defaultJob: 'Plans work and runs it across your projects.',
   noJob: 'Not described yet',
   startsWhen: 'Starts when',
@@ -52,7 +51,7 @@ interface Tile {
   readonly icon: AppIcon;
   readonly label: string;
   readonly value: ReactNode;
-  /** The value is the person's own words (a job, project names). */
+  /** The value is the person's own words (project names). */
   readonly masked?: boolean;
   /** Absent, the tile has no pencil. */
   readonly onEdit?: () => void;
@@ -146,19 +145,11 @@ export function botSetupNamesProjects(props: BotSetupFacts): boolean {
   return props.pinCount > 0 && props.pinNames !== null;
 }
 
-function tiles(props: BotSetupFacts, job: string | null): Tile[] {
+function tiles(props: BotSetupFacts): Tile[] {
   const { onEdit } = props;
   const edit = (tab: BotEmptyStateTab): { onEdit?: () => void } =>
     onEdit === undefined ? {} : { onEdit: (): void => onEdit(tab) };
   return [
-    {
-      id: 'job',
-      icon: AgentIcon,
-      label: BOT_EMPTY_STATE_COPY.job,
-      value: job ?? BOT_EMPTY_STATE_COPY.noJob,
-      masked: job !== null,
-      ...edit('instructions'),
-    },
     {
       id: 'starts',
       icon: ScheduleIcon,
@@ -210,6 +201,8 @@ export function BotEmptyState(props: BotEmptyStateProps): JSX.Element {
       : props.isDefault
         ? BOT_EMPTY_STATE_COPY.defaultJob
         : null;
+  const { onEdit } = props;
+  const shown = tiles(props);
   return (
     <div
       className="@container mx-auto flex w-full max-w-[var(--chat-reading-width)] flex-col gap-4 px-3 text-left"
@@ -221,17 +214,44 @@ export function BotEmptyState(props: BotEmptyStateProps): JSX.Element {
           <span className="truncate text-m font-medium fg-primary">
             {props.name}
           </span>
-          {job === null ? null : (
-            <span
-              className={`truncate text-s fg-secondary ${REPLAY_MASK_CLASS}`}
-            >
-              {job}
-            </span>
+          {/* With no job, the muted line is there only to hold the pencil. */}
+          {job === null && onEdit === undefined ? null : (
+            <div className="flex h-5 min-w-0 items-center gap-1">
+              {job === null ? (
+                <span
+                  className="truncate text-s fg-tertiary"
+                  data-testid="bot-empty-job"
+                >
+                  {BOT_EMPTY_STATE_COPY.noJob}
+                </span>
+              ) : (
+                <span
+                  className={`truncate text-s fg-secondary ${REPLAY_MASK_CLASS}`}
+                  data-testid="bot-empty-job"
+                >
+                  {job}
+                </span>
+              )}
+              {onEdit === undefined ? null : (
+                // A Bot's description is edited on the General tab. The
+                // Orchestrator's job is fixed; its Instructions shape it.
+                <BotSetupEditButton
+                  label={BOT_EMPTY_STATE_COPY.edit}
+                  onClick={(): void =>
+                    onEdit(props.isDefault ? 'instructions' : 'defaults')
+                  }
+                  testId="bot-empty-job-change"
+                />
+              )}
+            </div>
           )}
         </div>
       </div>
-      <div className="grid grid-cols-1 gap-2 @lg:auto-rows-fr @lg:grid-cols-2 @2xl:grid-cols-3">
-        {tiles(props, job).map((tile) => (
+      {/* At most one column per tile, so two tiles split the row. */}
+      <div
+        className={`grid grid-cols-1 gap-2 @lg:auto-rows-fr @lg:grid-cols-2 ${shown.length > 2 ? '@2xl:grid-cols-3' : ''}`}
+      >
+        {shown.map((tile) => (
           <TileView key={tile.id} tile={tile} />
         ))}
       </div>

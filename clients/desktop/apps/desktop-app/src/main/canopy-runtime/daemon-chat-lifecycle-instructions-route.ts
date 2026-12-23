@@ -135,6 +135,7 @@ export function routeChatLifecycleInstructions(
     };
   return {
     'core.chat.archive': routed('core.chat.archive'),
+    'core.chat.delete': routed('core.chat.delete'),
     'core.chat.fork': routed('core.chat.fork'),
     'core.chat.create': routed('core.chat.create'),
     'core.chat.update': routed('core.chat.update'),

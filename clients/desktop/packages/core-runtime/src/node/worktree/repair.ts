@@ -1,9 +1,10 @@
-import type {
-  WorktreeCreateBranchFacts,
-  WorktreeCreateCheckoutDirs,
-  WorktreeCreateGitPort,
-  WorktreeCreateRootFiles,
-  WorktreeCreateTarget,
+import {
+  reusesExistingBranch,
+  type WorktreeCreateBranchFacts,
+  type WorktreeCreateCheckoutDirs,
+  type WorktreeCreateGitPort,
+  type WorktreeCreateRootFiles,
+  type WorktreeCreateTarget,
 } from './create-orchestration';
 
 /*
@@ -206,11 +207,16 @@ export async function repairWorktree<
       await assertRetainedIncarnation();
       const trackedBase = request.trackedRepoBaseBranches?.[checkout.repoId];
       if (request.existingBranch) {
-        const { local, remote } = await ports.branchFacts.existsAfterFetch(
-          checkout.target,
+        // CAN-10906: one absent with origin unchecked is refused rather than
+        // made new from HEAD.
+        const hasExistingBranch = reusesExistingBranch(
+          await ports.branchFacts.existsAfterFetch(
+            checkout.target,
+            request.existingBranch,
+          ),
           request.existingBranch,
+          checkout.name,
         );
-        const hasExistingBranch = local || remote;
         const createdBranchName = hasExistingBranch
           ? await ports.git.add(checkout.target, request.existingBranch, {
               kind: 'existingBranch',

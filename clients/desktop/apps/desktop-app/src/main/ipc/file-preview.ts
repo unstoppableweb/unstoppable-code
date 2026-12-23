@@ -8,7 +8,12 @@ import { FileSaveValidationError } from '@canopy/protocol/file-image-save';
 import { createImageFile, decodeImageSave } from '../lib/create-image-file';
 import { basename, extname, isAbsolute, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { nativeImage, shell, type IpcMainInvokeEvent } from 'electron';
+import {
+  nativeImage,
+  shell,
+  type BrowserWindow,
+  type IpcMainInvokeEvent,
+} from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { ChatImageBlockReadRequest } from '@canopy/desktop-shared/types';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
@@ -39,6 +44,9 @@ import {
 } from '../lib/authorized-file-open';
 import { assertExternalFileOpenAllowed } from '../lib/external-file-open';
 import { openExternalGuarded } from '../lib/open-external';
+import { openChatLinkInDefaultApp } from '../lib/chat-link-default-app';
+import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
+import type { ChatLinkDefaultAppResult } from '@canopy/desktop-shared/lib/default-app-links';
 import { isPathInside } from '../lib/path-safety';
 import {
   getWorktreeAttachmentsDir,
@@ -994,6 +1002,11 @@ async function readAbsoluteFilePreview(
 export function registerFilePreviewHandlers(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
+  /**
+   * This computer's own app windows, whose pages may open chat links in
+   * their default app. Without them no window may (CAN-10318).
+   */
+  appWindows: () => readonly (BrowserWindow | null)[] = () => [],
 ): void {
   registerIpcHandler(
     IPC_CHANNELS.fileReferenceResolve,
@@ -1022,6 +1035,21 @@ export function registerFilePreviewHandlers(
       await assertExternalFileOpenAllowed(request);
       const fileUrl = createFileUrlFromAbsolutePath(request.absolutePath);
       await openExternalGuarded(fileUrl.toString());
+    },
+  );
+
+  registerIpcHandler(
+    IPC_CHANNELS.chatLinkOpenInDefaultApp,
+    async (event, request: unknown): Promise<ChatLinkDefaultAppResult> => {
+      // Only the page of one of this computer's own app windows shows chat
+      // links: never a frame inside it, a Remote Control bridge, another
+      // window or a destroyed one.
+      if (
+        resolveRemoteBridgeSender(event.sender) !== null ||
+        !isOwnAppWindowMainFrame(event, appWindows())
+      )
+        throw new Error('Chat links open only from an app window');
+      return openChatLinkInDefaultApp(request);
     },
   );
 

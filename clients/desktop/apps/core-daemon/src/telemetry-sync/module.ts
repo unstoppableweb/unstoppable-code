@@ -18,7 +18,10 @@ import {
   type CoreConfigTelemetrySyncStatusSnapshot,
 } from '@canopy/protocol/canopy-core';
 import type { OrgProjectCatalogService } from '@canopy/core-runtime/node/org-projects/catalog-service';
-import type { PersonalOrgLinkResolver } from './data-root-readers';
+import {
+  isReadFailure,
+  type PersonalOrgLinkResolver,
+} from './data-root-readers';
 import {
   DaemonTelemetrySyncService,
   type DaemonTelemetrySyncServiceOptions,
@@ -75,7 +78,7 @@ export function createDaemonPersonalOrgLinkResolver(options: {
   readonly catalog: Pick<OrgProjectCatalogService, 'peek' | 'refresh'>;
   readonly linksModule: RuntimeModule;
 }): PersonalOrgLinkResolver {
-  return async (projectId, organizationId) => {
+  return async (projectId, organizationId, onReadFailure) => {
     const context = {
       kind: 'organization' as const,
       organizationId,
@@ -84,7 +87,8 @@ export function createDaemonPersonalOrgLinkResolver(options: {
     if (snapshot === null || snapshot.stale) {
       try {
         await options.catalog.refresh(context);
-      } catch {
+      } catch (error) {
+        if (isReadFailure(error)) onReadFailure?.();
         return 'unknown';
       }
     }
@@ -109,14 +113,19 @@ export function createDaemonPersonalOrgLinkResolver(options: {
       );
       const parsed = CoreOrgProjectLinksListResultSchema.safeParse(raw);
       if (!parsed.success) return 'unknown';
-      if (parsed.data.status === 'unknown') return 'unknown';
+      if (parsed.data.status === 'unknown') {
+        // An offline refresh can resolve with a stale catalog.
+        onReadFailure?.();
+        return 'unknown';
+      }
       if (parsed.data.status !== 'resolved') return 'unlinked';
       return parsed.data.links.some(
         (link) => link.personalWorkspaceId === projectId,
       )
         ? 'linked'
         : 'unlinked';
-    } catch {
+    } catch (error) {
+      if (isReadFailure(error)) onReadFailure?.();
       return 'unknown';
     }
   };

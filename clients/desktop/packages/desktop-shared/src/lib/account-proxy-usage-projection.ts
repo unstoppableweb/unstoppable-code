@@ -6,6 +6,9 @@
  * messages, raw provider errors, or connection data.
  */
 import {
+  REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH,
+  REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_WINDOWS,
+  REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNTS,
   type RemoteControlProviderUsageAccount,
   type RemoteControlProviderUsageCredits,
   type RemoteControlProviderUsageError,
@@ -23,6 +26,10 @@ import type {
   ProviderRateLimitSnapshot,
   UsageFetchErrorKind,
 } from '@canopy/execution-engine/types/observability';
+import {
+  accountProxyAccountsForHarness,
+  type AccountProxyHarness,
+} from './account-proxy';
 import { buildProviderUsageWindows } from './provider-usage-windows';
 import { usageFetchErrorHeadline } from './usage-fetch-error';
 
@@ -238,4 +245,68 @@ export function projectAccountProxyUsageAccount(
     ...(retryAt === undefined ? {} : { retryAt }),
     windows,
   };
+}
+
+/**
+ * The proxy labels an account with no email, label or account name by its
+ * credential file name; that name is never shown as the account's label.
+ */
+function withoutFileLabel(account: AccountProxyAccount): AccountProxyAccount {
+  const label = account.label.trim();
+  return label.length === 0 ||
+    label === account.authIndex ||
+    (account.fileName !== null &&
+      (label === account.fileName ||
+        label === account.fileName.split(/[\\/]/).pop()))
+    ? { ...account, label: '' }
+    : account;
+}
+
+function boundLabel(label: string | undefined): string | undefined {
+  return label === undefined
+    ? undefined
+    : label.slice(0, REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH);
+}
+
+/**
+ * The wire bounds only, so one long label or a large window list never
+ * invalidates the whole projection; the desktop's own views show it all.
+ */
+function boundForWire(
+  account: RemoteControlProviderUsageAccount,
+): RemoteControlProviderUsageAccount {
+  const label = boundLabel(account.label);
+  const planLabel = boundLabel(account.planLabel);
+  return {
+    ...account,
+    ...(label === undefined ? {} : { label }),
+    ...(planLabel === undefined ? {} : { planLabel }),
+    windows: account.windows.slice(
+      0,
+      REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_WINDOWS,
+    ),
+  };
+}
+
+/**
+ * A harness's account proxy pool as portable accounts: each credential once,
+ * no credential file names, within the wire bounds. Remote Control publishes
+ * this list and the desktop sidebar reads the same one (CAN-10871), so both
+ * count the same accounts.
+ */
+export function projectAccountProxyPoolAccounts(
+  accounts: readonly AccountProxyAccount[],
+  harness: AccountProxyHarness,
+): RemoteControlProviderUsageAccount[] {
+  const seen = new Set<string>();
+  const projected: RemoteControlProviderUsageAccount[] = [];
+  for (const account of accountProxyAccountsForHarness(accounts, harness)) {
+    if (projected.length >= REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNTS) break;
+    if (seen.has(account.authIndex)) continue;
+    seen.add(account.authIndex);
+    projected.push(
+      boundForWire(projectAccountProxyUsageAccount(withoutFileLabel(account))),
+    );
+  }
+  return projected;
 }

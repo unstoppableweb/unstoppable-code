@@ -266,7 +266,7 @@ test('restores a resolved Sonnet chat as native Sonnet with subscription billing
       {
         id: 'sonnet-chat',
         title: 'Sonnet alias',
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         blocks: [{ type: 'text', text: 'A previous Sonnet reply' }],
       },
     ],
@@ -287,25 +287,25 @@ test('restores a resolved Sonnet chat as native Sonnet with subscription billing
     await expect(
       window.locator('[data-testid="chat-model-row-credits-sonnet"]:visible'),
     ).toHaveCount(0);
-    await expect(picker).toContainText('Sonnet 5.5');
+    await expect(picker).toContainText('Sonnet 5.6');
     await selectModelOption(window, 'opus[1m]');
-    await expect(picker).toContainText('Opus 5.5');
+    await expect(picker).toContainText('Opus 5.6');
     await picker.click();
     await selectModelOption(window, 'sonnet');
-    await expect(picker).toContainText('Sonnet 5.5');
+    await expect(picker).toContainText('Sonnet 5.6');
 
     // The previous Sonnet generation stays selectable under Claude's More.
     await picker.click();
     await expect(
-      window.getByTestId('chat-model-option-claude-sonnet-5'),
+      window.getByTestId('chat-model-option-claude-sonnet-5-5'),
     ).toHaveCount(0);
     await window.getByTestId('chat-model-more-anthropic').click();
     const legacySonnet = window
       .getByTestId('chat-model-more-group-anthropic')
-      .getByTestId('chat-model-option-claude-sonnet-5');
+      .getByTestId('chat-model-option-claude-sonnet-5-5');
     await expect(legacySonnet).toBeVisible();
     await legacySonnet.click();
-    await expect(picker).toHaveText(/Sonnet 5(?!\.5)/);
+    await expect(picker).toContainText('Sonnet 5.5');
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

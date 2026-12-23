@@ -8,8 +8,8 @@ import { parseLinuxStat } from '../supervision/process-table';
  * A process group ID is a PID, and the kernel never hands a PID out again
  * while any process still belongs to the group of that ID. Once the group
  * empties, the ID can come back as an unrelated group, and a signal to the
- * old ID would reach it. So a group is only signalled when a fresh read of
- * the process table shows it still has a member this host recorded earlier,
+ * old ID would reach it. So table-based signals require a fresh read of
+ * the process table showing a member this host recorded earlier,
  * by PID and start time: that member has stayed in the group since it was
  * recorded, so the group has never emptied, and its ID was never reused.
  * Every read that proves a group records its current members, so members
@@ -18,14 +18,14 @@ import { parseLinuxStat } from '../supervision/process-table';
  * A group is declared the moment its leader is spawned, before any read: a
  * declared group is proven by its leader (PID = group ID) still leading it,
  * and, where the caller can tell, by the leader not having been reaped yet.
- * A group that can't be proven is forgotten, logged and never signalled; one
- * whose members all started and left between two reads leaks rather than
- * risk an unrelated group. The only window left is between a read and the
- * signal right after it (or a declaration and the first read), which would
- * take the PID counter wrapping round to the group's ID in that time.
+ * A group the table can't prove is forgotten. A group whose recorded
+ * members all left between reads can outlive the host. Reuse between a read
+ * and its signal (or a declaration and the first read) would require the
+ * PID counter to wrap round to the group's ID in that time.
  *
  * Every read is bounded ({@link PROCESS_TABLE_READ_BOUND_MS}): a read that
- * runs past its bound proves nothing, so nothing is signalled on it. A
+ * runs past its bound proves nothing. A parent can separately prove ownership
+ * by its own unreaped child (see killUnreapedLeaderGroup). A
  * process whose entry can't be read is left out of the read (fail closed: it
  * can only take proof away, never add any), rather than voiding the read.
  *
@@ -159,12 +159,17 @@ export function readProcessGroupTable(
 /**
  * SIGKILLs the group of a leader this host spawned and has not reaped yet
  * (its PID, so its group's ID, can't have been reused), as a host does with
- * a process it refuses to own.
+ * a process it refuses to own. Teardown also continues a possibly frozen
+ * group immediately after a successful kill.
  */
-export function killUnreapedLeaderGroup(pgid: number): void {
+export function killUnreapedLeaderGroup(
+  pgid: number,
+  thenContinue?: 'SIGCONT',
+): void {
   if (!Number.isSafeInteger(pgid) || pgid <= 1) return;
   try {
     process.kill(-pgid, 'SIGKILL');
+    if (thenContinue) process.kill(-pgid, thenContinue);
   } catch {
     // Not leading a group, or gone.
   }
@@ -347,7 +352,7 @@ export class ProvenProcessGroups {
     if (!table) {
       if (this.groups.size > 0)
         this.options.log(
-          'Could not read the process table: no owned process group is signalled.',
+          'Could not read the process table: no group proven by this read.',
         );
       this.lapse((group) => group.since < before);
       return { proven, gone };
@@ -536,19 +541,19 @@ export class ProvenProcessGroups {
    * own shutdown, which may signal members) runs; frozen members can't fork
    * or exit, so the one read after it records all of them. Then SIGKILL to
    * the groups that second read proves, and SIGCONT to those only after the
-   * kill. A second read that fails or runs past `boundMs` signals nothing:
-   * the SIGSTOP read's proof is never reused. Each read is bounded by
-   * `boundMs`; `stopOwner` must bound itself.
+   * kill. The owner sees which groups were frozen before it stops. A failed
+   * or late second read never borrows the SIGSTOP read's proof. Each read
+   * is bounded by `boundMs`. The owner must bound its own shutdown.
    */
   async freezeAndKill(
-    stopOwner: () => Promise<void>,
+    stopOwner: (frozen: readonly number[]) => Promise<void>,
     boundMs: number = PROCESS_TABLE_READ_BOUND_MS,
   ): Promise<{ readonly frozen: number[]; readonly killed: number[] }> {
     const frozen =
       this.groups.size === 0
         ? []
         : this.signal('SIGSTOP', (await this.refresh(boundMs)).proven);
-    await stopOwner();
+    await stopOwner(frozen);
     if (this.groups.size === 0) return { frozen, killed: [] };
     const killed = this.signal('SIGKILL', (await this.refresh(boundMs)).proven);
     // Nothing between the kill and this, so it rests on the same read.

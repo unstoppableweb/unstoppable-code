@@ -208,20 +208,24 @@ export function createCoreChatTurnAdapter(
  *   in-process Stop, whose pairing and one-window checks the daemon's
  *   proven-peer session cannot carry (as S29a's queue route).
  * - A Stop of a turn Electron main runs right now (its synchronous Stop
- *   capture names this exact turn) stays in process: stopping a provider turn
- *   needs the agent host's provider stop port, which the daemon lacks.
+ *   capture names this exact turn) stays in process: the daemon stops only
+ *   the turns it runs itself.
  * - Otherwise the Stop goes to the daemon, which answers an idle or archived
- *   chat (nothing to stop) itself. When main captured the turn meanwhile, the
- *   in-process Stop runs after the daemon's answer, so it is never skipped.
+ *   chat (nothing to stop) itself, and since CAN-10760 R8 stops a turn it
+ *   runs itself (a live run it began, or its launch attempt of the turn's
+ *   message). When main captured the turn meanwhile, the in-process Stop
+ *   runs after the daemon's answer, so it is never skipped.
  * - The daemon refuses `capability_unavailable` with `details.reason:
  *   'action_unserved'` for a scope it does not serve, a read-only scope or
  *   state it has not loaded, and the in-process Stop answers, so no Stop that
  *   works today starts refusing. For `requires: 'provider_stop'` (the turn
- *   runs) the in-process Stop answers only when main runs the turn; else the
- *   daemon runs it, nothing here can stop it (CAN-9909), and the Stop
- *   refuses typed rather than answering as if it stopped.
- * - The daemon side commits nothing, so this is read-routed: an unreachable
- *   daemon or any other refusal throws typed, with no in-process retry.
+ *   runs and the daemon did not stop it: a begin still admitting, an
+ *   unserved scope, a run begun during its lookup) the in-process Stop
+ *   answers only when main runs the turn; else the Stop refuses typed rather
+ *   than answering as if it stopped.
+ * - Routed as a read: an unreachable daemon or any other refusal throws
+ *   typed, with no in-process retry. The daemon's own Stop writes only
+ *   through its chat storage authority.
  */
 
 export const DAEMON_CHAT_TURN_CANCEL_PLATFORMS: Readonly<
@@ -321,7 +325,7 @@ function isProviderStopHandback(payload: CanopyErrorPayload): boolean {
   );
 }
 
-/** A Stop of a turn the core daemon runs: nothing on this computer stops it yet. */
+/** A Stop of a turn the core daemon runs and refused to stop itself. */
 export function daemonTurnStopUnavailable(
   cause?: unknown,
 ): CanopyOperationError {

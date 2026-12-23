@@ -39,9 +39,15 @@ import { updateOrgGatewayModelCatalog } from './model-config';
 import { hasUsableModelGatewayCredential } from './model-gateway-credential-store';
 import { getModelGatewayMarkerFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
+import { persistedMarkerMatches } from './persisted-marker';
 import { shouldRecordUnknownEnforcementOwner } from '../agents/work-owner';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
 import { readLocalModelGatewaySnapshot } from './local-model-gateway-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from './model-gateway-owned-custody';
+import {
+  hasUsableModelGatewayCredentialInCustody,
+  readModelGatewayDeviceSnapshot,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { readModelGatewayDeviceOptOutsForRouting } from './model-gateway-device-use';
 import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
 
@@ -84,7 +90,9 @@ export type LocalModelGatewayProjectionRead =
  */
 export async function readLocalModelGatewayProjectionStatus(): Promise<LocalModelGatewayProjectionRead> {
   try {
-    const { gateway, gatewayKind } = await readLocalModelGatewaySnapshot();
+    const { gateway, gatewayKind } = MODEL_GATEWAY_OWNED_CUSTODY
+      ? await readModelGatewayDeviceSnapshot()
+      : await readLocalModelGatewaySnapshot();
     const projection = localModelGatewayProjection(gateway, gatewayKind);
     localProjectionFailureLogged = false;
     return { ok: true, projection };
@@ -237,6 +245,8 @@ function writeMarker(marker: ModelGatewayMarkerFile): void {
   )}\n`;
   markerWriteQueue = markerWriteQueue
     .then(async () => {
+      // A fresh start's cache is empty; don't restamp an unchanged file.
+      if (await persistedMarkerMatches(path, marker)) return;
       await mkdir(dirname(path), { recursive: true });
       await writeFileAtomically(path, contents, {
         encoding: 'utf8',
@@ -507,11 +517,11 @@ export async function refreshPersonalGatewayKey(): Promise<boolean> {
     if (!organizationId || !route.baseUrl) continue;
     try {
       if (
-        await hasUsableModelGatewayCredential(
-          organizationId,
-          route.baseUrl,
-          route.gatewayId,
-        )
+        await (
+          MODEL_GATEWAY_OWNED_CUSTODY
+            ? hasUsableModelGatewayCredentialInCustody
+            : hasUsableModelGatewayCredential
+        )(organizationId, route.baseUrl, route.gatewayId)
       )
         next.add(endpointKey(organizationId, route.gatewayId, route.baseUrl));
     } catch {

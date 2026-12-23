@@ -122,6 +122,12 @@ export type PipelineHostRequest =
   | {
       op: 'configure';
       dataRoot: string;
+      /**
+       * The daemon's resolved secure data root (CAN-10781), exactly as its
+       * vault key owner uses it: the host's Codex sandbox denies the key
+       * folder under it. A cloud runner, with no daemon vault, sends none.
+       */
+      secureDataRoot?: string;
       /** The pipeline host's Codex MCP launcher (CAN-5095 D18). */
       codexMcpLauncher?: PipelineHostLauncherCommand;
       /**

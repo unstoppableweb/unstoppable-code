@@ -182,22 +182,6 @@ async function deliverWithinScope(
   if (options?.canDeliver && !options.canDeliver()) {
     return 'parent_gone';
   }
-  // CAN-10128: under the daemon route a served chat's presence and archive
-  // answer come from the core snapshot, never main's recovered store, and its
-  // settings are refused before main reconciles anything: the delivery stays
-  // pending instead of being dropped as if the chat were gone. A served chat
-  // therefore never reaches the delivered or terminal presenter answers.
-  const { routeTaskChatSettingsRead, TaskChatSettingsUnservedError } =
-    await import('../project-discovery/runtime-state');
-  const route = await routeTaskChatSettingsRead(
-    delivery.projectId,
-    delivery.worktreeId,
-    delivery.chatId,
-  );
-  if (route.kind === 'missing' || route.kind === 'read_only')
-    return 'parent_gone';
-  if (route.kind === 'settings_unserved')
-    throw new TaskChatSettingsUnservedError();
   const usageCleanupBefore = Date.now();
   const state = (await import('./chat-state-service')).getChatStateService();
   const recovered = await state.recoverHostRuntime(scope);
@@ -352,7 +336,13 @@ async function deliverWithinScope(
   if (options?.canDeliver && !options.canDeliver()) {
     return 'parent_gone';
   }
-  await chatService.dispatchLocalWorktreeChatMessage(request);
+  await chatService.dispatchLocalWorktreeChatMessage(
+    request,
+    undefined,
+    false,
+    undefined,
+    'watcher-delivery',
+  );
   await (
     await import('../lib/usage-limited-chats-registry')
   ).clearUsageLimitedChat(target, { onlyIfDetectedBefore: usageCleanupBefore });
@@ -375,6 +365,24 @@ async function enqueueGeneratedWatcherMessage(
       if (options?.canDeliver && !options.canDeliver()) {
         return 'parent_gone' as const;
       }
+      // CAN-10128: under the daemon route a served chat's presence and archive
+      // answer come from the core snapshot, never main's recovered store, and
+      // its settings are refused before main reconciles anything: the delivery
+      // stays pending instead of being dropped as if the chat were gone. A
+      // served chat therefore never reaches the delivered or terminal
+      // presenter answers. CAN-6995: checked before main's chat state service
+      // is asked for, which the flip refuses to build (`daemon_owned`).
+      const { routeTaskChatSettingsRead, TaskChatSettingsUnservedError } =
+        await import('../project-discovery/runtime-state');
+      const route = await routeTaskChatSettingsRead(
+        delivery.projectId,
+        delivery.worktreeId,
+        delivery.chatId,
+      );
+      if (route.kind === 'missing' || route.kind === 'read_only')
+        return 'parent_gone' as const;
+      if (route.kind === 'settings_unserved')
+        throw new TaskChatSettingsUnservedError();
       const state = (
         await import('./chat-state-service')
       ).getChatStateService();

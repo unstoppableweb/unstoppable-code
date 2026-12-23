@@ -348,7 +348,13 @@ export function planDiagramPanel(page, planId) {
 
 /** Open the Add Panel menu of `groupId` in the main window `page`. */
 export async function openAddPanelMenu(page, groupId) {
-  await page.getByTestId(`panel-add-tab-${groupId}`).click();
+  const button = page.getByTestId(`panel-add-tab-${groupId}`);
+  await button.click({
+    button:
+      (await button.getAttribute('aria-haspopup')) === 'menu'
+        ? 'left'
+        : 'right',
+  });
   const menu = page.getByTestId('panel-add-menu');
   await expect(menu).toBeVisible();
   await expect(menu).toHaveAttribute('data-group-id', groupId);

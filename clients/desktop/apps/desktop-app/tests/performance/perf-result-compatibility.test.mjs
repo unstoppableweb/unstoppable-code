@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import {
   lstatSync,
   mkdirSync,
@@ -28,6 +29,7 @@ import {
   parseRendererGoneMessage,
   retainCrashDumps,
 } from './renderer-crash-evidence.mjs';
+import { DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION } from './profiles.mjs';
 import { finalizeResult } from './results.mjs';
 import { assessSmokeRun } from './smoke-acceptance.mjs';
 import { judgeWorkRatchet } from './work-ratchet.mjs';
@@ -256,6 +258,72 @@ test('result readers give identical answers for files with and without the added
   assert.deepEqual(judgeWorkRatchet(newResult), judgeWorkRatchet(oldResult));
 });
 
+function delegationRepairResult(side, timings) {
+  const result = readOld();
+  const name = 'delegation-heavy-history';
+  result.benchmarkKind = 'release-like';
+  result.environment = {
+    ...result.environment,
+    platform: 'linux',
+    windowVisible: false,
+  };
+  result.requestedScenarios = [name];
+  result.repeat.interleaved = { runId: 'test-pair', side };
+  const metric = 'renderer.frame_delay.max_ms';
+  for (const [index, row] of result.scenarios.entries()) {
+    const [repairCompletedMs, repairPassMs] = timings[index];
+    row.name = name;
+    row.status = 'unresponsive';
+    row.cleanupConfirmed = true;
+    row.counters.workloadVersion = DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION;
+    row.timings = {
+      delegation_history: {
+        repair_completed_ms: repairCompletedMs,
+        repair_pass_ms: repairPassMs,
+      },
+    };
+    row.monitoring.summary.ipcSamplesMissing = false;
+    row.responsiveness = {
+      passed: false,
+      violations: [{ metric, unit: 'ms', value: 140, budgetMs: 100 }],
+    };
+  }
+  return finalizeResult(result);
+}
+
+test('a completed unresponsive delegation pair keeps its repair timings', () => {
+  const baseline = delegationRepairResult('baseline', [
+    [80, 60],
+    [120, 90],
+  ]);
+  const candidate = delegationRepairResult('candidate', [
+    [40, 20],
+    [60, 50],
+  ]);
+  const comparison = compareRepeatedPerformanceResults(baseline, candidate);
+  assert.equal(comparison.passed, true);
+  assert.equal(comparison.nonOkSamples.baseline[0].status, 'unresponsive');
+  const { metrics } = comparison.scenarios[0];
+  const completed = metrics.find(({ key }) =>
+    key.endsWith('.repair_completed_ms'),
+  );
+  const pass = metrics.find(({ key }) => key.endsWith('.repair_pass_ms'));
+  assert.deepEqual(
+    [completed.baseline, completed.candidate],
+    [
+      { count: 2, p50: 100, p75: 110, p95: 118, max: 120 },
+      { count: 2, p50: 50, p75: 55, p95: 59, max: 60 },
+    ],
+  );
+  assert.deepEqual(
+    [pass.baseline, pass.candidate],
+    [
+      { count: 2, p50: 75, p75: 82.5, p95: 88.5, max: 90 },
+      { count: 2, p50: 35, p75: 42.5, p95: 48.5, max: 50 },
+    ],
+  );
+});
+
 test('a bundle identity mismatch is reported, never thrown', () => {
   const checkout = { commit: 'b'.repeat(40), dirty: false };
   assert.deepEqual(
@@ -385,6 +453,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readLaunchArtifact } from './compare.mjs';
 import { fakeRunnerPath } from './fake-runner.mjs';
+import { resetOwnedMockServer } from './mock-server.mjs';
 import { pathToFileURL } from 'node:url';
 
 const compareScript = fileURLToPath(new URL('./compare.mjs', import.meta.url));
@@ -494,6 +563,53 @@ test(
     );
   },
 );
+
+test('the runner exits promptly when the mock server stops on SIGTERM', () => {
+  // A leftover timer keeps Node alive even after the shutdown promise settles.
+  const runner = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    import { resetOwnedMockServer } from './mock-server.mjs';
+
+    const child = new EventEmitter();
+    child.exitCode = child.signalCode = null;
+    child.kill = (signal) => {
+      assert.equal(signal, 'SIGTERM');
+      setImmediate(() => {
+        child.exitCode = 0;
+        child.emit('exit', 0);
+      });
+    };
+    await assert.rejects(resetOwnedMockServer(child, () => {
+      throw new Error('reset failed');
+    }), /reset failed/);
+    assert.equal(child.exitCode, 0);
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', runner], {
+    cwd: import.meta.dirname,
+    timeout: 4_000,
+  });
+});
+
+test('a hung mock server gets six seconds before SIGKILL', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const signals = [];
+  const child = new EventEmitter();
+  child.exitCode = child.signalCode = null;
+  child.kill = (signal) => signals.push(signal);
+  const stopped = assert.rejects(
+    resetOwnedMockServer(child, () => {
+      throw new Error('reset failed');
+    }),
+    /reset failed/,
+  );
+  t.mock.timers.tick(5_999);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(signals, ['SIGTERM']);
+  t.mock.timers.tick(1);
+  await stopped;
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+});
 
 test(
   'the runner exit watchdog ends a child that ignores SIGTERM and exits nonzero',

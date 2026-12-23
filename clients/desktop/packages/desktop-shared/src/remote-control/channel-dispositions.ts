@@ -139,6 +139,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     appWindowRestart: 'local',
     // the dictionary for a selection in this machine's window
     appWindowLookUpSelection: 'local',
+    appWindowAlignmentFeedback: 'local',
     // unsaved-edit report for this machine's main window
     appWindowSetUnsavedChanges: 'local',
     // asks this machine's main window before close or quit
@@ -874,6 +875,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // opens path in external app on B's screen; the controller copies the
     // file with `file.read` and opens it itself (RemoteControlService)
     fileOpenExternal: 'blocked',
+    // CAN-10318: launches an app on this computer from a click in its own
+    // window; a controller never asks for that.
+    chatLinkOpenInDefaultApp: 'blocked',
     fileReadPreview: 'tunnel',
     fileReadContent: 'tunnel',
     fileReadDocumentBytes: 'tunnel',
@@ -1237,6 +1241,14 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botApprovalsList: 'blocked',
     botApprovalsAnswer: 'blocked',
     botApprovalsChanged: 'blocked',
+    // A Bot's Work panel on this computer, with the person's changes; the web
+    // reads the record through bots:work:read and changes nothing.
+    botWorkList: 'blocked',
+    botWorkApply: 'blocked',
+    // A local Bot chat's Open shows the panel in this computer's own main
+    // window.
+    botWorkOpenPanel: 'blocked',
+    botWorkPanelOpen: 'local',
     // CAN-7400: the visible Bots, read as the controller's own principal
     // with only the Bots read grant.
     botsList: 'tunnel',
@@ -1255,6 +1267,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // prompt, run message or inputs. Browsers only (`controller-profile.ts`);
     // main serves only the bridge.
     botsSchedulesRead: 'tunnel',
+    // Bot work: a Bot's work record for web Remote Control's read-only Work
+    // panel. Browsers only (`controller-profile.ts`); main serves only the
+    // bridge.
+    botWorkRead: 'tunnel',
     // CAN-9847: the controlled computer's agents' Slack interest terms are
     // that computer's, as is the block list a removal writes.
     slackInterestListTerms: 'tunnel',

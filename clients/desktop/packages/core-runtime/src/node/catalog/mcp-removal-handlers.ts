@@ -58,9 +58,11 @@ export interface CoreMcpRemovalHost {
     request: InspectMcpRemovalRequest,
     caller?: CanopyCallerDescriptor,
   ): Promise<InspectMcpRemovalResult & { statePin?: string }>;
+  /** `signal` ends any wait before the first effect, never an effect. */
   force(
     request: ForceMcpRemovalRequest,
     caller: CanopyCallerDescriptor,
+    signal?: AbortSignal,
   ): Promise<ForceMcpRemovalResult>;
   /** The daemon-only confirm step (CAN-10223); absent on other hosts. */
   confirmCredentials?(
@@ -155,6 +157,7 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
                 : { recoveryId: request.recoveryId }),
             },
             context.caller,
+            context.signal,
           );
         } catch (error) {
           throw forcedRemovalError(error);

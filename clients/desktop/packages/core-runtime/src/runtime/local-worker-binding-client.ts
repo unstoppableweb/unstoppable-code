@@ -95,6 +95,7 @@ export interface LocalWorkerBindingClient extends InProcessCanopyClient {
 export interface ConnectLocalWorkerBindingOptions {
   /** The worker's maps, exactly as its dispatcher declares them. */
   readonly definitions: WorkerBindingDefinitions;
+  readonly boundOperations?: () => ReturnType<typeof bindOperations>;
   /** The trusted owning core, checked by the direct stream API. */
   readonly caller: CanopyCallerDescriptor;
   /** The core end of the binding. */
@@ -163,6 +164,7 @@ const EndOutcomeSchema = CanopyStreamEndSchema.pick({
  */
 export function connectLocalWorkerBinding({
   definitions,
+  boundOperations,
   caller: callerInput,
   connection,
   workerExited,
@@ -171,7 +173,7 @@ export function connectLocalWorkerBinding({
   const caller = CanopyCallerDescriptorSchema.parse(callerInput);
   Object.freeze(caller.grants);
   Object.freeze(caller);
-  const operations = bindOperations(definitions);
+  const operations = boundOperations?.() ?? bindOperations(definitions);
   const pending = new Map<string, PendingCall>();
   const routes = new Map<string, StreamRoute>();
   const stopped = new AbortController();

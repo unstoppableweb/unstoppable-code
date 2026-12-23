@@ -101,7 +101,10 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
     await page.waitForLoadState('domcontentloaded');
     await expect(page.getByTestId('app-sidebar')).toBeVisible();
 
-    await page.getByTestId('sidebar-bot-app_advisor').click();
+    const orchestrator = page
+      .getByTestId('sidebar-bots-section')
+      .getByTestId('sidebar-bot-app_advisor');
+    await orchestrator.click();
     const slot = page.getByTestId('app-advisor-dock-slot');
     await expect(slot).toBeVisible({ timeout: 30_000 });
 
@@ -135,7 +138,31 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       });
     await expect(advisor.getByTestId('app-advisor-nav')).toHaveCount(0);
 
-    // Opening the page was a history step: Go back closes it.
+    const strip = advisor.getByTestId('panel-group-title-group-chat');
+    await expect(
+      strip.getByRole('group', { name: 'Workspace controls' }),
+    ).toBeVisible();
+    await expect(strip.locator('[data-panel-grip]')).toHaveCount(0);
+    await strip.press('Enter');
+    await expect(
+      advisor.getByTestId('panel-group-split-group-chat-right'),
+    ).toBeVisible();
+    // The docked strip and its placement overlay live in the advisor renderer.
+    await advisor.keyboard.press('Escape');
+    await expect(advisor.getByTestId('panel-placement')).toHaveCount(0);
+    await expect(strip).toBeFocused();
+    await expect(
+      strip.getByTestId('worktree-activity-card-toggle'),
+    ).toBeVisible();
+    await expect(
+      strip.getByTestId('workspace-layout-side-panel-toggle'),
+    ).toBeVisible();
+    await expect(strip.getByTestId('panel-group-menu-group-chat')).toHaveCount(
+      0,
+    );
+    await expect(page.getByTestId('app-advisor-dock-title')).toHaveCount(0);
+
+    // Go back closes the docked page, even from the first history entry.
     const back = page.getByTestId('nav-history-back');
     await expect(back).toBeEnabled();
     await back.click();
@@ -161,6 +188,96 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
     expect(
       (await page.evaluate(() => window.api.appAdvisor.getWindowState())).open,
     ).toBe(false);
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * On the docked Orchestrator page a conversation's tab only leaves the strip:
+ * its X and ⌘W never close its chat through the layout, which archives one
+ * with history and deletes one without. The chat stays in the strip's ⌄ list,
+ * and picking it there opens its tab again.
+ */
+test('closing a conversation tab on the docked Orchestrator page keeps the conversation', async () => {
+  test.setTimeout(180_000);
+  const { electronApp, userDataDir } = await launchCanopy({
+    env: BOTS_ON_ENV,
+  });
+  try {
+    const page = await electronApp.firstWindow();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page.getByTestId('app-sidebar')).toBeVisible();
+    await page.getByTestId('sidebar-bot-app_advisor').click();
+    await expect(page.getByTestId('app-advisor-dock-slot')).toBeVisible({
+      timeout: 30_000,
+    });
+    let advisor;
+    await expect
+      .poll(
+        async () => {
+          advisor = electronApp
+            .windows()
+            .find((window) => window.url().includes('app-advisor'));
+          return advisor
+            ? await advisor
+                .getByTestId('app-advisor-workspace-surface')
+                .getAttribute('data-layout')
+                .catch(() => null)
+            : null;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe('docked');
+    const strip = advisor.getByTestId('panel-group-title-group-chat');
+    await expect(strip).toBeVisible({ timeout: 30_000 });
+    const chatTabIds = () =>
+      strip
+        .locator('[data-testid^="panel-tab-panel-chat-"]')
+        .evaluateAll((nodes) =>
+          nodes
+            .map((node) => node.getAttribute('data-testid') ?? '')
+            .map((id) => id.replace('panel-tab-panel-chat-', '')),
+        );
+    await expect
+      .poll(async () => (await chatTabIds()).length, { timeout: 30_000 })
+      .toBeGreaterThan(0);
+
+    // A new chat beside the Primary chat, shown as its own tab.
+    const before = new Set(await chatTabIds());
+    await advisor.getByTestId('panel-add-tab-group-chat').click();
+    await advisor.getByTestId('panel-add-menu-item-new-chat').click();
+    let chatId = null;
+    await expect
+      .poll(async () => {
+        chatId = (await chatTabIds()).find((id) => !before.has(id)) ?? null;
+        return chatId;
+      })
+      .not.toBeNull();
+    const tab = strip.getByTestId(`panel-tab-panel-chat-${chatId}`);
+    const listRow = advisor.getByTestId(`bot-conversations-row-chat-${chatId}`);
+    const expectStillListed = async () => {
+      await advisor.getByTestId('bot-conversations-menu').click();
+      await expect(listRow).toBeVisible({ timeout: 15_000 });
+    };
+
+    // Its X takes it off the strip; the ⌄ still lists it.
+    await tab.hover();
+    await strip.getByTestId(`panel-tab-close-panel-chat-${chatId}`).click();
+    await expect(tab).toHaveCount(0, { timeout: 15_000 });
+    await expectStillListed();
+
+    // Picking it in the list shows its tab again.
+    await listRow.click();
+    await expect(tab).toBeVisible({ timeout: 15_000 });
+
+    // ⌘W takes it off the strip the same way.
+    await tab.click();
+    await advisor.keyboard.press(
+      process.platform === 'darwin' ? 'Meta+w' : 'Control+w',
+    );
+    await expect(tab).toHaveCount(0, { timeout: 15_000 });
+    await expectStillListed();
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

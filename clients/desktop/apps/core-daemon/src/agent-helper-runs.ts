@@ -22,9 +22,12 @@ import {
 import {
   AgentHostRequestBroker,
   createAgentHostOwnerPorts,
+  createClaudeTerminalOwnerPort,
   createClaudeWorkerToolApprovalPort,
   createOwnerHelperPorts,
   type AgentHostOwnerPorts,
+  type AgentCustodyMode,
+  type ClaudeTerminalOwnerPort,
   type ClaudeWorkerToolApprovalPort,
   type OwnerHelperPorts,
 } from '@canopy/core-runtime/node/agent/host-requests';
@@ -32,6 +35,16 @@ import {
   DAEMON_AGENT_HELPER_USAGE_KEYS,
   type DaemonAgentHelperUsage,
 } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
+import {
+  createDaemonTurnCredentials,
+  type DaemonTurnCredentials,
+} from './chat-turn-credentials';
+import type { DaemonSelfCustody } from './agent-self-custody';
+import { typeCustodyRefusals } from './agent-self-custody-claude';
+import {
+  createDaemonTurnModelDefault,
+  type DaemonTurnModelDefault,
+} from './chat-turn-model-default';
 import {
   createAgentOwnerModelRoutingDeps,
   raiseAgentOwnerRequest,
@@ -308,6 +321,8 @@ export interface DaemonHelperHost {
   readonly ownerPorts: Pick<OwnerHelperPorts, 'policy'>;
   /** Owner-backed Claude worker tool approval port (`claudeWorker.approval.*`, CAN-9909 B2). */
   readonly claudeWorkerApprovals: ClaudeWorkerToolApprovalPort;
+  /** Owner-backed daemon Claude terminal session port (`claudeTerminal.*`, CAN-9905). */
+  readonly claudeTerminalOwner: ClaudeTerminalOwnerPort;
   /**
    * Gates and raises an agent-host model routing/invocation request over the
    * owner channel, settling to route flags only (CAN-9909 PR 7a).
@@ -316,8 +331,20 @@ export interface DaemonHelperHost {
     post: DaemonAgentOwnerPost,
     signal: AbortSignal,
   ): Promise<DaemonAgentOwnerOutcome>;
+  /** Who settles this channel's requests (CAN-10760). */
+  readonly agentCustody: AgentCustodyMode;
   /** Whether an owner subscription is open now. */
   ownerSubscribed(): boolean;
+  /**
+   * Main's per-attempt chat turn credential attestations (CAN-6995
+   * native_auth option A), on this owner channel.
+   */
+  readonly turnCredentials: DaemonTurnCredentials;
+  /**
+   * Main's lane-aware default model for a chat turn that names none
+   * (`owner.model.default`, CAN-6995 G2-b), on this owner channel.
+   */
+  readonly modelDefault: DaemonTurnModelDefault;
   close(): Promise<void>;
 }
 
@@ -345,11 +372,30 @@ export function createDaemonHelperHost(options: {
    * helper kinds (`gmail_trigger_poll`). Absent, connector reads fail closed.
    */
   connectorRead?: DaemonConnectorReadDecisionDeps;
+  /**
+   * `daemon` custody (CAN-10760): the daemon's own answers to the agent
+   * worker's host requests. Absent is `desktop` custody: only the owner
+   * answers, and the daemon never answers for itself.
+   */
+  selfCustody?: DaemonSelfCustody;
 }): DaemonHelperHost {
-  const broker = new AgentHostRequestBroker();
+  const broker = new AgentHostRequestBroker(
+    options.selfCustody ? { selfCustody: options.selfCustody.handlers } : {},
+  );
   const ownerPorts = createOwnerHelperPorts(broker);
   const hostOwnerPorts = createAgentHostOwnerPorts(broker);
   const claudeWorkerApprovals = createClaudeWorkerToolApprovalPort(broker);
+  const attested = createDaemonTurnCredentials({
+    owner: {
+      raise: (request, signal, raiseOptions) =>
+        broker.raise(request, signal, raiseOptions),
+      onOwnerLost: (listener) => broker.onOwnerLost(listener),
+    },
+  });
+  const claudeTerminalOwner = createClaudeTerminalOwnerPort(broker);
+  const turnCredentials = options.selfCustody
+    ? typeCustodyRefusals(attested, options.selfCustody.turns)
+    : attested;
   const modelOwnerDeps = createAgentOwnerModelRoutingDeps(
     hostOwnerPorts.modelRouting,
   );
@@ -398,8 +444,18 @@ export function createDaemonHelperHost(options: {
     return helperRuns;
   };
   const runner = createAgentHostHelperRunner(() => options.helpers?.());
+  const login = options.selfCustody?.login;
   const connectorReadPorts = createDaemonConnectorReadPorts(
-    options.connectorRead,
+    options.connectorRead && login
+      ? {
+          ...options.connectorRead,
+          requireLiveClaudeLogin: (
+            work,
+            signal,
+          ): Promise<() => Promise<void>> =>
+            login.requireConnectorRead(work, signal),
+        }
+      : options.connectorRead,
   );
   // The staged ledger dispatcher has one registration per operation service.
   // Route its id-only requests to the host that staged the matching run.
@@ -481,10 +537,18 @@ export function createDaemonHelperHost(options: {
     owner: hostOwnerPorts,
     ownerPorts: { policy: ownerPorts.policy },
     claudeWorkerApprovals,
+    claudeTerminalOwner,
     raiseModelOwnerRequest: (post, signal) =>
       raiseAgentOwnerRequest(modelOwnerDeps, post, signal),
+    agentCustody: options.selfCustody ? 'daemon' : 'desktop',
     ownerSubscribed: () => broker.ownerSubscribed(),
+    turnCredentials,
+    modelDefault: createDaemonTurnModelDefault({
+      raise: (request, signal, raiseOptions) =>
+        broker.raise(request, signal, raiseOptions),
+    }),
     close: async () => {
+      turnCredentials.close();
       claudeWorkerApprovals.close();
       hostOwnerPorts.close();
       broker.close();

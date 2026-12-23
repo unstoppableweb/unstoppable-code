@@ -128,13 +128,11 @@ import {
   createWorktreeForExistingBranch,
   createWorktreeFromStartPoint,
   deleteBranch,
-  doesLocalBranchExist,
-  doesRemoteBranchExist,
-  fetchOrigin,
-  isRegisteredWorktreePath,
   getCurrentBranch,
   getRepoRootFromWorktree,
+  isRegisteredWorktreePath,
 } from '../lib/git';
+import { readBranchFactsAfterFetch } from '../lib/worktree-create-ports';
 import {
   memberCheckoutRepairTargets,
   staleCheckoutUse,
@@ -161,7 +159,10 @@ import {
   reconcileWorktreeRecovery,
   recordCheckoutRepository,
 } from '../lib/worktree-repair';
-import { settleWorktreeGitSetup } from '../lib/worktree-git-setup';
+import {
+  isWorktreeGitSetupPending,
+  settleWorktreeGitSetup,
+} from '../lib/worktree-git-setup';
 import { getOrgMemberMultiRepoSync } from '../lib/org-member-multi-repo-sync-deps';
 import {
   checkTrackedFolderInDaemon,
@@ -183,6 +184,7 @@ import {
   archiveWorktree,
 } from '../lib/worktree-archive';
 import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
+import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { readWorkspaceScriptCommands } from '../lib/script-source-info';
 import { mergeWorkspaceScriptCommands } from '../lib/script-definition-saves';
@@ -256,10 +258,7 @@ import {
   recordWorkspaceCrudTelemetry,
   recordWorktreeCrudTelemetry,
 } from '../lib/desktop-telemetry';
-import {
-  settleAll,
-  trackDetachedWork,
-} from '@canopy/desktop-shared/node/lib/detached-work';
+import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 
 async function removeRepoWorktreeFolder(
   repoWorktreePath: string,
@@ -1612,15 +1611,8 @@ export function registerWorkspaceHandlers(
                 },
               },
               branchFacts: {
-                existsAfterFetch: async (target, branch) => {
-                  const repoPath = repositoryOf(target);
-                  await fetchOrigin(repoPath);
-                  const [local, remote] = await settleAll([
-                    doesLocalBranchExist(repoPath, branch),
-                    doesRemoteBranchExist(repoPath, branch),
-                  ]);
-                  return { local, remote };
-                },
+                existsAfterFetch: (target, branch) =>
+                  readBranchFactsAfterFetch(repositoryOf(target), branch),
               },
               git: {
                 add: (target, branch, mode) => {
@@ -1684,15 +1676,19 @@ export function registerWorkspaceHandlers(
         )
           ? await repairWorktreeOnDaemon(request)
           : await repairForBridge();
-        if (completedBranchName !== undefined) {
-          // The deferred create ended at needs-repair without a ready event,
-          // so this completion is the row's readiness decision. Announce it
-          // like a finished Phase B: the renderer releases work it queued
-          // while the row was pending.
+        // The deferred create ended at needs-repair without a ready event, so
+        // this repair is the row's readiness decision. Announce it like a
+        // finished Phase B: the renderer releases work it queued while the
+        // row was pending. A completion whose answer was lost leaves the setup
+        // pending, so a later plain repair announces it too (CAN-10720).
+        if (
+          completedBranchName !== undefined ||
+          isWorktreeGitSetupPending(workspaceId, worktreeId)
+        ) {
           const readyEvent: WorktreeGitReadyEvent = {
             projectId: workspaceId,
             worktreeId,
-            branchName: completedBranchName,
+            branchName: completedBranchName ?? request.branchName,
           };
           refreshCachedDiffStats(workspaceId, worktreeId);
           sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitReady, readyEvent);
@@ -1894,6 +1890,7 @@ export function registerWorkspaceHandlers(
                   { telemetryParent: 'inherit' },
                 ),
               ),
+            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)

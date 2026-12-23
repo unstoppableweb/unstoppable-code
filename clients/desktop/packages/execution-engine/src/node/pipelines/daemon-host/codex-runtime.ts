@@ -8,7 +8,7 @@ import {
   type CodexMcpLauncherCommand,
   type CodexRuntimeService,
 } from '../../codex-runtime';
-import { agentSecretSandboxDeniedReadPaths } from '../../codex-runtime/confined-sandbox';
+import { daemonHostSandboxDeniedReadPaths } from '../../codex-runtime/confined-sandbox';
 
 /** An app-server the runtime started or saw exit, for the host's supervisor (CAN-5095 D27). */
 export type DaemonPipelineCodexProcessEvent =
@@ -38,6 +38,8 @@ function launcherKey(launcher: CodexMcpLauncherCommand): string {
  */
 export function acquireDaemonPipelineCodexRuntime(options: {
   readonly dataRoot: string;
+  /** The daemon's secure data root, used verbatim for the key-folder deny. */
+  readonly secureDataRoot?: string;
   readonly mcpLauncher: CodexMcpLauncherCommand;
   readonly onProcess: (event: DaemonPipelineCodexProcessEvent) => void;
 }): CodexRuntimeService {
@@ -70,9 +72,14 @@ export function acquireDaemonPipelineCodexRuntime(options: {
       options.onProcess({ state: 'exited', id });
     },
     // Pipeline steps in a read-only or workspace-write sandbox can't read
-    // any chat's Full-access agent secrets under this data root.
+    // any chat's Full-access agent secrets under this data root, or the
+    // server vault key.
     sandboxDeniedReadPaths: () =>
-      agentSecretSandboxDeniedReadPaths([options.dataRoot]),
+      daemonHostSandboxDeniedReadPaths(options.dataRoot, {
+        ...(options.secureDataRoot !== undefined && {
+          secureDataRoot: options.secureDataRoot,
+        }),
+      }),
     sharedPluginDataDir: () => options.dataRoot,
   });
   const service = createCodexRuntimeService({

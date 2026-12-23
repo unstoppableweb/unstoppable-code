@@ -9,14 +9,14 @@
 import type { BotId } from '@canopy/protocol/chat-targets';
 import {
   createSharedBotImporter as createCoreSharedBotImporter,
-  provenance as sharedBotProvenance,
   type LoadedSharedBot,
   type SharedBotFetchFailureStatus,
   type PendingImportStore,
   type SharedBotCopyStepsDependencies,
   type SharedBotImporter,
   type SharedBotInspectDependencies,
-} from '@canopy/core-runtime/node/bots';
+} from '@canopy/core-runtime/node/bots/share/inspect-import';
+import { provenance as sharedBotProvenance } from '@canopy/core-runtime/node/bots/share/routine-install';
 import type {
   BotCreateRequest,
   BotCreateResponse,
@@ -50,7 +50,7 @@ export {
   type SharedBotImporter,
   type SharedBotPluginSelection,
   type SharedBotPluginsOnComputer,
-} from '@canopy/core-runtime/node/bots';
+} from '@canopy/core-runtime/node/bots/share/inspect-import';
 
 /**
  * Rejects from `fetch` are `CanopyCloudClientError`s: a refusal's status, or

@@ -20,7 +20,7 @@ import {
 import {
   RemoteBotSchedulesReadRequestSchema,
   remoteBotScheduleRow,
-  type RemoteBotSchedulesReadReply,
+  type RemoteBotSchedulesReadWireReply,
 } from '@canopy/protocol/remote-control/bot-schedules-read';
 import {
   workflowTargetsBot,
@@ -50,7 +50,7 @@ export interface BotSchedulesBrowserReadDependencies {
   readonly now: () => Date;
 }
 
-const UNREADABLE: RemoteBotSchedulesReadReply = { status: 'unreadable' };
+const UNREADABLE: RemoteBotSchedulesReadWireReply = { status: 'unreadable' };
 
 /**
  * Main's target read, as the Library and the Bots count take it, routed
@@ -79,7 +79,7 @@ export function createBotSchedulesBrowserRead(
 ): (
   event: ReadEvent,
   request: unknown,
-) => Promise<RemoteBotSchedulesReadReply> {
+) => Promise<RemoteBotSchedulesReadWireReply> {
   return async (event, request) => {
     if (!dependencies.isBrowserBridge(event)) return UNREADABLE;
     const parsed = RemoteBotSchedulesReadRequestSchema.safeParse(request);
@@ -108,7 +108,7 @@ export function registerBotSchedulesBrowserReadHandler(
   dependencies: BotSchedulesBrowserReadDependencies,
 ): void {
   const read = createBotSchedulesBrowserRead(dependencies);
-  registerIpcHandler<[unknown], RemoteBotSchedulesReadReply>(
+  registerIpcHandler<[unknown], RemoteBotSchedulesReadWireReply>(
     IPC_CHANNELS.botsSchedulesRead,
     (event, request) => read(event, request),
   );

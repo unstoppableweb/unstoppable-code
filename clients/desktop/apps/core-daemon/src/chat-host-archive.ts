@@ -19,20 +19,22 @@ import type { CanopyInstructionParams } from '@canopy/protocol/canopy-core';
  * `withChatArchiveEffects` runs after a commit, as desktop does.
  *
  * Archive effect ports in the daemon:
- * - Ledger handback (`recordChatArchived`): a typed no-op. The work Ledger
- *   and its session-end sink are composed in Electron main only; desktop's
- *   own handback answers `failed` and continues when no sink is registered.
- *   Counted in `skipped.ledgerHandback`.
+ * - Ledger handback: the owner submits the keyed session-end transition
+ *   through main's Ledger connection. Only a bare host skips it.
  * - Search index (`recordChatArchived`, `recordChatRestored`): served by the
  *   daemon chat search engine, which projects every committed repository
  *   change (`indexCommit`), archive and restore included.
- * - Deferred-tools reload cancel and delegate watcher removal: no-ops. Both
- *   belong to live provider sessions and app-advisor watchers, and the
- *   daemon composes neither (its turn workers refuse launches).
+ * - Deferred-tools reload cancel and delegate watcher removal run in
+ *   main's teardown hook on a fresh manual archive only.
  * - Workflow scope check: every workflow scope is refused before this runs,
  *   so no served scope is a workflow's.
- * - Secret revocation: agent secrets live in Electron main's vault, so the
- *   daemon composes no revocation by default. A close that archives a chat
+ * - Close hooks (CAN-9908): agent secrets, delegation and background-work
+ *   state and provider sessions live in Electron main. The production daemon
+ *   composes them over its owner channel (chat-host-close-hooks.ts): it reads
+ *   main's close-blocking work before a close commits, revokes each closed
+ *   chat's secrets and tears down its session after, and refuses every close
+ *   while no owner serves them. Without those ports (tests, a bare host):
+ * - Secret revocation: the daemon composes no revocation by default. A close that archives a chat
  *   (`chat.archive_tab`, a close in mode `archive`) must revoke its secrets
  *   and so refuses `capability_unavailable` with
  *   `details.reason: 'secret_revocation_unavailable'` before any I/O unless
@@ -60,11 +62,28 @@ export const DAEMON_CHAT_ARCHIVE_OPERATIONS = [
   'core.chat.delete',
 ] as const;
 
-/** Close-blocking live work, as core-runtime's `chatCloseBlockReason`. */
-export type DaemonChatCloseBlockReason = 'delegates' | 'background' | null;
+/**
+ * Close-blocking live work, as Electron main's close-block checker:
+ * core-runtime's `chatCloseBlockReason` plus a running Claude terminal
+ * automation turn (`terminal`).
+ */
+export type DaemonChatCloseBlockReason =
+  | 'delegates'
+  | 'background'
+  | 'terminal'
+  | null;
+
+/** A closed chat's host session teardown: auto-archive keeps it (CAN-9908). */
+export interface DaemonChatCloseTeardown {
+  readonly keepSession: boolean;
+  /** The close kept an archive entry (not a discard). */
+  readonly archived: boolean;
+}
 
 /** The host ports the archive commits and bookkeeping run over. */
 export interface DaemonChatArchivePorts {
+  /** Runs after the archive effects check the receipt against committed state. */
+  readonly recordChatArchived?: ChatArchiveBookkeepingPort['recordChatArchived'];
   /**
    * Durably deletes a closed chat's agent secrets; rejects when it could
    * not. Absent while agent secrets live in Electron main's vault, and then
@@ -83,6 +102,67 @@ export interface DaemonChatArchivePorts {
     worktreeId: string,
     chatId: string,
   ) => DaemonChatCloseBlockReason;
+  /**
+   * CAN-9908: whether the close hooks that live in Electron main can run
+   * now. When it answers false every close (not a restore) refuses
+   * `capability_unavailable` before any I/O, so no client closes a chat
+   * without its close-block check, secret revocation and teardown.
+   */
+  readonly closeHooksAvailable?: () => boolean;
+  /**
+   * CAN-9908: Electron main's live close-blocking work for the chats a close
+   * names, by chat id (absent: none). When no chat blocks, manual closes
+   * also fence delegation scopes. A failed prepare prevents the commit.
+   */
+  readonly prepareClose?: (
+    scope: ScopeKey,
+    chatIds: readonly string[],
+    keepSession?: boolean,
+  ) => Promise<ReadonlyMap<string, DaemonChatCloseBlockReason>>;
+  /**
+   * CAN-9908: the chat host binds its open-chat check here once, so a
+   * deferred secret revocation is never run for a chat open again.
+   */
+  readonly bindChatOpen?: (
+    isOpen: (target: ChatArchiveTarget) => Promise<boolean>,
+  ) => void;
+  /** CAN-9908: tears down a closed chat's host session. Never throws. */
+  readonly teardownClosedChat?: (
+    target: ChatArchiveTarget,
+    teardown: DaemonChatCloseTeardown,
+  ) => Promise<void>;
+}
+
+/** The tab ids a close action closes, each with its teardown (CAN-9908). */
+export function closedChatTargets(
+  action: ArchiveAction | DeleteAction,
+): { chatId: string; teardown: DaemonChatCloseTeardown }[] {
+  switch (action.type) {
+    case 'chat.archive_tab':
+      return [
+        {
+          chatId: action.tabId,
+          teardown: {
+            keepSession: action.keepSession === true,
+            archived: true,
+          },
+        },
+      ];
+    case 'chat.close_tab':
+      return [
+        {
+          chatId: action.tabId,
+          teardown: { keepSession: false, archived: action.mode === 'archive' },
+        },
+      ];
+    case 'chat.close_tabs':
+      return action.targets.map(({ tabId, mode }) => ({
+        chatId: tabId,
+        teardown: { keepSession: false, archived: mode === 'archive' },
+      }));
+    default:
+      return [];
+  }
 }
 
 /** Bookkeeping steps the daemon skipped as typed no-ops, by step. */
@@ -112,25 +192,6 @@ export const DAEMON_CHAT_ARCHIVE_REASONS: readonly string[] = [
   REASON_DISCARD_SCOPE,
   REASON_DUPLICATE_TARGET,
 ];
-
-/** The archive and delete fields the daemon does not serve that `params` sets. */
-export function unservedArchiveFields(
-  params: ArchiveParams | DeleteParams,
-): string[] {
-  const action = params.action;
-  return [
-    ...('revision' in params && params.revision !== undefined
-      ? ['revision']
-      : []),
-    // A seeded replacement needs Electron main's seed validators; a bare
-    // `replacementTabId` is served.
-    ...((action.type === 'chat.close_tab' ||
-      action.type === 'chat.close_tabs') &&
-    action.replacementTab !== undefined
-      ? ['action.replacementTab']
-      : []),
-  ];
-}
 
 /** Whether a command closes a chat into the archive, which revokes its secrets. */
 export function archiveRevokesSecrets(
@@ -278,8 +339,8 @@ function rememberedEditableTabAfterClose(
   return tabs.slice().reverse().find(isEditableTab);
 }
 
-/** The desktop's `countTurns`. */
-function countTurns(tab: PersistedTab): number {
+/** The desktop's `countTurns`; the workflow Library archive uses it too. */
+export function countTurns(tab: PersistedTab): number {
   if (tab.transcript?.userMessageCount !== undefined)
     return tab.transcript.userMessageCount;
   return tab.messages.filter((message) => message.role === 'user').length;
@@ -323,7 +384,7 @@ export interface ArchiveCommitContext {
   readonly closeBlockReason: NonNullable<
     DaemonChatArchivePorts['chatCloseBlockReason']
   >;
-  /** A bare replacement chat, as `core.chat.create` builds one. */
+  /** A validated replacement chat, as `core.chat.create` builds one. */
   readonly replacementTab: (tabId: string, createdAt: string) => PersistedTab;
 }
 
@@ -342,7 +403,10 @@ function holdsLeftoverAdmission(
     (message) =>
       message.admitting === true &&
       !committed.has(message.request.userMessageId) &&
-      !tab.messages.some(({ id }) => id === message.request.userMessageId),
+      // Preflight has metadata only. In the transaction, the selected
+      // page can also prove an admission completed after the lookup.
+      (!Object.prototype.hasOwnProperty.call(tab, 'messages') ||
+        !tab.messages.some(({ id }) => id === message.request.userMessageId)),
   );
 }
 
@@ -354,11 +418,10 @@ function holdsLeftoverAdmission(
 async function committedLeftoverAdmissions(
   ctx: ArchiveCommitContext,
   chatIds: readonly string[],
+  { runtimeByChatId }: ChatState,
 ): Promise<ReadonlySet<string>> {
   const committed = new Set<string>();
-  const { runtimeByChatId } = await ctx.repository.getState(ctx.scope, {
-    pageOnly: true,
-  });
+
   for (const chatId of chatIds)
     for (const message of runtimeByChatId[chatId]?.queuedMessages ?? [])
       if (
@@ -397,12 +460,82 @@ function closeRefusal(
     return blockReason === 'background'
       ? REASON_CLOSE_BACKGROUND_WORK
       : REASON_CLOSE_ACTIVE_WORK;
-  if (mode === 'discard_empty' && tab.messages.length > 0)
-    return REASON_DISCARD_NOT_EMPTY;
+  if (mode === 'discard_empty') {
+    // The preflight uses index counts. Always recheck the selected
+    // transcript inside the transaction before discarding anything.
+    const count = Object.prototype.hasOwnProperty.call(tab, 'messages')
+      ? tab.messages.length
+      : (tab.transcript?.messageCount ?? tab.transcript?.committedMessageCount);
+    if (count === undefined || count > 0) return REASON_DISCARD_NOT_EMPTY;
+  }
   // Served scopes are never the plan-explore, code-review or pipeline editor
   // sentinels (their surfaces refuse first), so a used chat never discards.
   if (mode === 'discard') return REASON_DISCARD_SCOPE;
   return null;
+}
+
+/**
+ * Reject invalid or busy batches before asking main to close delegation
+ * scopes. The owner can call back into the daemon, so never wait for it under
+ * the repository lock. Both commits recheck the targets inside the transaction.
+ */
+export async function prepareChatClose(
+  ctx: ArchiveCommitContext,
+  action: DeleteAction | Extract<ArchiveAction, { type: 'chat.archive_tab' }>,
+  prepare: DaemonChatArchivePorts['prepareClose'],
+): Promise<ArchiveCommitOutcome> {
+  const targets =
+    action.type === 'chat.close_tabs'
+      ? action.targets
+      : [
+          {
+            tabId: action.tabId,
+            mode:
+              action.type === 'chat.archive_tab'
+                ? ('archive' as const)
+                : action.mode,
+          },
+        ];
+  const ids = targets.map(({ tabId }) => tabId);
+  const state = await ctx.repository.getState(ctx.scope);
+  const committed = await committedLeftoverAdmissions(ctx, ids, state);
+  const revision = state.tabsFile.revision ?? 0;
+  if (new Set(ids).size !== ids.length)
+    return { revision, outcome: 'rejected', reason: REASON_DUPLICATE_TARGET };
+  const tabs = new Map(state.tabsFile.tabs.map((tab) => [tab.id, tab]));
+  for (const { tabId, mode } of targets) {
+    const tab = tabs.get(tabId);
+    if (!tab)
+      return {
+        revision,
+        outcome: 'not_found',
+        ...(action.type === 'chat.close_tabs' && { entityId: tabId }),
+      };
+    const reason = closeRefusal(ctx, state, tab, mode, committed);
+    if (reason) return { revision, outcome: 'rejected', reason };
+  }
+  const replacementId =
+    action.type === 'chat.archive_tab' ? undefined : action.replacementTabId;
+  if (
+    replacementId &&
+    ids.length === state.tabsFile.tabs.length &&
+    (await ctx.repository.hasRemovedTab(ctx.scope, replacementId))
+  )
+    return { revision, outcome: 'rejected' };
+  const blocked = await prepare?.(
+    ctx.scope,
+    ids,
+    action.type === 'chat.archive_tab' && action.keepSession === true,
+  );
+  const prepared: ArchiveCommitContext = {
+    ...ctx,
+    closeBlockReason: (projectId, worktreeId, chatId) =>
+      blocked?.get(chatId) ??
+      ctx.closeBlockReason(projectId, worktreeId, chatId),
+  };
+  return action.type === 'chat.close_tabs'
+    ? commitCloseTabs(prepared, action, committed)
+    : commitCloseTab(prepared, action, committed);
 }
 
 /** The archive entry a close writes, as the desktop's. */
@@ -488,12 +621,13 @@ function successorMutations(
  * `chat.archive_tab` and `chat.close_tab`: the desktop's `closeTab` for a
  * non-workflow scope, in one transaction.
  */
-export async function commitCloseTab(
+async function commitCloseTab(
   ctx: ArchiveCommitContext,
   action: Extract<
     ArchiveAction | DeleteAction,
     { type: 'chat.archive_tab' } | { type: 'chat.close_tab' }
   >,
+  committed: ReadonlySet<string>,
 ): Promise<ArchiveCommitOutcome> {
   const tabId = action.tabId;
   const mode = action.type === 'chat.archive_tab' ? 'archive' : action.mode;
@@ -503,10 +637,9 @@ export async function commitCloseTab(
   const archivedAtIso =
     archivedAt === undefined ? undefined : new Date(archivedAt).toISOString();
   const verdict: Verdict = { outcome: 'applied' };
-  const committed = await committedLeftoverAdmissions(ctx, [tabId]);
   const commit = await ctx.repository.transactWith(
     ctx.scope,
-    (state) => {
+    (state, _revision, context) => {
       verdict.outcome = 'applied';
       verdict.reason = undefined;
       const tab = state.tabsFile.tabs.find(({ id }) => id === tabId);
@@ -518,6 +651,15 @@ export async function commitCloseTab(
       if (refusal !== null) {
         verdict.outcome = 'rejected';
         verdict.reason = refusal;
+        return [];
+      }
+      if (
+        action.type === 'chat.close_tab' &&
+        action.replacementTabId &&
+        state.tabsFile.tabs.length === 1 &&
+        context.hasRemovedTab(action.replacementTabId)
+      ) {
+        verdict.outcome = 'rejected';
         return [];
       }
       return [
@@ -562,9 +704,10 @@ export async function commitCloseTab(
 }
 
 /** `chat.close_tabs`: the desktop's `closeTabs` for a non-workflow scope. */
-export async function commitCloseTabs(
+async function commitCloseTabs(
   ctx: ArchiveCommitContext,
   action: Extract<DeleteAction, { type: 'chat.close_tabs' }>,
+  committed: ReadonlySet<string>,
 ): Promise<ArchiveCommitOutcome> {
   const archivedAt = ctx.now();
   const archivedAtIso = action.targets.some(({ mode }) => mode === 'archive')
@@ -574,13 +717,9 @@ export async function commitCloseTabs(
     outcome: 'applied',
     entityId: action.targets[0]?.tabId,
   };
-  const committed = await committedLeftoverAdmissions(
-    ctx,
-    action.targets.map(({ tabId }) => tabId),
-  );
   const commit = await ctx.repository.transactWith(
     ctx.scope,
-    (state) => {
+    (state, _revision, context) => {
       verdict.outcome = 'applied';
       verdict.reason = undefined;
       verdict.entityId = action.targets[0]?.tabId;
@@ -610,6 +749,14 @@ export async function commitCloseTabs(
         mutations.push({ type: 'tab.removed', tabId: target.tabId });
         if (target.mode === 'archive')
           mutations.push(archiveEntry(state, tab, archivedAt, false));
+      }
+      if (
+        action.replacementTabId &&
+        closed.size === state.tabsFile.tabs.length &&
+        context.hasRemovedTab(action.replacementTabId)
+      ) {
+        verdict.outcome = 'rejected';
+        return [];
       }
       const previousActiveIndex = state.tabsFile.tabs.findIndex(
         ({ id }) => id === state.tabsFile.activeTabId,
@@ -754,10 +901,12 @@ export function createDaemonChatArchiveEffects(
   };
   const bookkeeping: ChatArchiveBookkeepingPort = {
     // The search index follows the committed archive through the chat
-    // search engine's commit projection; the Ledger lives in Electron main.
-    recordChatArchived: () => {
-      skipped.ledgerHandback += 1;
-    },
+    // search engine's commit projection. Main submits the Ledger intent.
+    recordChatArchived:
+      ports.recordChatArchived ??
+      (() => {
+        skipped.ledgerHandback += 1;
+      }),
     cancelArchivedChatDeferredToolsReload: () => {
       skipped.deferredToolsReloadCancel += 1;
     },

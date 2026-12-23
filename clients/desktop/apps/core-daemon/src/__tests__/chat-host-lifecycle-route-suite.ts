@@ -24,6 +24,13 @@ import {
   STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
+import {
+  WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
+  WorkerPipelineOwnerRequestSchema,
+} from '@canopy/protocol/canopy-core';
+import { createPipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline/execution/owner-channel';
+import { createDaemonChatCloseHooks } from '../chat-host-close-hooks';
+import type { DaemonChatArchivePorts } from '../chat-host-archive';
 import { IN_PROCESS_ROWS } from './agent-host-ownership-fixtures';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import {
@@ -167,10 +174,12 @@ async function withLifecycle(
   dataRoot: string,
   ownership: readonly StorageOwnershipRow[],
   run: (host: {
+    archive: (params: unknown, commandId: string) => Promise<unknown>;
     call: (params: unknown, commandId: string) => Promise<unknown>;
     create: (params: unknown, commandId: string) => Promise<unknown>;
     repository: () => Repository | undefined;
     host: DaemonChatHost;
+    close: (action: Record<string, unknown>, id: string) => Promise<unknown>;
   }) => Promise<void>,
   seamsOverride?: Partial<DaemonChatHostSeams>,
 ): Promise<void> {
@@ -210,10 +219,18 @@ async function withLifecycle(
   try {
     await host.service.start?.(signal);
     await run({
+      archive: (params, commandId) =>
+        handler('core.chat.archive')(params, peerContext(commandId)),
       call: (params, commandId) =>
         handler('core.chat.update')(params, peerContext(commandId)),
       create: (params, commandId) =>
         handler('core.chat.create')(params, peerContext(commandId)),
+      close: (action, id) =>
+        handler(
+          action.type === 'chat.archive_tab'
+            ? 'core.chat.archive'
+            : 'core.chat.delete',
+        )(update(id, action), peerContext(id)),
       repository: () => host.repository(),
       host,
     });
@@ -332,6 +349,48 @@ async function seedPromotedChat(dataRoot: string): Promise<void> {
   }
 }
 
+/** Exercise a desktop owner against the same daemon repository as S28. */
+export async function withDaemonChatClose(
+  archive: DaemonChatArchivePorts,
+  dataRoot: string,
+  run: (fixture: {
+    target: { projectId: string; worktreeId: string; chatId: string };
+    read: () => Promise<{
+      revision: number;
+      tabs: string[];
+      archived: string[];
+    }>;
+    close: (id: string) => Promise<unknown>;
+  }) => Promise<void>,
+): Promise<void> {
+  await seedWorkspace(dataRoot);
+  await withLifecycle(
+    dataRoot,
+    allDaemonRows(),
+    async ({ create, close, repository }) => {
+      const repo = repository();
+      if (!repo) throw new Error('Expected composed repository');
+      await create(
+        update('create-a', { type: 'chat.create_tab', tabId: 'a' }),
+        'create-a',
+      );
+      await run({
+        target: { ...SCOPE, chatId: 'a' },
+        read: async () => {
+          const state = await repo.getState(SCOPE);
+          return {
+            revision: await repo.getRevision(SCOPE),
+            tabs: state.tabsFile.tabs.map(({ id }) => id),
+            archived: state.archivesFile.archived.map(({ tab }) => tab.id),
+          };
+        },
+        close: (id) => close({ type: 'chat.archive_tab', tabId: 'a' }, id),
+      });
+    },
+    { archive },
+  );
+}
+
 export function registerChatHostLifecycleRouteSuite(): void {
   posix('CAN-9199 S28: daemon chat create and update completion', () => {
     let dataRoot: string;
@@ -345,6 +404,250 @@ export function registerChatHostLifecycleRouteSuite(): void {
 
     afterEach(async () => {
       await rm(dataRoot, { recursive: true, force: true });
+    });
+
+    it.each(['close-last', 'close-all'])(
+      'CAN-9908 commits the resolved replacement in the %s revision',
+      async (kind) => {
+        const prepareClose = jest.fn().mockResolvedValue(new Map());
+        await withLifecycle(
+          dataRoot,
+          allDaemonRows(),
+          async ({ create, close, repository }) => {
+            const repo = repository();
+            if (!repo) throw new Error('Expected composed repository');
+            const ids = kind === 'close-last' ? ['a'] : ['a', 'b'];
+            for (const tabId of ids) {
+              const id = 'create-' + tabId;
+              await create(update(id, { type: 'chat.create_tab', tabId }), id);
+            }
+            const before = await repo.getRevision(SCOPE);
+            const settings = {
+              title: 'Resolved',
+              providerType: 'codex',
+              model: 'gpt-5',
+              modelConfig: { thinkingLevel: 'high' },
+              planMode: true,
+              proposalMode: 'required',
+              interfaceMode: 'canopy',
+              selectedRepoId: 'repo',
+              approvalMode: 'ask',
+              deferredToolsAllowed: false,
+              pluginSelections: {
+                collectionIds: ['tools'],
+                skillRefs: [
+                  {
+                    sourceId: 'team',
+                    skillName: 'build',
+                    owner: { type: 'organization', organizationId: 'org' },
+                  },
+                ],
+                pluginRefs: [],
+                mcpServerRefs: [],
+              },
+              ...(kind === 'close-last'
+                ? {
+                    aiCreditsRouting: {
+                      active: true,
+                      scope: 'persistent',
+                      activatedAt: NOW,
+                    },
+                  }
+                : { subscriptionBillingOverride: true }),
+            };
+            const replacementTab = {
+              type: 'chat.create_tab',
+              tabId: 'next',
+              ...settings,
+            };
+            const action = {
+              ...(kind === 'close-last'
+                ? { type: 'chat.close_tab', tabId: 'a', mode: 'archive' }
+                : {
+                    type: 'chat.close_tabs',
+                    targets: ids.map((tabId) => ({
+                      tabId,
+                      mode: tabId === 'a' ? 'archive' : 'discard_empty',
+                    })),
+                  }),
+              replacementTabId: 'next',
+              replacementTab,
+            };
+            await expect(close(action, kind)).resolves.toMatchObject({
+              outcome: 'applied',
+              revision: before + 1,
+            });
+            await expect(close(action, kind)).resolves.toMatchObject({
+              outcome: 'already_applied',
+              revision: before + 1,
+            });
+            expect(prepareClose).toHaveBeenCalledTimes(1);
+            expect(prepareClose).toHaveBeenCalledWith(SCOPE, ids, false);
+            const state = await repo.getState(SCOPE, { chatIds: ['next'] });
+            expect(state.tabsFile).toMatchObject({
+              activeTabId: 'next',
+              tabs: [{ id: 'next', messages: [], ...settings }],
+            });
+            expect(
+              state.archivesFile.archived.map(({ tab }) => tab.id),
+            ).toEqual(['a']);
+            expect(await repo.getRevision(SCOPE)).toBe(before + 1);
+          },
+          {
+            archive: {
+              prepareClose,
+              revokeClosedChatSecrets: () => Promise.resolve(),
+            },
+          },
+        );
+      },
+    );
+
+    it('CAN-9908 refuses invalid replacements before prepare and aborts a manual archive on delegation cleanup failure', async () => {
+      const owner = createPipelineOwnerChannel();
+      jest.spyOn(owner, 'ownerSubscribed').mockReturnValue(true);
+      jest.spyOn(owner.broker, 'servesOwner').mockReturnValue(true);
+      const raise = jest
+        .spyOn(owner.broker, 'raiseOwner')
+        .mockRejectedValue(new Error('scope still active'));
+      const hooks = createDaemonChatCloseHooks({ owner, dataRoot });
+      try {
+        await withLifecycle(
+          dataRoot,
+          allDaemonRows(),
+          async ({ create, close, repository }) => {
+            const repo = repository();
+            if (!repo) throw new Error('Expected composed repository');
+            await create(
+              update('create-a', { type: 'chat.create_tab', tabId: 'a' }),
+              'create-a',
+            );
+            const before = await repo.getRevision(SCOPE);
+            const base = {
+              type: 'chat.close_tab',
+              tabId: 'a',
+              mode: 'archive',
+              replacementTabId: 'next',
+            };
+            for (const [index, extra] of [
+              { tabId: 'mismatch' },
+              { seedTab: { messages: [] } },
+              { seedFileRef: { fileRootId: 'root', relativePath: 'file' } },
+              { approvalMode: 'invalid' },
+              { pluginSelections: { bad: true } },
+              { modelConfig: { thinkingLevel: 'bad' } },
+              { aiCreditsRouting: { active: true } },
+            ].entries()) {
+              await expect(
+                close(
+                  {
+                    ...base,
+                    replacementTab: {
+                      type: 'chat.create_tab',
+                      tabId: 'next',
+                      ...extra,
+                    },
+                  },
+                  'invalid-' + String(index),
+                ),
+              ).rejects.toMatchObject({
+                payload: {
+                  kind:
+                    'approvalMode' in extra || 'modelConfig' in extra
+                      ? 'invalid_argument'
+                      : 'capability_unavailable',
+                },
+              });
+            }
+            expect(raise).not.toHaveBeenCalled();
+            for (const keepSession of [false, true]) {
+              await expect(
+                close(
+                  { type: 'chat.archive_tab', tabId: 'a', keepSession },
+                  'archive-' + String(keepSession),
+                ),
+              ).rejects.toMatchObject({
+                payload: { details: { reason: 'close_hooks_unavailable' } },
+              });
+              expect(raise.mock.calls.at(-1)?.[0].request).toMatchObject({
+                action: 'owner.chat.close.prepare',
+                chatIds: ['a'],
+                keepSession,
+              });
+            }
+            expect(raise).toHaveBeenCalledTimes(2);
+            expect(await repo.getRevision(SCOPE)).toBe(before);
+            expect((await repo.getState(SCOPE)).archivesFile.archived).toEqual(
+              [],
+            );
+          },
+          { archive: hooks.ports },
+        );
+      } finally {
+        hooks.close();
+      }
+    });
+
+    it('CAN-9908 retries only the unsettled worktree for equal chat IDs across subscriptions', async () => {
+      const owner = createPipelineOwnerChannel();
+      const hooks = createDaemonChatCloseHooks({ owner, dataRoot });
+      const a = { ...SCOPE, chatId: 'same' };
+      const b = { ...a, worktreeId: 'other' };
+      const seen: string[] = [];
+      const kind = 'owner.chat.close.revokeSecrets';
+      const subscribe = async (): Promise<void> => {
+        const stop = await owner.handlers.streams[
+          'worker.pipeline.hostRequests'
+        ](
+          {
+            serves: [
+              { kind, revision: WORKER_PIPELINE_OWNER_SERVED_REVISIONS[kind] },
+            ],
+          },
+          peerContext('revocations'),
+          {
+            emit: (item) => {
+              if ('withdrawn' in item) return null;
+              const request = WorkerPipelineOwnerRequestSchema.parse(
+                item.request,
+              );
+              if (request.action !== kind)
+                throw new Error('Expected revocation');
+              seen.push(request.worktreeId);
+              const revoked = seen.length !== 2;
+              queueMicrotask(() =>
+                owner.broker.respond(item.executionId, item.requestId, {
+                  status: 'owner',
+                  value: { kind: 'chat.close.revokeSecrets', revoked },
+                }),
+              );
+              return { daemonEpoch: 'close', sequence: seen.length };
+            },
+            end: () => undefined,
+          },
+        );
+        try {
+          await hooks.retryPending();
+        } finally {
+          if (typeof stop === 'function') stop();
+        }
+      };
+      try {
+        await expect(hooks.ports.revokeClosedChatSecrets?.(a)).rejects.toThrow(
+          'secret_revocation_pending',
+        );
+        await expect(hooks.ports.revokeClosedChatSecrets?.(b)).rejects.toThrow(
+          'secret_revocation_pending',
+        );
+        hooks.bindChatOpen(() => Promise.resolve(false));
+        await subscribe();
+        expect(seen).toEqual([a.worktreeId, b.worktreeId]);
+        await subscribe();
+        await subscribe();
+        expect(seen).toEqual([a.worktreeId, b.worktreeId, b.worktreeId]);
+      } finally {
+        hooks.close();
+      }
     });
 
     it('pins the served actions, the served patch fields and what each refused action needs', () => {
@@ -962,6 +1265,140 @@ export function registerChatHostLifecycleRouteSuite(): void {
         expect(portWithout('chat_storage_manifests')).toBeUndefined();
         return Promise.resolve();
       });
+    });
+
+    it('CAN-9908 serves archive mark-read, mark-all-read and restore over the real repository without close hooks', async () => {
+      await withLifecycle(
+        dataRoot,
+        allDaemonRows(),
+        async ({ archive, call, repository }) => {
+          const repo = repository();
+          if (!repo) throw new Error('Expected composed repository');
+          await seedChat(repo);
+          const archivedAt = new Date(NOW).toISOString();
+          await repo.transact(
+            SCOPE,
+            [
+              {
+                type: 'archive.upserted',
+                entry: {
+                  tab: {
+                    id: 'arch-1',
+                    title: 'Archived one',
+                    createdAt: archivedAt,
+                    messages: [],
+                    providerType: 'claude',
+                  },
+                  archivedAt,
+                  turnCount: 1,
+                  unread: true,
+                },
+              },
+              {
+                type: 'archive.upserted',
+                entry: {
+                  tab: {
+                    id: 'arch-2',
+                    title: 'Archived two',
+                    createdAt: archivedAt,
+                    messages: [],
+                    providerType: 'claude',
+                  },
+                  archivedAt,
+                  turnCount: 2,
+                  unread: true,
+                },
+              },
+            ],
+            { source: 'renderer-command', mutationId: 'can9908-seed-archives' },
+          );
+
+          // Single-entry mark-archive-read clears only the targeted entry and replays idempotently.
+          await expect(
+            call(
+              update('can9908-mark-one', {
+                type: 'chat.mark_archive_read',
+                archiveEntryId: 'arch-1',
+                unread: false,
+              }),
+              'can9908-mark-one',
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          await expect(
+            call(
+              update('can9908-mark-one', {
+                type: 'chat.mark_archive_read',
+                archiveEntryId: 'arch-1',
+                unread: false,
+              }),
+              'can9908-mark-one',
+            ),
+          ).resolves.toMatchObject({ outcome: 'already_applied' });
+          const afterOne = await repo.getState(SCOPE);
+          expect(
+            afterOne.archivesFile.archived.map((entry) => [
+              entry.tab.id,
+              Boolean(entry.unread),
+            ]),
+          ).toEqual([
+            ['arch-2', true],
+            ['arch-1', false],
+          ]);
+
+          // Mark-all-archives-read clears remaining unread entries and becomes a no-op once all are read.
+          await expect(
+            call(
+              update('can9908-mark-all', {
+                type: 'chat.mark_all_archives_read',
+              }),
+              'can9908-mark-all',
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          await expect(
+            call(
+              update('can9908-mark-all-again', {
+                type: 'chat.mark_all_archives_read',
+              }),
+              'can9908-mark-all-again',
+            ),
+          ).resolves.toMatchObject({ outcome: 'already_applied' });
+          const afterAll = await repo.getState(SCOPE);
+          expect(
+            afterAll.archivesFile.archived.every((entry) => !entry.unread),
+          ).toBe(true);
+
+          // Restore-archive commits without requiring close hooks or secret revocation.
+          await expect(
+            archive(
+              update('can9908-restore', {
+                type: 'chat.restore_archive',
+                archiveEntryId: 'arch-1',
+              }),
+              'can9908-restore',
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied', entityId: 'arch-1' });
+          await expect(
+            archive(
+              update('can9908-restore', {
+                type: 'chat.restore_archive',
+                archiveEntryId: 'arch-1',
+              }),
+              'can9908-restore',
+            ),
+          ).resolves.toMatchObject({
+            outcome: 'already_applied',
+            entityId: 'arch-1',
+          });
+          const afterRestore = await repo.getState(SCOPE);
+          expect(afterRestore.tabsFile.activeTabId).toBe('arch-1');
+          expect(afterRestore.tabsFile.tabs.map((t) => t.id)).toContain(
+            'arch-1',
+          );
+          expect(
+            afterRestore.archivesFile.archived.map((e) => e.tab.id),
+          ).toEqual(['arch-2']);
+        },
+      );
     });
 
     it('CAN-9909 B1: refuses each of its 21 chat-state calls typed, as a rejection, with no repository', async () => {

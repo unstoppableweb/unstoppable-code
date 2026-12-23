@@ -148,8 +148,13 @@ async function openPosix(
   const { signal: sig, fs = DEF_FS } = o;
   const { open: op, openAt: oa } = fs;
   if (!op || (p === 'darwin' && !oa) || sig?.aborted) return null;
+  // Linux ancestors above the root only anchor the next lookup.
+  const parts = p === 'linux' ? r.realPath.split('/').filter(Boolean) : [];
   const f0 = p === 'darwin' ? r.realPath : '/';
-  const o0 = callP(() => op(f0, tr.posixDirOpenFlags(p)));
+  const fl0 = parts.length
+    ? tr.LINUX_ANCESTOR_DIR_OPEN_FLAGS
+    : tr.posixDirOpenFlags(p);
+  const o0 = callP(() => op(f0, fl0));
   const d0 = await raceAbort(o0, sig, closeL);
   if (!d0) return null;
   let dir: FH = d0;
@@ -167,10 +172,15 @@ async function openPosix(
   };
   let handedOff = false;
   try {
-    // Linux ancestors above the root are only a walk; drop them as we go.
-    const parts = p === 'linux' ? r.realPath.split('/').filter(Boolean) : [];
-    for (const s of parts) {
-      const nx = await step(s, POSIX_RELATIVE_DIR_OPEN_FLAGS);
+    // Drop each ancestor as we go; the root itself opens readable.
+    for (const [i, s] of parts.entries()) {
+      const isRoot = i + 1 === parts.length;
+      const nx = await step(
+        s,
+        isRoot
+          ? POSIX_RELATIVE_DIR_OPEN_FLAGS
+          : tr.LINUX_ANCESTOR_DIR_OPEN_FLAGS,
+      );
       if (!nx) return null;
       const prev = dir;
       dir = nx;

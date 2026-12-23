@@ -372,6 +372,7 @@ export function ArtifactTile({
   const open = (
     <ControlButton
       presentation="card-open"
+      appearance={{}}
       onClick={onOpen}
       aria-label={SHARED_ARTIFACT_COPY.galleryOpenLabel(artifact.title)}
       data-testid={`${testId}-open`}

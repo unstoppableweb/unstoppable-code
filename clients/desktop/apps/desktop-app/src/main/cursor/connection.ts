@@ -39,6 +39,15 @@ import {
   type CursorRuntimeEnvironmentOptions,
 } from '@canopy/desktop-shared/node/cursor/runtime-environment';
 import { runCursorRuntimeCommand } from '@canopy/desktop-shared/node/cursor/runtime-process';
+import { cursorStatusHidesExpiredLogin } from '@canopy/core-platform/cursor-credentials';
+import { isRecord } from '../lib/type-guards';
+import {
+  beginCursorSignInObservation,
+  isCursorSignInObservationCurrent,
+  peekCursorSignInRequired,
+  recordCursorSignIn,
+  settleCursorSignIn,
+} from './sign-in-state';
 import { cursorConnectionStatus } from './runtime-status';
 import {
   beginDaemonOwnedTransition,
@@ -337,6 +346,10 @@ async function connectCursorImpl(
       account: signIn.account,
     };
     if (generation === accountGeneration) {
+      // A new generation for the new sign-in: work that started under the
+      // expired login, such as a turn's late refusal, can't revoke it.
+      accountGeneration += 1;
+      recordCursorSignIn(false);
       cachedAccount = { account: signIn.account, readAt: Date.now() };
       confirmCursorAccount(signIn.account, 'in_app');
     }
@@ -468,19 +481,29 @@ function parseCursorSignIn(result: {
   return { state: 'signed-in', account: { email } };
 }
 
+/**
+ * A browser login the CLI reports as authenticated but whose stored token has
+ * expired reads as signed out (CAN-9418), so Connect signs in again instead of
+ * keeping a token every ACP session refuses.
+ */
 async function readCursorSignIn(
   launch: CursorLaunch,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
 ): Promise<CursorSignIn> {
-  return parseCursorSignIn(
-    await runCursorRuntimeCommand(
-      launch,
-      ['status', '--format', 'json'],
-      env,
-      AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
-    ),
+  const result = await runCursorRuntimeCommand(
+    launch,
+    ['status', '--format', 'json'],
+    env,
+    AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
   );
+  const signIn = parseCursorSignIn(result);
+  if (signIn.state !== 'signed-in') return signIn;
+  const status: unknown = JSON.parse(result.stdout);
+  return isRecord(status) &&
+    (await cursorStatusHidesExpiredLogin(status, env, signal))
+    ? { state: 'signed-out', account: null }
+    : signIn;
 }
 
 /** How long the CLI's browser sign-in may wait for the person. */
@@ -674,6 +697,19 @@ export function getCursorAccountGeneration(): number {
   return accountGeneration;
 }
 
+/**
+ * Drops the cached account read once a newer observation settled the login,
+ * so the next account-dependent action asks core-daemon again. With
+ * `signedOutOnly`, only a cached signed-out answer is dropped. The account
+ * identity generation is unchanged: an expired login found by a probe or a
+ * turn must not cancel a sign-in in progress or the delegations authorized
+ * for the current account.
+ */
+export function forgetCachedCursorAccount(signedOutOnly: boolean): void {
+  if (!signedOutOnly || cachedAccount?.account === null)
+    cachedAccount = undefined;
+}
+
 export function invalidateCursorAccountCache(): void {
   cachedAccount = undefined;
   accountGeneration += 1;
@@ -691,21 +727,45 @@ const DAEMON_ACCOUNT_READ_TIMEOUT_MS = 65_000;
  */
 export async function readCursorAccount(
   signal: AbortSignal,
+  options: { readonly fresh?: boolean } = {},
 ): Promise<CursorAccount | null> {
-  if (cachedAccount && Date.now() - cachedAccount.readAt < ACCOUNT_CACHE_MS)
+  if (
+    options.fresh !== true &&
+    cachedAccount &&
+    Date.now() - cachedAccount.readAt < ACCOUNT_CACHE_MS
+  )
     return cachedAccount.account;
   const generation = accountGeneration;
+  // Anything that observed the login after this read started (another read,
+  // a discovery, a refusal, a sign-in) is newer than its answer.
+  const observation = beginCursorSignInObservation();
   const result = await queryCursorConnectionOnDaemon(
     'core.cursor.connection.account.get',
     {},
     signal,
     { timeoutMs: DAEMON_ACCOUNT_READ_TIMEOUT_MS },
   );
-  if (generation === accountGeneration) {
-    cachedAccount = { account: result.account, readAt: Date.now() };
-    confirmCursorAccount(result.account, 'read');
+  // An account without an email is the CLI's "logged in (unable to fetch
+  // user details)", which an expired login also reports: inconclusive. While
+  // a confirmed expiry stands, it reads as signed out, so Settings and the
+  // pickers agree; only an account with an email, a fresh discovery or a
+  // sign-in restores a signed-in account.
+  const account =
+    result.account !== null &&
+    !result.account.email &&
+    peekCursorSignInRequired()
+      ? null
+      : result.account;
+  if (
+    generation === accountGeneration &&
+    isCursorSignInObservationCurrent(observation)
+  ) {
+    cachedAccount = { account, readAt: Date.now() };
+    if (result.account === null) settleCursorSignIn(observation, true);
+    else if (result.account.email) settleCursorSignIn(observation, false);
+    confirmCursorAccount(account, 'read');
   }
-  return result.account;
+  return account;
 }
 
 async function revokeCursorDelegations(): Promise<void> {
@@ -834,6 +894,10 @@ async function changeCursorAccountImpl(
       account: signIn.account,
     };
     if (generation === accountGeneration) {
+      // A new generation for the new sign-in: work that started under the
+      // expired login, such as a turn's late refusal, can't revoke it.
+      accountGeneration += 1;
+      recordCursorSignIn(false);
       cachedAccount = { account: signIn.account, readAt: Date.now() };
       confirmCursorAccount(signIn.account, 'in_app');
     }

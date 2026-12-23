@@ -7,7 +7,7 @@ import type {
 import {
   McpRemovalCandidatesResultSchema,
   InspectMcpRemovalResultSchema,
-  ForceMcpRemovalResultSchema,
+  ForceMcpRemovalWindowResultSchema,
   type InspectMcpRemovalRequest,
   type ForceMcpRemovalRequest,
 } from '@canopy/protocol/mcp-removal';
@@ -952,7 +952,7 @@ export function createDesktopCanopyClient(
                 await window.mcpServers.inspectRemoval(request),
               ),
             force: async (request: ForceMcpRemovalRequest) =>
-              ForceMcpRemovalResultSchema.parse(
+              ForceMcpRemovalWindowResultSchema.parse(
                 await window.mcpServers.forceRemoval(request),
               ),
           },

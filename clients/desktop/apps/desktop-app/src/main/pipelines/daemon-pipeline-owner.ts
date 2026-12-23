@@ -105,7 +105,7 @@ export async function runPipelineAdvisorInDaemon(
   // agent owner subscription; open it first, as every daemon helper request
   // does, so the first turn is not refused for want of an owner.
   try {
-    await ensureDaemonAgentOwnerSettlement(() => true);
+    await ensureDaemonAgentOwnerSettlement(() => true, { forHelper: true });
   } catch (error) {
     if (isDaemonOwnerUnavailable(error) || daemonUnreachableReason(error))
       return { served: false };

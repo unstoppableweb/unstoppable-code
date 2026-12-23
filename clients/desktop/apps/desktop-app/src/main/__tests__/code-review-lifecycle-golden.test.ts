@@ -1,5 +1,11 @@
 // Persistence contract: real registry, state writer, service lifecycle and V2
 // repository; only producer teardown and derived/host sidecars are replaced.
+import {
+  createChatScopeDeletion,
+  setChatScopeDeletionForTests,
+  type ChatScopeDeletion,
+} from '../canopy-runtime/daemon-chat-scope-queue-deletion';
+import { createChatScopeRoute } from '../canopy-runtime/daemon-chat-scope-route';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import {
@@ -152,6 +158,24 @@ let root: string;
 let fixture: ChatStateServiceFixture;
 let priorRoot: string | undefined;
 
+/**
+ * The scope deletion an admitted in-process chat state service gives
+ * (daemon-chat-scope-queue-deletion.ts `createChatScopeDeletion`), over
+ * `service`: nothing is refused before its own deletion.
+ */
+function serviceScopeDeletion(
+  service: chatService.ChatStateService,
+): ChatScopeDeletion {
+  return {
+    runWithScopeDeletion: (scope, operation) =>
+      service.runWithScopeDeletion(scope, operation),
+    runWithScopeDeletionLifecycle: (scope, operation) =>
+      service.runWithScopeDeletionLifecycle(scope, operation),
+    deleteScope: (scope) => service.deleteScope(scope),
+    assertScopeDeletable: (): void => undefined,
+  };
+}
+
 beforeEach(async () => {
   priorRoot = process.env.CANOPY_DATA_DIR;
   root = mkdtempSync(join(tmpdir(), 'review-lifecycle-'));
@@ -162,9 +186,15 @@ beforeEach(async () => {
   jest
     .spyOn(chatService, 'getChatStateService')
     .mockReturnValue(fixture.service);
+  // CAN-9909 (#15038): review retire and keep delete through
+  // getChatScopeDeletion(); it reaches the fixture's service, as an admitted
+  // in-process service would (worktree-data-cleanup-hold-golden injects the
+  // same way).
+  setChatScopeDeletionForTests(serviceScopeDeletion(fixture.service));
   teardown = (): Promise<void> => Promise.resolve();
 });
 afterEach(async () => {
+  setChatScopeDeletionForTests();
   fixture.service.disposeTurnHandoff();
   await fixture.dispose();
   jest.restoreAllMocks();
@@ -3864,8 +3894,6 @@ describe('core.review.get equivalence, Electron main and the daemon (CAN-8939)',
 
 describe('review retirement under the daemon route (CAN-9909 8a-H SC-5a)', () => {
   it('wipes a registered review scope through the daemon fence, then removes its registry row, on win32 too', async () => {
-    const { createChatScopeRoute } =
-      await import('../canopy-runtime/daemon-chat-scope-route');
     const calls: [string, unknown][] = [];
     const write = ((operation, params, attempt) => {
       attempt.markReached();
@@ -3882,17 +3910,31 @@ describe('review retirement under the daemon route (CAN-9909 8a-H SC-5a)', () =>
         removedChatIds: wipe ? ['chat-1'] : [],
       });
     }) as DaemonChatScopeWrite;
+    const scopeRoute = createChatScopeRoute({
+      route: () => 'daemon',
+      platform: () => 'win32',
+      daemon: write,
+      workspaceType: () => null,
+    });
     const routed = new chatService.ChatStateService({
       repository: fixture.repository,
-      scopeRoute: createChatScopeRoute({
-        route: () => 'daemon',
-        platform: () => 'win32',
-        daemon: write,
-        workspaceType: () => null,
-      }),
+      scopeRoute,
       revokeScopeSecrets: (): Promise<void> => Promise.resolve(),
     });
     jest.spyOn(chatService, 'getChatStateService').mockReturnValue(routed);
+    // CAN-9909 (#15038): under the daemon route main admits no chat state
+    // service, so review retirement takes production's daemon deletion over
+    // this route. The compiled rows keep chats in process (CAN-6995 Path 2),
+    // so the test says no service is admitted.
+    jest
+      .spyOn(chatService, 'getAdmittedChatStateService')
+      .mockReturnValue(null);
+    setChatScopeDeletionForTests(
+      createChatScopeDeletion({
+        route: () => scopeRoute,
+        revokeScopeSecrets: (): Promise<void> => Promise.resolve(),
+      }),
+    );
     const current = buildCodeReviewScopeKey(owner.projectId, owner.worktreeId);
     await registerCodeReviewTarget(current, owner);
     expect(

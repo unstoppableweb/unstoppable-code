@@ -62,8 +62,6 @@ export const routingAttemptOf: Billing['routingAttemptOf'] = (...args) =>
   billing().routingAttemptOf(...args);
 export const resolveOrgGatewayCredential: Billing['resolveOrgGatewayCredential'] =
   (...args) => billing().resolveOrgGatewayCredential(...args);
-export const markOrgGatewayCredentialRejected: Billing['markOrgGatewayCredentialRejected'] =
-  (...args) => billing().markOrgGatewayCredentialRejected(...args);
 export const checkModelGatewayRoute: Billing['checkModelGatewayRoute'] = (
   ...args
 ) => billing().checkModelGatewayRoute(...args);

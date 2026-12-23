@@ -9,6 +9,7 @@
  * tools, never replays it, and leaves the owner's own next turn unrestricted.
  */
 import {
+  LiveShareLayoutSchema,
   LiveShareLayoutWatchItemSchema,
   LiveShareRangeReadResultSchema,
   type LiveShareRangeReadResult,
@@ -23,14 +24,30 @@ import {
   BotTriggersGetResultSchema,
   type BotTriggersGetResult,
 } from '@canopy/protocol/canopy-core';
+import type {
+  LiveShareOwnerPerson,
+  LiveShareSharedWithMeRow,
+  LiveShareViewerEvent,
+} from '@canopy/protocol/live-share';
 import { request as httpRequest } from 'node:http';
 import { z } from 'zod';
 import { LiveShareShownDevServers } from '../../live-share/dev-servers';
 import { LiveShareMediaSource } from '../../live-share/media-source';
 import { RemotePreviewProxy } from '../client/web-preview/preview-proxy';
 import { previewDestinationDeps } from '../client/web-preview/destination';
-import type { LiveShareHostList } from '../../live-share/owner-service';
+import type {
+  LiveShareHostList,
+  LiveShareOwnerService as LiveShareOwnerServiceType,
+} from '../../live-share/owner-service';
+import type { LiveShareViewerServiceOptions } from '../../live-share/viewer-service';
+import type { LiveShareSharedWithMePage } from '../../live-share/web-core-calls';
 import * as liveShare from './live-share-harness';
+import * as I1AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+import * as I1RuntimeAccess from '../../canopy-runtime/desktop-runtime-access';
+import * as I1LiveShareRoute from '../../canopy-runtime/daemon-live-share-route';
+import { LIVE_SHARE_HOST_CORE } from '../../live-share/host-core';
 import {
   WorkflowWebhookAuthority,
   WorkflowWebhookStore,
@@ -71,7 +88,7 @@ import {
 } from '../this-computer-setup';
 import { scrubHostPaths } from '../host/browser-host-paths';
 import type { RemoteControlTelemetryEvent } from '@canopy/desktop-instrumentation/pairing';
-import { randomBytes, sign } from 'node:crypto';
+import { randomBytes, randomUUID, sign } from 'node:crypto';
 import { qualifyId } from '@canopy/protocol/authority-qualified-id';
 import log from 'electron-log/main.js';
 import {
@@ -272,6 +289,8 @@ import {
   createBotSchedulesBrowserRead,
   type TargetedBotScheduleSource,
 } from '../../ipc/bot-schedules-browser-read';
+import { createBotWorkBrowserRead } from '../../ipc/bot-work-browser-read';
+import type { BotWorkListResult } from '@canopy/protocol/canopy-core';
 import { ownerFor } from '../../ipc/voice-call';
 import { interceptWebContentsSends } from '../../lib/web-contents-send';
 import {
@@ -370,6 +389,9 @@ import type * as IpcRejectionModule from '../../ipc/app-error-rejection';
 import type * as ChatStateIpcModule from '../../ipc/chat-state';
 import type * as PendingRequestsModule from '../../mcp/pending-requests';
 import type * as ChatStateFixtureModule from '../../__tests__/helpers/chat-state-service-fixture';
+import type * as DaemonChatStatePortModule from '../../canopy-runtime/core-chat-state-adapter';
+import type * as ChatIpcModule from '../../ipc/chat';
+import type * as ChatInterestModule from '../../ipc/chat-interest-registry';
 import { RemoteHostSession } from '../host/host-session';
 import * as pairedWindowChat from '../host/paired-window-chat';
 import {
@@ -6999,6 +7021,81 @@ describe('browser controller channels', () => {
     expect(host.bridge.invokes).toEqual([channel]);
   });
 
+  it("replays a phone's file:read-range download only with one worktree's strict range, never for a browser or hosted agent (CAN-9912)", async () => {
+    // The host checks the controller profile and the range arguments before
+    // replaying the read on the bridge; the document bytes route then checks
+    // the live bridge again (daemon-document-bytes-route-suite.ts).
+    const channel = IPC_CHANNELS.fileReadRange;
+    expect(channel).toBe('file:read-range');
+    expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
+    expect(MOBILE_CONTROLLER_CHANNELS).toContain(channel);
+    expect(BROWSER_CONTROLLER_CHANNELS).not.toContain(channel);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+    const request = {
+      absolutePath: '/repo/manual.pdf',
+      workspaceTarget: { projectId: 'project-1', worktreeId: 'worktree-1' },
+      offset: 0,
+      length: 1024,
+    };
+    const hub = new Hub();
+    const root = generateDeviceKeyPair();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          {
+            deviceId: root.deviceId,
+            name: 'Agents',
+            platform: 'linux',
+            kind: 'hosted',
+            publicKey: root.publicKey,
+            pairedAt: new Date(0).toISOString(),
+          },
+        ],
+      },
+    });
+    const fromPhone = await control(host, phone);
+    await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    for (const malformed of [
+      { ...request, length: 0 },
+      { ...request, offset: -1 },
+      { ...request, workspaceTarget: { projectId: 'project-1' } },
+      { ...request, allowedRoot: '/' },
+    ])
+      expect(await invokeCodeWith(fromPhone.rpc, channel, [malformed])).toBe(
+        'remote_channel_unavailable',
+      );
+    expect(host.bridge.invokes).toEqual([]);
+    expect(await invokeCodeWith(fromPhone.rpc, channel, [request])).toBe('ok');
+    expect(host.bridge.invokes).toEqual([channel]);
+    expect(host.bridge.invokeArgs).toEqual([[request]]);
+    const fromBrowser = await control(host, browser);
+    await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(await invokeCodeWith(fromBrowser.rpc, channel, [request])).toBe(
+      'remote_channel_unavailable',
+    );
+    const child = addController(hub, 'hosted');
+    const hosted = await control(
+      host,
+      child,
+      delegate(root, child.identity.publicKey, Date.now() + 60_000),
+    );
+    await hello(hosted.rpc);
+    expect(await invokeCodeWith(hosted.rpc, channel, [request])).toBe(
+      'remote_channel_unavailable',
+    );
+    expect(host.bridge.invokes).toEqual([channel]);
+  });
+
   const PICTURE_REQUEST = {
     projectId: 'project-1',
     worktreeId: 'worktree-1',
@@ -8080,6 +8177,157 @@ describe('browser controller channels', () => {
     stored = (): Promise<readonly TargetedBotScheduleSource[]> =>
       Promise.reject(new Error('context-mismatch at /Users/me/secret'));
     expect(await ask({ botId: BOT })).toEqual(unreadable);
+  });
+
+  it("serves a Bot's work record to browsers only, by the Bot's id, refusing other input without echoing it", async () => {
+    const read = IPC_CHANNELS.botWorkRead;
+    expect(BROWSER_CONTROLLER_CHANNELS).toContain(read);
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(read);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(read);
+    expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(read);
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+        ],
+      },
+    });
+    const request = { botId: 'app_advisor' };
+    const fromPhone = await control(host, phone);
+    const phoneHello = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const fromDesktop = await control(host, desktop);
+    for (const [features, rpc] of [
+      [phoneHello.features, fromPhone.rpc],
+      [(await hello(fromDesktop.rpc)).features, fromDesktop.rpc],
+    ] as const) {
+      expect(features).not.toHaveProperty('botWork');
+      expect(await invokeCodeWith(rpc, read, [request])).toBe(
+        'remote_channel_unavailable',
+      );
+    }
+    const fromBrowser = await control(host, browser);
+    const browserHello = await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(browserHello.features).toMatchObject({ botWork: true });
+    const marker = 'echo-marker-7f3a';
+    for (const args of [
+      [],
+      [{ botId: marker }],
+      [{ ...request, status: marker }],
+      [request, request],
+      [marker],
+    ]) {
+      expect(await invokeCodeWith(fromBrowser.rpc, read, args)).toBe(
+        'remote_arguments_refused',
+      );
+      const refusal: unknown = await fromBrowser.rpc
+        .request(REMOTE_METHODS.invoke, { channel: read, args })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      expect(refusal).toBeInstanceOf(RpcRemoteError);
+      expect(JSON.stringify(refusal)).not.toContain(marker);
+    }
+    expect(host.bridge.invokes).toEqual([]);
+    expect(await invokeCodeWith(fromBrowser.rpc, read, [request])).toBe('ok');
+    expect(host.bridge.invokes).toEqual([read]);
+  });
+
+  it("answers a Bot's work record read only, off while Bot work is off, and never an error", async () => {
+    let enabled = true;
+    let afterRead = (): void => undefined;
+    let reads = 0;
+    const item: BotWorkListResult['items'][number] = {
+      itemId: 'work_01hzzzzzzzzzzzzzzzzzzzzzzz',
+      title: 'Schedule the design review',
+      status: 'active',
+      summary: null,
+      doneWhen: null,
+      nextStep: "Check for Bob's reply.",
+      repeats: false,
+      nextCheckAt: '2026-12-21T10:00:00.000Z',
+      missedChecks: 0,
+      pausedBy: null,
+      updates: [
+        {
+          updateId: 'upd_01hzzzzzzzzzzzzzzzzzzzzzzz',
+          at: '2026-12-21T09:00:00.000Z',
+          by: 'host',
+          title: 'Started',
+          detail: null,
+        },
+      ],
+      links: [],
+      origin: null,
+      createdAt: '2026-12-21T09:00:00.000Z',
+      updatedAt: '2026-12-21T09:00:00.000Z',
+      closedAt: null,
+      revision: 1,
+    };
+    let stored = (): Promise<BotWorkListResult> =>
+      Promise.resolve({
+        items: [item],
+        checkIns: {
+          enabled: false,
+          offerDismissed: false,
+          activeHours: null,
+          nextDueAt: null,
+        },
+      });
+    const handler = createBotWorkBrowserRead({
+      isBrowserBridge: (event) => event.sender.id === 7,
+      isEnabled: () => enabled,
+      list: async () => {
+        reads += 1;
+        const listed = await stored();
+        afterRead();
+        return listed;
+      },
+    });
+    const ask = (request: unknown, id = 7): Promise<unknown> =>
+      handler({ sender: { id } }, request);
+    expect(await ask({ botId: 'app_advisor' })).toEqual({
+      status: 'ok',
+      items: [item],
+      checkIns: { enabled: false, offerDismissed: false, activeHours: null },
+    });
+    const unreadable = { status: 'unreadable' };
+    reads = 0;
+    // This computer's own windows and a bad request read nothing.
+    expect(await ask({ botId: 'app_advisor' }, 1)).toEqual(unreadable);
+    for (const bad of [
+      { botId: 'app_advisor', extra: 1 },
+      { botId: '../x' },
+      undefined,
+    ])
+      expect(await ask(bad)).toEqual(unreadable);
+    expect(reads).toBe(0);
+    // Off reads nothing; turned off during the read, nothing read leaves.
+    enabled = false;
+    expect(await ask({ botId: 'app_advisor' })).toEqual({ status: 'off' });
+    expect(reads).toBe(0);
+    enabled = true;
+    afterRead = (): void => {
+      enabled = false;
+    };
+    expect(await ask({ botId: 'app_advisor' })).toEqual({ status: 'off' });
+    enabled = true;
+    afterRead = (): void => undefined;
+    stored = (): Promise<BotWorkListResult> =>
+      Promise.reject(new Error('storage_failed at /Users/me/secret'));
+    expect(await ask({ botId: 'app_advisor' })).toEqual(unreadable);
   });
 
   it('announces Linux phone calls and refuses signaling when the phone flag turns off (CAN-8627)', async () => {
@@ -19234,6 +19482,14 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
  */
 const SETTLEMENT_SESSION = 'session-1';
 const SETTLEMENT_SCOPE = { projectId: 'project-1', worktreeId: 'worktree-1' };
+/**
+ * CAN-6995: the compiled rows less the two chat writer rows, as a host that
+ * keeps chats in process reads them: Electron main writes its own chats.
+ */
+const CHAT_WRITER_ROW_IDS = new Set<string>(CHAT_STORAGE_WRITER_NAMESPACES);
+const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
+  ({ id }) => !CHAT_WRITER_ROW_IDS.has(id),
+);
 const SETTLEMENT_CHAT = { ...SETTLEMENT_SCOPE, chatId: 'chat-1' };
 const SETTLEMENT_SUGGESTED: ApprovalRuleTarget = {
   kind: 'command',
@@ -19248,6 +19504,15 @@ const settlementHandlers = new Map<string, SettlementHandler>();
 const settlementBridgeIds = new Set<number>();
 /** Whether each bridge's session still holds its pairing. */
 const settlementPairingHolds = { value: true };
+/**
+ * The agent host route the settlement registry selects: in process unless a
+ * case routes chats to core-daemon (Codex p6 m2).
+ */
+const settlementRoute: { value: 'daemon' | 'in_process' } = {
+  value: 'in_process',
+};
+/** Every core-daemon session the settlement registry tried to open (m2). */
+const settlementDaemonOpens: string[] = [];
 
 interface SettlementModules {
   pending: typeof PendingApprovalsModule;
@@ -19260,6 +19525,9 @@ interface SettlementModules {
   chatState: typeof ChatStateIpcModule;
   requests: typeof PendingRequestsModule;
   fixture: typeof ChatStateFixtureModule;
+  daemonPort: typeof DaemonChatStatePortModule;
+  chatIpc: typeof ChatIpcModule;
+  chatInterest: typeof ChatInterestModule;
 }
 let settlementModules: Promise<SettlementModules> | undefined;
 
@@ -19271,13 +19539,40 @@ let settlementModules: Promise<SettlementModules> | undefined;
 function loadSettlementModules(): Promise<SettlementModules> {
   settlementModules ??= (async (): Promise<SettlementModules> => {
     const replaced = [
+      '@canopy/desktop-shared/node/agent-host-route/selector',
       '../../canopy-runtime/daemon-approval-pending-route',
       '../../ipc/register',
       '../host/bridge-window',
       '../../observability',
       '../../observability/ingest',
       '../../services/attention-tracker',
+      '../../canopy-runtime/electron-daemon-access',
     ];
+    // CAN-6995: these cases settle on a host whose rows keep chats in
+    // process (main's chat state and queue), the only host that stores a
+    // secret prompt in the chat; core-daemon keeps secrets in their form.
+    // A case that routes to core-daemon sets `settlementRoute` (m2).
+    jest.doMock(
+      '@canopy/desktop-shared/node/agent-host-route/selector',
+      (): typeof I1AgentHostRoute => ({
+        ...jest.requireActual<typeof I1AgentHostRoute>(
+          '@canopy/desktop-shared/node/agent-host-route/selector',
+        ),
+        selectAgentHostRoute: () => settlementRoute.value,
+      }),
+    );
+    // No core-daemon runs here: a session main opens is recorded and
+    // refused, so a case sees whether main reached the daemon at all (m2).
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonFilesContext: (): Promise<never> => {
+        settlementDaemonOpens.push('files-context');
+        return Promise.reject(new Error('No core-daemon runs in this test.'));
+      },
+      getElectronDaemonConnections: (): never => {
+        settlementDaemonOpens.push('connections');
+        throw new Error('No core-daemon runs in this test.');
+      },
+    }));
     // The production core-daemon approval module behind main's route,
     // in-process: only the transport is replaced (CAN-9909).
     jest.doMock(
@@ -19295,6 +19590,9 @@ function loadSettlementModules(): Promise<SettlementModules> {
     jest.doMock('../host/bridge-window', () => ({
       isRemoteBridgeSender: (sender: { id: number }): boolean =>
         settlementBridgeIds.has(sender.id),
+      // The registered chat IPC handlers ask it too (m2); no bridge here is
+      // an older Codex effort client.
+      remoteBridgeHasLegacyEffort: (): boolean => false,
       remoteBridgeCommitGuard: (sender: {
         id: number;
       }): (() => boolean) | undefined =>
@@ -19336,6 +19634,11 @@ function loadSettlementModules(): Promise<SettlementModules> {
           requests: await import('../../mcp/pending-requests'),
           fixture:
             await import('../../__tests__/helpers/chat-state-service-fixture'),
+          daemonPort:
+            await import('../../canopy-runtime/core-chat-state-adapter'),
+          // The registered mcp:answer-user / mcp:dismiss-user handlers (m2).
+          chatIpc: await import('../../ipc/chat'),
+          chatInterest: await import('../../ipc/chat-interest-registry'),
         });
       });
       const [modules] = loaded;
@@ -19801,11 +20104,19 @@ function questionSettlement(): QuestionSettlement {
   beforeAll(async () => {
     loaded = await loadSettlementModules();
   });
+  let inProcessRoute: jest.SpyInstance | undefined;
   beforeEach(async () => {
+    // CAN-6995: the chat state's lazy imports load after the isolated
+    // registry closes, so the in-process route holds here too.
+    inProcessRoute = jest
+      .spyOn(I1AgentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('in_process');
     const { waits, respond, chatState, fixture: helpers } = modules();
     waits.resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
     respond.trackSettledChatQuestions();
-    current = helpers.createChatStateServiceFixture();
+    current = helpers.createChatStateServiceFixture({
+      ownershipRows: IN_PROCESS_CHAT_ROWS,
+    });
     chatState.setChatStateCommandPort(current.service);
     await current.createChat(SETTLEMENT_SCOPE);
   });
@@ -19813,6 +20124,8 @@ function questionSettlement(): QuestionSettlement {
     modules().chatState.setChatStateCommandPort(null);
     await fixture().dispose();
     current = null;
+    inProcessRoute?.mockRestore();
+    inProcessRoute = undefined;
   });
   afterAll(() => {
     loaded = null;
@@ -20066,6 +20379,243 @@ describe("remote answer settlement: leaves this computer's own question card as 
     expect(settled).toHaveBeenCalledWith([
       { ...SETTLEMENT_ANSWERS[0], answeredBy: 'person' },
     ]);
+  });
+});
+
+/*
+ * CAN-7865 on the daemon route (CAN-6995): main's settlement port is the
+ * daemon chat state port, over a scripted core-daemon that holds the chat's
+ * unanswered questions. The daemon never stores a secret prompt (its wait
+ * ingest refuses one), so only the person-only and ordinary cases run here.
+ */
+describe('remote answer settlement on the daemon route: refuses a remote answer or dismissal of a person-only question, and the daemon is never asked (CAN-7865)', () => {
+  let loaded: SettlementModules | null = null;
+  const stored: Array<Record<string, unknown>> = [];
+  const instruction = jest.fn(
+    (): Promise<never> =>
+      Promise.reject(new Error('The daemon was asked to settle.')),
+  );
+  let route: jest.SpyInstance | undefined;
+  const modules = (): SettlementModules => {
+    if (!loaded) throw new Error('The settlement modules are not loaded.');
+    return loaded;
+  };
+  beforeAll(async () => {
+    loaded = await loadSettlementModules();
+  });
+  beforeEach(() => {
+    stored.length = 0;
+    instruction.mockClear();
+    route = jest
+      .spyOn(I1AgentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    const { waits, respond, chatState, daemonPort } = modules();
+    waits.resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
+    respond.trackSettledChatQuestions();
+    const daemon = {
+      query: (name: string): Promise<unknown> =>
+        name === 'core.chat.snapshot.get'
+          ? Promise.resolve({
+              workspaceId: SETTLEMENT_SCOPE.projectId,
+              worktreeId: SETTLEMENT_SCOPE.worktreeId,
+              revision: 1,
+              tabs: { activeTabId: SETTLEMENT_CHAT.chatId, items: [] },
+              archives: [],
+              runtimeByChatId: {},
+              queue: [],
+              pendingQuestions: [...stored],
+            })
+          : Promise.reject(new Error(`Unexpected daemon read ${name}`)),
+      instruction,
+    };
+    chatState.setChatStateCommandPort(
+      daemonPort.createDaemonChatStatePort(daemon as never),
+    );
+  });
+  afterEach(() => {
+    modules().chatState.setChatStateCommandPort(null);
+    route?.mockRestore();
+    route = undefined;
+  });
+  const ask = (requestId: string): { settled: jest.Mock } => {
+    const settled = jest.fn();
+    modules()
+      .requests.createPendingRequest(requestId, SETTLEMENT_SESSION, {
+        scope: SETTLEMENT_CHAT,
+      })
+      .then(settled, () => undefined);
+    stored.push({
+      requestId,
+      chatId: SETTLEMENT_CHAT.chatId,
+      questions: [SETTLEMENT_QUESTION],
+    });
+    return { settled };
+  };
+  const expectOpen = async (
+    requestId: string,
+    settled: jest.Mock,
+  ): Promise<void> => {
+    await Promise.resolve();
+    expect(settled).not.toHaveBeenCalled();
+    expect(modules().waits.getDesktopChatWaits().isOpen(requestId)).toBe(true);
+    expect(instruction).not.toHaveBeenCalled();
+  };
+
+  it('refuses a remote mcp:answer-user and mcp:dismiss-user of a person-only question through the daemon chat state, and says why', async () => {
+    const { respond, rejection, remoteAnswers } = modules();
+    remoteAnswers.markPersonOnlyChatQuestion('q-daemon-person-answer');
+    const answer = ask('q-daemon-person-answer');
+    const refusal: unknown = await respond
+      .answerChatQuestionFromRenderer(
+        'q-daemon-person-answer',
+        SETTLEMENT_ANSWERS,
+        { remoteController: true },
+      )
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(rejection.toIpcRejection(IPC_CHANNELS.mcpAnswerUser, refusal)).toBe(
+      refusal,
+    );
+    expect(String(Reflect.get(Object(refusal), 'message'))).toContain(
+      remoteAnswers.REMOTE_QUESTION_ANSWER_REFUSAL,
+    );
+    await expectOpen('q-daemon-person-answer', answer.settled);
+
+    remoteAnswers.markPersonOnlyChatQuestion('q-daemon-person-dismiss');
+    const dismiss = ask('q-daemon-person-dismiss');
+    await expect(
+      respond.respondToLiveChatQuestion(
+        'q-daemon-person-dismiss',
+        { kind: 'dismiss' },
+        { remoteController: true },
+      ),
+    ).resolves.toEqual({
+      status: 'invalid',
+      message: remoteAnswers.REMOTE_QUESTION_ANSWER_REFUSAL,
+    });
+    await expectOpen('q-daemon-person-dismiss', dismiss.settled);
+  });
+
+  // Codex p6 m2: production IPC answers through the registered
+  // mcp:answer-user / mcp:dismiss-user handlers, which try core-daemon first
+  // (ipc/chat.ts respondOnDaemon). A remote controller's answer or dismissal
+  // is refused there, typed, before main opens any core-daemon session.
+  it("refuses a remote sender's mcp:answer-user and mcp:dismiss-user through the registered IPC handlers before any core-daemon dispatch", async () => {
+    const { chatIpc } = modules();
+    chatIpc.registerChatHandlers({
+      getMainWindow: () => null,
+      getAppAdvisorWindow: () => null,
+      openAppAdvisorWorkflowDraft: jest.fn(() => Promise.resolve()),
+      openAppAdvisorWindow: jest.fn(() =>
+        Promise.resolve({ open: false, focused: false }),
+      ),
+      ensureAppAdvisorWindow: jest.fn(() =>
+        Promise.resolve({ open: false, focused: false }),
+      ),
+      closeAppAdvisorWindow: jest.fn(() => ({ open: false, focused: false })),
+      toggleAppAdvisorWindow: jest.fn(() =>
+        Promise.resolve({ open: false, focused: false }),
+      ),
+      getAppAdvisorWindowState: () => ({ open: false, focused: false }),
+      markAppAdvisorWindowRendererReady: () => ({
+        open: false,
+        focused: false,
+      }),
+      setAppAdvisorFloatingSize: () => ({ open: false, focused: false }),
+      setAppAdvisorDock: () =>
+        Promise.resolve({ state: { open: false, focused: false } }),
+      sendAppAdvisorWindowCommand: jest.fn(() => true),
+      sendChatWindowCommand: jest.fn(() => true),
+      notifyStartupUnlocked: jest.fn(),
+    } as unknown as Parameters<typeof chatIpc.registerChatHandlers>[0]);
+    // The bridge declared interest in the question's chat, so main would
+    // look the question up in that scope on core-daemon were it not refused.
+    const uninstallInterest = modules().chatInterest.installChatInterestLookup(
+      () => ({
+        focused: [
+          {
+            projectId: SETTLEMENT_SCOPE.projectId,
+            worktreeId: SETTLEMENT_SCOPE.worktreeId,
+            chatId: SETTLEMENT_CHAT.chatId,
+          },
+        ],
+        warm: [],
+      }),
+    );
+    settlementRoute.value = 'daemon';
+    settlementDaemonOpens.length = 0;
+    settlementBridgeIds.clear();
+    settlementBridgeIds.add(settlementBridge.id);
+    settlementPairingHolds.value = true;
+    try {
+      const { remoteAnswers } = modules();
+      for (const personOnly of [true, false])
+        for (const [channel, request] of [
+          [IPC_CHANNELS.mcpAnswerUser, { answers: SETTLEMENT_ANSWERS }],
+          [IPC_CHANNELS.mcpDismissUser, {}],
+        ] as const) {
+          const requestId = `q-ipc-${personOnly ? 'person' : 'ordinary'}-${channel}`;
+          if (personOnly) remoteAnswers.markPersonOnlyChatQuestion(requestId);
+          const { settled } = ask(requestId);
+          await expect(
+            settlementHandler(channel)(
+              { sender: settlementBridge },
+              { requestId, ...request },
+            ),
+          ).rejects.toMatchObject({
+            payload: {
+              kind: 'capability_unavailable',
+              details: { reason: 'remote_authorization_unbound' },
+            },
+          });
+          // Refused before main opened a core-daemon session or sent any
+          // instruction, and the question stays open.
+          expect(settlementDaemonOpens).toEqual([]);
+          await expectOpen(requestId, settled);
+        }
+    } finally {
+      uninstallInterest();
+      settlementRoute.value = 'in_process';
+      settlementBridgeIds.clear();
+    }
+  });
+
+  it('refuses a remote chat.answer_question and chat.dismiss_question of a person-only question before the daemon', async () => {
+    const { remoteAnswers, chatState } = modules();
+    const port = chatState.getChatStateCommandPort();
+    if (!port) throw new Error('Expected the daemon chat state port');
+    for (const dismiss of [false, true]) {
+      const requestId = `q-daemon-command-${dismiss ? 'dismiss' : 'answer'}`;
+      remoteAnswers.markPersonOnlyChatQuestion(requestId);
+      const { settled } = ask(requestId);
+      await expect(
+        port.command(
+          {
+            schemaVersion: 1,
+            commandId: `daemon-${requestId}`,
+            ...SETTLEMENT_SCOPE,
+            command: dismiss
+              ? {
+                  type: 'chat.dismiss_question',
+                  chatId: SETTLEMENT_CHAT.chatId,
+                  questionId: requestId,
+                }
+              : {
+                  type: 'chat.answer_question',
+                  chatId: SETTLEMENT_CHAT.chatId,
+                  questionId: requestId,
+                  answers: SETTLEMENT_ANSWERS,
+                },
+          },
+          { remoteController: true },
+        ),
+      ).rejects.toMatchObject({
+        payload: { kind: 'capability_unavailable' },
+      });
+      await expectOpen(requestId, settled);
+    }
   });
 });
 
@@ -20527,10 +21077,13 @@ describe('one owner per Codex plugin install (CAN-7546)', () => {
   it('refuses to uninstall, turn off or turn on the plugin before anything is saved, with that reason', async () => {
     const { createInstalledItemStatusService } =
       await import('../../installed-items/installed-item-status-service');
+    const { installedItemSelectionRules } =
+      await import('../../installed-items/installed-item-selection-rules');
     const name = { marketplaceId: 'curated/cloud', pluginName: 'linear' };
     const target = { kind: 'plugin', ...name } as const;
     const write = jest.fn(() => Promise.reject(new Error('written')));
     const items = createInstalledItemStatusService({
+      selectionRules: installedItemSelectionRules,
       readPreferences: () => Promise.resolve(DEFAULT_PREFERENCES),
       list: async () => {
         // Ending during the list must not let the operation through.
@@ -21398,8 +21951,11 @@ describe('live share host sessions (CAN-10120)', () => {
           Promise.reject(new Error('not used')),
         sharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        dismissSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
         openSharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        touchShare: (): Promise<never> => Promise.reject(new Error('not used')),
       },
       hosting: {
         refresh: (): Promise<void> => Promise.resolve(),
@@ -21547,8 +22103,11 @@ describe('live share host sessions (CAN-10120)', () => {
         },
         sharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        dismissSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
         openSharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        touchShare: (): Promise<never> => Promise.reject(new Error('not used')),
       },
       hosting: {
         refresh: (): Promise<void> => Promise.resolve(),
@@ -21917,8 +22476,11 @@ describe('live share host sessions (CAN-10120)', () => {
           Promise.resolve({ viewers: [...onWeb.values()] } as never),
         sharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        dismissSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
         openSharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        touchShare: (): Promise<never> => Promise.reject(new Error('not used')),
       },
       hosting: {
         refresh: (): Promise<void> => Promise.resolve(),
@@ -22038,7 +22600,11 @@ describe('live share host sessions (CAN-10120)', () => {
             Promise.reject(new Error('not used')),
           sharedWithMe: (): Promise<never> =>
             Promise.reject(new Error('not used')),
+          dismissSharedWithMe: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
           openSharedWithMe: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
+          touchShare: (): Promise<never> =>
             Promise.reject(new Error('not used')),
         },
         hosting: {
@@ -22268,7 +22834,10 @@ describe('live share host sessions (CAN-10120)', () => {
             }),
           ),
         sharedWithMe: (): Promise<never> => Promise.reject(new Error('x')),
+        dismissSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
         openSharedWithMe: (): Promise<never> => Promise.reject(new Error('x')),
+        touchShare: (): Promise<never> => Promise.reject(new Error('x')),
       },
       hosting: {
         refresh: (): Promise<void> => Promise.resolve(),
@@ -22609,8 +23178,11 @@ describe('live share viewer messages (CAN-10119)', () => {
           Promise.resolve({ viewers: onWeb } as never),
         sharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        dismissSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
         openSharedWithMe: (): Promise<never> =>
           Promise.reject(new Error('not used')),
+        touchShare: (): Promise<never> => Promise.reject(new Error('not used')),
       },
       hosting: {
         refresh: (): Promise<void> => Promise.resolve(),
@@ -22964,6 +23536,54 @@ describe('live share viewers follow the owner (CAN-10565)', () => {
     return found;
   }
 
+  it('drops a browser publication that was looking up the share when the last watch closed', async () => {
+    const harness = await liveShare.createHarness();
+    const viewer = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    viewer.connection.open();
+    await liveShare.waitFor(() => viewer.statuses.at(-1) === 'connected');
+    const watch = (): ReturnType<typeof viewer.connection.subscribe> =>
+      viewer.connection.subscribe(
+        'layout',
+        'core.liveShareHost.layout.watch',
+        {},
+      );
+    await watch();
+    const page: LiveShareOwnerLayout = {
+      orientation: 1,
+      activeGroupId: 'g',
+      maximizedGroupId: null,
+      root: {
+        type: 'leaf',
+        groupId: 'g',
+        size: 600,
+        activePanelId: 'p',
+        tabs: [
+          { panelId: 'p', kind: 'browser', url: 'http://localhost:3000/' },
+        ],
+      },
+    };
+    await publish(harness, page);
+    await liveShare.waitFor(() => layouts(viewer).length === 1);
+    const share = await harness.store.get('project', liveShare.SHARED);
+    const lookup = Promise.withResolvers<typeof share>();
+    const get = jest
+      .spyOn(harness.store, 'get')
+      .mockReturnValueOnce(lookup.promise);
+    const pending = publish(harness, page);
+    expect(get).toHaveBeenCalled();
+    await viewer.connection.unsubscribe('layout');
+    await liveShare.flushRelay(60);
+    lookup.resolve(share);
+    await expect(pending).resolves.toEqual({ published: false });
+    get.mockRestore();
+    await watch();
+    await liveShare.waitFor(() => layouts(viewer).length === 2);
+    expect(layouts(viewer).at(-1)?.root).toBeNull();
+    await publish(harness, page);
+    await liveShare.waitFor(() => layouts(viewer).length === 3);
+    expect(layouts(viewer).at(-1)?.root).not.toBeNull();
+  });
+
   it("sends viewers the owner's layout with only what live share serves, in order, and stops at a removal", async () => {
     const harness = await liveShare.createHarness();
     await writeFile(join(harness.worktree, 'report.html'), '<h1>Report</h1>');
@@ -22976,9 +23596,14 @@ describe('live share viewers follow the owner (CAN-10565)', () => {
         a.statuses.at(-1) === 'connected' && b.statuses.at(-1) === 'connected',
     );
     // This version asks for the layout and the tunnel; the host says it
-    // serves the layout (no tunnel without a dialer), byte ranges and room
-    // mode (CAN-10563).
-    expect(a.hellos.at(-1)?.serves).toEqual(['layout', 'byte-range', 'room']);
+    // serves the layout (no tunnel without a dialer), byte ranges, room
+    // mode (CAN-10563) and the context row (CAN-10739).
+    expect(a.hellos.at(-1)?.serves).toEqual([
+      'layout',
+      'byte-range',
+      'room',
+      'context',
+    ]);
     await a.connection.subscribe(
       'layout',
       'core.liveShareHost.layout.watch',
@@ -23277,6 +23902,93 @@ describe('live share viewers follow the owner (CAN-10565)', () => {
     expect(harness.transport.followingNow(liveShare.SHARE_ID)).toEqual([]);
   });
 
+  it("sends the owner's context row only to viewers that ask for it, and a change to it alone (CAN-10739)", async () => {
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    // A viewer on the version before the context row.
+    const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b', {
+      helloFeatures: [
+        'entry-name',
+        'identity',
+        'serves',
+        'layout',
+        'byte-range',
+        'room',
+      ],
+    });
+    a.connection.open();
+    b.connection.open();
+    await liveShare.waitFor(
+      () =>
+        a.statuses.at(-1) === 'connected' && b.statuses.at(-1) === 'connected',
+    );
+    expect(b.hellos.at(-1)?.serves).toEqual(['layout', 'byte-range', 'room']);
+    for (const viewer of [a, b])
+      await viewer.connection.subscribe(
+        'layout',
+        'core.liveShareHost.layout.watch',
+        {},
+      );
+    const context = {
+      pullRequest: {
+        label: 'PR #15268',
+        state: 'open' as const,
+        checkStatus: 'passing' as const,
+        ciStatus: 'passing' as const,
+        reviewStatus: 'approved' as const,
+        isMergeReady: true,
+      },
+      diff: { insertions: 13_204, deletions: 169 },
+    };
+    const layout: LiveShareOwnerLayout = {
+      orientation: 1,
+      activeGroupId: 'chat',
+      maximizedGroupId: null,
+      root: {
+        type: 'leaf',
+        groupId: 'chat',
+        size: 800,
+        activePanelId: 'p-chat',
+        tabs: [{ panelId: 'p-chat', kind: 'chat', chatId: 'chat-1' }],
+      },
+      context,
+    };
+    await publish(harness, layout);
+    await liveShare.waitFor(
+      () => layouts(a).length === 1 && layouts(b).length === 1,
+    );
+    // The viewer that asked gets the row as the owner's sidebar shows it.
+    expect(layouts(a)[0]?.context).toEqual(context);
+    // The earlier viewer's frame parses under the schema it shipped with.
+    const earlier = LiveShareLayoutWatchItemSchema.extend({
+      layout: LiveShareLayoutSchema.omit({ context: true }).strict(),
+    }).strict();
+    const frame = b.frames.find((entry) => entry.subscriptionId === 'layout');
+    expect(
+      z
+        .object({ kind: z.literal('item'), item: earlier })
+        .safeParse(frame?.frame).success,
+    ).toBe(true);
+    expect(layouts(b)[0]).not.toHaveProperty('context');
+
+    // Checks failing on the PR, with the layout unchanged: a new revision.
+    await publish(harness, {
+      ...layout,
+      context: {
+        ...context,
+        pullRequest: {
+          ...context.pullRequest,
+          checkStatus: 'failing',
+          ciStatus: 'failing',
+          isMergeReady: false,
+        },
+      },
+    });
+    await liveShare.waitFor(() => layouts(a).length === 2);
+    expect(layouts(a)[1]?.revision).toBe(2);
+    expect(layouts(a)[1]?.context?.pullRequest?.checkStatus).toBe('failing');
+  });
+
   it("loads the owner's dev server through the share's tunnel, and only one this worktree runs and its owner shows (CAN-10565)", async () => {
     const shown = new LiveShareShownDevServers();
     const harness = await liveShare.createHarness({ tunnel: { shown } });
@@ -23293,6 +24005,7 @@ describe('live share viewers follow the owner (CAN-10565)', () => {
         'tunnel',
         'byte-range',
         'room',
+        'context',
       ]);
       const proxy = await RemotePreviewProxy.start({
         hostName: () => "the owner's computer",
@@ -23962,5 +24675,1009 @@ describe('live share room mode (CAN-10563)', () => {
     expect(own).toMatchObject({ byOwner: true, bodyBytes: 19 });
     expect(own.text).toContain('Post the light one.');
     expect(own.text).not.toContain('untrusted');
+  });
+});
+
+/**
+ * Presence and news (CAN-10740), through real viewer sessions on the
+ * in-memory relay: the owner hears who joins and leaves, wherever they are
+ * in the app, and a viewer who left gets the unread dot for what happens
+ * next, from the owner's own chat feed through a stand-in for the web's
+ * `share.touch` and `sharedWithMe.list`.
+ */
+describe('live share presence and news (CAN-10740)', () => {
+  afterEach(async () => {
+    await liveShare.disposeLiveShareHarness();
+  });
+
+  const SHARE = {
+    shareId: liveShare.SHARE_ID,
+    kind: 'worktree' as const,
+    projectId: 'project',
+    entryId: liveShare.SHARED,
+    title: 'can-9912-billing-retry',
+  };
+
+  function person(
+    viewerId: string,
+    email: string,
+    name?: string,
+  ): LiveShareOwnerPerson {
+    return {
+      viewerId,
+      email,
+      ...(name !== undefined && { name, external: false }),
+      addedAt: '2026-12-21T09:00:00.000Z',
+      invited: false,
+      viewing: false,
+      following: false,
+    };
+  }
+
+  type Notice = Extract<LiveShareViewerEvent, { type: 'ownerPresenceNotice' }>;
+  const names = (
+    notices: readonly Notice[],
+  ): { joined: string[]; left: string[] }[] =>
+    notices.map((notice) => ({
+      joined: notice.joined.map((p) => p.name ?? p.email),
+      left: notice.left.map((p) => p.name ?? p.email),
+    }));
+
+  it('tells the owner who joins and who leaves, by name, and nothing for a viewer who drops and comes back', async () => {
+    const { LiveSharePresenceNotices } =
+      await import('../../live-share/presence-notices');
+    const notices: Notice[] = [];
+    let presence: InstanceType<typeof LiveSharePresenceNotices> | null = null;
+    const harness = await liveShare.createHarness({
+      onPresenceChange: () => presence?.changed(),
+    });
+    presence = new LiveSharePresenceNotices({
+      shares: (): (typeof SHARE)[] => [SHARE],
+      viewingNow: (shareId): string[] => harness.transport.viewingNow(shareId),
+      people: (): Promise<LiveShareOwnerPerson[]> =>
+        Promise.resolve([
+          person(liveShare.GRANT_A, liveShare.LABEL_A, 'Priya Patel'),
+          // Not opened yet: no name, so the notice uses the email.
+          person(liveShare.GRANT_B, liveShare.LABEL_B),
+        ]),
+      emit: (notice): void => {
+        notices.push(notice);
+      },
+      settleMs: 300,
+    });
+    try {
+      // A background presence connection opens no session: nobody joined.
+      const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+      const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+      await liveShare.flushRelay(40);
+      expect(notices).toEqual([]);
+
+      a.connection.open();
+      await liveShare.waitFor(() => notices.length === 1);
+      expect(notices[0]).toMatchObject({
+        projectId: 'project',
+        entryId: liveShare.SHARED,
+      });
+      b.connection.open();
+      await liveShare.waitFor(() => notices.length === 2);
+      expect(names(notices)).toEqual([
+        { joined: ['Priya Patel'], left: [] },
+        { joined: [liveShare.LABEL_B], left: [] },
+      ]);
+
+      // A relay blip: the session drops and comes back within the settle
+      // time. Nobody left, nobody joined.
+      a.relay()?.stop();
+      await liveShare.flushRelay(20);
+      a.relay()?.start();
+      await liveShare.waitFor(
+        () =>
+          harness.transport
+            .viewingNow(liveShare.SHARE_ID)
+            .includes(liveShare.GRANT_A) && a.statuses.at(-1) === 'connected',
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(notices).toHaveLength(2);
+
+      // Closing the view is leaving, once the settle time passes.
+      a.connection.close();
+      await liveShare.waitFor(() => notices.length === 3);
+      expect(names(notices).at(-1)).toEqual({
+        joined: [],
+        left: ['Priya Patel'],
+      });
+      b.connection.dispose();
+      await liveShare.waitFor(() => notices.length === 4);
+      expect(names(notices).at(-1)).toEqual({
+        joined: [],
+        left: [liveShare.LABEL_B],
+      });
+      a.connection.dispose();
+    } finally {
+      presence.stop();
+    }
+  });
+
+  it("gives a viewer who left the unread dot for the owner's next activity, never for what they saw, and a new invite its dot until opened", async () => {
+    const { LiveShareViewerService, LIVE_SHARE_ACTIVITY_SEEN_SLACK_MS } =
+      await import('../../live-share/viewer-service');
+    const { LiveShareOwnerActivity } =
+      await import('../../live-share/owner-activity');
+    const harness = await liveShare.createHarness();
+
+    // The web: the owner's touch records the web's own time, at most every
+    // 10 seconds, and the viewer's list reads it. Its clock runs five
+    // minutes ahead of this computer's, so only the web's time can work.
+    let webClock = Date.now() + 5 * 60_000;
+    const advance = (ms: number): void => {
+      webClock += ms;
+    };
+    let activityAt: string | null = null;
+    let opened = false;
+    // Whether the person's grant is on their list (a removal takes it off).
+    let listed = true;
+    const touches: string[] = [];
+    const web = {
+      createShare: (): Promise<never> => Promise.reject(new Error('not used')),
+      deleteShare: (): Promise<never> => Promise.reject(new Error('not used')),
+      addViewer: (): Promise<never> => Promise.reject(new Error('not used')),
+      removeViewer: (): Promise<never> => Promise.reject(new Error('not used')),
+      listViewers: (): Promise<never> => Promise.reject(new Error('not used')),
+      sharedWithMe: (): Promise<LiveShareSharedWithMePage> =>
+        Promise.resolve({
+          shares: listed
+            ? [
+                {
+                  shareId: liveShare.SHARE_ID,
+                  grantId: liveShare.GRANT_A,
+                  kind: 'worktree',
+                  title: SHARE.title,
+                  owner: { userId: randomUUID(), name: 'Aaron Quirk' },
+                  organization: null,
+                  hostDeviceId: harness.host.endpoint.deviceId,
+                  sharedAt: '2026-12-21T09:00:00.000Z',
+                  activityAt,
+                  opened,
+                },
+              ]
+            : [],
+          nextCursor: null,
+          readAt: new Date(webClock).toISOString(),
+          dismissable: false,
+        }),
+      openSharedWithMe: (): Promise<boolean> => {
+        opened = true;
+        return Promise.resolve(true);
+      },
+      dismissSharedWithMe: (): Promise<never> =>
+        Promise.reject(new Error('not used')),
+      touchShare: (shareId: string): Promise<boolean> => {
+        touches.push(shareId);
+        if (activityAt !== null && Date.parse(activityAt) > webClock - 10_000)
+          return Promise.resolve(false);
+        activityAt = new Date(webClock).toISOString();
+        return Promise.resolve(true);
+      },
+    };
+    const events: LiveShareViewerEvent[] = [];
+    const identity = generateDeviceKeyPair();
+    const viewer = new LiveShareViewerService({
+      web,
+      identity: (): ReturnType<LiveShareViewerServiceOptions['identity']> =>
+        Promise.resolve({
+          identity,
+          deviceInfo: (): DeviceRelayDeviceInfo => ({
+            deviceId: identity.deviceId,
+            name: 'Viewer',
+            platform: 'linux',
+            appVersion: '1.0.0',
+            publicKey: identity.publicKey,
+            acceptsRemoteControl: false,
+          }),
+        }),
+      fetchToken: (): Promise<never> => new Promise<never>(() => undefined),
+      isRemoval: (): boolean => false,
+      createRelay: liveShare.viewerServiceRelay(
+        harness,
+        liveShare.GRANT_A,
+        'user-a',
+      ),
+      emit: (event): void => {
+        events.push(event);
+      },
+      notify: (): void => undefined,
+      signedIn: (): boolean => true,
+    });
+    // The owner's computer reports activity from its own chat feed.
+    const activity = new LiveShareOwnerActivity({
+      shares: (): (typeof SHARE)[] => [SHARE],
+      watch: (entry, onItem, onEnd): Promise<() => void> =>
+        harness.subscribeChats(
+          {
+            shareId: entry.shareId,
+            kind: 'worktree',
+            projectId: entry.projectId,
+            entryId: entry.entryId,
+            title: SHARE.title,
+          },
+          onItem,
+          new AbortController().signal,
+          onEnd,
+        ),
+      touch: (shareId): Promise<boolean> => web.touchShare(shareId),
+      intervalMs: 50,
+    });
+    const row = (): LiveShareSharedWithMeRow | undefined => {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const event = events[i];
+        if (event?.type === 'sharedWithMe') return event.shares[0];
+      }
+      return undefined;
+    };
+    const say = (text: string, hidden = false): void =>
+      harness.pushChat({
+        schemaVersion: 1,
+        eventId: randomUUID(),
+        occurredAt: new Date().toISOString(),
+        projectId: 'project',
+        worktreeId: liveShare.SHARED,
+        baseRevision: 1,
+        revision: 2,
+        changes: [
+          {
+            type: 'message.upserted',
+            chatId: 'chat-1',
+            message: {
+              id: randomUUID(),
+              role: 'assistant',
+              blocks: [{ type: 'text', text }],
+              timestamp: Date.now(),
+              ...(hidden && { hidden: true }),
+            },
+          },
+        ],
+      });
+    try {
+      activity.sync();
+      await liveShare.waitFor(() => harness.chatListeners() > 0);
+      viewer.start();
+      await liveShare.waitFor(() => row() !== undefined);
+      // Invited and never opened: the row says it's new.
+      expect(row()).toMatchObject({ invited: true });
+      expect(row()?.unread).toBeUndefined();
+
+      // Open: the dot goes, and what happens while it's open is seen.
+      await viewer.handle({ type: 'open', grantId: liveShare.GRANT_A });
+      expect(row()?.invited).toBeUndefined();
+      say('Working on the retries.');
+      await liveShare.waitFor(() => touches.length === 1);
+      await viewer.refresh();
+      expect(row()?.invited).toBeUndefined();
+      expect(row()?.unread).toBeUndefined();
+
+      // Leave just after the agent's reply: its report lands after the
+      // view closed, and still counts as seen.
+      say('Done: retries back off now.');
+      await viewer.handle({ type: 'close', grantId: liveShare.GRANT_A });
+      advance(11_000);
+      await liveShare.waitFor(() => touches.length >= 2);
+      await viewer.refresh();
+      expect(activityAt).not.toBeNull();
+      expect(row()?.unread).toBeUndefined();
+
+      // A row the share hides from viewers is no activity.
+      advance(LIVE_SHARE_ACTIVITY_SEEN_SLACK_MS + 60_000);
+      const before = touches.length;
+      say('host-only orchestration', true);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(touches).toHaveLength(before);
+
+      // The owner's agent answers later: the viewer who left gets the dot.
+      say('Opened the pull request.');
+      await liveShare.waitFor(() => touches.length === before + 1);
+      await viewer.refresh();
+      expect(row()).toMatchObject({ unread: true });
+
+      // Opening it again clears it.
+      await viewer.handle({ type: 'open', grantId: liveShare.GRANT_A });
+      expect(row()?.unread).toBeUndefined();
+      await viewer.handle({ type: 'close', grantId: liveShare.GRANT_A });
+
+      // Removed from the list, then invited again by the owner (CAN-10738
+      // revives the same grant, already opened): it's new again until opened.
+      listed = false;
+      await viewer.refresh();
+      expect(row()).toBeUndefined();
+      listed = true;
+      await viewer.refresh();
+      expect(row()).toMatchObject({ invited: true });
+      await viewer.handle({ type: 'open', grantId: liveShare.GRANT_A });
+      expect(row()?.invited).toBeUndefined();
+      await viewer.handle({ type: 'close', grantId: liveShare.GRANT_A });
+    } finally {
+      activity.stop();
+      viewer.stop();
+    }
+  });
+});
+
+// CAN-9907 I1 (#15028 review): after the agent-host flip Electron main hosts
+// no chats, so a live-share viewer's chat list and the shared-chat check
+// behind its comments come from core-daemon's
+// core.liveShareTranscript.chats.list, never main's in-process core (which
+// answers capability_unavailable), with no fallback.
+describe('I1: a live-share viewer chat list after the agent-host flip', () => {
+  const VIEWER = {
+    grantId: '6f1d2c3b-4a59-4e68-8d7c-1b2a3c4d5e6f',
+    userId: 'viewer-user',
+    deviceId: 'LiveShareViewerDevice1',
+  };
+  const CHATS = {
+    chats: [
+      {
+        chatId: 'chat-1',
+        title: 'Shared chat',
+        state: 'idle',
+        createdAt: '2026-12-19T00:00:00.000Z',
+      },
+    ],
+    approvals: [],
+  };
+  const unavailable = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'capability_unavailable',
+      code: 'core.capability.unavailable',
+      message: 'Main hosts no chats after the agent-host flip.',
+      retry: { kind: 'never' },
+    });
+  let agentHostRoute: 'daemon' | 'in_process' = 'daemon';
+  const inProcessQuery = jest.fn<Promise<unknown>, [string]>(() =>
+    Promise.reject(unavailable()),
+  );
+  const daemonQuery = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+    Promise.resolve(CHATS),
+  );
+  const I1_FEATURES = { room: false, context: false };
+
+  beforeEach(() => {
+    agentHostRoute = 'daemon';
+    inProcessQuery.mockClear();
+    daemonQuery.mockClear();
+    jest
+      .spyOn(I1AgentHostRoute, 'selectAgentHostRoute')
+      .mockImplementation(() => agentHostRoute);
+    jest.spyOn(I1RuntimeAccess, 'getDesktopCanopyRuntime').mockReturnValue({
+      query: (operation: string) => inProcessQuery(operation),
+    } as unknown as ReturnType<typeof I1RuntimeAccess.getDesktopCanopyRuntime>);
+    jest
+      .spyOn(I1LiveShareRoute, 'selectDaemonLiveShareHost')
+      .mockReturnValue(true);
+    jest.spyOn(I1LiveShareRoute, 'onLiveShareSession').mockImplementation(((
+      fn: (session: {
+        query: (operation: string, params: unknown) => Promise<unknown>;
+      }) => Promise<unknown>,
+    ) =>
+      fn({
+        query: (operation: string, params: unknown) =>
+          daemonQuery(operation, params),
+      })) as unknown as typeof I1LiveShareRoute.onLiveShareSession);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('serves the viewer chat list from core-daemon, not capability_unavailable from main', async () => {
+    await expect(
+      LIVE_SHARE_HOST_CORE.query(
+        VIEWER,
+        'core.liveShareTranscript.chats.list',
+        { viewer: { grantId: 'forged' } },
+        I1_FEATURES,
+      ),
+    ).resolves.toEqual(CHATS);
+    // The relay's attestation only; the viewer's own params never name it.
+    expect(daemonQuery).toHaveBeenCalledWith(
+      'core.liveShareTranscript.chats.list',
+      { viewer: VIEWER },
+    );
+    expect(inProcessQuery).not.toHaveBeenCalled();
+  });
+
+  it("checks a viewer's comment against the daemon's chat list (sharedChatIds)", async () => {
+    await expect(
+      LIVE_SHARE_HOST_CORE.query(
+        { ...VIEWER, grantId: '7f1d2c3b-4a59-4e68-8d7c-1b2a3c4d5e6f' },
+        'core.liveShareComment.viewer.list',
+        { chatId: 'chat-1' },
+        I1_FEATURES,
+      ),
+    ).resolves.toBeDefined();
+    // The shared chat ids come from the daemon's chat list; the comment list
+    // then goes to the daemon under the relay's attestation.
+    const viewer = {
+      ...VIEWER,
+      grantId: '7f1d2c3b-4a59-4e68-8d7c-1b2a3c4d5e6f',
+    };
+    expect(daemonQuery.mock.calls.map(([operation]) => operation)).toEqual([
+      'core.liveShareTranscript.chats.list',
+      'core.liveShareComment.viewer.list',
+    ]);
+    expect(daemonQuery).toHaveBeenLastCalledWith(
+      'core.liveShareComment.viewer.list',
+      { viewer, chatId: 'chat-1' },
+    );
+    expect(inProcessQuery).not.toHaveBeenCalled();
+  });
+
+  it('refuses a chat the daemon list does not show, without calling the comment store', async () => {
+    await expect(
+      LIVE_SHARE_HOST_CORE.query(
+        { ...VIEWER, grantId: '8f1d2c3b-4a59-4e68-8d7c-1b2a3c4d5e6f' },
+        'core.liveShareComment.viewer.list',
+        { chatId: 'chat-of-another-entry' },
+        I1_FEATURES,
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.liveShareComment.chatNotShared' },
+    });
+    // Only the daemon's chat list was read; the comment store never was.
+    expect(daemonQuery.mock.calls.map(([operation]) => operation)).toEqual([
+      'core.liveShareTranscript.chats.list',
+    ]);
+  });
+
+  it('a daemon refusal ends the read typed, with no fallback to main', async () => {
+    daemonQuery.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'permission_denied',
+        code: 'core.liveShareHost.notAdmitted',
+        message: 'Not admitted.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(
+      LIVE_SHARE_HOST_CORE.query(
+        VIEWER,
+        'core.liveShareTranscript.chats.list',
+        {},
+        I1_FEATURES,
+      ),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.liveShareHost.notAdmitted' },
+    });
+    expect(inProcessQuery).not.toHaveBeenCalled();
+  });
+
+  it('keeps main serving the list under the in-process agent host', async () => {
+    agentHostRoute = 'in_process';
+    inProcessQuery.mockResolvedValueOnce(CHATS);
+    await expect(
+      LIVE_SHARE_HOST_CORE.query(
+        VIEWER,
+        'core.liveShareTranscript.chats.list',
+        {},
+        I1_FEATURES,
+      ),
+    ).resolves.toEqual(CHATS);
+    expect(daemonQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe('live share keeps "Shared with you" accurate (CAN-10738)', () => {
+  afterEach(async () => {
+    await liveShare.disposeLiveShareHarness();
+  });
+
+  const OTHER_SHARE = '55555555-5555-4555-8555-555555555555';
+
+  /** The entry goes without its share ending, as on a build before CAN-10455. */
+  async function dropEntry(
+    harness: liveShare.Harness,
+    entryId: string,
+  ): Promise<void> {
+    const file = join(harness.dataRoot, 'workspaces/project/worktrees.json');
+    const document = z
+      .object({ worktrees: z.array(z.object({ uuid: z.string() }).loose()) })
+      .loose()
+      .parse(JSON.parse(await readFile(file, 'utf8')));
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...document,
+        worktrees: document.worktrees.filter((w) => w.uuid !== entryId),
+      }),
+    );
+  }
+
+  /** The owner service over the real host module, and its web deletes. */
+  async function sweepingOwner(harness: liveShare.Harness): Promise<{
+    owner: LiveShareOwnerServiceType;
+    deletes: string[];
+  }> {
+    const { LiveShareOwnerService } =
+      await import('../../live-share/owner-service');
+    const {
+      CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS: instructions,
+      CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS: queries,
+    } = await import('@canopy/protocol/canopy-core');
+    const handlers = harness.hostModule.handlers as {
+      queries: Record<string, (p: unknown, c: unknown) => Promise<unknown>>;
+      instructions: Record<
+        string,
+        (p: unknown, c: unknown) => Promise<unknown>
+      >;
+    };
+    const instruction = async (
+      name: string,
+      params: unknown,
+    ): Promise<unknown> =>
+      handlers.instructions[name](params, harness.ownerContext());
+    const hostList: LiveShareHostList = {
+      ...harness.store,
+      endShare: async (params): Promise<LiveShareHostShare[]> =>
+        instructions['core.liveShareHost.share.end'].result.parse(
+          await instruction('core.liveShareHost.share.end', params),
+        ).ended,
+      endMissing: async (): Promise<{
+        ended: LiveShareHostShare[];
+        recheckAfterMs?: number;
+      }> =>
+        instructions['core.liveShareHost.shares.endMissing'].result.parse(
+          await instruction('core.liveShareHost.shares.endMissing', {}),
+        ),
+      endedShares: async (): Promise<LiveShareHostEndedShare[]> =>
+        queries['core.liveShareHost.endedShares.list'].result.parse(
+          await handlers.queries['core.liveShareHost.endedShares.list'](
+            {},
+            harness.ownerContext(),
+          ),
+        ).endedShares,
+      settleEndedShare: async (shareId): Promise<boolean> =>
+        instructions['core.liveShareHost.endedShares.settle'].result.parse(
+          await instruction('core.liveShareHost.endedShares.settle', {
+            shareId,
+          }),
+        ).settled,
+    };
+    const deletes: string[] = [];
+    const owner = new LiveShareOwnerService({
+      web: {
+        createShare: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+        deleteShare: (shareId): Promise<boolean> => {
+          deletes.push(shareId);
+          return Promise.resolve(true);
+        },
+        addViewer: (): Promise<never> => Promise.reject(new Error('not used')),
+        removeViewer: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+        listViewers: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+        sharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+        openSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+        touchShare: (): Promise<never> => Promise.reject(new Error('not used')),
+        dismissSharedWithMe: (): Promise<never> =>
+          Promise.reject(new Error('not used')),
+      },
+      hosting: {
+        refresh: (): Promise<void> => Promise.resolve(),
+        endGrant: (grantId): void => harness.transport.endGrant(grantId),
+        viewingNow: (shareId): readonly string[] =>
+          harness.transport.viewingNow(shareId),
+      },
+      hostList,
+      ownerAccountId: (): string => liveShare.OWNER_ACCOUNT,
+      flagEnabled: (): boolean => true,
+      hostDeviceId: (): Promise<string> => Promise.resolve('a'.repeat(22)),
+    });
+    return { owner, deletes };
+  }
+
+  it('ends the share of an entry deleted without ending it, here and then on the web, and its viewer reads it removed', async () => {
+    const harness = await liveShare.createHarness();
+    await harness.store.putShare({
+      shareId: OTHER_SHARE,
+      kind: 'worktree',
+      projectId: 'project',
+      entryId: liveShare.NEIGHBOR,
+      title: 'neighbor',
+      ownerAccountId: liveShare.OWNER_ACCOUNT,
+    });
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+
+    await dropEntry(harness, liveShare.SHARED);
+    const { owner, deletes } = await sweepingOwner(harness);
+    // Startup and every hosting refresh retry what ended shares owe; the
+    // entry reads as gone, and the sweep that confirms it ends the share.
+    await owner.retryEndedShares();
+
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'removed');
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share,
+    ).toBeNull();
+    // Deleted on the web, which drops it from its viewers' lists.
+    expect(deletes).toEqual([liveShare.SHARE_ID]);
+    expect(await harness.store.endedShares()).toEqual([]);
+    // A share whose entry is still here stays.
+    expect(
+      (await harness.store.get('project', liveShare.NEIGHBOR)).share?.shareId,
+    ).toBe(OTHER_SHARE);
+  });
+
+  it('ends nothing for an entry that reads as gone only briefly or whose list is missing, and ends it once it stays gone', async () => {
+    const harness = await liveShare.createHarness({ missingConfirmMs: 300 });
+    const worktrees = join(
+      harness.dataRoot,
+      'workspaces/project/worktrees.json',
+    );
+    const before = await readFile(worktrees, 'utf8');
+    const { owner, deletes } = await sweepingOwner(harness);
+
+    // The list is rewritten, or briefly unreadable: one sweep sees it gone.
+    await dropEntry(harness, liveShare.SHARED);
+    await owner.retryEndedShares();
+    await writeFile(worktrees, before);
+    // The confirming sweep finds it back: nothing ends.
+    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    expect(deletes).toEqual([]);
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share?.shareId,
+    ).toBe(liveShare.SHARE_ID);
+
+    // The whole worktree list is missing (a restore in progress): that
+    // reads as unknown, never as gone, however long it lasts.
+    await rm(worktrees);
+    await owner.retryEndedShares();
+    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    await owner.retryEndedShares();
+    expect(deletes).toEqual([]);
+    await writeFile(worktrees, before);
+
+    // Gone for good: the confirming sweep ends it.
+    await dropEntry(harness, liveShare.SHARED);
+    await owner.retryEndedShares();
+    expect(deletes).toEqual([]);
+    await liveShare.waitFor(() => deletes.length > 0);
+    expect(deletes).toEqual([liveShare.SHARE_ID]);
+  });
+
+  it('ends nothing for a Cowork entry whose work entry list is missing, and ends one missing from its list', async () => {
+    const COWORK_SHARE = '66666666-6666-4666-8666-666666666666';
+    const ENTRY = '9c7e2d5a-3f4b-4a8c-9d0e-2f3a4b5c6d7e';
+    const harness = await liveShare.createHarness({ missingConfirmMs: 0 });
+    const index = join(harness.dataRoot, 'workspaces/index.json');
+    const indexDoc = z
+      .object({ workspaces: z.array(z.object({}).loose()) })
+      .loose()
+      .parse(JSON.parse(await readFile(index, 'utf8')));
+    await writeFile(
+      index,
+      JSON.stringify({
+        ...indexDoc,
+        workspaces: [
+          ...indexDoc.workspaces,
+          { id: 'cowork', name: 'Cowork', type: 'cowork', color: '#fff' },
+        ],
+      }),
+    );
+    const base = join(harness.dataRoot, 'workspaces/cowork');
+    await mkdir(join(base, 'home'), { recursive: true });
+    await writeFile(
+      join(base, 'workspace.json'),
+      JSON.stringify({ version: 1, type: 'cowork' }),
+    );
+    const entries = join(base, 'work-entries.json');
+    const listed = (ids: string[]): string =>
+      JSON.stringify({
+        version: 1,
+        entries: ids.map((id) => ({ id, createdAt: 'now' })),
+      });
+    await writeFile(entries, listed([ENTRY, 'other-entry']));
+    await harness.store.putShare({
+      shareId: COWORK_SHARE,
+      kind: 'coworkEntry',
+      projectId: 'cowork',
+      entryId: ENTRY,
+      title: 'cowork entry',
+      ownerAccountId: liveShare.OWNER_ACCOUNT,
+    });
+    // The workspace's legacy home selector is never a listed row: never gone.
+    const HOME_SHARE = '77777777-7777-4777-8777-777777777777';
+    await harness.store.putShare({
+      shareId: HOME_SHARE,
+      kind: 'coworkEntry',
+      projectId: 'cowork',
+      entryId: 'home',
+      title: 'cowork home',
+      ownerAccountId: liveShare.OWNER_ACCOUNT,
+    });
+    const { owner, deletes } = await sweepingOwner(harness);
+
+    // The list is missing: unknown, never gone, however many sweeps.
+    await rm(entries);
+    await owner.retryEndedShares();
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    await owner.retryEndedShares();
+    expect(deletes).toEqual([]);
+
+    // The list reads, without the entry: it ends at the confirming sweep.
+    await writeFile(entries, listed(['other-entry']));
+    await owner.retryEndedShares();
+    await liveShare.waitFor(() => deletes.includes(COWORK_SHARE));
+    await new Promise((resolve) => setTimeout(resolve, 1_300));
+    expect(deletes).toEqual([COWORK_SHARE]);
+    expect((await harness.store.get('cowork', 'home')).share?.shareId).toBe(
+      HOME_SHARE,
+    );
+    // The worktree share, whose entry is still listed, stays.
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share?.shareId,
+    ).toBe(liveShare.SHARE_ID);
+  });
+
+  it('ends a share its archived entry left on the list once a viewer reaches this computer, at most every few seconds', async () => {
+    let sweep = (): void => undefined;
+    let seen = 0;
+    const harness = await liveShare.createHarness({
+      onViewerSeen: () => {
+        seen += 1;
+        sweep();
+      },
+    });
+    await harness.store.putShare({
+      shareId: OTHER_SHARE,
+      kind: 'worktree',
+      projectId: 'project',
+      entryId: liveShare.NEIGHBOR,
+      title: 'neighbor',
+      ownerAccountId: liveShare.OWNER_ACCOUNT,
+    });
+    // Archived on an earlier build, then restarted: the share stayed on
+    // the list and kept this computer advertising live share.
+    await dropEntry(harness, liveShare.SHARED);
+    const { owner, deletes } = await sweepingOwner(harness);
+    sweep = (): void => void owner.sweepSoon();
+
+    const b = liveShare.createViewer(harness, liveShare.GRANT_B, 'user-b');
+    await liveShare.waitFor(() => deletes.length > 0);
+    expect(deletes).toEqual([liveShare.SHARE_ID]);
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share,
+    ).toBeNull();
+    b.connection.open();
+    await liveShare.flushRelay(20);
+    expect(b.statuses.at(-1)).not.toBe('connected');
+
+    // Another viewer arrives moments later: no sweep yet, so a second entry
+    // gone meanwhile waits for the next one.
+    await dropEntry(harness, liveShare.NEIGHBOR);
+    liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    await liveShare.waitFor(() => seen >= 2);
+    await liveShare.flushRelay(20);
+    expect(deletes).toEqual([liveShare.SHARE_ID]);
+    expect(
+      (await harness.store.get('project', liveShare.NEIGHBOR)).share?.shareId,
+    ).toBe(OTHER_SHARE);
+  });
+
+  it("shows the owner's dot offline once their computer refuses the share, whatever the relay says, and online again once it lets it in", async () => {
+    const harness = await liveShare.createHarness();
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    await liveShare.waitFor(() => a.online.at(-1) === true);
+
+    // The entry is gone but its share is still on the list: the relay
+    // still lists the owner's computer, which refuses the handshake.
+    const worktrees = join(
+      harness.dataRoot,
+      'workspaces/project/worktrees.json',
+    );
+    const before = await readFile(worktrees, 'utf8');
+    await dropEntry(harness, liveShare.SHARED);
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'offline');
+    expect(a.relay()?.peers.length).toBe(1);
+    expect(a.online.at(-1)).toBe(false);
+
+    // Back again: the view's retry is let in, and the dot follows.
+    await writeFile(worktrees, before);
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected', 10_000);
+    expect(a.online.at(-1)).toBe(true);
+  });
+
+  it('reads the list again when the web signals a change, even during a read that began before it, and drops a share the owner stopped', async () => {
+    const viewer = liveShare.createViewerService();
+    viewer.shares = [liveShare.sharedWithMe(liveShare.GRANT_A, 'scorpion')];
+    viewer.service.start();
+    await liveShare.waitFor(() => liveShare.lastRows(viewer).length === 1);
+    expect(viewer.signal).not.toBeNull();
+
+    // A new invite arrives while a read that began before it runs.
+    const release = viewer.hold();
+    void viewer.service.refresh();
+    await liveShare.waitFor(() => viewer.reads.length === 2);
+    viewer.shares = [
+      liveShare.sharedWithMe(liveShare.GRANT_B, 'tarsier'),
+      ...viewer.shares,
+    ];
+    viewer.signal?.();
+    release();
+    await liveShare.waitFor(() => liveShare.lastRows(viewer).length === 2);
+    expect(viewer.banners).toEqual(['tarsier']);
+
+    // The owner stops sharing scorpion: its row goes, and an open view
+    // reads removed.
+    viewer.shares = viewer.shares.filter(
+      (share) => share.grantId !== liveShare.GRANT_A,
+    );
+    viewer.signal?.();
+    await liveShare.waitFor(() => liveShare.lastRows(viewer).length === 1);
+    expect(liveShare.lastRows(viewer).map((row) => row.title)).toEqual([
+      'tarsier',
+    ]);
+    expect(viewer.events).toContainEqual({
+      type: 'status',
+      grantId: liveShare.GRANT_A,
+      status: 'removed',
+    });
+    viewer.service.stop();
+    expect(viewer.signal).toBeNull();
+  });
+
+  it('never shows a share online whose token the relay refuses', async () => {
+    const viewer = liveShare.createViewerService();
+    viewer.refuseTokens = true;
+    viewer.shares = [liveShare.sharedWithMe(liveShare.GRANT_A, 'scorpion')];
+    viewer.service.start();
+    await liveShare.waitFor(
+      () => liveShare.lastRows(viewer)[0]?.ownerOnline === false,
+    );
+    viewer.service.stop();
+  });
+
+  it("removes a row from this person's sidebar on the web only when it serves that, and a new invite brings it back with its banner", async () => {
+    const viewer = liveShare.createViewerService();
+    viewer.dismissable = false;
+    viewer.shares = [liveShare.sharedWithMe(liveShare.GRANT_A, 'scorpion')];
+    viewer.service.start();
+    await liveShare.waitFor(() => liveShare.lastRows(viewer).length === 1);
+    expect(liveShare.lastRows(viewer)[0]?.removable).toBe(false);
+    // A web that predates it is never asked.
+    expect(
+      await viewer.service.handle({
+        type: 'dismiss',
+        grantId: liveShare.GRANT_A,
+      }),
+    ).toMatchObject({ ok: false, reason: 'unavailable' });
+    expect(viewer.dismissed).toEqual([]);
+
+    viewer.dismissable = true;
+    await viewer.service.refreshSoon();
+    expect(liveShare.lastRows(viewer)[0]?.removable).toBe(true);
+    expect(
+      await viewer.service.handle({
+        type: 'dismiss',
+        grantId: liveShare.GRANT_A,
+      }),
+    ).toEqual({ ok: true, value: null });
+    expect(viewer.dismissed).toEqual([liveShare.GRANT_A]);
+    expect(liveShare.lastRows(viewer)).toEqual([]);
+
+    // The owner adds them again: the web lists it, with its banner.
+    viewer.shares = [liveShare.sharedWithMe(liveShare.GRANT_A, 'scorpion')];
+    viewer.signal?.();
+    await liveShare.waitFor(() => liveShare.lastRows(viewer).length === 1);
+    expect(viewer.banners).toEqual(['scorpion']);
+    viewer.service.stop();
+  });
+
+  it('holds the web stream of list changes, signals once per change, and backs off on a web without it', async () => {
+    const { subscribeSharedWithMeSignals } =
+      await import('../../live-share/shared-with-me-signals');
+    const encoder = new TextEncoder();
+    let push: (text: string) => void = () => undefined;
+    const requests: Array<Record<string, string>> = [];
+    let signals = 0;
+    const stop = subscribeSharedWithMeSignals({
+      credentials: () =>
+        Promise.resolve({ baseUrl: 'https://web.test', apiKey: 'key' }),
+      onSignal: () => {
+        signals += 1;
+      },
+      fetchImpl: (url, init) => {
+        expect(url).toBe(
+          'https://web.test/api/v1/shared-containers/shared-with-me/stream',
+        );
+        requests.push(init.headers);
+        return Promise.resolve({
+          status: 200,
+          ok: true,
+          body: new ReadableStream<Uint8Array>({
+            start(controller): void {
+              push = (text): void => controller.enqueue(encoder.encode(text));
+            },
+          }),
+        });
+      },
+    });
+    await liveShare.waitFor(() => requests.length === 1);
+    expect(requests[0]).toMatchObject({ Authorization: 'Bearer key' });
+    push(': connected\n\n: keepalive\n\n');
+    push(
+      'id: 7\nevent: sharedcontainer.detail\ndata: {"payload":{"containerId":"x","revision":1}}\n\n',
+    );
+    push('id: 8\nevent: memory.scope\ndata: {}\n\n');
+    await liveShare.waitFor(() => signals === 1);
+    await liveShare.flushRelay(5);
+    expect(signals).toBe(1);
+    stop();
+
+    // A web without the stream, or a key it refuses, is asked again on a
+    // backoff rather than given up on for the session.
+    let asked = 0;
+    const delays: number[] = [];
+    const stopBackoff = subscribeSharedWithMeSignals({
+      credentials: () =>
+        Promise.resolve({ baseUrl: 'https://web.test', apiKey: 'key' }),
+      onSignal: () => undefined,
+      fetchImpl: () => {
+        asked += 1;
+        return Promise.resolve({
+          status: asked === 1 ? 404 : 401,
+          ok: false,
+          body: null,
+        });
+      },
+      delay: (ms): Promise<void> => {
+        delays.push(ms);
+        return delays.length < 3
+          ? Promise.resolve()
+          : new Promise<void>(() => undefined);
+      },
+    });
+    await liveShare.waitFor(() => delays.length === 3);
+    expect(asked).toBe(3);
+    expect(delays).toEqual([5_000, 10_000, 20_000]);
+    stopBackoff();
+
+    // A stream accepted and closed at once, with no event, keeps backing
+    // off; one that delivered an event starts it over.
+    let opened = 0;
+    const closingDelays: number[] = [];
+    const stopClosing = subscribeSharedWithMeSignals({
+      credentials: () =>
+        Promise.resolve({ baseUrl: 'https://web.test', apiKey: 'key' }),
+      onSignal: () => undefined,
+      fetchImpl: () => {
+        opened += 1;
+        const text =
+          opened === 3
+            ? 'id: 9\nevent: sharedcontainer.detail\ndata: {}\n\n'
+            : ': connected\n\n';
+        return Promise.resolve({
+          status: 200,
+          ok: true,
+          body: new ReadableStream<Uint8Array>({
+            start(controller): void {
+              controller.enqueue(encoder.encode(text));
+              controller.close();
+            },
+          }),
+        });
+      },
+      delay: (ms): Promise<void> => {
+        closingDelays.push(ms);
+        return closingDelays.length < 4
+          ? Promise.resolve()
+          : new Promise<void>(() => undefined);
+      },
+    });
+    await liveShare.waitFor(() => closingDelays.length === 4);
+    expect(closingDelays).toEqual([5_000, 10_000, 5_000, 10_000]);
+    stopClosing();
   });
 });

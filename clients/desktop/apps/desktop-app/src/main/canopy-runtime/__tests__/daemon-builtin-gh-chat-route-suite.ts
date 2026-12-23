@@ -242,6 +242,12 @@ export function registerDaemonBuiltinGhChatRouteSuite(): void {
                 contextWindow: null,
               },
               approval: { mode: 'auto', policyRevision: 3 },
+              // CAN-9908 L2: a PR status bar send names no composer settings.
+              mode: { planMode: null, codexProposalMode: null },
+              capabilities: { deferredToolsAllowed: null },
+              harness: { providerType: null, executionHarness: null },
+              resume: false,
+              reseed: false,
             },
           }),
           expect.objectContaining({ caller: WINDOW_CALLER }),

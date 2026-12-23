@@ -1293,10 +1293,11 @@ export function DialogModal({
           // thumb ends 16px from each end, clear of the card's rounded
           // corners. Above a footer the body keeps 4px under its last
           // control, so the scroll edge never clips that control's edge or
-          // focus ring.
+          // focus ring; above, it reaches 4px into the header's gap for the
+          // same reason.
           <OverlayScrollArea
             className="flex-1"
-            viewportClassName={`flex flex-col overscroll-contain ${footer && !owned ? 'pb-1' : ''}`}
+            viewportClassName={`-mt-1 flex flex-col overscroll-contain pt-1 ${footer && !owned ? 'pb-1' : ''}`}
             viewportProps={{ 'data-dialog-body': '' }}
             contentClassName="contents"
             thumbEndInset={16}

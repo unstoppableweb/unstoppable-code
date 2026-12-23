@@ -24,6 +24,16 @@ import {
 import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import { isRecord } from '../lib/type-guards';
 import { storedSecretRef } from '../lib/stored-secrets';
+import {
+  EVERY_SOURCE,
+  readsOtherChats,
+  sameCheckout,
+  sourceCovers,
+  sourceKey,
+  validSource,
+  type ChatContentSource,
+  type SharedMark,
+} from './content-lineage-rules';
 
 /*
  * ChatSecretStore: the secrets a person gave an agent through
@@ -47,6 +57,7 @@ import { storedSecretRef } from '../lib/stored-secrets';
  */
 
 export const CHAT_SECRET_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export type { ChatContentSource } from './content-lineage-rules';
 /** The stored-secret family execution-secret bindings name for chat secrets. */
 export const CHAT_SECRET_FAMILY = 'agent.chat';
 
@@ -148,6 +159,8 @@ export class SecretFileFullError extends Error {
 
 interface PersistedFile {
   version: 1;
+  /** The lineage tracking start this store was written under (CAN-10777). */
+  lineage?: number;
   chats: Array<{
     scope: ChatSecretScope;
     secrets: Record<
@@ -338,6 +351,61 @@ function validScope(value: unknown): value is ChatSecretScope {
   );
 }
 
+/**
+ * The lineage record's format (CAN-10777): when lineage tracking began, and
+ * each scope or chat whose content went to another chat since. Ids and
+ * times, never a value.
+ */
+const LINEAGE_FILE_VERSION = 1;
+
+/**
+ * How long a scope stays marked once its content went to another chat: its
+ * values live seven days at most, and their loss counts for seven more. A
+ * mark is kept longer only while its source still holds a value given
+ * before the mark, or has a loss of one in the window, since a loss is
+ * dated when it is seen (a sweep after the app was closed, memory-only
+ * values at the next start).
+ */
+const SHARED_MARK_TTL_MS = 2 * CHAT_SECRET_TTL_MS;
+
+/**
+ * An unchanged mark is written again only this often. Its older time never
+ * ends it early: the values it could carry keep it, as above.
+ */
+const SHARED_MARK_RENEW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Where lineage tracking stands (CAN-10777). Copies and sends of a value
+ * given since `since` are recorded as marks (`shared`), so a loss reaches
+ * only the chats its content could have gone to.
+ *
+ * - `since` is null only until the store is read, and stamped in the store
+ *   file: a value given before it, or recorded under another start, is
+ *   untraced and its loss reaches every chat.
+ * - `unreadable`: the lineage record couldn't be read, so every loss
+ *   reaches every chat. Nothing overwrites that record except
+ *   `healLineage`, once nothing held or lately lost could need a mark, and
+ *   `restartUnloadedLineage`.
+ * - `written` is whether the record on disk names `since`, and
+ *   `marksUnwritten` whether `shared` holds a mark the disk doesn't. Either
+ *   gap makes the next durable write rewrite the record, so a failed write
+ *   is retried before more content goes.
+ * - `restartedAtLoad`: tracking restarted while this load read the store,
+ *   which is then rewritten with the new start.
+ * - `restartedUnloaded`: tracking restarted once while the store couldn't
+ *   be read. It outlives failed reads; nothing can be given meanwhile.
+ *
+ * A failed read resets everything but `restartedUnloaded`.
+ */
+interface LineageTracking {
+  since: number | null;
+  unreadable: boolean;
+  written: boolean;
+  marksUnwritten: boolean;
+  restartedUnloaded: boolean;
+  restartedAtLoad: boolean;
+}
+
 export class ChatSecretStore {
   private readonly chats = new Map<string, ChatRecord>();
   private loaded: Promise<void> | null = null;
@@ -363,9 +431,34 @@ export class ChatSecretStore {
    */
   private readonly forgotten = new Map<
     string,
-    { scope: ChatSecretScope; at: number }
+    {
+      scope: ChatSecretScope;
+      at: number;
+      /**
+       * The lineage tracking start every lost value was given after, so
+       * each copy or send of them was recorded (CAN-10777). Absent, or
+       * another start, when one may have gone unrecorded.
+       */
+      lineage?: number;
+      /**
+       * When the earliest lost value was given; absent when unknown. A mark
+       * made before it can't carry the value.
+       */
+      given?: number;
+    }
   >();
   private forgottenUnreadable = false;
+  /** Lineage tracking (CAN-10777); see {@link LineageTracking}. */
+  private readonly tracking: LineageTracking = {
+    since: null,
+    unreadable: false,
+    written: false,
+    marksUnwritten: false,
+    restartedUnloaded: false,
+    restartedAtLoad: false,
+  };
+  /** Scopes and chats whose content went to another chat, by source key. */
+  private readonly shared = new Map<string, SharedMark>();
   /** Chats holding values only in memory, by chat key: gone at restart. */
   private readonly volatile = new Map<string, ChatSecretScope>();
   /** Secrets files registered whose write hasn't finished: kept by the sweep. */
@@ -467,6 +560,12 @@ export class ChatSecretStore {
         this.secretFiles.clear();
         this.forgotten.clear();
         this.forgottenUnreadable = false;
+        this.shared.clear();
+        this.tracking.since = null;
+        this.tracking.unreadable = false;
+        this.tracking.written = false;
+        this.tracking.marksUnwritten = false;
+        this.tracking.restartedAtLoad = false;
         this.damaged = false;
         throw error;
       },
@@ -475,6 +574,39 @@ export class ChatSecretStore {
   }
 
   private async read(): Promise<void> {
+    await this.readStore();
+    await this.healLineage();
+  }
+
+  /**
+   * An unreadable lineage record is replaced once the store holds no value
+   * and recorded no loss lately: no mark it held can matter then, and every
+   * earlier value would be untraced anyway (CAN-10777). Otherwise it stays,
+   * and every loss reaches every chat.
+   */
+  private async healLineage(): Promise<void> {
+    if (
+      !this.tracking.unreadable ||
+      this.forgottenUnreadable ||
+      this.damaged ||
+      this.chats.size > 0 ||
+      this.volatile.size > 0
+    )
+      return;
+    const cutoff = this.now() - SHARED_MARK_TTL_MS;
+    for (const { at } of this.forgotten.values()) if (at >= cutoff) return;
+    this.tracking.unreadable = false;
+    this.tracking.since = this.now();
+    this.tracking.written = false;
+    try {
+      await this.writeLineage();
+    } catch {
+      logMainProcessWarn('[agent-secrets] Could not write chat lineage');
+    }
+  }
+
+  private async readStore(): Promise<void> {
+    await this.readLineage();
     await this.readForgotten();
     let raw: string;
     try {
@@ -636,6 +768,24 @@ export class ChatSecretStore {
     for (const revoke of this.pendingRevocations) revoke();
     this.pendingRevocations.clear();
     this.scheduleExpiryNotice();
+    // A store without this lineage's mark was written since by an earlier
+    // release, which recorded no copies or sends: values given before now
+    // count as untracked (CAN-10777). Compared once the records have read,
+    // so a load that fails writes nothing. The store is then stamped with
+    // the new start, so the next load doesn't restart again; a failed write
+    // only means that load restarts once more.
+    if (!this.tracking.unreadable && value.lineage !== this.tracking.since) {
+      await this.restartLineage();
+      this.tracking.restartedAtLoad = true;
+    }
+    if (this.tracking.restartedAtLoad) {
+      this.tracking.restartedAtLoad = false;
+      try {
+        await this.persist();
+      } catch {
+        logMainProcessWarn('[agent-secrets] Could not stamp chat secrets');
+      }
+    }
   }
 
   /** Where secrets files are registered by path alone, apart from values. */
@@ -657,12 +807,21 @@ export class ChatSecretStore {
     // A chat whose memory-only values all went this session (whatever else
     // it still holds) lost them then: recorded once at that time, not again
     // at every later write or start.
+    // Memory-only values were all given in this session, after lineage
+    // tracking began, so their copies and sends were recorded.
+    const memoryLineage = this.tracking.since ?? undefined;
     for (const [key, scope] of [...this.volatile])
       if (!this.holdsMemoryValue(key)) {
         this.volatile.delete(key);
-        if (!this.forgotten.has(key)) this.noteForgotten(scope, at);
+        if (!this.forgotten.has(key))
+          this.noteForgotten(scope, at, memoryLineage);
       }
     if (!this.forgotten.size && !this.volatile.size) return;
+    // A record naming a tracking start must not outlive the start's own
+    // record: written first, so a lost one makes them all untracked. It
+    // sits beside the store, so a write that fails here would fail there.
+    if (!this.tracking.written || this.tracking.marksUnwritten)
+      await this.writeLineage();
     const records = [
       ...this.forgotten.values(),
       // Held in memory: lost at the next start, which dates them on load.
@@ -670,6 +829,7 @@ export class ChatSecretStore {
         scope,
         at,
         memory: true,
+        ...(memoryLineage !== undefined ? { lineage: memoryLineage } : {}),
       })),
     ];
     const folder = dirname(this.filePath());
@@ -704,6 +864,173 @@ export class ChatSecretStore {
 
   private forgottenPath(): string {
     return join(dirname(this.filePath()), 'chat-secrets-forgotten.json');
+  }
+
+  private lineagePath(): string {
+    return join(dirname(this.filePath()), 'chat-secrets-lineage.json');
+  }
+
+  /**
+   * Reads the lineage record (CAN-10777). A missing one starts tracking now;
+   * a read that fails otherwise rejects, so the load is retried; contents
+   * it can't read make every loss reach every chat, and are never written
+   * over.
+   */
+  private async readLineage(): Promise<void> {
+    let raw: string;
+    try {
+      raw = await (this.options.readFile ?? readUtf8)(this.lineagePath());
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
+      this.tracking.since = this.now();
+      return;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      value = null;
+    }
+    const marks =
+      isRecord(value) &&
+      value.version === LINEAGE_FILE_VERSION &&
+      typeof value.since === 'number' &&
+      Number.isFinite(value.since) &&
+      Array.isArray(value.shared)
+        ? value.shared
+        : null;
+    if (!isRecord(value) || typeof value.since !== 'number' || !marks) {
+      logMainProcessWarn('[agent-secrets] Chat lineage record is unreadable');
+      this.tracking.unreadable = true;
+      return;
+    }
+    this.tracking.since = value.since;
+    this.tracking.written = true;
+    for (const item of marks) {
+      if (
+        !isRecord(item) ||
+        !validSource(item.source) ||
+        typeof item.at !== 'number' ||
+        !Number.isFinite(item.at)
+      ) {
+        logMainProcessWarn('[agent-secrets] Chat lineage record is unreadable');
+        this.tracking.unreadable = true;
+        return;
+      }
+      const source: ChatContentSource = {
+        projectId: item.source.projectId,
+        ...(item.source.worktreeId !== undefined
+          ? { worktreeId: item.source.worktreeId }
+          : {}),
+        ...(item.source.chatId !== undefined
+          ? { chatId: item.source.chatId }
+          : {}),
+      };
+      this.shared.set(sourceKey(source), { source, at: item.at });
+    }
+  }
+
+  /** Writes the lineage record durably; never over one it couldn't read. */
+  private async writeLineage(): Promise<void> {
+    if (this.tracking.unreadable || this.tracking.since === null) return;
+    const now = this.now();
+    // Until the store has loaded, `chats` is empty and can't keep a mark.
+    if (this.loadSettled)
+      for (const [key, mark] of [...this.shared])
+        if (!this.markLive(mark, now)) this.shared.delete(key);
+    await this.writeLineageRecord(this.tracking.since, [
+      ...this.shared.values(),
+    ]);
+    this.tracking.written = true;
+    this.tracking.marksUnwritten = false;
+  }
+
+  /** Writes a lineage record, durably, folder and all. */
+  private async writeLineageRecord(
+    since: number,
+    shared: readonly SharedMark[],
+  ): Promise<void> {
+    const folder = dirname(this.filePath());
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await syncDirectory(dirname(folder));
+    await writeFileAtomically(
+      this.lineagePath(),
+      `${JSON.stringify({ version: LINEAGE_FILE_VERSION, since, shared })}\n`,
+      { encoding: 'utf8', mode: 0o600, durable: true },
+    );
+  }
+
+  /**
+   * Whether a mark still counts: within {@link SHARED_MARK_TTL_MS}, or while
+   * its source still holds a value given before the mark, or has a loss in
+   * the window of one (or of values given at a time not known). A value
+   * given after the content went can't be in it.
+   */
+  private markLive(mark: SharedMark, now: number): boolean {
+    // A mark isn't renewed within a day, so it stands for every share in
+    // that day: content up to then may carry a value given meanwhile.
+    const covers = mark.at + SHARED_MARK_RENEW_MS;
+    if (covers >= now - SHARED_MARK_TTL_MS) return true;
+    for (const chat of this.chats.values())
+      if (
+        sourceCovers(mark.source, chat.scope) &&
+        this.entriesOf(chat).some((entry) => entry.createdAt <= covers)
+      )
+        return true;
+    const since = now - CHAT_SECRET_TTL_MS;
+    for (const { scope, at, given } of this.forgotten.values())
+      if (
+        at >= since &&
+        (given === undefined || given <= covers) &&
+        sourceCovers(mark.source, scope)
+      )
+        return true;
+    return false;
+  }
+
+  /**
+   * Whether the store holds a value in `source`, or recorded a loss there
+   * at or after `since`.
+   */
+  private sourceHolds(source: ChatContentSource, since: number): boolean {
+    for (const chat of this.chats.values())
+      if (sourceCovers(source, chat.scope)) return true;
+    for (const { scope, at } of this.forgotten.values())
+      if (at >= since && sourceCovers(source, scope)) return true;
+    return false;
+  }
+
+  /**
+   * Starts lineage tracking again now when the store itself can't be read:
+   * a fresh record, written durably, with no marks (every value given
+   * before now is untraced, so none of them is needed). It replaces even a
+   * record that couldn't be read, which is safe for the same reason.
+   * Rejects when it can't be written.
+   */
+  private async restartUnloadedLineage(): Promise<void> {
+    // Once is enough: no value can be given while the store won't load.
+    if (this.tracking.restartedUnloaded) return;
+    logMainProcessWarn(
+      '[agent-secrets] Chat secrets could not be read; lineage tracking restarts',
+    );
+    await this.writeLineageRecord(this.now(), []);
+    this.tracking.restartedUnloaded = true;
+  }
+
+  /**
+   * Starts lineage tracking again now: values given before it count as
+   * untracked. Kept in memory if the write fails, which only makes the next
+   * start begin later still.
+   */
+  private async restartLineage(): Promise<void> {
+    if (this.tracking.unreadable) return;
+    this.tracking.since = this.now();
+    this.tracking.written = false;
+    try {
+      await this.writeLineage();
+    } catch {
+      logMainProcessWarn('[agent-secrets] Could not write chat lineage');
+    }
   }
 
   /**
@@ -748,7 +1075,16 @@ export class ChatSecretStore {
         // dated now, at this start, however long ago the marker was written.
         const redate = migrating || item.memory === true;
         redated ||= redate;
-        this.noteForgotten(item.scope, redate ? this.now() : item.at);
+        this.noteForgotten(
+          item.scope,
+          redate ? this.now() : item.at,
+          !migrating && typeof item.lineage === 'number'
+            ? item.lineage
+            : undefined,
+          typeof item.given === 'number' && Number.isFinite(item.given)
+            ? item.given
+            : undefined,
+        );
       } else this.forgottenUnreadable = true;
     if (redated && !this.forgottenUnreadable)
       try {
@@ -830,44 +1166,216 @@ export class ChatSecretStore {
   }
 
   /**
-   * Whether any chat's values were forgotten within the last `withinMs`
-   * (or a retired value is past its expiry): another chat holding that
-   * context, a fork say, may still repeat one, and nothing redacts it now.
+   * Whether `chat`'s context may hold a value forgotten within the last
+   * seven days, which nothing redacts now (CAN-10777). A loss reaches the
+   * chat with the same id (in any worktree: a chat keeps its id when
+   * moved) and every chat sharing its checkout: its worktree, or its whole
+   * project when that isn't known to be a code project (a Cowork project's
+   * work entries share a folder). A fork, a restore under a new id, or a
+   * file in the checkout carries it. It reaches every chat when
+   * its scope's content went to another chat since ({@link
+   * noteContentShared}), when it can't be traced (a damaged store, a
+   * secrets file's values, a value given before lineage tracking began, an
+   * unreadable record), or when either side reads other chats by design (a
+   * Bot, the Orchestrator, a workflow assistant). A retired value past its
+   * expiry counts as a loss of its chat.
    */
-  anyValuesForgottenWithin(withinMs: number): boolean {
+  forgottenValuesMayReach(chat: ChatSecretScope): boolean {
+    if (this.forgottenUnreadable || this.valuesForgotten(chat)) return true;
     const now = this.now();
-    if (this.forgottenUnreadable) return true;
-    for (const { at } of this.forgotten.values())
-      if (at >= now - withinMs) return true;
-    for (const chat of this.chats.values())
-      if (chat.retired.some((r) => r.entry.expiresAt <= now)) return true;
+    const losses: Array<{ scope: ChatSecretScope; traced: boolean }> = [];
+    for (const { scope, at, lineage } of this.forgotten.values())
+      if (at >= now - CHAT_SECRET_TTL_MS)
+        losses.push({
+          scope,
+          traced: lineage !== undefined && lineage === this.tracking.since,
+        });
+    for (const record of this.chats.values()) {
+      const expired = record.retired
+        .map(({ entry }) => entry)
+        .filter((entry) => entry.expiresAt <= now);
+      if (expired.length)
+        losses.push({
+          scope: record.scope,
+          traced: this.lineageOf(expired) !== undefined,
+        });
+    }
+    if (!losses.length) return false;
+    // An unreadable lineage record can't say where a loss went.
+    if (this.tracking.unreadable || readsOtherChats(chat)) return true;
+    return losses.some(
+      ({ scope, traced }) =>
+        !traced ||
+        readsOtherChats(scope) ||
+        scope.chatId === chat.chatId ||
+        sameCheckout(scope, chat) ||
+        this.contentShared(scope, now),
+    );
+  }
+
+  /** Whether content left `scope`'s worktree, project or chat lately. */
+  private contentShared(scope: ChatSecretScope, now: number): boolean {
+    for (const mark of this.shared.values())
+      if (sourceCovers(mark.source, scope) && this.markLive(mark, now))
+        return true;
     return false;
+  }
+
+  /**
+   * Records, durably, that content from `source` (a chat's own text or
+   * transcript, or a whole project's) went to another chat: a copy into
+   * another scope, an agent's message, a read of another chat (CAN-10777).
+   * From then on, for {@link SHARED_MARK_TTL_MS}, a loss there reaches
+   * every chat. Written only while the store holds or lately forgot a value
+   * there, and before the content goes: a caller must not send or return it
+   * when this rejects.
+   */
+  noteContentShared(source: ChatContentSource): Promise<void> {
+    // An empty optional id widens the source (its project, or its
+    // worktree), which only marks more; a source with no project can't
+    // name anything and is a caller's bug.
+    const widened: ChatContentSource = {
+      projectId: source.projectId,
+      ...(source.worktreeId ? { worktreeId: source.worktreeId } : {}),
+      ...(source.chatId ? { chatId: source.chatId } : {}),
+    };
+    if (!validSource(widened))
+      return Promise.reject(new Error('A content source needs a project.'));
+    // What a chat that reads other chats sends on may be any chat's: a
+    // loss anywhere reaches every chat, while the store holds anything.
+    const markSource = readsOtherChats(widened) ? EVERY_SOURCE : widened;
+    // Nothing to write ({@link markNeeded}) skips the store's queue, which
+    // serializes durable writes. A value given after this check can't be in
+    // the content: a send's text was written before it, a transcript at
+    // rest is redacted while a value is held, and an agent sees a new value
+    // only after a tool call of its own, later than this content moves.
+    if (this.loadSettled && !this.markNeeded(markSource))
+      return Promise.resolve();
+    return this.enqueue(async () => {
+      try {
+        // Read again once: a failed read isn't cached, and a passing fault
+        // (too many open files, say) shouldn't drop every mark.
+        await this.load().catch(() => this.load());
+      } catch (error) {
+        logMainProcessWarn('[agent-secrets] Chat secrets could not load', {
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+        // Nothing can say what the source holds: tracking starts again now,
+        // so every value given before counts as untraced and its loss
+        // reaches every chat. Only a failed write refuses the content.
+        await this.restartUnloadedLineage();
+        return;
+      }
+      if (!this.markNeeded(markSource)) return;
+      const now = this.now();
+      const mark: SharedMark = { source: markSource, at: now };
+      // Kept in memory if the write fails: this session still withholds,
+      // and the next call writes it again.
+      this.shared.set(sourceKey(markSource), mark);
+      this.tracking.marksUnwritten = true;
+      await this.writeLineage();
+    });
+  }
+
+  /**
+   * Whether content from `markSource` going now needs a mark written first:
+   * not while every loss already reaches every chat (a damaged store, an
+   * unreadable record), not while the source holds nothing (content that
+   * went before a value was given can't hold it, and a later share is
+   * marked then), and not while a fresh mark is on disk. A mark whose write
+   * failed is written again.
+   */
+  private markNeeded(markSource: ChatContentSource): boolean {
+    if (this.tracking.unreadable || this.forgottenUnreadable || this.damaged)
+      return false;
+    const now = this.now();
+    if (!this.sourceHolds(markSource, now - SHARED_MARK_TTL_MS)) return false;
+    const known = this.shared.get(sourceKey(markSource));
+    return (
+      !known ||
+      known.at < now - SHARED_MARK_RENEW_MS ||
+      this.tracking.marksUnwritten
+    );
   }
 
   /**
    * A damaged store repaired by new secrets lost values of chats it can't
    * name: recorded, durably, as one store-wide loss before the damage flag
    * clears (`writeForgotten` notes it), so redaction's gaps stay covered for
-   * the window ({@link anyValuesForgottenWithin}). `persist` writes it first
+   * the window ({@link forgottenValuesMayReach}). `persist` writes it first
    * too, before it replaces or removes a damaged store.
    */
   private async noteDamageRepaired(): Promise<void> {
     if (this.damaged) await this.writeForgotten();
   }
 
-  /** Records a chat's values as forgotten at `at`, keeping the latest loss. */
-  private noteForgotten(scope: ChatSecretScope, at: number): void {
+  /**
+   * Records a chat's values as forgotten at `at`, keeping the latest loss.
+   * `lineage` is the tracking start all the lost values were given after,
+   * if they were; an earlier loss still within the window that wasn't
+   * tracked keeps the record untracked.
+   */
+  private noteForgotten(
+    scope: ChatSecretScope,
+    at: number,
+    lineage?: number,
+    given?: number,
+  ): void {
     const key = chatKey(scope);
     const known = this.forgotten.get(key);
-    if (!known || known.at < at)
-      this.forgotten.set(key, {
-        scope: {
-          projectId: scope.projectId,
-          worktreeId: scope.worktreeId,
-          chatId: scope.chatId,
-        },
-        at,
-      });
+    // The earliest of two losses' given times, or unknown if either is.
+    const earliest = (other: number | undefined): number | undefined =>
+      other === undefined || given === undefined
+        ? undefined
+        : Math.min(other, given);
+    if (known && known.at >= at) {
+      if (known.lineage !== lineage) delete known.lineage;
+      const merged = earliest(known.given);
+      if (merged === undefined) delete known.given;
+      else known.given = merged;
+      return;
+    }
+    const earlierCounts =
+      known !== undefined && known.at >= at - CHAT_SECRET_TTL_MS;
+    const kept =
+      earlierCounts && known.lineage !== lineage ? undefined : lineage;
+    const keptGiven = earlierCounts ? earliest(known.given) : given;
+    this.forgotten.set(key, {
+      scope: {
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        chatId: scope.chatId,
+      },
+      at,
+      ...(kept !== undefined ? { lineage: kept } : {}),
+      ...(keptGiven !== undefined ? { given: keptGiven } : {}),
+    });
+  }
+
+  /** When the earliest of `entries` was given, or undefined for none. */
+  private givenOf(entries: readonly StoredEntry[]): number | undefined {
+    return entries.length
+      ? Math.min(...entries.map((entry) => entry.createdAt))
+      : undefined;
+  }
+
+  /**
+   * The tracking start `entries` were all given after, so every copy and
+   * send of them was recorded, or undefined.
+   */
+  private lineageOf(entries: readonly StoredEntry[]): number | undefined {
+    const since = this.tracking.since;
+    return since !== null && entries.every((entry) => entry.createdAt >= since)
+      ? since
+      : undefined;
+  }
+
+  /** Every value a chat holds or keeps for redaction. */
+  private entriesOf(chat: ChatRecord): StoredEntry[] {
+    return [
+      ...chat.secrets.values(),
+      ...chat.retired.map(({ entry }) => entry),
+    ];
   }
 
   /**
@@ -893,7 +1401,11 @@ export class ChatSecretStore {
   }
 
   private async persist(): Promise<void> {
-    const file: PersistedFile = { version: 1, chats: [] };
+    const file: PersistedFile = {
+      version: 1,
+      ...(this.tracking.since !== null ? { lineage: this.tracking.since } : {}),
+      chats: [],
+    };
     for (const chat of this.chats.values()) {
       const secrets: PersistedFile['chats'][number]['secrets'] = {};
       for (const [name, entry] of chat.secrets) {
@@ -950,6 +1462,9 @@ export class ChatSecretStore {
     const registrations = this.registrationsPath();
     // Written first, so a value is never gone while its chat isn't marked.
     await this.writeForgotten();
+    // The store names its lineage's start, so that start must be on disk
+    // too, or the next start would find them apart and restart tracking.
+    if (!this.tracking.written) await this.writeLineage();
     if (!file.chats.length && !files.length) {
       await rm(path, { force: true });
       await rm(registrations, { force: true });
@@ -1002,7 +1517,12 @@ export class ChatSecretStore {
   private retire(chat: ChatRecord, name: string, entry: StoredEntry): void {
     // An expired value goes rather than retire: its chat is marked instead.
     if (entry.expiresAt <= this.now())
-      return this.noteForgotten(chat.scope, this.now());
+      return this.noteForgotten(
+        chat.scope,
+        this.now(),
+        this.lineageOf([entry]),
+        entry.createdAt,
+      );
     if (!chat.retired.some((item) => item.entry === entry))
       chat.retired.push({ name, entry });
   }
@@ -1399,7 +1919,12 @@ export class ChatSecretStore {
       const chat = this.chats.get(key);
       if (!chat) return [];
       this.chats.delete(key);
-      this.noteForgotten(chat.scope, this.now());
+      this.noteForgotten(
+        chat.scope,
+        this.now(),
+        this.lineageOf(this.entriesOf(chat)),
+        this.givenOf(this.entriesOf(chat)),
+      );
       // Listeners follow, so a Full-access chat's commands lose the values
       // too (its ambient file is emptied) even when its session lives on.
       this.notify(chat.scope, 'values');
@@ -1425,7 +1950,12 @@ export class ChatSecretStore {
           names: [...chat.secrets.keys()].sort(),
         });
         this.chats.delete(key);
-        this.noteForgotten(chat.scope, this.now());
+        this.noteForgotten(
+          chat.scope,
+          this.now(),
+          this.lineageOf(this.entriesOf(chat)),
+          this.givenOf(this.entriesOf(chat)),
+        );
       }
       // Secrets files are left to the sweep: removing a work entry can leave
       // its folder (a Cowork project's own folder, say), and a file in it, or
@@ -1448,6 +1978,8 @@ export class ChatSecretStore {
       for (const [key, chat] of this.chats) {
         const names: string[] = [];
         let unannounced = false;
+        const lineage = this.lineageOf(this.entriesOf(chat));
+        const given = this.givenOf(this.entriesOf(chat));
         for (const [name, entry] of chat.secrets) {
           if (entry.expiresAt > now) continue;
           // One already announced at expiry changed nothing the chat can
@@ -1463,7 +1995,7 @@ export class ChatSecretStore {
           ({ entry }) => entry.expiresAt > now,
         );
         if (names.length || chat.retired.length < retired)
-          this.noteForgotten(chat.scope, now);
+          this.noteForgotten(chat.scope, now, lineage, given);
         this.dropIfEmpty(key, chat);
         if (names.length)
           swept.push({ scope: chat.scope, names: names.sort() });

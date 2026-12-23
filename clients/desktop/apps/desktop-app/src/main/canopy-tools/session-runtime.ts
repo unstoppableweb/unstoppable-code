@@ -16,9 +16,17 @@ import {
   type ReviewCommentThread,
   isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  isBotProjectId,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
+import { DEFAULT_COWORK_WORKSPACE_ID } from '@canopy/protocol/ui-labels';
 import { askingPipelineEditorTurn } from '../pipeline-editor/editor-turns';
+import {
+  ContentLineageUnavailableError,
+  noteContentShared,
+} from '../agent-secrets/content-lineage';
 import {
   assertWorkflowTurnOwner,
   isWorkflowTurnOwnerSelectedNow,
@@ -41,7 +49,7 @@ import {
   loadScriptOutputSnapshot,
   type ScriptOutputSnapshot,
 } from '../mcp/script-output';
-import { isCoworkWorkspace } from '../lib/workspace-registry';
+import { getWorkspaceType, isCoworkWorkspace } from '../lib/workspace-registry';
 import {
   isPlanCommentThreadSubmitted,
   PLAN_COMMENT_HANDOFF_GRACE_MS,
@@ -86,6 +94,7 @@ import {
 } from '@canopy/execution-engine/node/canopy-tools/session-operations';
 import { activeAgentCoreOperations } from './active-agent-core-operations';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { registerSecretForm } from '../agent-secrets/daemon-broker';
 import { getChatStateService } from '../services/chat-state-service';
 import { markPersonOnlyChatQuestion } from '../chat-questions/remote-answers';
 
@@ -105,9 +114,34 @@ export function loadGitPreferences(
   );
 }
 
-export function saveLocalMemory(
+/**
+ * The tool's plain refusal when a lineage mark can't be written, as the
+ * memory tools' other refusals are text (CAN-10777); null once marked.
+ */
+async function lineageRefusal(
+  mark: () => Promise<void>,
+): Promise<string | null> {
+  try {
+    await mark();
+    return null;
+  } catch (error) {
+    if (error instanceof ContentLineageUnavailableError) return error.message;
+    throw error;
+  }
+}
+
+export async function saveLocalMemory(
   options: Parameters<typeof saveCanopyToolMemory>[2],
 ): Promise<string> {
+  // Memory reaches every chat's context (CAN-10777).
+  const refusal = await lineageRefusal(() =>
+    noteContentShared({
+      projectId: options.projectId,
+      worktreeId: options.worktreeId,
+      chatId: options.chatId,
+    }),
+  );
+  if (refusal !== null) return refusal;
   return saveCanopyToolMemory(
     activeAgentCoreOperations('memory'),
     DESKTOP_TOOL_CALLER,
@@ -172,8 +206,14 @@ export async function requestAnswersFromRenderer(options: {
     questions: options.questions,
     ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
   };
+  let closeForm: (() => void) | undefined;
+  let daemonForm = false;
   let consumePromise: Promise<void> | undefined;
   const consumePending = (): Promise<void> => {
+    if (daemonForm) {
+      clearAskUserRequestCancellation(requestId);
+      return Promise.resolve();
+    }
     consumePromise ??= getChatStateService().consumePendingQuestion(
       { projectId: options.projectId, worktreeId: options.worktreeId },
       options.chatId,
@@ -191,9 +231,9 @@ export async function requestAnswersFromRenderer(options: {
   let cancelled = false;
   let persistenceStarted = false;
   let upsertPromise: Promise<void> | undefined;
-  let rejectAbort: (() => void) | undefined;
-  const abortPromise = new Promise<never>((_, reject) => {
-    rejectAbort = (): void => reject(new Error('ask_user_cancelled'));
+  let notifyAbort: (() => void) | undefined;
+  const abortPromise = new Promise<void>((resolve) => {
+    notifyAbort = resolve;
   });
   const cleanupAfterAbort = async (): Promise<void> => {
     await Promise.resolve();
@@ -226,7 +266,7 @@ export async function requestAnswersFromRenderer(options: {
     if (cancelled) return;
     if (!rejectRequest(requestId, 'ask_user_cancelled')) return;
     cancelled = true;
-    rejectAbort?.();
+    notifyAbort?.();
     void cleanupAfterAbort().catch(() => undefined);
   };
   options.signal?.addEventListener('abort', abortPendingRequest, {
@@ -236,32 +276,68 @@ export async function requestAnswersFromRenderer(options: {
     try {
       if (options.signal?.aborted) abortPendingRequest();
       if (cancelled) throw new Error('ask_user_cancelled');
-      persistenceStarted = true;
       try {
-        upsertPromise = getChatStateService().upsertPendingQuestion(
-          { projectId: options.projectId, worktreeId: options.worktreeId },
-          {
-            requestId,
+        const first = options.questions[0];
+        if (first?.secretRequest) {
+          if (
+            !options.personOnly ||
+            !first.secret ||
+            options.questions.length !== 1
+          )
+            throw new Error('Invalid secret request.');
+          const scope = {
+            projectId: options.projectId,
+            worktreeId: options.worktreeId,
             chatId: options.chatId,
-            questions: options.questions,
-            ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
-            ...(askingTurn
-              ? {
-                  questionOwner: serializeWorkspaceContext(
-                    askingTurn.originOwner,
-                  ),
-                }
-              : {}),
-          },
-          // Checked as the question is written: once another owner is
-          // selected it is neither stored nor sent to any window.
-          askingTurn
-            ? (): void => {
-                if (!isWorkflowTurnOwnerSelectedNow(askingTurn))
-                  throw new WorkflowTurnOwnerChangedError();
-              }
-            : undefined,
-        );
+          };
+          daemonForm = getChatStateService().isDaemonScope(scope);
+          const opening = registerSecretForm(requestId, scope, {
+            window: options.getWindow(),
+            request: first.secretRequest,
+            questionText: first.question,
+            daemonScope: daemonForm,
+          }).then((close) => {
+            // Stop can finish the tool before the daemon returns its handle.
+            if (cancelled || !isPendingRequestOpen(requestId)) close();
+            else closeForm = close;
+          });
+          await Promise.race([opening, abortPromise]);
+          if (
+            cancelled ||
+            options.signal?.aborted ||
+            !isPendingRequestOpen(requestId)
+          )
+            throw new Error('ask_user_cancelled');
+        }
+        // A daemon chat's private form lives only for the broker wait. Never
+        // send it to the generic chat question writer or its answer channel.
+        persistenceStarted = true;
+        upsertPromise = daemonForm
+          ? Promise.resolve()
+          : getChatStateService().upsertPendingQuestion(
+              { projectId: options.projectId, worktreeId: options.worktreeId },
+              {
+                requestId,
+                chatId: options.chatId,
+                questions: options.questions,
+                ...(options.toolUseId ? { toolUseId: options.toolUseId } : {}),
+                ...(askingTurn
+                  ? {
+                      questionOwner: serializeWorkspaceContext(
+                        askingTurn.originOwner,
+                      ),
+                    }
+                  : {}),
+              },
+              // Checked as the question is written: once another owner is
+              // selected it is neither stored nor sent to any window.
+              askingTurn
+                ? (): void => {
+                    if (!isWorkflowTurnOwnerSelectedNow(askingTurn))
+                      throw new WorkflowTurnOwnerChangedError();
+                  }
+                : undefined,
+            );
       } catch (error) {
         upsertPromise = Promise.reject(
           error instanceof Error ? error : new Error(String(error)),
@@ -358,6 +434,11 @@ export async function requestAnswersFromRenderer(options: {
       );
     }
   } finally {
+    closeForm?.();
+    if (daemonForm)
+      sendToWindow(options.getWindow(), IPC_CHANNELS.mcpExpireAskUser, {
+        requestId,
+      });
     options.signal?.removeEventListener('abort', abortPendingRequest);
   }
 }
@@ -873,9 +954,41 @@ export async function loadWorktreePipelineYaml(
 
 export type ChatHistoryToolScope = CanopyToolChatHistoryScope;
 
-export function queryChatHistory(
+/**
+ * A chat search or excerpt carries chats' text into the caller's: those of
+ * its project, or of Personal Chats, which the Orchestrator and a chat
+ * outside a project search instead (CAN-10777). Recorded before the read.
+ */
+async function noteChatHistoryRead(scope: {
+  projectId: string;
+  worktreeId: string;
+}): Promise<void> {
+  // A legacy standalone chat searches the project its worktree id names,
+  // while some losses are still kept under the legacy scope.
+  const projectId =
+    scope.projectId === STANDALONE_CHAT_PROJECT_ID
+      ? scope.worktreeId
+      : scope.projectId;
+  if (projectId !== scope.projectId)
+    await noteContentShared({
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    });
+  await noteContentShared({ projectId });
+  // Only a chat outside any known project (and the Orchestrator, whose
+  // marks reach every chat) searches Personal Chats instead.
+  if (
+    projectId !== DEFAULT_COWORK_WORKSPACE_ID &&
+    getWorkspaceType(projectId) === null
+  )
+    await noteContentShared({ projectId: DEFAULT_COWORK_WORKSPACE_ID });
+}
+
+export async function queryChatHistory(
   options: ChatHistoryToolScope & { query: string; limit: number },
 ): Promise<MemoryChatSearchResult> {
+  // Its matches carry the project's chats' text into this one (CAN-10777).
+  await noteChatHistoryRead(options);
   return queryCanopyToolChatHistory(
     activeAgentCoreOperations('memory'),
     DESKTOP_TOOL_CALLER,
@@ -883,9 +996,10 @@ export function queryChatHistory(
   );
 }
 
-export function queryChatExcerpt(
+export async function queryChatExcerpt(
   options: ChatHistoryToolScope & { matchId: string },
 ): Promise<MemoryChatExcerptResult> {
+  await noteChatHistoryRead(options);
   return queryCanopyToolChatExcerpt(
     activeAgentCoreOperations('memory'),
     DESKTOP_TOOL_CALLER,
@@ -893,9 +1007,12 @@ export function queryChatExcerpt(
   );
 }
 
-export function searchChats(
+export async function searchChats(
   options: ChatHistoryToolScope & { query: string; limit: number },
 ): Promise<string> {
+  // Its matches carry the project's chats' text into this one (CAN-10777).
+  const refusal = await lineageRefusal(() => noteChatHistoryRead(options));
+  if (refusal !== null) return refusal;
   return searchCanopyToolChats(
     activeAgentCoreOperations('memory'),
     DESKTOP_TOOL_CALLER,
@@ -903,9 +1020,11 @@ export function searchChats(
   );
 }
 
-export function readChatExcerpt(
+export async function readChatExcerpt(
   options: ChatHistoryToolScope & { matchId: string },
 ): Promise<string> {
+  const refusal = await lineageRefusal(() => noteChatHistoryRead(options));
+  if (refusal !== null) return refusal;
   return readCanopyToolChatExcerpt(
     activeAgentCoreOperations('memory'),
     DESKTOP_TOOL_CALLER,

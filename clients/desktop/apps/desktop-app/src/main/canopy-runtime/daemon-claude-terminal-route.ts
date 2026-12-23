@@ -1,13 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
   canopyUnavailableError,
   untilCallAborted,
+  type CanopyDispatcherInstructionParamsInput,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
   CORE_CLAUDE_TERMINAL_GRANT,
+  type CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
   type CoreClaudeTerminalCleanupDecision,
   type CoreClaudeTerminalCleanupReason,
   type CoreClaudeTerminalInterruptDecision,
@@ -145,6 +148,59 @@ export function readClaudeTerminalState(
       { signal },
     );
     return result.state ?? undefined;
+  });
+}
+
+function isStale(error: unknown): boolean {
+  return (
+    error instanceof CanopyClientError &&
+    error.payload.code === 'core.agent.claudeTerminal.stale'
+  );
+}
+
+type SyncParams = CanopyDispatcherInstructionParamsInput<
+  typeof CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
+  'core.agent.claudeTerminal.syncTranscript'
+>;
+
+/**
+ * Sample the hosted turn after the queue and session acquisition. A null
+ * result cancels the request. An ended turn can still import its final
+ * transcript, but sends no recovery state. Admission is never replayed.
+ */
+export function admitClaudeTerminalTranscriptSync(
+  scope: CoreClaudeTerminalScope,
+  sessionKey: string,
+  sequence: number,
+  hosted?: () => SyncParams['recovery'] | null,
+): Promise<CoreClaudeTerminalState | false> {
+  return ordered(scope, async () => {
+    // A queued observation the daemon refuses is dropped from the replay
+    // queue; the admission below resyncs the sequence it left behind.
+    await flush(scope).catch((error: unknown) => {
+      if (!isStale(error)) throw error;
+    });
+    const signal = AbortSignal.timeout(30_000);
+    const client = await untilCallAborted(session(), signal);
+    const recovery = hosted?.();
+    if (recovery === null) return false;
+    try {
+      const result = await client.instruction(
+        'core.agent.claudeTerminal.syncTranscript',
+        {
+          ...address(scope),
+          sessionKey,
+          sequence,
+          requestId: randomUUID(),
+          ...(recovery && { recovery }),
+        },
+        { signal },
+      );
+      return result.state;
+    } catch (error) {
+      if (isStale(error)) return false;
+      throw error;
+    }
   });
 }
 

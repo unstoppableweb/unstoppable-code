@@ -8,13 +8,21 @@ import {
   readdir,
   lstat,
   rename,
+  realpath,
+  open,
+  appendFile,
+  truncate,
 } from 'node:fs/promises';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as paths from 'node:path';
 import type * as filesystem from 'node:fs/promises';
 import picomatch from 'picomatch';
-import { matchSearchGlob, parseSearchGlob } from '@canopy/protocol/canopy-core';
+import {
+  matchSearchGlob,
+  parseSearchGlob,
+  type WorkerFilesystemFileReadResult,
+} from '@canopy/protocol/canopy-core';
 import type { WorkspaceFileRead } from '../../workspace/read-formats';
 import {
   readFilesystemScope,
@@ -30,6 +38,7 @@ import {
   withVerifiedFilesystemCatalog,
 } from '../scope-queries';
 import { readNativeRootIdentity } from '../catalog-revision';
+import type { FilesystemFileReadIo } from '../file-reader';
 import { createFilesystemSearchEngine } from '../file-search';
 
 let dataRoot: string;
@@ -881,6 +890,55 @@ it('returns safe revisioned results and lists the selected directory exactly onc
     (await listFilesystemScopeRoots({ scope }, { ...dependencies }))
       .catalogRevision,
   ).toBe(roots.catalogRevision);
+
+  // CAN-10849: `truncated` comes from the bytes read, not the earlier stat.
+  const target = paths.join(home, 'file.txt');
+  const readText = async (
+    changeAfterStat?: () => Promise<void>,
+  ): Promise<WorkerFilesystemFileReadResult> => {
+    const io: FilesystemFileReadIo = {
+      realpath: (path) => realpath(path),
+      lstat: (path) => lstat(path),
+      open: async (path, flags) => {
+        const handle = await open(path, flags);
+        if (!changeAfterStat) return handle;
+        const stat = handle.stat.bind(handle);
+        return Object.assign(handle, {
+          stat: async () => {
+            const before = await stat();
+            await changeAfterStat();
+            return before;
+          },
+        });
+      },
+    };
+    return readFilesystemScopeFile(
+      { scope, fileRootId: 'project', relativePath: 'file.txt', maxBytes: 8 },
+      dependencies,
+      { io },
+    );
+  };
+  // Grown past the cap after its stat: a cut-off read.
+  await writeFile(target, 'data');
+  expect(await readText(() => appendFile(target, 'appended'))).toMatchObject({
+    content: 'dataappe',
+    returnedBytes: 8,
+    truncated: true,
+  });
+  // Exactly the cap: whole.
+  await writeFile(target, '12345678');
+  expect(await readText()).toMatchObject({
+    content: '12345678',
+    returnedBytes: 8,
+    truncated: false,
+  });
+  // Shrunk after its stat: bytes may be missing, as web core also reports.
+  await writeFile(target, 'longer than eight');
+  expect(await readText(() => truncate(target, 4))).toMatchObject({
+    content: 'long',
+    returnedBytes: 4,
+    truncated: true,
+  });
 });
 it.each([
   '../outside',

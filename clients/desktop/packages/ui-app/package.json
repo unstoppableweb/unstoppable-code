@@ -45,6 +45,7 @@
     "./sharing/SharedResourceProvenanceMeta": "./src/sharing/SharedResourceProvenanceMeta.tsx",
     "./sharing/InviteToOrganizationDialog": "./src/sharing/InviteToOrganizationDialog.tsx",
     "./sharing/invite-teammate-refusal": "./src/sharing/invite-teammate-refusal.ts",
+    "./sharing/live-collaboration-copy": "./src/sharing/live-collaboration-copy.ts",
     "./sharing/share-install-copy": "./src/sharing/share-install-copy.ts",
     "./feedback": "./src/feedback.ts",
     "./find": "./src/find.ts",

@@ -1,3 +1,8 @@
+import { createDaemonChatBundleModule } from './chat-host-bundle';
+import {
+  createDaemonChatHistoryArchiveModule,
+  createDaemonChatHistoryArchiveStorage,
+} from './chat-host-history-archive';
 import { prepareSplitInputs } from '@canopy/core-runtime/node/github/split-workflow';
 import {
   CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
@@ -7,6 +12,8 @@ import {
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { createGitHubCredentialLeasePort } from '@canopy/core-runtime/node/git/github-credential-lease';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import { assertDerivedChatStorageConfined } from './chat-host-reads';
+import type { LedgerHostChatTab } from '@canopy/core-runtime/node/ledger/host-ports';
 import {
   dataDirectoryOverride,
   isDevelopmentOrTestBuild,
@@ -22,19 +29,28 @@ import {
 } from '@canopy/core-platform/windows-confined-fs';
 import { COPILOT_SEALED_IMPORT_SWITCH } from '@canopy/core-platform/copilot-sealed-import-switch';
 import {
+  COPILOT_ACCOUNT_FAMILY_ROW,
   COPILOT_LEGACY_CREDENTIAL_FILE,
   COPILOT_SEALED_IMPORT_FAMILY,
   createCopilotLegacyGenerationReader,
   createCopilotSealedImport,
   createCopilotSealedImportModule,
+  createCopilotSelectionReceipt,
   type CopilotGrantHead,
+  type CopilotPilotState,
   type CopilotSealedImportModule,
-  type CopilotSealedImportSelection,
   createLegacyPatGenerationReader,
+  createLegacyCredentialDeletion,
+  createOwnedLinearCredentialModule,
   createIntegrationCredentialFamiliesModule,
+  createDaemonExecutionSecretReader,
+  createMcpServerSecretsVault,
   createVaultExecutionReadModule,
   createVaultFamilyAuthority,
   createVaultFamilySeedModule,
+  daemonVaultFamilyRow,
+  MCP_SERVER_SECRETS_FAMILY_ROW,
+  type McpServerSecretsStore,
   createUserEnvironmentVault,
   createModelGatewayCustody,
   createModelGatewayCustodyFamily,
@@ -49,6 +65,7 @@ import {
   observeRemoteControlDeviceKeySource,
   REMOTE_CONTROL_DEVICE_KEY_FILE,
   REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
+  REMOTE_CONTROL_HOST_KEY_FAMILY_ROW,
   USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
   type UserEnvironmentExecutionSource,
   type UserEnvironmentInjectorPort,
@@ -60,7 +77,14 @@ import {
   WORKFLOW_VAULT_KEYS_FAMILY_ROW,
   WORKFLOW_VAULT_KEYS_FILE,
   type DaemonWorkflowRecordSealerFactory,
+  accountModelGatewayBaseUrls,
+  modelGatewayOwnerFields,
 } from '@canopy/core-runtime/node/vault';
+import {
+  CodexGatewayProxyService,
+  createDaemonGatewayModelBroker,
+  createDaemonGatewayRouteAuthority,
+} from '@canopy/core-runtime/node/model-broker';
 import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
 import {
   acquireW5RootPresence,
@@ -122,17 +146,20 @@ import {
   createFilesystemScopeResolver,
   prepareCanopyDaemonRuntimeDirectory,
   type CanopyDaemonHeldClaim,
+  assertCanopyDaemonEndpointFree,
   publishCanopyDaemon,
   readNativeRootIdentity,
   readRecordedWorktreeIds,
   serveCanopyDaemonControlPlane,
   type CanopyControlConnectionIdentity,
   type CanopyControlStreamSession,
+  type CanopyLeaseRegistry,
   type CanopyObligationRegistry,
   worktreeDataFenceKey,
   worktreeFenceKey,
 } from '@canopy/core-runtime/node';
 import type { HeapGuard } from '@canopy/core-runtime/node/heap-guard';
+import { shutdownSqliteStoreHosts } from '@canopy/core-runtime/node/sqlite-store/shutdown';
 import { createCoreSlackInterestBlockListModule } from '@canopy/core-runtime/node/slack-interest/block-list';
 import { createAdvisorArchiveExpiry } from './app-advisor-archive-expiry';
 import {
@@ -199,6 +226,7 @@ import {
 } from '@canopy/core-runtime/node/bots/module';
 import { CORE_BOTS_SHARED_UPDATES_OWNER_GRANTS } from '@canopy/core-runtime/node/bots/shared-updates-module';
 import { CORE_BOTS_SHARE_OWNER_GRANTS } from '@canopy/core-runtime/node/bots/share/module';
+import { CORE_BOTS_WORK_OWNER_GRANTS } from '@canopy/core-runtime/node/bots/work-module';
 import {
   CORE_OPERATION_CALLER_GRANTS,
   createCoreOperationModule,
@@ -216,6 +244,7 @@ import {
 } from '@canopy/core-runtime/node/pipeline/daemon';
 import { sharedProjectSetup } from './multi-repo-owner';
 import { createPipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline/execution/owner-channel';
+import { createDaemonOperationOwnerCancel } from './operation-owner-cancel';
 import {
   evaluateDaemonStorageWrite,
   evaluateStorageWrite,
@@ -286,6 +315,7 @@ import {
   chatPortsInUseService,
   DaemonChatPortsInUseError,
   installDaemonChatHostPorts,
+  installDaemonWorkflowChatSealing,
 } from './chat-host-ports';
 import {
   createW5HostedMetadataModule,
@@ -351,6 +381,7 @@ import { createWorkspaceLifecycleSerializer } from '@canopy/core-runtime/node/w5
 import type { W5AccountMcpRefs } from '@canopy/core-runtime/node/w5/workspace-metadata/ports';
 import {
   createW5HostedPluginsUpdate,
+  createW5RecommendedPluginsPort,
   createW5HostedWorktreeSettingsModule,
   type W5RetentionLifecycle,
   W5_RETENTION_SPLIT_LOCKED_MESSAGE,
@@ -407,6 +438,7 @@ import {
   CORE_MODEL_HARNESS_OVERRIDES_GRANT,
   CORE_MODEL_HARNESS_ASSIGNMENTS_READ_GRANT,
   CORE_MODEL_GATEWAY_CATALOG_GRANT,
+  CLOUD_ACCOUNT_SIGN_IN_GRANT,
   CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
   CORE_APPROVAL_PENDING_GRANTS,
   CORE_CLIENT_WINDOW_GRANTS,
@@ -418,12 +450,14 @@ import {
   CORE_INTEGRATION_GITHUB_CLI_STATUS_GRANT,
   CORE_INTEGRATION_CONNECTIONS_PEER_GRANT,
   CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT,
+  LINEAR_CREDENTIAL_WRITE_GRANT,
   SESSION_SNAPSHOT_GRANT,
   CORE_SEARCH_GRANTS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_WORKSPACE_METADATA_GRANTS,
   ANTIGRAVITY_RUNTIME_GRANT,
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
+  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
   BOT_GMAIL_GRANT,
   WORKER_AGENT_USAGE_LOCK_GRANT,
   WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT,
@@ -434,6 +468,7 @@ import {
   type CanopyCallerDescriptor,
   type CanopyRuntimeDescriptor,
   MUTATION_FENCE_GRANTS,
+  MODEL_GATEWAY_CUSTODY_ERROR_CODES,
   REPO_SHADOW_PIN_GRANTS,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -441,7 +476,15 @@ import {
   isWorkflowAssistantScopeId,
   PIPELINE_EDITOR_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
-import type { CanopyDaemonArguments } from './arguments';
+import {
+  agentCustodyMode,
+  type CanopyDaemonArguments,
+  daemonLifetimeMode,
+} from './arguments';
+import {
+  type DaemonLifetimeReport,
+  daemonLifetimeService,
+} from './lifetime-health';
 import type { DaemonMigrationHook } from './migration';
 import {
   awaitingOwnerLogLine,
@@ -476,7 +519,9 @@ import {
   withGitHomeCheckouts,
 } from './git-home-checkout';
 import { daemonGitRecordFiles } from './git-no-follow-unlink';
+import type { DaemonBotToolCheck } from './agent-claude-bot-tools';
 import { createDaemonBotsApprovalsModule } from './bots-approvals';
+import { createDaemonBotsWork } from './bots-work';
 import { createDaemonBotsMonitorsProposalsModule } from './bots-monitors-proposals';
 import { createDaemonBotsShareModule } from './bots-share';
 import { createDaemonBotsShareWrites } from './bots-share-writes';
@@ -501,8 +546,14 @@ import {
 import { WORKER_CATALOG_CACHE_CALLER_GRANTS } from '@canopy/protocol/canopy-core';
 import {
   VAULT_EXECUTION_READ_GRANT,
+  VAULT_EXECUTION_READ_MCP_SERVER_GRANT,
   VAULT_SEED_GRANT,
+  INSTALLED_ITEM_HOST_GRANT,
 } from '@canopy/protocol/canopy-core';
+import {
+  createDaemonInstalledItemUninstall,
+  createDaemonPluginMutationSlot,
+} from './installed-item-uninstall';
 import {
   CORE_LEDGER_CALLER_GRANTS,
   CORE_LEDGER_STORE_CALLER_GRANTS,
@@ -533,7 +584,21 @@ import {
   daemonMemoryImportSourceReads,
   workspaceListedBy,
 } from './memory-maintenance-reads';
-import { createDaemonApprovalRulesModule } from './approvals';
+import {
+  createDaemonApprovalRulesRuntime,
+  type DaemonApprovalRuleTiersReader,
+  type DaemonClaudeTerminalRuleSource,
+} from './approvals';
+import {
+  createDaemonChatTurnApprovalPort,
+  daemonChatTurnApprovalCaller,
+  isDaemonChatTurnApprovalCaller,
+} from './agent-claude-turn-approval-port';
+import { createDaemonTurnStarterReader } from './chat-turn-starter';
+import {
+  claudeTerminalLaunchEnvNames,
+  createClaudeTerminalHooks,
+} from './claude-terminal-hooks';
 import {
   CORE_MEMORY_IMPORT_CALLER_GRANTS,
   createDaemonMemoryImportModule,
@@ -614,6 +679,7 @@ import {
 } from '@canopy/core-runtime/node/script/daemon-script-definitions';
 import type { CoreWorkspaceMetadataHost } from '@canopy/core-runtime/node/workspace/metadata-commands';
 import {
+  daemonApprovalCanopyJsonSource,
   daemonHookCanopyJsonSource,
   desktopSharedCanopyJsonSource,
   desktopSharedHookNormalizer,
@@ -777,6 +843,12 @@ import {
 } from './delegation-broker-host';
 import { withDaemonDelegationRepair } from './delegation-repair-host';
 import { createDaemonPipelineSharedModule } from './pipeline-shared';
+import {
+  createDaemonCloudRunsAvailability,
+  createDaemonPipelineShareTargetsModule,
+  createDaemonShareTargetReads,
+  withCloudEnvelopeRejection,
+} from './pipeline-share-targets';
 import { createDaemonAutomationSharedModule } from './automation-shared';
 import { daemonSaveImpactPorts } from './automation-shared-save-impact';
 import {
@@ -861,14 +933,13 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { ibmBobUserAgent } from '@canopy/protocol/model-gateway/ibm-bob';
 import { createDaemonSourceRepositoryStar } from './integration-source-repository';
+import { createDaemonIntegrationCredentialValidate } from './integration-credential-validate';
+import { createDaemonModelGatewayCustodyModule } from './integration-model-gateway-custody';
 import {
-  createDaemonIntegrationCredentialValidate,
-  isBlockedByEgress,
-} from './integration-credential-validate';
-import {
-  createDaemonModelGatewayCustodyModule,
-  createModelGatewayEgressCheck,
-} from './integration-model-gateway-custody';
+  e2eModelGatewayRequestOrigin,
+  gatewayEgressDecision,
+  gatewayRouteBlockedByEgress,
+} from './model-gateway-egress';
 import {
   createModelGatewayProbe,
   type ModelGatewayProbe,
@@ -898,7 +969,21 @@ import {
   type CoreProviderAuthClaudeStatusPort,
 } from '@canopy/core-runtime/node/agent/provider-auth';
 import { createDaemonCodexAuthStatusPort } from './provider-auth-codex-status';
+import type { DaemonTurnCredentials } from './chat-turn-credentials';
+import {
+  createDaemonSelfCustody,
+  type DaemonSelfCustody,
+} from './agent-self-custody';
+import type { WorkOwnershipReader } from '@canopy/core-runtime/node/agent/host-requests';
+import {
+  createDaemonWorkOwnershipReader,
+  readSteerOwnerRevision,
+} from './daemon-work-ownership';
 import { createDaemonClaudeAuthStatusPort } from './provider-auth-claude-status';
+import {
+  createDaemonRuntimeSetupModule,
+  setsProfileVariable,
+} from './runtime-setup';
 import {
   createAutomationStoreModule,
   type AutomationManageHost,
@@ -911,6 +996,14 @@ import {
   type DaemonAntigravityRuntimeOptions,
 } from './antigravity-runtime';
 import { createDaemonAgentProviderUsage } from './agent-provider-usage';
+import { createDaemonAgentCopilotConnection } from './agent-copilot-connection';
+import {
+  composeDaemonCopilotPilot,
+  daemonCopilotPilotInitialization,
+  daemonCopilotSelectionRepository,
+  type DaemonCopilotPilotHandle,
+  type DaemonCopilotPilotRuntime,
+} from './copilot-pilot';
 import { createDaemonGmail } from './bots-gmail';
 import { ProviderUsageAuthority } from '@canopy/core-runtime/node/agent/providers';
 import { createDaemonAgentUsageLimits } from './agent-usage-limits';
@@ -953,8 +1046,9 @@ import {
   DAEMON_USAGE_DATA_POLICY_CALLER_GRANTS,
 } from './usage-data-policy-module';
 import {
-  createDaemonModelGatewayDeviceUseModule,
+  createDaemonModelGatewayDeviceUse,
   DAEMON_MODEL_GATEWAY_DEVICE_USE_CALLER_GRANTS,
+  type DaemonModelGatewayDeviceUse,
 } from './model-gateway-device-use';
 import {
   createDaemonPersonalOrgLinkResolver,
@@ -1020,6 +1114,8 @@ import {
   CORE_AGENT_PROCESS_PIDS_CALLER_GRANTS,
   createDaemonAgentProcessPids,
 } from './agent-process-pids';
+import { createAgentSecretBroker } from './agent-secret-requests';
+import { AGENT_SECRET_HOST_GRANT } from '@canopy/protocol/canopy-core';
 import { daemonUsageLimitedChats } from './agent-usage-limited-chats';
 import {
   CLAUDE_TERMINAL_CALLER_GRANTS,
@@ -1069,7 +1165,7 @@ import {
   CORE_WORKTREE_DISCARD_EXECUTE_CALLER_GRANTS,
   createDaemonWorktreeDiscardDescribeModule,
   createDaemonWorktreeDiscardExecuteModule,
-  isDaemonWorktreeDiscardExecuteAdmitted,
+  isDaemonRemovalHostAdmitted,
   type DaemonWorktreeDiscardDescribeOptions,
   type DaemonWorktreeDiscardExecuteOptions,
 } from './worktree-discard';
@@ -1125,6 +1221,7 @@ import {
 import {
   CORE_CATALOG_PLUGIN_WRITE_CALLER_GRANTS,
   createDaemonPluginWritesModule,
+  createRecommendedPluginsApply,
 } from './plugin-writes';
 import { PluginMutationQueue } from './plugin-mutation';
 import type { CoreCatalogPluginWriteHandlerOptions } from '@canopy/core-runtime/node/catalog/plugin-write-handlers';
@@ -1262,8 +1359,10 @@ import {
 } from './agent-host-worker';
 import { createDaemonChatBotArchiveStates } from './chat-bot-archive-state';
 import { createDaemonChatModelChangeHooks } from './chat-host-model-change-hooks';
+import { createDaemonChatCloseHooks } from './chat-host-close-hooks';
 import {
   DAEMON_CHAT_HOST_SEAMS,
+  type DaemonChatHostSeams,
   createDaemonChatHostFactory,
 } from './chat-host';
 import { daemonChatFileRoots, daemonChatTurnCwd } from './chat-host-file-roots';
@@ -1287,11 +1386,33 @@ import {
   DAEMON_CHAT_SCOPE_PEER_GRANTS,
 } from './chat-host-scope';
 import {
+  DAEMON_CHAT_INGEST_MODULE,
+  DAEMON_CHAT_INGEST_PEER_GRANTS,
+} from './chat-host-ingest';
+import {
   DAEMON_CHAT_EVENTS_ALL_READ_GRANT,
   DAEMON_CHAT_EVENTS_PEER_GRANTS,
   isDaemonWorkflowChatScope,
 } from './chat-host-events';
+import { DaemonSubagentAdmissions } from './subagent-admission';
+import {
+  createDaemonDelegationParents,
+  type DaemonDelegationParents,
+  createDaemonParentDelegationPolicy,
+  createDaemonToolDenyProbe,
+  daemonChatSessionRules,
+  daemonParentDelegationAdmitted,
+} from './daemon-parent-delegation';
+import { createDaemonDelegationStops } from './daemon-delegation-stop';
+import {
+  createDaemonDelegationRevocation,
+  type DaemonDelegationRevocation,
+} from './daemon-delegation-revocation';
+import { daemonSubagentPorts } from './subagent-delegations';
+import { createDaemonDelegationChildRuns } from './delegation-child-runs';
 import { createDaemonAgentTurnModule } from './agent-turn-runs';
+import { createDesktopAgentTurns } from './desktop-agent-turns';
+import { createApprovalRuleRevisions } from '@canopy/core-runtime/node/agent/approvals';
 import {
   createDaemonSignInAttempts,
   DAEMON_SIGN_IN_OWNER_GRANTS,
@@ -1315,9 +1436,13 @@ import {
 import {
   LIVE_SHARE_COMMENT_GRANTS,
   LIVE_SHARE_HOST_GRANTS,
+  CORE_REMOTE_CONTROL_HOST_GRANTS,
+  LIVE_SHARE_TRANSCRIPT_GRANTS,
   SESSION_EVENTS_OWNER,
 } from '@canopy/protocol/canopy-core';
 import { createDaemonLiveShareHostModules } from './live-share-host';
+import { createDaemonRemoteControlHostModule } from './remote-control-host';
+import { createDaemonLiveShareChatSource } from './live-share-transcript-chats';
 import {
   createLiveShareCommentStore,
   createLiveShareQuotes,
@@ -1435,6 +1560,36 @@ function uniqueGrants(
   return [...new Set(grants)];
 }
 
+/**
+ * CAN-10811 security read, the one place the sign-in grant is decided:
+ * whether a connection may log the daemon's own Cloud account in and out
+ * (`connectWithKey`, `disconnect`, `status.get`). Every same-user token
+ * holder that is not a window may: the CLI and any other same-user peer,
+ * which the daemon cannot tell apart (interfaceKind is never trust). Mike
+ * accepted same-user trust for provisioning and clearing the daemon's
+ * credential (q-43 B), for every caller with daemon-controlled access
+ * (core-daemon q-73/q-75). Another local user cannot connect (the 0600
+ * token), and a held account is replaced only on request. That includes a
+ * process in a paired task terminal and whatever it starts: it runs as this
+ * user, like any local shell or agent, so it may log in and out. This is the
+ * accepted trust model, which the security review (Mike, Nick and Val)
+ * confirms before merge, not a Remote Control path.
+ *
+ * Remote Control stays out (Mike, q-14): today it reaches this computer only
+ * through the desktop's tunneled IPC channels and `REMOTE_CORE_OPERATIONS`
+ * on the desktop's own dispatcher, and the desktop's daemon client defines
+ * none of these operations; none is on a Remote Control allowlist. Open
+ * (Val's D1): if an out-of-process Remote Control host, or any forwarder of
+ * remote input such as the CAN-10761 relay host, comes to hold an ordinary
+ * daemon token, its connection must be excluded here before it connects:
+ * its forwarded calls would arrive as its own.
+ */
+function receivesCloudAccountSignIn({
+  window,
+}: Pick<CanopyControlConnectionIdentity, 'window'>): boolean {
+  return window === null;
+}
+
 export function connectionCaller(
   { connectionId, lease, peer, window }: CanopyControlConnectionIdentity,
   authorityId: string,
@@ -1461,7 +1616,8 @@ export function connectionCaller(
   definitionGrants: Readonly<CanopyCallerDescriptor['grants']>,
   /**
    * Cloud account grants; the trusted one reaches only the launching
-   * desktop's proven peer (CAN-6997). Never inferred from interfaceKind.
+   * desktop's proven peer (CAN-6997), the sign-in one every caller but a
+   * window (CAN-10811). Never inferred from interfaceKind.
    */
   cloudAccountGrants: Readonly<CanopyCallerDescriptor['grants']>,
   /** Where the rows make this daemon the preferences writer (CAN-8106). */
@@ -1548,6 +1704,17 @@ export function connectionCaller(
    * daemon composes it. Its lease and reject take the execution read grant.
    */
   modelGatewayCustodyGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
+  /**
+   * CAN-10813: MCP OAuth sign-in's peer-only grant, where this daemon
+   * composes it (S2-3); nothing passes it yet.
+   */
+  mcpOAuthGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
+  /**
+   * CAN-10901: `core.vault.executionRead.mcpServer`, where this daemon
+   * composes the execution read module; every non-window caller gets it.
+   * The owner-proof session (`ownerConnectionCaller`) never does.
+   */
+  mcpServerExecutionReadGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
 ): CanopyCallerDescriptor {
   const archivePeerGrants: CanopyCallerDescriptor['grants'] =
     peer && window === null
@@ -1579,7 +1746,10 @@ export function connectionCaller(
       ...(peer && window === null ? SESSION_SNAPSHOT_PEER_GRANTS : []),
       // CAN-9905: Linear issue search for the launching desktop's proven peer.
       ...(peer && window === null
-        ? [CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT]
+        ? ([
+            CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT,
+            LINEAR_CREDENTIAL_WRITE_GRANT,
+          ] as const)
         : []),
       'worker.filesystem.read',
       // CAN-4730 E2-4: writes still pass the owner's mutation fence first.
@@ -1772,6 +1942,12 @@ export function connectionCaller(
       // CAN-9905 LG-3a: the Ledger operations main forwards with each
       // caller's binding, and the host channel, the same way.
       ...(peer && window === null ? CORE_LEDGER_CALLER_GRANTS : []),
+      // CAN-9911 L5: the installed-item uninstall and its host channel, the
+      // same way: only the launching desktop's proven peer, which answers
+      // the host requests. Windows, the relay and Remote Control never.
+      ...(peer && window === null
+        ? ([INSTALLED_ITEM_HOST_GRANT] as const)
+        : []),
       // CAN-9905: observability audit list, usage and tab summary reads, the same way:
       // only the launching desktop's proven peer, which routes them; windows
       // and other peers are refused.
@@ -1833,14 +2009,33 @@ export function connectionCaller(
       ...(peer && window === null
         ? [LIVE_SHARE_COMMENT_GRANTS.owner, LIVE_SHARE_COMMENT_GRANTS.transport]
         : []),
+      // CAN-10172: a viewer's chats, for the same proven peer's relay
+      // transport adapter only.
+      ...(peer && window === null
+        ? [LIVE_SHARE_TRANSCRIPT_GRANTS.transport]
+        : []),
+      // CAN-10761: Remote Control set up on a computer without the desktop
+      // app, for a caller that is neither a window nor the launching
+      // desktop's proven peer: the CLI. The desktop keeps its own Remote
+      // Control host in Electron main and never gets it. The owner has its own
+      // caller, and every call is lease-bound (route-registry/remote-control).
+      ...(!peer && window === null
+        ? [CORE_REMOTE_CONTROL_HOST_GRANTS.setup]
+        : []),
       // CAN-3166 S14: provider connector reads run on macOS, Linux and Windows
       // for non-window same-user peers; windows never get it. CAN-4706: the
       // saved model harness overrides read the same way, so the desktop CLI
       // reads them through the daemon (one spread, grant union limit).
+      // CAN-10901 (q-15, widening q-10 (a)): standalone MCP server values for
+      // a CLI Codex or OpenCode step, the same way: every leased non-window
+      // connection (the CLI, the bridge, Portal, any token holder), never a
+      // window or the owner-proof session, which only settles host requests.
+      // Not core.vault.executionRead, which also leases gateway keys.
       ...(window === null
         ? [
             MCP_PROVIDER_CONNECTOR_READ_GRANT,
             CORE_MODEL_HARNESS_ASSIGNMENTS_READ_GRANT,
+            ...mcpServerExecutionReadGrants,
           ]
         : []),
       // CAN-3166 S14: MCP harness install records, only for the launching
@@ -1877,6 +2072,9 @@ export function connectionCaller(
       // CAN-10597: the gateway custody's reads and writes name every account's
       // gateways, so only the launching desktop's proven peer gets them.
       ...(peer && window === null ? modelGatewayCustodyGrants : []),
+      // CAN-10813: MCP OAuth sign-in carries declared secrets and callback
+      // codes, so only the launching desktop's proven peer gets it.
+      ...(peer && window === null ? mcpOAuthGrants : []),
       // CAN-9911 T02: the local Collection store, only for the launching
       // desktop's proven peer, which keeps every authorization decision and
       // routes it; windows, the CLI, the bridge and other peers never get it.
@@ -1956,6 +2154,9 @@ export function connectionCaller(
       ...(peer && window === null
         ? CORE_AGENT_DEFERRED_TOOLS_CALLER_GRANTS
         : []),
+      // CAN-9909: answering secret requests and restarting managed
+      // launches, main's peer only.
+      ...(peer && window === null ? [AGENT_SECRET_HOST_GRANT] : []),
       // CAN-9909: the usage-limited chats registry, main's peer only.
       ...(peer && window === null ? daemonUsageLimitedChats.callerGrants : []),
       // CAN-9909: Electron main's Claude CLI and Codex app-server PID
@@ -2041,6 +2242,11 @@ export function connectionCaller(
       // CAN-9909: the provider usage snapshot behind provider-usage:load,
       // published and read only by the launching desktop's proven peer.
       ...(peer && window === null ? [WORKER_AGENT_PROVIDER_USAGE_GRANT] : []),
+      // CAN-9909: the Copilot connection's attempt admission, only for the
+      // launching desktop's proven peer, which holds the Copilot credential.
+      ...(peer && window === null
+        ? [WORKER_AGENT_COPILOT_CONNECTION_GRANT]
+        : []),
       // CAN-9909: the provider facts behind worker.agent.provider.list,
       // published only by the launching desktop's proven peer.
       ...(peer && window === null
@@ -2161,13 +2367,16 @@ export function connectionCaller(
       ...executionGrants,
       ...operationGrants,
       ...definitionGrants,
-      // CAN-6997: only the launching desktop's proven peer seeds, reads or
-      // clears the daemon's Cloud account; windows and other peers never do.
-      ...(peer && window === null
-        ? cloudAccountGrants
-        : cloudAccountGrants.filter(
-            (grant) => grant !== CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
-          )),
+      // CAN-6997: only the launching desktop's proven peer seeds or reads
+      // the daemon's Cloud account custody; windows and other peers never do.
+      // CAN-10811: the sign-in grant, see receivesCloudAccountSignIn.
+      ...cloudAccountGrants.filter((grant) =>
+        grant === CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT
+          ? peer && window === null
+          : grant === CLOUD_ACCOUNT_SIGN_IN_GRANT
+            ? receivesCloudAccountSignIn({ window })
+            : true,
+      ),
       ...preferenceGrants,
       // CAN-6995 S7b-1: chat state reads, only while a composed agent host
       // installs modules; windows are narrowed past it, owners never get it.
@@ -2326,6 +2535,50 @@ function chatEventsScopeRefusal(
  * than by name, so the daemon checks the read's scope before any of the
  * module's handler code runs, whatever the client checked.
  */
+/**
+ * CAN-9908 / CAN-9199 L2 T1: the chat transfer list and delete read and
+ * delete the account's Cloud session exports, so only the launching
+ * desktop's proven peer may call them. Their `core.chat.read` and
+ * `core.chat.write` grants alone no longer say so once a composed agent
+ * host gives every connection the chat reads (CAN-6995 S7b-1), so each
+ * handler also requires the peer-only Cloud account marker (CAN-6997).
+ */
+export function guardChatTransferPeer(module: RuntimeModule): RuntimeModule {
+  const refused = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'Chat transfers are available only to this desktop.',
+      retry: { kind: 'never' },
+    });
+  const wrap = <Rest extends unknown[], Result>(
+    handlers: Readonly<
+      Record<string, (params: unknown, ...rest: Rest) => Result>
+    >,
+  ): Record<string, (params: unknown, ...rest: Rest) => Result> =>
+    Object.fromEntries(
+      Object.entries(handlers).map(([name, handler]) => [
+        name,
+        (params: unknown, ...rest: Rest): Result => {
+          const grants = ownField(ownField(rest[0], 'caller'), 'grants');
+          if (
+            !Array.isArray(grants) ||
+            !grants.includes(CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT)
+          )
+            throw refused();
+          return handler(params, ...rest);
+        },
+      ]),
+    );
+  return {
+    ...module,
+    handlers: {
+      queries: wrap(module.handlers.queries),
+      instructions: wrap(module.handlers.instructions),
+      streams: wrap(module.handlers.streams),
+    },
+  };
+}
+
 export function guardChatReadScope(
   modules: readonly RuntimeModule[],
   authorityId: string,
@@ -2363,12 +2616,15 @@ export function guardChatReadScope(
                     ? chatEventsScopeRefusal({ scope: 'all' }, grants)
                     : chatReadScopeRefusal(
                         name === DAEMON_CHAT_ARCHIVE_GET ||
+                          name === 'core.chat.history.archive.get' ||
                           name === 'core.chat.archives.list' ||
                           name === 'core.chat.history.list'
                           ? flatChatReadScope(params)
                           : params,
                         authorityId,
-                        name === 'core.chat.locate',
+                        // Workspace-only reads: their schemas take no worktree.
+                        name === 'core.chat.locate' ||
+                          name === 'core.chat.history.archive.get',
                       );
               if (refusal) throw refusal;
               return handler(params, ...rest);
@@ -2389,13 +2645,27 @@ export function guardChatReadScope(
   }));
 }
 
+/** Why a subagent admission was refused: the error's kind only, never its text. */
+function logSubagentAdmissionError(error: unknown, context: string): void {
+  const code: unknown =
+    error instanceof CanopyOperationError
+      ? error.payload.code
+      : typeof error === 'object' && error !== null
+        ? Reflect.get(error, 'code')
+        : undefined;
+  const kind = error instanceof Error ? error.name : typeof error;
+  process.stderr.write(
+    `[core-daemon] ${context} refused (${kind}${typeof code === 'string' ? `: ${code.slice(0, 96)}` : ''})\n`,
+  );
+}
+
 /**
  * The daemon owner's caller (CAN-5771): only a connection that proved the
  * owner secret its launcher handed this daemon on stdin. It settles host
  * requests and nothing else, so it holds only runtime reads, its own lease
  * and, where the daemon serves workflows, `worker.pipeline.host`.
  */
-function ownerConnectionCaller(
+export function ownerConnectionCaller(
   { connectionId, lease }: CanopyControlConnectionIdentity,
   authorityId: string,
   pipelineOwnerGrants: Readonly<CanopyCallerDescriptor['grants']>,
@@ -2436,6 +2706,8 @@ function ownerConnectionCaller(
       ...CORE_BOTS_SHARED_UPDATES_OWNER_GRANTS,
       // CAN-9910: Share, Publish update and Stop sharing, owner only.
       ...CORE_BOTS_SHARE_OWNER_GRANTS,
+      // A Bot's work record: the owner sets who made each change.
+      ...CORE_BOTS_WORK_OWNER_GRANTS,
     ],
   };
 }
@@ -2498,12 +2770,12 @@ export const DAEMON_PEER_WORKTREE_WRITE_OPERATIONS: readonly string[] = [
   'core.worktree.summary.schedule',
   'core.worktree.summary.cancel',
   // CAN-9912 L6: user-only worktree discard describe and execute (own grants,
-  // proven desktop peer only; execute composed only when ownership flips).
+  // proven desktop peer only; execute needs a leased W5 effect session).
   'core.worktree.discard.describe',
   'core.worktree.discard',
   // CAN-9912 L6: automatic task branch naming, proven desktop peer only (guarded via core.worktree.branch.rename).
   'core.worktree.branchNaming.run',
-  // CAN-9912: worktree archive recovery writes, proven desktop peer only once ownership flips.
+  // CAN-9912: reviewed worktree archive recovery, proven desktop peer only.
   ...CORE_WORKTREE_RECOVERY_INSTRUCTION_OPERATIONS,
 ];
 const DAEMON_HOOK_PAUSE_CALLER_GRANTS: Readonly<
@@ -2932,27 +3204,24 @@ function daemonW5Modules(
 
 /**
  * CAN-4513 P9-S1b: what trusted composition supplies for the sealed Copilot
- * import. Never an RPC grant, environment variable or runtime flag.
+ * import and its vault pilot (CAN-10637). Never an RPC grant, environment
+ * variable or runtime flag. The selection receipt and the pilot journal's
+ * initialization are the daemon's own (q-4 b): the receipt writes the
+ * daemon's preferences document, and the daemon reads main's handoff fence.
  */
 export interface DaemonCopilotSealedImportComposition {
   /** Main's build identity; `build` is provenance only, never admission. */
   readonly identity: Parameters<
     typeof createCopilotSealedImport
   >[0]['identity'];
-  /** Main's selection receipt (P9-S2); `abandon` retires a refreshed source. */
-  readonly selection: CopilotSealedImportSelection;
-  /**
-   * How the pilot journal opens when the vault has none yet, read when the
-   * first request opens it: main asserts then that it holds no
-   * qualification handoff fence (`hostFence: 'absent'`).
-   */
-  readonly initialization: () => Promise<
-    Parameters<DaemonVault['copilotPilotState']>[0]
-  >;
-  /** The published grant head, for the vault pilot's authority (P9-C2). */
+  /** The pilot's provider side (P9-C2 supplies the production sources). */
+  readonly runtime: DaemonCopilotPilotRuntime;
+  /** Observes the published grant head, after the pilot reopens. */
   readonly published?: (head: CopilotGrantHead) => void;
-  /** Closes the pilot's recipient admission while an import publishes. */
+  /** Observes the pilot's recipient admission closing while an import publishes. */
   readonly closeAdmission?: () => void;
+  /** Receives the composed pilot once, when the first request opens it. */
+  readonly pilot?: (handle: DaemonCopilotPilotHandle) => void;
 }
 
 /** The compiled per-OS table's shape (`@canopy/core-platform`). */
@@ -3132,6 +3401,14 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
       readonly executionSource: UserEnvironmentExecutionSource;
     }) => void;
   };
+  /** Test seam (CAN-10760): what `daemon` custody composed. */
+  readonly agentCustodyTesting?: {
+    readonly composed?: (composed: {
+      readonly turnCredentials: DaemonTurnCredentials;
+      /** Whether the agent worker's own host holds it, not the fallback. */
+      readonly agentWorker: boolean;
+    }) => void;
+  };
   /** Test seam: deterministic Claude auth prober for `core.providerAuth.claude.status`. */
   readonly providerAuthClaudeStatus?: CoreProviderAuthClaudeStatusPort;
   readonly providerAuthCodexStatus?: CoreProviderAuthStatusPort;
@@ -3154,6 +3431,10 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
   };
   /** Test seam for the Git read host factory. */
   readonly createGitHost?: DaemonDirectoryInputsOptions['createGitHost'];
+  /** Test seam (CAN-10304): wraps the recorded Git hosts worktree create reads. */
+  readonly wrapWorktreeCreateGitHosts?: (
+    hosts: DaemonWorktreeCreateReach['git'],
+  ) => DaemonWorktreeCreateReach['git'];
   /** Optional host/DNS seam for `core.catalog.*` plugin writes (CAN-3166 S9). */
   readonly pluginWrites?: CoreCatalogPluginWriteHandlerOptions;
   /** Test seam: the bundled provider CLI launcher (CAN-9911 S1/S2); selects add and refresh. */
@@ -3195,11 +3476,24 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    */
   readonly workflowVaultKeysSeed?: boolean;
   /**
-   * Trusted composition only (CAN-4513 P9-S1b): the sealed Copilot import's
-   * host side. The import is composed only when this is supplied and the
-   * compiled `COPILOT_SEALED_IMPORT_SWITCH` entry for this OS is on (every
-   * entry ships off). Main's selection receipt reaches the daemon through
-   * `selection` (P9-S2); without it nothing Copilot is composed.
+   * Trusted composition only (CAN-10581 M-1b): composes the `mcp-server`
+   * vault family, so the MCP server repository keeps its document and the
+   * wire execution read serves `stored-secret` `mcp.server` from it. Scoped
+   * to that family. Defaults on; tests turn it off.
+   */
+  readonly mcpServerSecrets?: boolean;
+  /**
+   * Trusted composition only (CAN-10761): composes the
+   * `remote-control-host-key` vault family and `core.remoteControl.host.*`,
+   * Remote Control set up through the CLI. Scoped to that family. Defaults
+   * on; tests turn it off.
+   */
+  readonly remoteControlHost?: boolean;
+  /**
+   * Trusted composition only (CAN-4513 P9-S1b, CAN-10637): the sealed
+   * Copilot import and its vault pilot. Both are composed only when this is
+   * supplied and the compiled `COPILOT_SEALED_IMPORT_SWITCH` entry for this
+   * OS is on (every entry ships off); without it nothing Copilot is composed.
    */
   readonly copilotSealedImport?: DaemonCopilotSealedImportComposition;
   /**
@@ -3209,6 +3503,13 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * `qualify:copilot-vault-pilot` checks.
    */
   readonly copilotSealedImportTestSwitch?: CopilotSealedImportSwitchTable;
+  /**
+   * Trusted test composition only (CAN-10637): the Copilot authority's
+   * `processLifetime`, a token standing for a new process. Stop quiesces the
+   * pilot's vault family for this whole process, so a golden restarting the
+   * daemon in one Jest process needs it. Main never supplies it.
+   */
+  readonly copilotPilotTestProcess?: object;
   /**
    * Test seam: the owned-child addon for socket peer credentials (CAN-6986).
    * Production loads the copy staged beside the daemon.
@@ -3300,8 +3601,7 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * Trusted test composition only (CAN-9912 L6): optional overrides for
    * `core.worktree.discard.describe`, `core.workspace.delete.discard.describe`,
    * and ownership-gated `core.worktree.discard`. Production reads compiled
-   * `STORAGE_OWNERSHIP`, keeping `core.worktree.discard` uncomposed until
-   * ownership flips and the required removal envelope ports are supplied.
+   * `STORAGE_OWNERSHIP`. A leased W5 effect session is required for removal.
    */
   readonly worktreeDiscard?: {
     readonly describe?: Omit<
@@ -3755,6 +4055,19 @@ export function sealDaemonClosure(
 /** Past phase 7's 5 s; CAN-8314's 60 s wait still covers the stop. */
 const PREFERENCE_STOP_SETTLE_MS = 10_000;
 
+/** Seal's bound on a revoked Copilot use probe, as stop's settle wait. */
+const COPILOT_PROBE_SETTLE_MS = PREFERENCE_STOP_SETTLE_MS;
+
+/**
+ * How long a forced MCP removal waits for preference saves to open (CAN-9911).
+ * The start already gave them PREFERENCE_ACTIVATION_READINESS_MS (1 s), and
+ * they normally take under 0.1 s; the slowest start seen took 1.5 s. 5 s
+ * covers a slow disk several times over. Longer would not help a deferred
+ * takeover, which is retried at most every 10 s, and the person watches a
+ * busy dialog meanwhile.
+ */
+const MCP_REMOVAL_SAVES_WAIT_MS = 5_000;
+
 /** The least time between file_annotations owner flip retries, as preferences'. */
 const ANNOTATION_FLIP_RETRY_MS = 10_000;
 
@@ -3850,6 +4163,14 @@ async function startOwnedDaemon(
       options.startupSignal?.throwIfAborted();
   };
   checkStartup();
+  // CAN-10787: a service daemon starts vacant, so any later desktop can claim
+  // it; a handed-off owner would hold it. Refused before anything is written.
+  if (
+    options.lifetime === 'service' &&
+    (options.ownerSecret || options.ownerProcess)
+  )
+    throw new Error('A service daemon starts without an owner handoff.');
+  const agentCustody = agentCustodyMode(options);
   // First: a W5 host that fails to load starts no helper and writes nothing.
   const createW5Host = await selectW5Host(options);
   const timing = options.startupTiming;
@@ -3868,6 +4189,15 @@ async function startOwnedDaemon(
   // Windows split mode is out of CAN-5091; the parser already refuses W5 with it.
   if (options.splitWorker && (os === 'win32' || createW5Host))
     throw new Error('Split worker unavailable.');
+  // CAN-10760: `daemon` custody is for a start with no app. One that holds an
+  // owner secret has an app to ask. It starts on every OS; off Linux each
+  // Claude turn is refused instead (`requireLiveLoginFile`).
+  if (agentCustody === 'daemon') {
+    if (options.ownerSecret)
+      throw new Error('Daemon agent custody takes no app as its owner.');
+    if (options.splitWorker)
+      throw new Error('Daemon agent custody takes no split worker.');
+  }
   const decorate =
     options.platformFor ?? ((raw: PlatformServices): PlatformServices => raw);
   // The module that serves the pipe; the owner handover reuses it (CAN-6986).
@@ -3919,15 +4249,31 @@ async function startOwnedDaemon(
   const windowsDeviceKeySeed =
     os === 'win32' || options.windowsDeviceKeySeed === true;
   const workflowVaultKeysSeed = options.workflowVaultKeysSeed !== false;
-  // CAN-4513 P9-S1b: off on every OS until its P9-E switch PR.
-  const copilotImportComposition = copilotSealedImportComposed(
-    os,
-    options.copilotSealedImport,
-    options.copilotSealedImportTestSwitch,
-  )
-    ? options.copilotSealedImport
-    : undefined;
+  const mcpServerSecretsSelected = options.mcpServerSecrets !== false;
+  const remoteControlHostSelected = options.remoteControlHost !== false;
+  const preferenceSelection = selectPreferences(options);
+  // CAN-4513 P9-S1b: off on every OS until its P9-E switch PR. Without the
+  // daemon's preferences document (split worker) the selection receipt has
+  // no writer, so nothing Copilot is offered.
+  const copilotImportComposition =
+    preferenceSelection !== undefined &&
+    copilotSealedImportComposed(
+      os,
+      options.copilotSealedImport,
+      options.copilotSealedImportTestSwitch,
+    )
+      ? options.copilotSealedImport
+      : undefined;
   let copilotImport: CopilotSealedImportModule | undefined;
+  // CAN-10637: the one pilot over the one pilot state the vault issues.
+  let copilotPilot:
+    | Promise<{
+        readonly state: CopilotPilotState;
+        readonly handle: DaemonCopilotPilotHandle;
+      }>
+    | undefined;
+  let copilotPilotHandle: DaemonCopilotPilotHandle | undefined;
+  let copilotPilotStopped = false;
   let executionReadModule: RuntimeModule | undefined;
   // CAN-10597: the gateway key custody's operations, peer-only but the save.
   let modelGatewayCustodyModule: RuntimeModule | undefined;
@@ -3980,13 +4326,33 @@ async function startOwnedDaemon(
     // start), never a successful start's; stop and rollback dispose it too.
     spawnOwnerEpoch?.dispose();
     copilotImport?.stop();
+    copilotPilotStopped = true;
+    const copilotProbeSettled = copilotPilotHandle?.stop();
+    // Quiesce before close, as main's shutdown does: it drains a refresh in
+    // flight (at most 2 s), whose successor GitHub can't issue again, into
+    // the vault.
+    const copilotDrained = copilotPilotHandle?.pilot.quiesce();
+    copilotPilotHandle?.pilot.close();
     native?.closeAdmission();
     // Runtime shutdown drains account refresh in phase 4 and releases broker
     // routes in phase 6; this covers a startup that never reached them.
     // Disposal is idempotent.
     const accountDisposal = cloudAccount?.dispose();
-    // Abort opening synchronously; disposal keeps submitted initialization alive.
-    if (!cloudAccount) void vault?.dispose();
+    // The use probe and a refresh write into the vault, so both settle first,
+    // each bounded; neither waits for the startup's quiet.
+    const copilotSettled =
+      copilotDrained &&
+      Promise.all([
+        copilotProbeSettled &&
+          settlesWithin(copilotProbeSettled, COPILOT_PROBE_SETTLE_MS),
+        copilotDrained,
+      ]);
+    // Abort opening at once (synchronously without a pilot); disposal keeps
+    // submitted initialization alive.
+    if (!cloudAccount)
+      void (copilotSettled
+        ? copilotSettled.then(() => vault?.dispose())
+        : vault?.dispose());
     return (sealing ??= sealClosure(gate, directory, w5, async (signal) => {
       signal.addEventListener('abort', () => publicationLifetime.abort(), {
         once: true,
@@ -3997,6 +4363,7 @@ async function startOwnedDaemon(
       else if (cancellingStartup) await stopAfterStartup?.();
       native?.closeAdmission();
       await accountDisposal;
+      await copilotSettled;
       const disposal = vault?.dispose();
       const [, confirmed] = await Promise.all([disposal, drained]);
       return confirmed;
@@ -4042,9 +4409,11 @@ async function startOwnedDaemon(
     undo.push(() => Promise.resolve(uninstallDetectedPlans()));
     // Chat storage seams read this root until this daemon stops. One chat host
     // per process: a second daemon with another root serves no chat.
+    const revisions = createApprovalRuleRevisions();
     let uninstallChatPorts: (() => void) | undefined;
     try {
       uninstallChatPorts = installDaemonChatHostPorts({
+        markChatApprovalStateChanged: revisions.markChatApprovalStateChanged,
         dataRoot: canonicalDataRoot,
         ...(options.toolsNamespace !== undefined && {
           toolsNamespace: options.toolsNamespace,
@@ -4212,6 +4581,7 @@ async function startOwnedDaemon(
           }),
           params,
           context,
+          operation,
         ),
       cleanupKey: (repository) => gitCommonDirKey(repository, NODE_FILES),
       repositoryKey: createRecordedGitRepositoryKeys({
@@ -4267,6 +4637,7 @@ async function startOwnedDaemon(
           'worker.git.worktree.add',
           { scope: { workspaceId, worktreeId, repoId } },
           context,
+          'core.worktree.repo.add',
         );
       }
       return serializedGuard(operation, params, context);
@@ -4315,13 +4686,22 @@ async function startOwnedDaemon(
         migrationSlots: ['remote-control-device-key'],
       }),
       ...(options.vaultFamilyRows && { rows: options.vaultFamilyRows }),
-      copilotPilotSelected: copilotImportComposition !== undefined,
       selectedFamilies: [
+        // CAN-10637: only where the compiled per-OS Copilot switch is on.
+        ...(copilotImportComposition
+          ? [COPILOT_ACCOUNT_FAMILY_ROW.family]
+          : []),
         ...(windowsDeviceKeySeed
           ? [REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW.family]
           : []),
         ...(workflowVaultKeysSeed
           ? [WORKFLOW_VAULT_KEYS_FAMILY_ROW.family]
+          : []),
+        ...(mcpServerSecretsSelected
+          ? [MCP_SERVER_SECRETS_FAMILY_ROW.family]
+          : []),
+        ...(remoteControlHostSelected
+          ? [REMOTE_CONTROL_HOST_KEY_FAMILY_ROW.family]
           : []),
       ],
     });
@@ -4398,8 +4778,7 @@ async function startOwnedDaemon(
       identity: credentialIdentity,
       paths: options.legacyLinearPaths ?? [],
     });
-    // CAN-10593: the kind's active row, the mirror until the owned row's
-    // switch (L-3b); every Linear consumer below composes this one authority.
+    // Every Linear consumer below composes the active family's authority.
     const linearRow =
       daemonVaultFamilyRowForKind('linear.apiToken', options.vaultFamilyRows) ??
       LINEAR_TOKEN_FAMILY_ROW;
@@ -4413,6 +4792,80 @@ async function startOwnedDaemon(
       journal: () => ownedVault.familyJournal(linearRow.family),
       legacyGeneration: linearGeneration,
     });
+    const linearDeletion =
+      linearOwned && options.legacyLinearPaths?.length
+        ? createLegacyCredentialDeletion({
+            paths: options.legacyLinearPaths,
+            journal: () => ownedVault.legacyDeletionJournal(linearRow.family),
+            syncDirectory: (folder) =>
+              platform.secureFiles.syncDirectory(folder),
+          })
+        : undefined;
+    void linearDeletion?.reconcile();
+    const linearMirror = linearOwned
+      ? createVaultFamilyAuthority({
+          row: LINEAR_TOKEN_FAMILY_ROW,
+          identity: credentialIdentity,
+          repository: () => ownedVault.repository(),
+          probeKeyIfDue: () => ownedVault.probeKeyIfDue(),
+          writer: () => ownedVault.writer(LINEAR_TOKEN_FAMILY_ROW.family),
+          journal: () =>
+            ownedVault.familyJournal(LINEAR_TOKEN_FAMILY_ROW.family),
+          legacyGeneration: linearGeneration,
+        })
+      : undefined;
+    // CAN-10736: the owned row never reads an older build's mirror copy, so
+    // clear it once per start, after readiness, in the mirror's queue. A
+    // vault that didn't open, an unbound identity or a stop stays quiet (the
+    // next start retries); a custody or storage failure still warns.
+    const clearLinearMirrorAfterReady = async (
+      mirror: NonNullable<typeof linearMirror>,
+    ): Promise<void> => {
+      let outcome: string;
+      try {
+        const cleared = await mirror.clear();
+        if (
+          ownedVault.signal.aborted ||
+          cleared.kind === 'committed' ||
+          cleared.kind === 'unchanged' ||
+          (cleared.kind === 'blocked' &&
+            (cleared.reason === 'denied' ||
+              (cleared.reason === 'unavailable' &&
+                !cleared.fenceReadFailure &&
+                !cleared.storage)))
+        )
+          return;
+        outcome =
+          'reason' in cleared
+            ? `${cleared.kind}:${cleared.reason}`
+            : cleared.kind;
+      } catch {
+        if (ownedVault.signal.aborted) return;
+        outcome = 'threw';
+      }
+      try {
+        DAEMON_PREFERENCE_LOG.warn('Linear credential cleanup', {
+          step: 'mirror',
+          outcome,
+        });
+      } catch {
+        // A reporting failure never reaches the daemon.
+      }
+    };
+    const integrationLinearCredentialSave = linearMirror
+      ? createOwnedLinearCredentialModule({
+          identity: credentialIdentity,
+          authority: linearCredentials,
+          mirror: linearMirror,
+          deletion: linearDeletion,
+          // Content-free: the save already landed; cleanup retries itself.
+          onCleanupIncomplete: (step, outcome) =>
+            DAEMON_PREFERENCE_LOG.warn('Linear credential cleanup', {
+              step,
+              outcome,
+            }),
+        })
+      : undefined;
     // CAN-10292: Lane 3 composes this into its in-daemon execution reader.
     const linearExecutionSource: VaultFamilyExecutionSource = {
       row: linearRow,
@@ -4488,6 +4941,7 @@ async function startOwnedDaemon(
     // secret on every OS. The generation hashes the exact key-file bytes;
     // with no file there is nothing to seed.
     let workflowVaultKeys: IntegrationCredentialFamily | undefined;
+    let uninstallWorkflowChatSealing: (() => void) | undefined;
     if (workflowVaultKeysSeed) {
       const workflowKeysGeneration = createLegacyPatGenerationReader({
         identity: credentialIdentity,
@@ -4521,13 +4975,20 @@ async function startOwnedDaemon(
         },
         conflicts,
       });
-      // Not the chat-scope provider: the first daemon workflow writer installs it.
-      options.workflowVaultKeys?.composed?.(
-        createDaemonWorkflowRecordSealer({
-          authority: workflowKeysAuthority,
-          conflicts,
-        }),
-      );
+      const workflowSealer = createDaemonWorkflowRecordSealer({
+        authority: workflowKeysAuthority,
+        conflicts,
+      });
+      // CAN-6995: the first daemon workflow writer, the workflow Library
+      // archive (core.chat.scope.workflowArchive), seals and opens workflow
+      // assistant chat records with this vault copy. The keys never cross the
+      // wire; only the daemon that holds the chat ports installs it.
+      if (uninstallChatPorts) {
+        uninstallWorkflowChatSealing =
+          installDaemonWorkflowChatSealing(workflowSealer);
+        undo.push(() => Promise.resolve(uninstallWorkflowChatSealing?.()));
+      }
+      options.workflowVaultKeys?.composed?.(workflowSealer);
     }
     // Lane 4 (CAN-9910) wires these into its launches and execution reader.
     homeUserEnvInjector = userEnvironmentVault.injector;
@@ -4550,16 +5011,99 @@ async function startOwnedDaemon(
           row: linearRow,
           authority: linearCredentials,
           legacyGeneration: linearGeneration,
+          // Off the seed's reply, after `committed` or `unchanged`: main
+          // seeds on every attach, so a failed deletion retries there. Only
+          // the held copy of this exact import authorizes deleting its file.
+          async afterImport(generation): Promise<void> {
+            if (!linearMirror) return;
+            if (!(await linearCredentials.importedFrom(generation))) return;
+            const warn = (step: 'mirror' | 'legacy', outcome: string): void =>
+              DAEMON_PREFERENCE_LOG.warn('Linear credential cleanup', {
+                step,
+                outcome,
+              });
+            // Same order as a save: the mirror copy first, then the file it
+            // was fenced to. A mirror failure leaves both for the next seed.
+            let cleared: Awaited<ReturnType<typeof linearMirror.clear>>;
+            try {
+              cleared = await linearMirror.clear();
+            } catch {
+              warn('mirror', 'threw');
+              return;
+            }
+            if (cleared.kind !== 'committed' && cleared.kind !== 'unchanged') {
+              warn(
+                'mirror',
+                'reason' in cleared
+                  ? `${cleared.kind}:${cleared.reason}`
+                  : cleared.kind,
+              );
+              return;
+            }
+            const removed = await linearDeletion?.remove({
+              kind: 'import',
+              generation,
+            });
+            if (
+              removed &&
+              removed.kind !== 'completed' &&
+              removed.kind !== 'absent'
+            )
+              warn('legacy', removed.kind);
+          },
         },
       ],
     });
-    // CAN-10238 CF-0r: lease-bound; answers custodyLegacy until a row is
-    // owned. CAN-10593 serves the Linear token once its owned row is active.
-    const executionSecretsModule = createVaultExecutionReadModule({
-      ...(options.vaultFamilyRows && { rows: options.vaultFamilyRows }),
-      families: [linearExecutionSource],
-    });
-    executionReadModule = executionSecretsModule;
+    // CAN-10581 M-1b: the MCP server secrets document, kept by the MCP
+    // server repository below, only where the daemon's flag selects it.
+    const mcpServerSecretsRow =
+      daemonVaultFamilyRow(
+        MCP_SERVER_SECRETS_FAMILY_ROW.family,
+        options.vaultFamilyRows,
+      ) ?? MCP_SERVER_SECRETS_FAMILY_ROW;
+    const mcpServerSecrets: McpServerSecretsStore | undefined =
+      mcpServerSecretsSelected
+        ? createMcpServerSecretsVault({
+            row: mcpServerSecretsRow,
+            identity: credentialIdentity,
+            repository: () => ownedVault.repository(),
+            probeKeyIfDue: () => ownedVault.probeKeyIfDue(),
+            writer: () => ownedVault.writer(mcpServerSecretsRow.family),
+            journal: () => ownedVault.familyJournal(mcpServerSecretsRow.family),
+          })
+        : undefined;
+    // CAN-10761: Remote Control set up through the CLI, its key in the
+    // owned `remote-control-host-key` family, only where composition
+    // selects it.
+    const remoteControlHostRow =
+      daemonVaultFamilyRow(
+        REMOTE_CONTROL_HOST_KEY_FAMILY_ROW.family,
+        options.vaultFamilyRows,
+      ) ?? REMOTE_CONTROL_HOST_KEY_FAMILY_ROW;
+    // A pending pairing keeps the daemon up; bound once the control plane serves.
+    const remoteControlHostObligations: {
+      current?: Pick<CanopyObligationRegistry, 'hold'>;
+    } = {};
+    // Bound below once the control plane serves; until then no lease is
+    // current, so the module refuses any change.
+    const remoteControlHostLeases: {
+      current?: Pick<CanopyLeaseRegistry, 'holder'>;
+    } = {};
+    const remoteControlHostModule = remoteControlHostSelected
+      ? createDaemonRemoteControlHostModule({
+          dataRoot: canonicalDataRoot,
+          secureFiles: platform.secureFiles,
+          os: platform.os,
+          leases: remoteControlHostLeases,
+          obligations: remoteControlHostObligations,
+          row: remoteControlHostRow,
+          identity: credentialIdentity,
+          repository: () => ownedVault.repository(),
+          probeKeyIfDue: () => ownedVault.probeKeyIfDue(),
+          writer: () => ownedVault.writer(remoteControlHostRow.family),
+          journal: () => ownedVault.familyJournal(remoteControlHostRow.family),
+        })
+      : undefined;
     // CAN-10597 (G-1): the AI gateway key custody over its two owned
     // families, one queue for both and their seeds. Composed in production
     // but inert: both rows are reserved, so every operation answers
@@ -4613,12 +5157,13 @@ async function startOwnedDaemon(
             `${options.brandId || 'canopy'}-daemon/${credentialIdentity.build || 'dev'}`,
           ),
         }),
-      blockedByEgress: createModelGatewayEgressCheck({
-        profile: gatewayEgress.profile,
-        blockedByHost: (baseUrl) =>
-          isBlockedByEgress(baseUrl, canonicalDataRoot, gatewayEgress),
-        cloudAccount: gatewayCloudAccount ?? null,
-      }),
+      // CAN-10598 (G-2a): main's gateway egress sources.
+      blockedByEgress: (baseUrl) =>
+        gatewayEgressDecision(baseUrl, {
+          dataRoot: canonicalDataRoot,
+          egressPolicy: gatewayEgress,
+          serverBaseUrl: options.cloudAccount?.cloud?.baseUrl ?? null,
+        }),
     });
     // CAN-10293: the generic family seed. A family joins with its active
     // `wire.op: 'family'` row, authority and legacy generation: the
@@ -4636,15 +5181,58 @@ async function startOwnedDaemon(
     familySeedModule = familySeed;
     // CAN-4513 P9-S1b: the sealed Copilot import, only where the switch is
     // on. It reads main's legacy file's generation itself, and only a live
-    // spawn epoch opens the seal.
+    // spawn epoch opens the seal. CAN-10637: the vault pilot composes over
+    // the same pilot state, and the daemon's preferences document holds the
+    // selection receipt (q-4 b).
     if (copilotImportComposition) {
       const composition = copilotImportComposition;
+      const selection = createCopilotSelectionReceipt(
+        daemonCopilotSelectionRepository(() => preferenceDocument),
+      );
+      const initialization = daemonCopilotPilotInitialization(
+        canonicalDataRoot,
+        platform.secureFiles,
+      );
+      let imported: ReturnType<typeof createCopilotSealedImport> | undefined;
+      const pilotFor = (): NonNullable<typeof copilotPilot> =>
+        (copilotPilot ??= (async () => {
+          const state = await ownedVault.copilotPilotState(
+            await initialization(),
+          );
+          // No await between: a journal composes into one pilot only.
+          const handle = composeDaemonCopilotPilot({
+            state,
+            repository: () => ownedVault.repository(),
+            probeKeyIfDue: () => ownedVault.probeKeyIfDue(),
+            selection,
+            ...(options.copilotPilotTestProcess && {
+              processLifetime: options.copilotPilotTestProcess,
+            }),
+            runtime: composition.runtime,
+            current: () => imported?.current() === true,
+          });
+          copilotPilotHandle = handle;
+          // Composed after stop or seal began: it never opens.
+          if (copilotPilotStopped) void handle.stop();
+          // The vault issues its pilot state once: an observer's failure
+          // must not reach the catch below and drop the composed pilot.
+          try {
+            composition.pilot?.(handle);
+          } catch {
+            process.stderr.write(
+              `${JSON.stringify({ level: 'warn', message: 'A Copilot pilot observer failed' })}\n`,
+            );
+          }
+          return { state, handle };
+        })().catch((error: unknown) => {
+          copilotPilot = undefined;
+          throw error;
+        }));
       copilotImport = createCopilotSealedImportModule({
-        open: async () =>
-          createCopilotSealedImport({
-            state: await ownedVault.copilotPilotState(
-              await composition.initialization(),
-            ),
+        open: async () => {
+          const { state, handle } = await pilotFor();
+          imported = createCopilotSealedImport({
+            state,
             identity: composition.identity,
             legacyGeneration: createCopilotLegacyGenerationReader({
               path: join(
@@ -4660,10 +5248,19 @@ async function startOwnedDaemon(
                 return spawnOwnerEpoch.unseal(family, generation, envelope);
               },
             },
-            selection: composition.selection,
-            published: (head) => composition.published?.(head),
-            closeAdmission: () => composition.closeAdmission?.(),
-          }),
+            selection,
+            published: (head) => {
+              // The use probe runs behind the reply; a later recover retries it.
+              handle.published();
+              composition.published?.(head);
+            },
+            closeAdmission: () => {
+              handle.pilot.revoke();
+              composition.closeAdmission?.();
+            },
+          });
+          return imported;
+        },
       });
     }
     const hostCaller: CanopyCallerDescriptor = {
@@ -4701,7 +5298,6 @@ async function startOwnedDaemon(
     });
     claimPort.current = claims;
 
-    const preferenceSelection = selectPreferences(options);
     const chatHostSelected =
       selectAgentHost(options, uninstallChatPorts !== undefined)?.kind ===
         'composed' && !options.createAgentHost;
@@ -4730,6 +5326,18 @@ async function startOwnedDaemon(
         ...(startup.recovered && { recovered: startup.recovered }),
       };
       held = claim;
+      checkStartup();
+      // CAN-10762: a live daemon released its claim, so this start can hold
+      // it. Refused here, not only at publication, or this daemon's services
+      // would first act on the live daemon's chats.
+      await assertCanopyDaemonEndpointFree({
+        dataRoot: canonicalDataRoot,
+        platform,
+        claims,
+        claimHandle: claim.current,
+        recoveredEndpointBind: claim.recovered?.endpointBound === true,
+        signal: options.startupSignal,
+      });
       checkStartup();
       daemonEpoch = `runtime:${randomUUID()}`;
       const endpointProtects = (): boolean =>
@@ -4988,9 +5596,11 @@ async function startOwnedDaemon(
       : undefined;
     // A v2 desktop owner can recover a lost lifecycle session. The desktop
     // holds browser/chat retirement, while the daemon commits the registry.
+    // A service daemon's claimant is that owner; core.workEntry.write stays
+    // peer-only, so a vacant daemon serves it to nobody.
     const desktopWorkEntryLifecycle =
-      options.ownerProcess &&
-      options.ownerSecret &&
+      ((options.ownerProcess && options.ownerSecret) ||
+        options.lifetime === 'service') &&
       !workEntryLifecycleWrites &&
       desktopWorkEntryWriterAdmitted(workEntryLifecycleOwnership)
         ? createDaemonWorkEntryLifecycleWritesModule({
@@ -4999,19 +5609,11 @@ async function startOwnedDaemon(
             desktopLifecycle: true,
           })
         : undefined;
-    // Reading the journal does not transfer any W5 writer. The module
-    // installs instructions only under the three write authorities.
     const worktreeRecoveryOwnership =
       options.worktreeRecovery?.ownership ?? STORAGE_OWNERSHIP;
     const recoveryWrites = isDaemonWorktreeRecoveryAdmitted(
       worktreeRecoveryOwnership,
     );
-    const worktreeRecovery = createDaemonWorktreeRecoveryModule({
-      ...options.worktreeRecovery,
-      dataRoot: canonicalDataRoot,
-      ownership: worktreeRecoveryOwnership,
-      os: options.worktreeRecovery?.os ?? os,
-    });
     // The build brand's name in prompts; unbundled runs pass no display name.
     const brandDisplayName =
       options.brandDisplayName ??
@@ -5091,11 +5693,49 @@ async function startOwnedDaemon(
       requests: () => cloudAccount?.requests,
     });
     const ledger = ledgerService.module;
+    // CAN-6995: the agent host's repository once the selection hands chats
+    // to this daemon; unset while Electron main owns them.
+    let ownedChatRepository:
+      | (() => ChatStateV2Repository | undefined)
+      | undefined;
     // CAN-9905 LG-3b1/LG-3b2: the Ledger lifecycle, session-end sweep and
     // sync run here too, sync over the daemon's own cloud custody (R4);
     // main's participants and sync controls arrive as operations.
     const ledgerLifecycle = createDaemonLedgerLifecycle(ledgerHost, {
       ask: ledgerService.ask,
+      // CAN-6995: set below once the agent host selection hands chats here.
+      ownedChatTabs: () => {
+        const chats = ownedChatRepository;
+        if (!chats) return undefined;
+        return async (
+          projectId: string,
+          worktreeId: string,
+        ): Promise<{ tabs: LedgerHostChatTab[] }> => {
+          const repository = chats();
+          if (!repository)
+            throw new Error('The daemon chat state host is not ready.');
+          await assertDerivedChatStorageConfined(canonicalDataRoot, {
+            workspaceId: projectId,
+            worktreeId,
+          });
+          const { tabsFile } = await repository.getState({
+            projectId,
+            worktreeId,
+          });
+          // The fields the Ledger's actor directory reads, as main's answer.
+          return {
+            tabs: tabsFile.tabs.map((tab) => ({
+              kind: tab.kind,
+              id: tab.id,
+              title: tab.title,
+              customTitle: tab.customTitle,
+              description: tab.description,
+              createdAt: tab.createdAt,
+              transcript: { lastMessageAt: tab.transcript?.lastMessageAt },
+            })),
+          };
+        };
+      },
       cloud: () => cloudAccount,
       log: (kind, reason) =>
         DAEMON_PREFERENCE_LOG.warn('Agent Ledger', { kind, reason }),
@@ -5190,8 +5830,31 @@ async function startOwnedDaemon(
     });
     const mcpServerRepository = createDaemonMcpServerRepository(
       canonicalDataRoot,
-      { secureFiles: platform.secureFiles, curatedCatalog: curatedMcpCatalog },
+      {
+        secureFiles: platform.secureFiles,
+        curatedCatalog: curatedMcpCatalog,
+        ...(mcpServerSecrets && { secrets: mcpServerSecrets }),
+      },
     );
+    // CAN-10238 CF-0r: lease-bound; answers custodyLegacy until a row is
+    // owned. CAN-9905: the owned Linear row is active and served.
+    // CAN-10581 M-1b: `stored-secret` `mcp.server` reads the server files
+    // merged with the `mcp-server` document; the client secret never.
+    const executionSecretsModule = createVaultExecutionReadModule({
+      ...(options.vaultFamilyRows && { rows: options.vaultFamilyRows }),
+      families: [linearExecutionSource],
+      ...(mcpServerSecrets && {
+        readers: [
+          {
+            row: mcpServerSecretsRow,
+            reader: createDaemonExecutionSecretReader({
+              mcpServers: mcpServerRepository,
+            }),
+          },
+        ],
+      }),
+    });
+    executionReadModule = executionSecretsModule;
     // CAN-9912: workspace navigation context. CAN-10242: an MCP delete
     // re-checks its caller's scope against it at its commit.
     const workspaceContext = createCoreWorkspaceContextModule({
@@ -5233,7 +5896,10 @@ async function startOwnedDaemon(
     const mcpServers = mcpServerStore.module;
     // CAN-9909: managed delegation control & proven-owner reverse host-request channel.
     // CAN-6995 S6c: only where the rows hand the daemon every agent namespace.
+    const agentSecrets = createAgentSecretBroker();
     let agentHost: DaemonAgentHost | undefined;
+    // CAN-9909 B5a: the live-child revocation watcher; stop() ends it.
+    let delegationRevocation: DaemonDelegationRevocation | undefined;
     // CAN-9909 B2b: one delegation broker actor per scope, over the chat
     // host's transcript port; it builds none without one.
     const delegationBrokers = createDaemonDelegationBrokerHost({
@@ -5254,6 +5920,12 @@ async function startOwnedDaemon(
       dataRoot: canonicalDataRoot,
       toolsNamespace: options.brandId,
       resolveScope,
+      ...(options.agentHost?.ownership !== undefined && {
+        ownership: options.agentHost.ownership,
+      }),
+      // CAN-9909: a user's Stop reaches the daemon's own children; any other
+      // delegate still goes to the connected desktop owner.
+      localRuntime: createDaemonDelegationStops(delegationBrokers),
       ...options.delegationControl,
       // CAN-9909 S4 R1: a scope close holds the broker actors and startup
       // repairs off until its drains and owner cleanup settle.
@@ -5267,6 +5939,27 @@ async function startOwnedDaemon(
             options.cloudAccount.cloud,
             () => runtime.dispatcher,
           )
+        : undefined;
+    // CAN-9910: the share pickers' organization and team lists and the
+    // cloud runs availability, on the same Cloud custody.
+    const pipelineShareTargets =
+      cloudAccount && options.cloudAccount?.cloud
+        ? createDaemonPipelineShareTargetsModule({
+            // The reads record their own 401s, against the leased generation.
+            reads: createDaemonShareTargetReads(
+              cloudAccount,
+              options.cloudAccount.cloud,
+            ),
+            cloudRunsAvailable: createDaemonCloudRunsAvailability({
+              cloud: options.cloudAccount.cloud,
+              buildVersion: options.buildVersion,
+              fetch: withCloudEnvelopeRejection(cloudAccount.authority),
+              readCloudCredentials: readFencedCloudCredentials.bind(
+                null,
+                cloudAccount.authority,
+              ),
+            }),
+          })
         : undefined;
     const automationShared =
       cloudAccount && options.cloudAccount?.cloud
@@ -5363,6 +6056,29 @@ async function startOwnedDaemon(
           secureDataRoot: options.secureDataRoot,
           readAccount: async () =>
             cloudAccount ? cloudAccount.authority.read() : { kind: 'inactive' },
+          // CAN-10598 (G-2c, KB #8225): re-pointed at the custody, which
+          // answers only once its rows are served.
+          custody: {
+            served: modelGatewayCustody.served,
+            authorize: (input) => modelGatewayCustody.authorize(input),
+            readDevice: () => modelGatewayCustody.readDevice(),
+            probe: (params, context) => {
+              const probe =
+                modelGatewayCustodyModule?.handlers.instructions[
+                  'core.integration.modelGateway.credential.probe'
+                ];
+              if (!probe)
+                return Promise.reject(
+                  new CanopyOperationError({
+                    kind: 'capability_unavailable',
+                    code: MODEL_GATEWAY_CUSTODY_ERROR_CODES.notServed,
+                    message: 'This core does not hold the AI gateway keys yet.',
+                    retry: { kind: 'never' },
+                  }),
+                );
+              return Promise.resolve(probe(params, context));
+            },
+          },
         },
         ...(options.validateLinearToken && {
           validateLinearToken: options.validateLinearToken,
@@ -5454,6 +6170,15 @@ async function startOwnedDaemon(
     const providerAuthState = createProviderAuthStateMachine({
       epoch: randomUUID(),
     });
+    // CAN-10760: `daemon` custody checks the Claude login with this read too.
+    const claudeAuthStatus =
+      options.providerAuthClaudeStatus ??
+      createDaemonClaudeAuthStatusPort({
+        os: platform.os,
+        brandEnvPrefixes: brandEnvPrefixesFor(options.brandId),
+        userEnvironment,
+        userEnvironmentInjector: userEnvironmentVault.injector,
+      });
     const providerAuth = createCoreProviderAuthModule({
       machine: providerAuthState,
       codexStatus:
@@ -5465,14 +6190,29 @@ async function startOwnedDaemon(
           launcher: () => homeCodexLauncher,
           userEnvironmentInjector: userEnvironmentVault.injector,
         }),
-      claudeStatus:
-        options.providerAuthClaudeStatus ??
-        createDaemonClaudeAuthStatusPort({
-          os: platform.os,
-          brandEnvPrefixes: brandEnvPrefixesFor(options.brandId),
-          userEnvironment,
-          userEnvironmentInjector: userEnvironmentVault.injector,
-        }),
+      claudeStatus: claudeAuthStatus,
+    });
+    // CAN-10778: what `daemon status` reports this daemon still needs.
+    const runtimeSetup = createDaemonRuntimeSetupModule({
+      vault: ownedVault,
+      // A build with no Cloud (local-only) holds no account to log in to.
+      cloudAccount: () =>
+        options.cloudAccount?.cloud ? cloudAccount?.authority : undefined,
+      // Each from the environment its status port's probe runs under.
+      customProfiles: {
+        claude: setsProfileVariable(
+          process.env,
+          'CLAUDE_CONFIG_DIR',
+          platform.os,
+        ),
+        codex: setsProfileVariable(
+          options.environment,
+          'CODEX_HOME',
+          platform.os,
+        ),
+      },
+      providerStatus: (provider, signal, checkUserSupplied) =>
+        providerAuth.readStatus(provider, signal, { checkUserSupplied }),
     });
     // CAN-9911: sole-owner capability & pipeline package analysis registry and
     // Cloud upload commit under the daemon's own Cloud account authority.
@@ -5571,6 +6311,8 @@ async function startOwnedDaemon(
           createDaemonAccountMcpRefListReader(mcpAccountOps, authorityId),
         )
       : undefined;
+    // CAN-9911: a removal waiting for preference saves ends as the daemon stops.
+    const removalWaits = new AbortController();
     // CAN-3166 S11b: MCP curated catalog, remote images, read-only removal
     // candidates and inspection, and recommended connectors.
     const catalogMcpCurated = createDaemonCatalogMcpCurated({
@@ -5581,6 +6323,8 @@ async function startOwnedDaemon(
       mcpServerRepository: mcpServerStore.repository,
       curatedCatalog: curatedMcpCatalog,
       installedItemPreferences: () => preferenceDocument?.readTyped(),
+      installedItemIntent: () => preferenceDocument,
+      ...(workspaceContextStore && { workspaceContext: workspaceContextStore }),
       removalPreferences: (): DaemonMcpRemovalPreferences | undefined => {
         const document = preferenceDocument;
         if (!document) return undefined;
@@ -5593,6 +6337,20 @@ async function startOwnedDaemon(
           // A force is a client's request: held during startup like client
           // saves, as the Cursor and OpenCode writers ask.
           admitWrite: (): void => document.writes.admit('client'),
+          saves: {
+            heldBy: () => document.savesHeldBy(),
+            readStored: () => document.readTyped(),
+            waitUntilOpen: async (signal) => {
+              await document.waitForSavesOpen(
+                AbortSignal.any([
+                  removalWaits.signal,
+                  AbortSignal.timeout(MCP_REMOVAL_SAVES_WAIT_MS),
+                  ...(signal ? [signal] : []),
+                ]),
+              );
+              return removalWaits.signal.aborted ? 'stopping' : 'settled';
+            },
+          },
         };
       },
       onMcpServerCustody: mcpServerStore.clearHealthForServer,
@@ -5737,6 +6495,23 @@ async function startOwnedDaemon(
       platform: platform.os,
     });
     const claudeTerminal = createClaudeTerminalModule();
+    // CAN-9905: daemon-owned interactive Claude terminal sessions. Main's
+    // loopback listener forwards their hooks here; the route token reaches
+    // the CLI's environment at its terminal create, never a file.
+    let claudeTerminalRuleSource: DaemonClaudeTerminalRuleSource | undefined;
+    const claudeTerminalHooks = createClaudeTerminalHooks({
+      owner: () => helperHost?.claudeTerminalOwner,
+      rules: () => claudeTerminalRuleSource,
+      chatRepository: () => agentHost?.repository?.(),
+      ...claudeTerminalLaunchEnvNames(),
+      platform: process.platform,
+    });
+    const approvalRulesWithClaudeTerminals = (
+      runtime: ReturnType<typeof createDaemonApprovalRulesRuntime>,
+    ): RuntimeModule => {
+      claudeTerminalRuleSource = runtime.claudeTerminalRules;
+      return runtime.module;
+    };
     // CAN-9912: the only reader and writer of the PR watcher refresh ledger.
     const githubRefreshLedger = createDaemonGitHubRefreshLedgerModule({
       dataRoot: canonicalDataRoot,
@@ -5833,7 +6608,7 @@ async function startOwnedDaemon(
     let selectWorktreeDiscardGitExecutable:
       | ((signal: AbortSignal) => Promise<string>)
       | undefined;
-    const worktreeDiscardDescribe = createDaemonWorktreeDiscardDescribeModule({
+    const inspectionOptions: DaemonWorktreeDiscardDescribeOptions = {
       ...options.worktreeDiscard?.describe,
       dataRoot: canonicalDataRoot,
       os: platform.os,
@@ -5850,28 +6625,19 @@ async function startOwnedDaemon(
                   'Validated git executable is unavailable on this daemon composition.',
                 ),
               )),
-    });
+    };
+    const worktreeDiscardDescribe =
+      createDaemonWorktreeDiscardDescribeModule(inspectionOptions);
     const worktreeDiscardExecuteOwnership =
       options.worktreeDiscard?.execute?.ownership ?? STORAGE_OWNERSHIP;
-    const worktreeDiscardExecute = isDaemonWorktreeDiscardExecuteAdmitted(
+    const worktreeDiscardExecute = isDaemonRemovalHostAdmitted(
       platform.os,
       worktreeDiscardExecuteOwnership,
     )
       ? createDaemonWorktreeDiscardExecuteModule({
+          ...inspectionOptions,
           ...options.worktreeDiscard?.execute,
-          dataRoot: canonicalDataRoot,
-          os: platform.os,
           ownership: worktreeDiscardExecuteOwnership,
-          selectGitExecutable:
-            options.worktreeDiscard?.execute?.selectGitExecutable ??
-            ((signal): Promise<string> =>
-              selectWorktreeDiscardGitExecutable
-                ? selectWorktreeDiscardGitExecutable(signal)
-                : Promise.reject(
-                    canopyCapabilityUnavailableError(
-                      'Validated git executable is unavailable on this daemon composition.',
-                    ),
-                  )),
         })
       : undefined;
     // CAN-9912 row 33: in-memory LRU account proxy session attribution store.
@@ -6018,6 +6784,18 @@ async function startOwnedDaemon(
     const catalogInstallHost: DaemonCatalogInstallHost = {};
     const pluginMutation = new PluginMutationQueue();
     undo.push(() => Promise.resolve(pluginMutation.close()));
+    // CAN-9911 L5: installed-item uninstall, in the plugin change queue,
+    // over this daemon's workspace context and preferences document. Main
+    // answers its host requests for what only main holds.
+    const installedItemUninstall = createDaemonInstalledItemUninstall({
+      dataRoot: canonicalDataRoot,
+      workspaceContext: () => workspaceContextStore,
+      preferences: () => preferenceDocument,
+      slot: createDaemonPluginMutationSlot(pluginMutation),
+      harnessRecords: () => pluginHarnessHost,
+      claudeLauncher: () => homeCodexLauncher,
+    });
+    undo.push(() => Promise.resolve(installedItemUninstall.close()));
     const pluginWrites = createDaemonPluginWritesModule({
       productName: options.brandDisplayName,
       host: pluginWriteHost,
@@ -6380,49 +7158,51 @@ async function startOwnedDaemon(
       chatTransferAuthority &&
       chatTransferRefresher &&
       options.cloudAccount?.cloud
-        ? createDaemonChatTransferModule({
-            requests: cloudAccount.requests,
-            access: readCloudAccountAccess.bind(null, cloudAccount.authority),
-            // CAN-9908: the delete's session-exports capability gate, over
-            // the account custody holds, and its live re-probe.
-            capabilities: {
-              read: async () => {
-                const read = await chatTransferAuthority.read();
-                if (read.kind !== 'ok') return null;
-                const listed: unknown = read.record?.entry['capabilities'];
-                return {
-                  accountId: read.record?.accountId ?? null,
-                  credentialGeneration: read.credentialGeneration,
-                  capabilities: Array.isArray(listed)
-                    ? listed.filter(
-                        (item): item is string => typeof item === 'string',
-                      )
-                    : null,
-                };
+        ? guardChatTransferPeer(
+            createDaemonChatTransferModule({
+              requests: cloudAccount.requests,
+              access: readCloudAccountAccess.bind(null, cloudAccount.authority),
+              // CAN-9908: the delete's session-exports capability gate, over
+              // the account custody holds, and its live re-probe.
+              capabilities: {
+                read: async () => {
+                  const read = await chatTransferAuthority.read();
+                  if (read.kind !== 'ok') return null;
+                  const listed: unknown = read.record?.entry['capabilities'];
+                  return {
+                    accountId: read.record?.accountId ?? null,
+                    credentialGeneration: read.credentialGeneration,
+                    capabilities: Array.isArray(listed)
+                      ? listed.filter(
+                          (item): item is string => typeof item === 'string',
+                        )
+                      : null,
+                  };
+                },
+                refresh: async (pinned) => {
+                  const refreshed = await chatTransferRefresher.refresh({
+                    expectedAccountId: pinned.accountId,
+                    expectedCredentialGeneration: pinned.credentialGeneration,
+                  });
+                  switch (refreshed.outcome) {
+                    case 'applied':
+                      return refreshed.capabilitiesConfirmed
+                        ? { kind: 'confirmed' }
+                        : { kind: 'unavailable' };
+                    case 'unauthenticated':
+                    case 'no-key':
+                      return { kind: 'unauthenticated' };
+                    case 'forbidden':
+                      return { kind: 'forbidden' };
+                    case 'stale-probe':
+                      return { kind: 'stale' };
+                    default:
+                      return { kind: 'unavailable' };
+                  }
+                },
               },
-              refresh: async (pinned) => {
-                const refreshed = await chatTransferRefresher.refresh({
-                  expectedAccountId: pinned.accountId,
-                  expectedCredentialGeneration: pinned.credentialGeneration,
-                });
-                switch (refreshed.outcome) {
-                  case 'applied':
-                    return refreshed.capabilitiesConfirmed
-                      ? { kind: 'confirmed' }
-                      : { kind: 'unavailable' };
-                  case 'unauthenticated':
-                  case 'no-key':
-                    return { kind: 'unauthenticated' };
-                  case 'forbidden':
-                    return { kind: 'forbidden' };
-                  case 'stale-probe':
-                    return { kind: 'stale' };
-                  default:
-                    return { kind: 'unavailable' };
-                }
-              },
-            },
-          })
+            }),
+          )
         : undefined;
     // CAN-9910: organization memory feedback lookup, Cloud only, with active
     // custody.
@@ -6448,6 +7228,13 @@ async function startOwnedDaemon(
     const pipelineObligations: {
       current?: Pick<CanopyObligationRegistry, 'hold'>;
     } = {};
+    // CAN-10760 R7a: the approval rules module's own in-process reader.
+    let readApprovalRuleTiers: DaemonApprovalRuleTiersReader | undefined;
+    const bindRuleTiers = (read: DaemonApprovalRuleTiersReader): void => {
+      readApprovalRuleTiers = read;
+    };
+    // CAN-10787: filled once the owner handover exists, after the services.
+    const daemonLifetimeReport: DaemonLifetimeReport = {};
     let execution: RuntimeModule | undefined;
     // CAN-5092: only where compiled ownership makes the daemon its writer.
     let operations: RuntimeModule | undefined;
@@ -6480,6 +7267,7 @@ async function startOwnedDaemon(
     let usageDataPolicyModule: RuntimeModule | undefined;
     // CAN-9913: Personal AI gateway per-computer opt-outs (`<data>/model-gateway-device-use.json`).
     let modelGatewayDeviceUseModule: RuntimeModule | undefined;
+    let modelGatewayDeviceUse: DaemonModelGatewayDeviceUse | undefined;
     let telemetrySyncModule: RuntimeModule | undefined;
     let telemetrySyncStart: (() => void) | undefined;
     let telemetrySyncSettle: (() => Promise<void>) | undefined;
@@ -6539,24 +7327,59 @@ async function startOwnedDaemon(
     feedbackFlushRef.trigger = (): void => {
       feedback.triggerFlush();
     };
-    const identity = { runtimeId: randomUUID(), hostId: 'local', authorityId };
+    const identity = {
+      runtimeId: randomUUID(),
+      hostId: 'local',
+      authorityId,
+      // CAN-10760: fixed for this daemon's life; only a start may choose it.
+      agentCustody,
+    } as const;
     const agentHostSelection = selectAgentHost(
       options,
       uninstallChatPorts !== undefined,
     );
+    if (agentHostSelection)
+      ownedChatRepository = (): ChatStateV2Repository | undefined =>
+        agentHost?.repository?.();
     // CAN-6995 S5b: the same selection, composed only through its trusted seam.
     let agentWorker: DaemonAgentWorker | undefined;
+    let suspendDelegation: DaemonDelegationParents['suspend'] | undefined;
     // CAN-9909 AQ-5b2: chat turns hand off to that worker, once composed.
+    let desktopAttempts: DaemonChatTurnAttempts | undefined;
+    let desktopRepository:
+      | (() => ChatStateV2Repository | undefined)
+      | undefined;
     const chatTurns = createDaemonChatTurnHandoffs({
-      worker: () => agentWorker,
+      revisions,
+      chatStateRevision: ({ workspaceId: projectId, worktreeId, chatId }) =>
+        revisions.getChatApprovalStateRevision({
+          projectId,
+          worktreeId,
+          chatId,
+        }),
+      worker: () =>
+        agentWorker && helperHost
+          ? helperHost.turnCredentials.wrap(agentWorker)
+          : agentWorker,
+      // CAN-10760 R7a: a running turn outlives its last client.
+      keepAlive: () =>
+        pipelineObligations.current?.hold('chat turn') ??
+        ((): void => undefined),
     });
     let agentTurns: RuntimeModule | undefined;
     // CAN-9909: provider sign-in attempts, composed with the agent worker.
     let signInAttempts: DaemonSignInAttempts | undefined;
     let agentSessionEvents: AgentSessionEventHub | undefined;
+    // CAN-9908: the chat host's own retries read the hub's retry signals.
+    const retrySignalListeners = new Set<
+      Parameters<NonNullable<DaemonChatHostSeams['retrySignals']>>[0]
+    >();
     // CAN-9909 B1: helper composition and its owner channel, with the ledger
     // and behind the agent host gate.
     let helperHost: DaemonHelperHost | undefined;
+    // CAN-10760: `daemon` custody's own answers; `desktop` never has any.
+    let agentSelfCustody: DaemonSelfCustody | undefined;
+    let agentWorkOwnership: WorkOwnershipReader | undefined;
     // CAN-9912 L6: commit message generation (github:generate-commit-messages).
     const readDaemonGitForHelpers = async (
       read: GitRepositoryRead,
@@ -6652,6 +7475,7 @@ async function startOwnedDaemon(
       : undefined;
     const services = [
       ...(options.services ?? []),
+      daemonLifetimeService(daemonLifetimeMode(options), daemonLifetimeReport),
       ...(eagerCanopyToolServer && canopyToolServer
         ? [canopyToolServer.service]
         : []),
@@ -6684,10 +7508,35 @@ async function startOwnedDaemon(
         ...(options.workerRestart && { restart: options.workerRestart }),
       });
       worker = (): DaemonWorkerStatus => supervisor.status();
+      // CAN-10778: the Codex login check reads the account through the
+      // provider CLI, as in the bundled graph; nothing here runs Git with it.
+      if (options.marketplaceProviderLauncher)
+        homeCodexLauncher = options.marketplaceProviderLauncher;
+      else if (DAEMON_MARKETPLACE_ADD_SELECTION[os]) {
+        const launcher = createProviderCliLauncher({
+          os,
+          environment: options.environment,
+          location: {
+            isSea: isSea(),
+            execPath: process.execPath,
+            argv1: process.argv[1],
+            platform: process.platform,
+            arch: process.arch,
+          },
+          ...(nativePath !== undefined && { nativePath }),
+        });
+        homeCodexLauncher = launcher;
+        stopMarketplaceLauncher = (): Promise<void> => launcher.shutdown();
+      }
       const splitBotsBundle = createDaemonBotsCore({
         dataRoot: canonicalDataRoot,
         os,
         brandInternalName: options.brandId,
+        // Split mode has no chat host. A flipped build must refuse the
+        // tab write here instead of acknowledging a registry-only commit.
+        ...(isAgentDaemonHostingRequired(options.agentHost?.ownership) && {
+          getChatRepository: (): undefined => undefined,
+        }),
       });
       // CAN-9910: Bot sharing wherever the Cloud-account authority is
       // composed, as in the bundled graph.
@@ -6738,6 +7587,17 @@ async function startOwnedDaemon(
         toolNamespace:
           options.brandToolNamespace ?? options.brandId.replace(/-/g, '_'),
       };
+      // No owner channel here, so no check-ins are delivered under
+      // --split-worker, as monitor and approval notices are not.
+      const splitBotsWork = createDaemonBotsWork({
+        dataRoot: canonicalDataRoot,
+        rolloutEnabled: () =>
+          featureFlags.evaluator.isEnabled(
+            CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key,
+          ),
+        botsBundle: splitBotsBundle,
+        brand: splitBotsBrand,
+      });
       const memorySync = createDaemonMemorySyncModule({
         dataRoot: options.dataRoot,
         authority: cloudAccount?.authority,
@@ -6762,6 +7622,9 @@ async function startOwnedDaemon(
         windowAdmission: windowAdmission.module,
         instructionGuard,
         streamGuard: windowAdmission.streamGuard,
+        ...(remoteControlHostModule && {
+          remoteControlHost: remoteControlHostModule,
+        }),
         ...(cloudAccountModule && { cloudAccount: cloudAccountModule }),
         planDetected: createCorePlanDetectedModule({
           dataRoot: options.dataRoot,
@@ -6817,12 +7680,15 @@ async function startOwnedDaemon(
           dataRoot: options.dataRoot,
           replicas: memorySync.replicas,
         }),
-        approvalRules: createDaemonApprovalRulesModule({
-          dataRoot: canonicalDataRoot,
-          canopyJson: desktopSharedCanopyJsonSource,
-          syncDirectory: (folder) => flushDirectory(folder, { os }),
-          platform: os,
-        }),
+        approvalRules: approvalRulesWithClaudeTerminals(
+          createDaemonApprovalRulesRuntime({
+            bindRuleTiers,
+            dataRoot: canonicalDataRoot,
+            canopyJson: daemonApprovalCanopyJsonSource,
+            syncDirectory: (folder) => flushDirectory(folder, { os }),
+            platform: os,
+          }),
+        ),
         configReads: splitConfigReads.module,
         pipelineExecutionReads: createDaemonPipelineExecutionReadsModule({
           dataRoot: canonicalDataRoot,
@@ -6894,6 +7760,7 @@ async function startOwnedDaemon(
         }),
         botsArchive: createDaemonBotsArchiveModule({
           botsBundle: splitBotsBundle,
+          removeBotWork: (botId) => splitBotsWork.store.remove(botId),
           ...(splitBotsShareWrites && {
             share: splitBotsShareWrites.handlers,
           }),
@@ -6911,6 +7778,7 @@ async function startOwnedDaemon(
           botsBundle: splitBotsBundle,
           brand: splitBotsBrand,
         }),
+        botsWork: splitBotsWork.module,
         // CAN-9910 B4a/B4b: no owner channel here, so no share is read
         // (the check shows no update) and Not now dismisses nothing.
         botsShare: createDaemonBotsShareModule({ botsBundle: splitBotsBundle }),
@@ -6985,6 +7853,7 @@ async function startOwnedDaemon(
         ...(chatTransfer && { chatTransfer }),
         ...(orgMemoryFeedback && { orgMemoryFeedback }),
         ...(pipelineShared && { pipelineShared }),
+        ...(pipelineShareTargets && { pipelineShareTargets }),
         ...(automationShared && { automationShared }),
         slackInterestTerms: splitSlackInterestTerms.module,
         featureFlags: featureFlags.module,
@@ -6995,6 +7864,7 @@ async function startOwnedDaemon(
         catalogBlueprints,
         agentDefinitions,
         pluginMutation: pluginMutation.module(),
+        installedItemUninstall: installedItemUninstall.module,
         pluginWrites,
         mcpHarnessInstalls,
         invocableInventory: invocableInventory.module,
@@ -7006,10 +7876,12 @@ async function startOwnedDaemon(
         cloudAccountSignIn,
         integrationLinearIssuesSearch,
         integrationLinearCredentialPresence,
+        integrationLinearCredentialSave,
         ...(modelGatewayCustodyModule && {
           integrationModelGatewayCustody: modelGatewayCustodyModule,
         }),
         providerAuth,
+        runtimeSetup,
         automationStore: automationStoreModule(),
         watcherStore: createDaemonWatcherStoreModule({
           canonicalDataRoot,
@@ -7029,11 +7901,13 @@ async function startOwnedDaemon(
         ledgerLifecycle: ledgerLifecycle.module,
         agentSharing,
         agentDeferredTools,
+        agentSecrets: agentSecrets.module,
         agentUsageLimitedChats:
           daemonUsageLimitedChats.create(canonicalDataRoot).module,
         agentProcessPids: agentProcessPids.module,
         claudeTerminal: claudeTerminal.module,
         codexSpeed: createDaemonCodexSpeed(),
+        claudeTerminalHooks: claudeTerminalHooks.module,
         agentCodexSeeds: daemonCodexSeeds.create(canonicalDataRoot).module,
         agentClaudeWorkerRuntime:
           daemonClaudeWorkerRuntime.create(canonicalDataRoot).module,
@@ -7129,13 +8003,16 @@ async function startOwnedDaemon(
             : createInactiveTelemetrySharingCloudAccountPort(),
           onCommitted: preferenceDocument.notifyCommitted,
         });
-        modelGatewayDeviceUseModule = createDaemonModelGatewayDeviceUseModule({
+        // CAN-10602: the same module, plus its reader and change events for
+        // the gateway route authority and broker below.
+        modelGatewayDeviceUse = createDaemonModelGatewayDeviceUse({
           secureDataRoot: options.secureDataRoot,
           dataRoot: canonicalDataRoot,
           latch: preferenceDocument.writes,
           isStopped: () =>
             runtime ? runtime.health().state === 'stopping' : false,
         });
+        modelGatewayDeviceUseModule = modelGatewayDeviceUse.module;
         const usageDataEgressProfile = createDaemonEgressPolicy().profile;
         const usageDataCloudAccountAuthority = cloudAccount?.authority;
         const usageDataWorkspaceContextStore = workspaceContextStore;
@@ -7347,6 +8224,8 @@ async function startOwnedDaemon(
               `${JSON.stringify({ level: 'warn', message, name: details.name })}\n`,
             );
           },
+          launchEnvironment: (caller, create) =>
+            claudeTerminalHooks.launchEnvironment(caller, create),
         });
         terminals = terminalRuntime.module;
         managedTerminals = terminalRuntime.managed;
@@ -7421,6 +8300,13 @@ async function startOwnedDaemon(
           flushRequiresWriteHandle: os === 'win32',
           ...operationLedger,
           onError: failures.record,
+          // CAN-9907: kinds main's domains run are cancelled there, over the
+          // one owner subscription, as one typed fail-closed owner request.
+          ...(multiRepoOwner && {
+            ownerCancel: createDaemonOperationOwnerCancel({
+              owner: multiRepoOwner,
+            }),
+          }),
           // CAN-8606: a set-aside failure reference, by operation id and a
           // fixed code, never the stored value.
           onDiagnostic: (diagnostic): void => {
@@ -7499,9 +8385,48 @@ async function startOwnedDaemon(
             return undefined;
           },
         };
+        if (identity.agentCustody === 'daemon') {
+          // Not the connector reads' owner, which is the saved one alone: a
+          // workspace linked to the selected organization is its work.
+          agentWorkOwnership = createDaemonWorkOwnershipReader({
+            dataRoot: canonicalDataRoot,
+            workspaceContext: () => workspaceContextStore,
+            ...(orgProjectCatalogOwner &&
+              orgProjectLinks && {
+                resolvePersonalOrgLink: createDaemonPersonalOrgLinkResolver({
+                  catalog: orgProjectCatalogOwner.service,
+                  linksModule: orgProjectLinks,
+                }),
+              }),
+          });
+          agentSelfCustody = createDaemonSelfCustody(
+            {
+              ...connectorReadDecisions,
+              workOwnership: agentWorkOwnership,
+              claudeStatus: claudeAuthStatus,
+              userEnvironmentInjector: userEnvironmentVault.injector,
+              // The turn's own refusal says only `native_auth`.
+              onRefused: (reason, message): void => {
+                process.stderr.write(
+                  `${JSON.stringify({ level: 'warn', message: 'Claude login refused.', details: { reason, message } })}\n`,
+                );
+              },
+            },
+            {
+              readPreferences: async () => {
+                const read = await preferenceDocument?.readTyped();
+                return read && read.authority !== 'unreadable'
+                  ? read.preferences
+                  : undefined;
+              },
+            },
+          );
+        }
         // Behind the agent host gate, as the turn runs are: the helper
-        // runner arrives with the agent host (CAN-9909 B2).
-        if (agentHostSelection?.kind === 'composed') {
+        // runner arrives with the agent host (CAN-9909 B2). Without an agent
+        // worker the gated host would have no runner, so the helpers-only
+        // host below (CAN-9909 H) serves the listed kinds instead.
+        if (agentHostSelection?.kind === 'composed' && options.agentWorker) {
           const composed = createDaemonHelperHost({
             operations: service,
             systemOwnerId: authorityId,
@@ -7513,6 +8438,7 @@ async function startOwnedDaemon(
               },
             }),
             connectorRead: connectorReadDecisions,
+            ...(agentSelfCustody && { selfCustody: agentSelfCustody }),
           });
           helperHost = composed;
           undo.push(() => composed.close());
@@ -7719,20 +8645,72 @@ async function startOwnedDaemon(
         });
       // CAN-9912 L6: the Cowork folder check, over the W5 records and this
       // daemon's own Cloud account; served with the W5 events, read only.
+      // When the daemon composes the chat host, the same module also serves
+      // `core.workspace.cowork.send.rollback` for the launching desktop peer.
       if (w5?.events) {
         const contextStore = workspaceContextStore;
         const account = cloudAccount?.authority;
+        const coworkRecords = createW5DaemonMetadataBinding({
+          host: w5.events.port(),
+          pathFlavor: os === 'win32' ? 'win32' : 'posix',
+        });
+        const rollbackWorkEntries =
+          agentHostSelection?.kind === 'composed'
+            ? createW5WorkEntryHost({
+                ...daemonWorkEntries(canonicalDataRoot),
+                root: join(canonicalDataRoot, 'workspaces'),
+                readManifest: (workspaceId) =>
+                  coworkRecords.readManifest(workspaceId),
+                isIndexed: async (workspaceId) => {
+                  const { entries, authority } =
+                    await coworkRecords.index.read();
+                  if (entries.some(({ id }) => id === workspaceId)) return true;
+                  return authority === 'ok' || authority === 'absent'
+                    ? false
+                    : null;
+                },
+                orderGroups: daemonSidebarGroups(canonicalDataRoot).orderGroups,
+              })
+            : undefined;
         coworkFolderCheck = createDaemonCoworkFolderCheckModule({
           dataRoot: canonicalDataRoot,
-          records: createW5DaemonMetadataBinding({
-            host: w5.events.port(),
-            pathFlavor: os === 'win32' ? 'win32' : 'posix',
-          }),
+          records: coworkRecords,
           normalizer: desktopSharedWorkspaceConfigNormalizer,
           organizationProjectsAvailable: () =>
             contextStore?.organizationProjectsAvailable() ?? false,
           ...(account && {
             readAccount: (): ReturnType<typeof account.read> => account.read(),
+          }),
+          ...(rollbackWorkEntries && {
+            rollback: {
+              workEntries: rollbackWorkEntries,
+              runWithScopeRollback<T>(
+                scope: Parameters<
+                  NonNullable<DaemonAgentHost['runWithScopeRollback']>
+                >[0],
+                operation: (
+                  repository: Parameters<
+                    Parameters<
+                      NonNullable<DaemonAgentHost['runWithScopeRollback']>
+                    >[1]
+                  >[0],
+                  pinned: Parameters<
+                    Parameters<
+                      NonNullable<DaemonAgentHost['runWithScopeRollback']>
+                    >[1]
+                  >[1],
+                ) => Promise<T>,
+              ): Promise<T> {
+                if (!agentHost?.runWithScopeRollback) {
+                  throw new CanopyOperationError({
+                    kind: 'unavailable',
+                    message: 'The daemon chat host is not running.',
+                    retry: { kind: 'same_request' },
+                  });
+                }
+                return agentHost.runWithScopeRollback(scope, operation);
+              },
+            },
           }),
         });
         coworkChatProject = createDaemonCoworkChatProjectModule({
@@ -7826,8 +8804,78 @@ async function startOwnedDaemon(
       if (options.pipelines) {
         const processes = executionServices();
         const account = cloudAccountModule ? cloudAccount : undefined;
+        // CAN-10602 (G-4b-1): AI gateway survival of workflow runs, over the
+        // gateway custody, this computer's opt-outs and the daemon's own
+        // gateway index. Composed with or without a Cloud account: signed
+        // out, only the device gateway routes. Inert until G-3: custody
+        // answers notServed, so every gateway launch pauses, as before.
+        const deviceUse = modelGatewayDeviceUse;
+        const gatewayDeviceUse = deviceUse && {
+          read: (): Promise<ReadonlySet<string>> => deviceUse.read(),
+        };
+        const gatewayRoutes = createDaemonGatewayRouteAuthority({
+          cloudAccount: {
+            read: () =>
+              gatewayCloudAccount
+                ? gatewayCloudAccount.read()
+                : Promise.resolve({ kind: 'inactive' }),
+          },
+          custody: modelGatewayCustody,
+          // Absent in a daemon without the opt-outs: an unenforced account
+          // Personal gateway then refuses.
+          ...(gatewayDeviceUse && { deviceUse: gatewayDeviceUse }),
+        });
+        const gatewayBlockedByEgress = (baseUrl: string): Promise<boolean> =>
+          gatewayRouteBlockedByEgress(baseUrl, {
+            dataRoot: canonicalDataRoot,
+            egressPolicy: gatewayEgress,
+            serverBaseUrl: options.cloudAccount?.cloud?.baseUrl ?? null,
+            allowance: async () => {
+              const device = await modelGatewayCustody.readDevice();
+              const read = gatewayCloudAccount
+                ? await gatewayCloudAccount.read()
+                : null;
+              return {
+                deviceHosts:
+                  device.kind === 'ok' ? device.endpointHosts : device,
+                accountBaseUrls:
+                  read?.kind === 'ok' && read.record
+                    ? accountModelGatewayBaseUrls(
+                        modelGatewayOwnerFields(read.record),
+                      )
+                    : [],
+              };
+            },
+          });
+        const gatewayRequestOrigin = e2eModelGatewayRequestOrigin();
+        const gatewayBroker = createDaemonGatewayModelBroker({
+          // Its own proxy: the Cloud broker's routes stay on the Cloud's.
+          proxy: new CodexGatewayProxyService(),
+          custody: modelGatewayCustody,
+          ...(gatewayCloudAccount && { cloudAccount: gatewayCloudAccount }),
+          ...(deviceUse && {
+            onDeviceUseChange: (listener: () => void): (() => void) =>
+              deviceUse.onChange(listener),
+          }),
+          routes: gatewayRoutes,
+          blockedByEgress: gatewayBlockedByEgress,
+          bobUserAgent: ibmBobUserAgent(
+            `${options.brandId || 'canopy'}-daemon/${credentialIdentity.build || 'dev'}`,
+          ),
+          ...(gatewayRequestOrigin && { requestOrigin: gatewayRequestOrigin }),
+        });
         pipelines = createDaemonPipelineModule({
+          agentCustody,
           accounting,
+          gateway: {
+            custody: modelGatewayCustody,
+            ...(gatewayCloudAccount && { cloudAccount: gatewayCloudAccount }),
+            ...(gatewayDeviceUse && { deviceUse: gatewayDeviceUse }),
+            routes: gatewayRoutes,
+            broker: gatewayBroker,
+            blockedByEgress: gatewayBlockedByEgress,
+            policyScope: 'union',
+          },
           // CAN-6997: governed-native and AI Credits survival, only with
           // selected account authority. Older launch evidence defaults to
           // union; current evidence records the desktop's enforcement scope.
@@ -7862,9 +8910,18 @@ async function startOwnedDaemon(
             },
             ...(options.pipelines.shell && { shell: options.pipelines.shell }),
           }),
-          shutdown: () => processes.shutdown(),
+          // The gateway routes serve only these hosts' runs: closed after them.
+          shutdown: async (): Promise<void> => {
+            try {
+              await processes.shutdown();
+            } finally {
+              await gatewayBroker.shutdown().catch(() => undefined);
+            }
+          },
           resolveScope,
           dataRoot: canonicalDataRoot,
+          // CAN-10781: the host's key-folder deny names this exact root.
+          secureDataRoot: options.secureDataRoot,
           brandId: options.brandId,
           codexMcpLauncher: daemonCodexMcpLauncher(options.pipelines.shell),
           obligations: pipelineObligations,
@@ -7882,10 +8939,12 @@ async function startOwnedDaemon(
         });
       }
       const providerUsage = new ProviderUsageAuthority();
+      let checkBotTool: DaemonBotToolCheck | undefined;
       const bundledBotsBundle = createDaemonBotsCore({
         dataRoot: canonicalDataRoot,
         os,
         brandInternalName: options.brandId,
+        ...(ownedChatRepository && { getChatRepository: ownedChatRepository }),
         ...(owner && { owner }),
       });
       const bundledConfigReads = createDaemonConfigReadService({
@@ -7950,13 +9009,44 @@ async function startOwnedDaemon(
             );
           },
         });
+        // CAN-9908: the close hooks Electron main holds (secrets, close-block
+        // work, provider sessions), over the owner channel; without an owner
+        // that serves them every close refuses.
+        const chatCloseHooks = createDaemonChatCloseHooks({
+          owner,
+          dataRoot: canonicalDataRoot,
+          onError: (message, error): void => {
+            process.stderr.write(
+              `${message} (${error instanceof Error ? error.name : 'error'})\n`,
+            );
+          },
+        });
+        undo.push(() => {
+          chatCloseHooks.close();
+          return Promise.resolve();
+        });
         const create =
           agentHostSelection.create ??
           createDaemonChatHostFactory({
             ...DAEMON_CHAT_HOST_SEAMS,
             modelChangeHooks,
+            archive: chatCloseHooks.ports,
             fileRoots,
+            // CAN-9908: the daemon schedules its own turns' retries.
+            autoRetryTransientErrors: async () =>
+              (await preferenceDocument?.hostStore.read())
+                ?.autoRetryTransientErrorsChats === true,
+            retrySignals: (listener) => {
+              retrySignalListeners.add(listener);
+              return (): void => {
+                retrySignalListeners.delete(listener);
+              };
+            },
             isModelBlocked: toIsModelBlocked(turnModelPolicy),
+            approvalRevision: (scope) => chatTurns.authority.revision(scope),
+            suspendDelegation: (target) => suspendDelegation?.(target),
+            liveApprovalMode: (turnRunId) =>
+              agentWorker?.approvalMode(turnRunId),
             // CAN-9909 8-C D5a (Ruling 16:34): the turn attempts, composed
             // only here, behind every agent namespace row.
             // D3 wiring: a claim parks behind the host's own waking turn.
@@ -7964,12 +9054,40 @@ async function startOwnedDaemon(
               getRepository,
               ownership,
               getTurns,
-            }): DaemonChatTurnAttempts =>
-              createDaemonChatTurnAttempts({
+              getLiveSessions,
+              onError,
+            }): DaemonChatTurnAttempts => {
+              desktopRepository = getRepository;
+              desktopAttempts = createDaemonChatTurnAttempts({
                 getRepository,
+                // One revision source: the tracker the launch check reads.
+                approvalRevision: ({ projectId, worktreeId, chatId }) =>
+                  chatTurns.authority.revision({
+                    workspaceId: projectId,
+                    worktreeId,
+                    chatId,
+                  }),
                 fileRoots,
                 liveShareQuotes,
                 modelPolicy: turnModelPolicy,
+                // CAN-10760: no window to be isolated from in this custody.
+                isolatedOwnerFromRecords: identity.agentCustody === 'daemon',
+                ...(agentWorkOwnership && {
+                  workOwnership: agentWorkOwnership,
+                  steerOwnerRevision: (
+                    workspaceId: string,
+                  ): Promise<string | undefined> =>
+                    readSteerOwnerRevision(
+                      canonicalDataRoot,
+                      workspaceContextStore,
+                      workspaceId,
+                    ),
+                }),
+                // CAN-6995 G2-b: main's default for a launch naming no model.
+                modelDefault: (request) =>
+                  helperHost
+                    ? helperHost.modelDefault(request)
+                    : Promise.resolve(null),
                 // CAN-9909 G0-1: gates 5-7 from the daemon's own reads.
                 facts: createDaemonChatTurnFacts({
                   dataRoot: canonicalDataRoot,
@@ -7977,6 +9095,8 @@ async function startOwnedDaemon(
                   getRepository,
                   preferences: () => preferenceDocument?.hostStore.read(),
                   providerAuth: () => providerAuthState.snapshot(),
+                  // Option A: main vouches per launch attempt.
+                  credentials: () => helperHost?.turnCredentials,
                 }),
                 ...daemonChatTurnParking(ownership),
                 foregroundBlocker: chatTurns.foreground(ownership).blocker,
@@ -7984,16 +9104,24 @@ async function startOwnedDaemon(
                   getRepository,
                   ownership,
                   getTurns,
+                  onError,
                 }),
                 // CAN-9199 L2-1': an accepted run's Stop reaches its provider.
                 providerStop: {
                   held: (turnRunId): boolean => chatTurns.holdsRun(turnRunId),
+                  underWay: (turnRunId): boolean =>
+                    chatTurns.underWay(turnRunId),
                   revoke: (turnRunId): void => {
                     chatTurns.stopRun(turnRunId);
                   },
+                  revokeChat: (chat): boolean => chatTurns.stopChat(chat),
                 },
+                confirmApproval: async (run) =>
+                  getLiveSessions()?.confirmLaunchedApproval?.(run),
                 endTurn: createDaemonChatTurnEnd(),
-              }),
+              });
+              return desktopAttempts;
+            },
             liveShareQuotes,
             agentRuns: (hostOptions, context) => {
               const refusing = createRefusingDaemonAgentRunWorkers(
@@ -8047,12 +9175,67 @@ async function startOwnedDaemon(
         });
       }
       if (agentHostSelection && options.agentWorker) {
-        agentSessionEvents = new AgentSessionEventHub();
+        agentSessionEvents = new AgentSessionEventHub({
+          onTransientRetry: (event): void => {
+            for (const listener of [...retrySignalListeners])
+              listener.ingest(event);
+          },
+        });
         const processes = executionServices();
         // Windows runs no Claude turn here until its owned-tree adapter
         // lands (G0-3b-2b): the hosted gate refuses before any host starts.
         const claudeTools =
           platform.os === 'win32' ? undefined : composedCanopyToolServer;
+        const subagentAdmissions = new DaemonSubagentAdmissions(
+          daemonSubagentPorts({
+            dataRoot: canonicalDataRoot,
+            repository: () => agentHost?.repository?.(),
+            holdsRun: (id) => chatTurns.holdsRun(id),
+            liveRun: (scope) => agentWorker?.sessions.live(scope)?.turnRunId,
+            nativeTurn: (id) => delegationParents.nativeTurn(id),
+            admittedRevision: (id) => chatTurns.admittedRevision(id),
+            approvals: chatTurns.authority,
+            onError: logSubagentAdmissionError,
+          }),
+          chatTurns.references,
+        );
+        // CAN-9909 B5a: Codex parent turns delegate through the broker
+        // actors (the only writer), on the daemon's own policy and rules.
+        const parentDelegationProbe = createDaemonToolDenyProbe({
+          dataRoot: canonicalDataRoot,
+          canopyJson: desktopSharedCanopyJsonSource,
+          platform: platform.os,
+        });
+        chatTurns.authority.parentDelegation =
+          createDaemonParentDelegationPolicy({
+            dataRoot: canonicalDataRoot,
+            probe: parentDelegationProbe,
+          });
+        const delegationParents = createDaemonDelegationParents({
+          brokers: delegationBrokers,
+          roots: () => agentHost?.delegationRoots,
+          toolsNamespace:
+            options.toolsNamespace ?? options.brandId.replace(/-/g, '_'),
+          resolveCwd: daemonChatTurnCwd(daemonChatFileRoots(resolveScope)),
+          probe: parentDelegationProbe,
+          sessionRules: daemonChatSessionRules(() => agentHost?.repository?.()),
+          admitted: daemonParentDelegationAdmitted(chatTurns.references),
+          reportError: (error) =>
+            logSubagentAdmissionError(error, 'parent_delegation'),
+        });
+        suspendDelegation = delegationParents.suspend;
+        // CAN-9909 B5a (#15223 I2): a live child ends with the sign-in, the
+        // Subagents setting and the model policy it was admitted under.
+        delegationRevocation = createDaemonDelegationRevocation({
+          brokers: delegationBrokers,
+          dataRoot: canonicalDataRoot,
+          providerAuth: providerAuthState,
+          onError: (error) =>
+            logSubagentAdmissionError(error, 'delegation_revocation'),
+        });
+        delegationRevocation.start();
+        const startedRevocation = delegationRevocation;
+        undo.push(() => Promise.resolve(startedRevocation.stop()));
         const worker = createDaemonAgentWorker({
           sessionEvents: agentSessionEvents,
           os: platform.os,
@@ -8061,14 +9244,61 @@ async function startOwnedDaemon(
             os: platform.os,
             services: processes,
             cwd: canonicalDataRoot,
+            secureDataRoot: options.secureDataRoot,
+            agentCustody,
             // CAN-9909 G0-3a: Codex turns re-bind the launch's worker root.
             resolveCwd: daemonChatTurnCwd(daemonChatFileRoots(resolveScope)),
             // CAN-9909 G0-3b-2: Claude turns get only toolless routes.
             ...(claudeTools && {
               claude: {
                 routes: claudeTools.toolless,
+                agentCustody,
+                checkBotTool: async (
+                  params,
+                  signal,
+                ): ReturnType<DaemonBotToolCheck> => {
+                  if (!checkBotTool) throw new Error('Bot gate unavailable.');
+                  return checkBotTool(params, signal);
+                },
                 toolsNamespace:
                   options.toolsNamespace ?? options.brandId.replace(/-/g, '_'),
+                // Option A: main's turn-scoped lease env, spawn only.
+                routeEnv: (
+                  turnRunId,
+                ): Readonly<Record<string, string>> | undefined =>
+                  helperHost?.turnCredentials.forRun(turnRunId)?.env,
+                // CAN-10760 R7a: who started an ordinary chat's turn.
+                turnStarter: createDaemonTurnStarterReader(() =>
+                  agentHost?.repository?.(),
+                ),
+                // CAN-10760 R7a: tool checks go to the daemon's approval
+                // rules and pending broker, never a blanket deny or main.
+                approvals: createDaemonChatTurnApprovalPort({
+                  caller: daemonChatTurnApprovalCaller(authorityId),
+                  readRules: (workspaceId) =>
+                    readApprovalRuleTiers?.(workspaceId) ??
+                    Promise.reject(
+                      new Error('The approval rules are not composed.'),
+                    ),
+                  dispatcher: () => ({
+                    instruction: (
+                      operation,
+                      params,
+                      context,
+                    ): Promise<unknown> =>
+                      runtime.dispatcher.instruction(
+                        operation,
+                        params,
+                        context,
+                      ),
+                    addRule: (params, context): Promise<unknown> =>
+                      runtime.dispatcher.instruction(
+                        'core.approval.rule.add',
+                        params,
+                        context,
+                      ),
+                  }),
+                }),
                 // Fail closed: an unreadable document fails the turn.
                 readPreferences: (): Promise<PreferencesData> | undefined =>
                   preferenceDocument
@@ -8090,7 +9320,8 @@ async function startOwnedDaemon(
           ...(options.agentWorker.reapTimeoutMs !== undefined && {
             reapTimeoutMs: options.agentWorker.reapTimeoutMs,
           }),
-          references: options.agentWorker.references ?? chatTurns.references,
+          references:
+            options.agentWorker.references ?? subagentAdmissions.references,
           // CAN-9909 G0-3b: the hosted Claude gate's facts, per run.
           claudeFacts: createDaemonHostedClaudeFacts({
             dataRoot: canonicalDataRoot,
@@ -8099,20 +9330,69 @@ async function startOwnedDaemon(
             preferences: () => preferenceDocument?.hostStore.read(),
             providerAuth: () => providerAuthState.snapshot(),
             nativeModel: isNativeClaudeModel,
+            credentials: () => helperHost?.turnCredentials,
           }),
           // CAN-9909 G0-3b-2: the host composes the Claude turn harness.
           ...(claudeTools && { claudeHarness: true }),
+          // CAN-9909 B5a: Codex parents' delegation tool requests.
+          delegationParents,
           ...(options.agentWorker.idleTimeoutMs !== undefined && {
             idleTimeoutMs: options.agentWorker.idleTimeoutMs,
           }),
           shutdown: () => processes.shutdown(),
         });
         agentWorker = worker;
-        agentWorkerRuns = { turns: worker.turns, subagents: worker.subagents };
+        // An explicitly injected qualification port already owns its test admissions.
+        const subagents =
+          options.agentWorker.references && agentCustody === 'desktop'
+            ? worker.subagents
+            : subagentAdmissions.worker(worker.subagents, agentCustody);
+        // CAN-9909 B4: broker-admitted children of daemon-hosted chats start
+        // through that same admission; an injected qualification port gets none.
+        if (!options.agentWorker.references)
+          delegationBrokers.attachChildRuns(
+            createDaemonDelegationChildRuns({
+              agentCustody,
+              dataRoot: canonicalDataRoot,
+              subagents,
+              repository: () => agentHost?.repository?.(),
+              holdsRun: (id) => chatTurns.holdsRun(id),
+              nativeTurn: (id) => delegationParents.nativeTurn(id),
+              providerAuth: providerAuthState,
+              onError: logSubagentAdmissionError,
+            }),
+          );
+        agentWorkerRuns = { turns: worker.turns, subagents };
         agentHelpers = worker.helpers;
         agentTurns = createDaemonAgentTurnModule({
-          turns: worker.turns,
-          subagents: worker.subagents,
+          // A test may inject its own trusted launch authority. Production
+          // can spend only a send admitted by this daemon's chat host.
+          turns: options.agentWorker.references
+            ? worker.turns
+            : createDesktopAgentTurns(
+                worker,
+                () => desktopAttempts,
+                (scope) => chatTurns.authority.revision(scope),
+                async ({ workspaceId: projectId, worktreeId, chatId }) => {
+                  const repository = desktopRepository?.();
+                  if (!repository) return null;
+                  const tab = (
+                    await repository.getState(
+                      { projectId, worktreeId },
+                      { chatIds: [chatId] },
+                    )
+                  ).tabsFile.tabs.find(({ id }) => id === chatId);
+                  return tab && tab.kind !== 'file'
+                    ? (tab.approvalMode ?? null)
+                    : null;
+                },
+                (run, messageId, result) => {
+                  for (const listener of retrySignalListeners)
+                    listener.stopForwarded(run, messageId, result);
+                },
+              ),
+          // Wrapped once above: both paths share one admission.
+          subagents,
           epoch: `agent:${randomUUID()}`,
         });
         signInAttempts = createDaemonSignInAttempts({ os: platform.os });
@@ -8121,6 +9401,7 @@ async function startOwnedDaemon(
       // and desktop's Codex sign-in routes here, so they are served without
       // the agent host gate.
       signInAttempts ??= createDaemonSignInAttempts({ os: platform.os });
+      const onAgentHost = helperHost !== undefined;
       // CAN-9909 H (Ruling 19:45): HELPER_DAEMON_KINDS run here, except on an
       // account proxy, model gateway or AI Credits route, which main runs.
       // Brokered helpers (`worker.agent.helper.run`) are registered, and so
@@ -8133,11 +9414,14 @@ async function startOwnedDaemon(
           brokered: { ...options.brokeredHelpers, dataRoot: canonicalDataRoot },
         }),
         helperHost,
+        agentCustody,
+        ...(agentSelfCustody && { selfCustody: agentSelfCustody }),
         operations: operationService,
         systemOwnerId: authorityId,
         os: platform.os,
         environment: () => options.environment,
         dataRoot: canonicalDataRoot,
+        secureDataRoot: options.secureDataRoot,
         executionServices,
         pidFiles: agentProcessPids.files,
         ownership: options.agentHost?.ownership ?? STORAGE_OWNERSHIP,
@@ -8171,6 +9455,16 @@ async function startOwnedDaemon(
           },
         },
       });
+      // CAN-10760: a start that asked for `daemon` custody never runs with a
+      // channel that would take an owner instead.
+      if (identity.agentCustody === 'daemon') {
+        if (helperHost?.agentCustody !== 'daemon')
+          throw new Error('Daemon agent custody was not composed.');
+        options.agentCustodyTesting?.composed?.({
+          turnCredentials: helperHost.turnCredentials,
+          agentWorker: onAgentHost,
+        });
+      }
       // CAN-9909 B4 Batch 1: daemon-hosted Claude worker runner over B1 routes,
       // B2 tool approvals, B3a-v2 launch builder, and exact-env managed PTYs.
       const claudeWorkerTerminals =
@@ -8214,6 +9508,7 @@ async function startOwnedDaemon(
           options.claudeWorkerRunner?.transcriptFs ??
           loadClaudeWorkerTranscriptFs(platform.os, folderCommitAddonPath);
         claudeWorkerRunner = createDaemonClaudeWorkerRunner({
+          agentCustody,
           os: platform.os,
           dataRoot: canonicalDataRoot,
           brandId: options.brandId,
@@ -8229,6 +9524,8 @@ async function startOwnedDaemon(
           stopToolServerOnClose: !eagerCanopyToolServer,
           approvals: helperHost.claudeWorkerApprovals,
           ownerPolicy: helperHost.ownerPorts.policy,
+          // CAN-10760: `daemon` custody checks the login live, not the cache.
+          ...(agentSelfCustody && { selfCustody: agentSelfCustody }),
           terminals: claudeWorkerTerminals,
           ...(options.claudeWorkerRunner?.binaries && {
             binaries: options.claudeWorkerRunner.binaries,
@@ -8311,6 +9608,16 @@ async function startOwnedDaemon(
         toolNamespace:
           options.brandToolNamespace ?? options.brandId.replace(/-/g, '_'),
       };
+      const bundledBotsWork = createDaemonBotsWork({
+        dataRoot: canonicalDataRoot,
+        rolloutEnabled: () =>
+          featureFlags.evaluator.isEnabled(
+            CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key,
+          ),
+        botsBundle: bundledBotsBundle,
+        brand: bundledBotsBrand,
+        ...(owner && { owner }),
+      });
       const daemonBranchRenameGit: W5BranchRenameGitHost | undefined =
         w5?.events
           ? {
@@ -8560,6 +9867,44 @@ async function startOwnedDaemon(
               return result;
             };
           }
+          // Keep the decorated external install (including companion release)
+          // and the sole skill writer inside the same recommendation apply.
+          const externalInstall = pluginWriteHost.installExternalPlugin;
+          if (w5?.events && skillWrites && externalInstall) {
+            const skills = skillWrites.collectionPort;
+            pluginWriteHost.applyRecommendedPlugins =
+              createRecommendedPluginsApply({
+                dataRoot: canonicalDataRoot,
+                reads: {
+                  platform: platform.os,
+                  canopyJson: desktopSharedCanopyJsonSource,
+                  brandDisplayName,
+                  bundledSkillsDir:
+                    options.bundledSkillsDir ??
+                    resolveDaemonBundledSkillsDir({ brandId: options.brandId }),
+                },
+                plugins: {
+                  ...installs,
+                  installExternalPlugin: externalInstall,
+                  addMarketplace: pluginWriteHost.addMarketplace,
+                  refreshMarketplaces: pluginWriteHost.refreshMarketplaces,
+                },
+                installSkills: (source, names) =>
+                  skills.installSkills(source, names),
+                ...(options.pluginWrites?.dnsLookup && {
+                  dnsLookup: options.pluginWrites.dnsLookup,
+                }),
+                workspace: createW5RecommendedPluginsPort({
+                  host: w5.events.port(),
+                  getReceiptStore: w5.getReceiptStore,
+                  pathFlavor: platform.os === 'win32' ? 'win32' : 'posix',
+                  normalizePluginSelections:
+                    desktopSharedPluginSelectionsNormalizer,
+                  ...(accountMcpRefs && { accountMcpRefs }),
+                  guard: instructionGuard,
+                }),
+              });
+          }
           // I3: the alias on the very same service instance.
           Object.assign(catalogInstallHost, {
             findPlugin,
@@ -8723,7 +10068,9 @@ async function startOwnedDaemon(
             dataRoot: canonicalDataRoot,
             platform: os,
             gitHosts: recordedGitHosts,
-            createGitHosts: recordedGitHosts,
+            createGitHosts:
+              options.wrapWorktreeCreateGitHosts?.(recordedGitHosts) ??
+              recordedGitHosts,
             writes: inputs.writes,
             gitReads: inputs.git,
             runtimeMode: options.runtimeMode,
@@ -8758,6 +10105,18 @@ async function startOwnedDaemon(
       const liveShareModules = createDaemonLiveShareHostModules({
         dataRoot: canonicalDataRoot,
         comments: liveShareComments,
+        // CAN-10172: a viewer's chats, where this daemon hosts the chat
+        // storage they are read from (the agent-host rows, CAN-6995).
+        ...(agentHostSelection?.kind === 'composed' && {
+          chats: createDaemonLiveShareChatSource({
+            authorityId,
+            dispatcher: () => {
+              if (!runtime)
+                throw new Error('Daemon runtime is not initialized.');
+              return runtime.dispatcher;
+            },
+          }),
+        }),
         resolveScope,
         directoryInputs: inputs.directoryInputs,
         watch: options.filesystemWatch,
@@ -8934,6 +10293,13 @@ async function startOwnedDaemon(
         // comment store (CAN-10119).
         liveShareHost: liveShareModules.host,
         liveShareComment: liveShareModules.comments,
+        ...(liveShareModules.transcript && {
+          liveShareTranscript: liveShareModules.transcript,
+        }),
+        // CAN-10761: Remote Control set up through the CLI.
+        ...(remoteControlHostModule && {
+          remoteControlHost: remoteControlHostModule,
+        }),
         git: gitHosts,
         gitCreation: createDaemonRepositoryCreationHost({
           os,
@@ -9035,7 +10401,15 @@ async function startOwnedDaemon(
           desktopWorkEntryLifecycle && {
             workEntryLifecycleWrites: desktopWorkEntryLifecycle,
           }),
-        worktreeRecovery,
+        worktreeRecovery: createDaemonWorktreeRecoveryModule(
+          {
+            ...options.worktreeRecovery,
+            dataRoot: canonicalDataRoot,
+            ownership: worktreeRecoveryOwnership,
+            os: options.worktreeRecovery?.os ?? os,
+          },
+          owner,
+        ),
         catalogSourceList,
         // CAN-9909: only where the peer is offered core.config.write, the
         // grant the summary requires; elsewhere it is not advertised.
@@ -9068,6 +10442,7 @@ async function startOwnedDaemon(
         ...(chatTransfer && { chatTransfer }),
         ...(orgMemoryFeedback && { orgMemoryFeedback }),
         ...(pipelineShared && { pipelineShared }),
+        ...(pipelineShareTargets && { pipelineShareTargets }),
         ...(automationShared && { automationShared }),
         slackInterestTerms: bundledSlackInterestTerms.module,
         pluginReads,
@@ -9142,6 +10517,7 @@ async function startOwnedDaemon(
         catalogBlueprints,
         agentDefinitions,
         pluginMutation: pluginMutation.module(),
+        installedItemUninstall: installedItemUninstall.module,
         pluginWrites,
         mcpHarnessInstalls,
         invocableInventory: invocableInventory.module,
@@ -9255,10 +10631,12 @@ async function startOwnedDaemon(
         cloudAccountSignIn,
         integrationLinearIssuesSearch,
         integrationLinearCredentialPresence,
+        integrationLinearCredentialSave,
         ...(modelGatewayCustodyModule && {
           integrationModelGatewayCustody: modelGatewayCustodyModule,
         }),
         providerAuth,
+        runtimeSetup,
         automationStore: automationStoreModule(
           owner && createAutomationSchedulerHost(owner),
           owner && createAutomationManageHost(owner),
@@ -9288,11 +10666,13 @@ async function startOwnedDaemon(
         ledgerLifecycle: ledgerLifecycle.module,
         agentSharing,
         agentDeferredTools,
+        agentSecrets: agentSecrets.module,
         agentUsageLimitedChats:
           daemonUsageLimitedChats.create(canonicalDataRoot).module,
         agentProcessPids: agentProcessPids.module,
         claudeTerminal: claudeTerminal.module,
         codexSpeed: createDaemonCodexSpeed(),
+        claudeTerminalHooks: claudeTerminalHooks.module,
         agentCodexSeeds: daemonCodexSeeds.create(canonicalDataRoot).module,
         agentClaudeWorkerRuntime:
           daemonClaudeWorkerRuntime.create(canonicalDataRoot).module,
@@ -9357,6 +10737,7 @@ async function startOwnedDaemon(
           ...options.agentProviders,
         }),
         agentProviderUsage: createDaemonAgentProviderUsage(),
+        agentCopilotConnection: createDaemonAgentCopilotConnection(),
         agentUsageLock: providerUsage.module(),
         agentUsageLimits: createDaemonAgentUsageLimits({
           authorityId,
@@ -9508,18 +10889,21 @@ async function startOwnedDaemon(
             importSources: daemonMemoryImportSourceReads(workspaceReads),
           }),
         }),
-        approvalRules: createDaemonApprovalRulesModule({
-          dataRoot: canonicalDataRoot,
-          canopyJson: desktopSharedCanopyJsonSource,
-          repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
-          syncDirectory: (folder) => flushDirectory(folder, { os }),
-          platform: os,
-          revisions: chatTurns.revisions,
-          ...(preferenceDocument && {
-            preferencesWritePath:
-              daemonPreferencesWritePath(preferenceDocument),
+        approvalRules: approvalRulesWithClaudeTerminals(
+          createDaemonApprovalRulesRuntime({
+            bindRuleTiers,
+            dataRoot: canonicalDataRoot,
+            canopyJson: daemonApprovalCanopyJsonSource,
+            repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
+            syncDirectory: (folder) => flushDirectory(folder, { os }),
+            platform: os,
+            revisions: chatTurns.revisions,
+            ...(preferenceDocument && {
+              preferencesWritePath:
+                daemonPreferencesWritePath(preferenceDocument),
+            }),
           }),
-        }),
+        ),
         // CAN-9905: the one writer of external memory imports, confirmed and
         // automatic; it reads the projects as the import source list does.
         ...(workspaceReads && {
@@ -9607,6 +10991,7 @@ async function startOwnedDaemon(
         }),
         botsArchive: createDaemonBotsArchiveModule({
           botsBundle: bundledBotsBundle,
+          removeBotWork: (botId) => bundledBotsWork.store.remove(botId),
           ...(owner && { owner }),
           ...(bundledBotsShareWrites && {
             share: bundledBotsShareWrites.handlers,
@@ -9619,6 +11004,7 @@ async function startOwnedDaemon(
           ...(owner && { owner }),
         }),
         botsGmail: createDaemonGmail({
+          personalOnly: identity.agentCustody === 'daemon',
           dataRoot: canonicalDataRoot,
           os,
           bots: bundledBotsBundle,
@@ -9630,8 +11016,12 @@ async function startOwnedDaemon(
           os,
           botsBundle: bundledBotsBundle,
           brand: bundledBotsBrand,
+          bindBotTools: (check) => {
+            checkBotTool = check;
+          },
           ...(owner && { owner }),
         }),
+        botsWork: bundledBotsWork.module,
         botsShare: createDaemonBotsShareModule({
           botsBundle: bundledBotsBundle,
           ...(owner && { owner }),
@@ -9688,11 +11078,42 @@ async function startOwnedDaemon(
         ...(agentHost && {
           agentHost: {
             service: agentHost.service,
-            modules: guardChatReadScope(agentHost.modules ?? [], authorityId),
+            modules: guardChatReadScope(
+              [
+                ...(agentHost.modules ?? []),
+                // CAN-6995 (ruling 2b): legacy standalone archives, migrated
+                // by the daemon on first read.
+                createDaemonChatHistoryArchiveModule({
+                  storage: createDaemonChatHistoryArchiveStorage({
+                    dataRoot: canonicalDataRoot,
+                    getRepository: () => agentHost?.repository?.(),
+                    ...(options.agentHost?.ownership && {
+                      ownershipRows: options.agentHost.ownership,
+                    }),
+                  }),
+                }),
+                // CAN-6995 (rulings 2a-1..3): a project bundle's chats.
+                createDaemonChatBundleModule({
+                  dataRoot: canonicalDataRoot,
+                  getRepository: () => agentHost?.repository?.(),
+                  ...(options.agentHost?.ownership && {
+                    ownershipRows: options.agentHost.ownership,
+                  }),
+                }),
+                // CAN-6995: Claude Code terminal transcript imports compose
+                // inside the chat host (chat-host.ts), behind its scope
+                // deletion admission.
+              ],
+              authorityId,
+            ),
           },
         }),
         // CAN-6995 S4: approval-pending broker served by the daemon.
-        approvalPending: createDaemonApprovalPendingModule(),
+        // CAN-10760 R7a: only the daemon's own chat turns are held for a
+        // client that attaches later.
+        approvalPending: createDaemonApprovalPendingModule({
+          holdsWithoutClient: isDaemonChatTurnApprovalCaller,
+        }),
       });
     }
     timing?.mark('graph_composed');
@@ -9724,6 +11145,7 @@ async function startOwnedDaemon(
       startIdentity,
       buildVersion: options.buildVersion,
       protocolRange: { min: Math.min(...versions), max: Math.max(...versions) },
+      ...(options.lifetime === 'service' && { lifetime: 'service' }),
     });
     timing?.mark('published');
 
@@ -9913,18 +11335,21 @@ async function startOwnedDaemon(
     });
     // CAN-6986: a same-user desktop may take over only from a dead owner, and
     // only where the host reads the claimant itself: the kernel's socket peer
-    // credentials on POSIX, the pipe client's token on Windows (PR5).
-    const peerAddon = options.ownerProcess
-      ? loadDaemonSocketPeer(
-          os,
-          options.socketPeerAddon ?? daemonSocketPeerAddon(os),
-          // Windows: the staged pipe module is the one already serving.
-          (file) =>
-            pipeSecurity && file === options.pipeSecurityModule
-              ? pipeSecurity
-              : loadWindowsPipeSecurity(file),
-        )
-      : undefined;
+    // credentials on POSIX, the pipe client's token on Windows (PR5). A
+    // service daemon starts vacant, so it reads claimants with no handoff.
+    const serviceLifetime = options.lifetime === 'service';
+    const peerAddon =
+      options.ownerProcess || serviceLifetime
+        ? loadDaemonSocketPeer(
+            os,
+            options.socketPeerAddon ?? daemonSocketPeerAddon(os),
+            // Windows: the staged pipe module is the one already serving.
+            (file) =>
+              pipeSecurity && file === options.pipeSecurityModule
+                ? pipeSecurity
+                : loadWindowsPipeSecurity(file),
+          )
+        : undefined;
     timing?.mark('socket_peer_loaded');
     const socketPeer =
       peerAddon && 'read' in peerAddon ? peerAddon.read : undefined;
@@ -9951,12 +11376,15 @@ async function startOwnedDaemon(
         : pipePeer
           ? { windowsPipe: true as const }
           : undefined;
+    const handedOff =
+      options.ownerSecret && options.ownerProcess
+        ? { secret: options.ownerSecret, owner: options.ownerProcess }
+        : undefined;
     const ownerHandover =
-      claimant && options.ownerSecret && options.ownerProcess
+      claimant && (handedOff || serviceLifetime)
         ? createCanopyOwnerHandover({
-            secret: options.ownerSecret,
+            ...(handedOff ?? { vacant: true as const }),
             dataRootHash: publication.auth.dataRootHash,
-            owner: options.ownerProcess,
             ...claimant,
             inspectProcess: async (pid) => {
               const observed = await platform.supervision.inspectProcess({
@@ -9965,6 +11393,20 @@ async function startOwnedDaemon(
               return observed.state === 'unverifiable'
                 ? { state: 'unknown' }
                 : observed;
+            },
+            // inspectProcess's own presence probe, so health and claim
+            // admission see a reaped owner alike (CAN-10787).
+            processPresent: (pid) => {
+              try {
+                process.kill(pid, 0);
+                return true;
+              } catch (error) {
+                return !(
+                  error instanceof Error &&
+                  'code' in error &&
+                  error.code === 'ESRCH'
+                );
+              }
             },
             // CAN-10553, on every OS: the owner lives while one of its
             // owner-proved control connections is open (the plane reports
@@ -10021,9 +11463,14 @@ async function startOwnedDaemon(
     // CAN-6997: `connectionCaller` gives the trusted grant only to the
     // launching desktop's proven peer; others keep `core.integration.read`.
     // Owner proof and a caller-declared interface kind do not define trust.
+    // CAN-10811: the sign-in grant goes to every caller but a window.
     const cloudAccountGrants: CanopyCallerDescriptor['grants'] =
       cloudAccountModule
-        ? ['core.integration.read', CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT]
+        ? [
+            'core.integration.read',
+            CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
+            CLOUD_ACCOUNT_SIGN_IN_GRANT,
+          ]
         : [];
     assertWorktreeWritesAllowListed(runtime.operations);
     const controlPlane = serveCanopyDaemonControlPlane({
@@ -10041,6 +11488,9 @@ async function startOwnedDaemon(
               ...(pipelines ? WORKER_PIPELINE_OWNER_GRANTS : []),
               // CAN-9909 B1: the owner settles the agent worker's host requests.
               ...(helperHost ? [WORKER_AGENT_GRANTS.host] : []),
+              ...(agentTurns && !claudeWorkerRunner
+                ? [WORKER_AGENT_GRANTS.execute]
+                : []),
               // CAN-9909: the owner answers sign-in host requests and retries
               // a failed account check.
               ...(signInAttempts ? DAEMON_SIGN_IN_OWNER_GRANTS : []),
@@ -10076,7 +11526,10 @@ async function startOwnedDaemon(
           pipelineDefinitions ? CORE_PIPELINE_DEFINITION_CALLER_GRANTS : [],
           cloudAccountGrants,
           preferenceDocument ? DAEMON_PREFERENCE_CALLER_GRANTS : [],
-          w5?.events || recoveryWrites || preparedArchiveWrites
+          w5?.events ||
+            recoveryWrites ||
+            options.pipelines ||
+            preparedArchiveWrites
             ? DAEMON_HOOK_PAUSE_CALLER_GRANTS
             : [],
           // The peer-only W5 markers: hook settings (CAN-4413), the
@@ -10199,6 +11652,13 @@ async function startOwnedDaemon(
             )
               ? DAEMON_CHAT_SCOPE_PEER_GRANTS
               : []),
+            // CAN-9909 Z-ING-a2: core.chat.ingest, for Electron main's chat
+            // writes; connectionCaller never gives it to windows.
+            ...(agentHost?.modules?.some(
+              ({ name }) => name === DAEMON_CHAT_INGEST_MODULE,
+            )
+              ? DAEMON_CHAT_INGEST_PEER_GRANTS
+              : []),
           ],
           w5?.events ? DAEMON_REPOSITORY_ADD_CALLER_GRANTS : [],
           // CAN-9912 B-1: with the five sidebar group writes of a code project.
@@ -10249,6 +11709,10 @@ async function startOwnedDaemon(
           modelGatewayCustodyModule
             ? [CORE_INTEGRATION_MODEL_GATEWAY_CUSTODY_GRANT]
             : [],
+          // CAN-10813: MCP OAuth sign-in's grant; nothing composes it yet.
+          [],
+          // CAN-10901: the MCP-server-only read, lease-bound like the above.
+          executionReadModule ? [VAULT_EXECUTION_READ_MCP_SERVER_GRANT] : [],
         );
         return identity.window
           ? windowConnectionCaller(caller, identity.window)
@@ -10303,14 +11767,27 @@ async function startOwnedDaemon(
       controlPlane.leases.holder(leaseId);
     timing?.mark('serving');
     pipelineObligations.current = controlPlane.obligations;
+    remoteControlHostObligations.current = controlPlane.obligations;
+    // Held in the turn the plane armed its idle timer, so it never fires.
+    if (serviceLifetime) {
+      const release = controlPlane.obligations.hold('service lifetime');
+      undo.push(() => Promise.resolve(release()));
+    }
+    daemonLifetimeReport.current = {
+      lifetime: daemonLifetimeMode(options),
+      handover: ownerHandover,
+    };
     let migration: CanopyControlStreamSession | undefined;
     undo.push(() => controlPlane.close());
     // An ended owner lease keeps its fences until a live owner publishes;
     // only the lease that published a set ends it.
+    remoteControlHostLeases.current = controlPlane.leases;
     const offFenceOwners = controlPlane.leases.onEnd((lease, reason) => {
       pluginMutation.leaseEnded(lease.leaseId);
+      agentSecrets.leaseEnded(lease.leaseId);
       mutationFence.ownerLeaseEnded(lease.leaseId);
       claudeTerminal.leaseEnded(lease.leaseId, reason);
+      claudeTerminalHooks.leaseEnded(lease.leaseId, reason);
       // CAN-9912: a pin on an ended lease keeps its exclusion until it
       // expires, but can no longer be renewed or released.
       repoShadowHosts?.repoShadow.manager?.transportLeaseEnded(lease.leaseId);
@@ -10418,7 +11895,11 @@ async function startOwnedDaemon(
     let stopping: Promise<ShutdownReport> | undefined;
     const stop = async (reason: string): Promise<ShutdownReport> => {
       githubPrPoller.stop();
+      // Before any await: no revocation tick reads or revokes once stopping.
+      delegationRevocation?.stop();
       reviewControl?.dispose();
+      // Before any await: a removal waiting for saves would hold the drain.
+      removalWaits.abort();
       // CAN-9911: pending MCP proxy host requests fail fast.
       mcpProxyPort.channel.close();
       collectionReceipts.close();
@@ -10430,6 +11911,14 @@ async function startOwnedDaemon(
       spawnOwnerEpoch?.dispose();
       // Before any await: no annotation flip starts while the daemon stops.
       stopAnnotationRetries();
+      // Before any await: the Copilot pilot admits no recipient, and its use
+      // probe is cancelled. It is quiesced, as seal would, so a refresh in
+      // flight saves its successor (which GitHub won't issue again) before
+      // phase 7 closes the vault. That closes its vault family for this
+      // process; only a new process composes it again.
+      copilotPilotStopped = true;
+      const copilotProbeSettled = copilotPilotHandle?.stop();
+      const copilotDrained = copilotPilotHandle?.pilot.quiesce();
       // Before any await: no personal-upgrade recovery starts while the daemon stops.
       stopPersonalUpgradeRecovery?.();
       // CAN-9912: close personal-upgrade host channel so pending callbacks fail fast.
@@ -10445,6 +11934,8 @@ async function startOwnedDaemon(
       // await its tracked writes once the runtime finishes draining RPCs.
       const planShareDisposed = disposePlanShare?.();
       await migration?.close();
+      // At most 2 s, the authority's own bound, as main's Copilot shutdown.
+      await copilotDrained;
       const report = await runtime.shutdown(reason);
       await planShareDisposed;
       await disposePlanShare?.();
@@ -10463,6 +11954,9 @@ async function startOwnedDaemon(
       pullRequestReads?.shutdown();
       githubRepositories?.shutdown();
       await stopMarketplaceLauncher?.().catch(() => undefined);
+      await shutdownSqliteStoreHosts().catch((error: unknown) => {
+        DAEMON_PREFERENCE_LOG.error('SQLite store shutdown failed', error);
+      });
       await controlPlane.close();
       // Phase 7 stopped W5; until its worker exits the endpoint stays.
       if (!(await w5Exited(w5)))
@@ -10481,6 +11975,11 @@ async function startOwnedDaemon(
         throw new Error('The telemetry sync writer has not settled.');
       if (!(await personalUpgradeRecoverySettled()))
         throw new Error('The personal upgrade recovery has not settled.');
+      if (
+        copilotProbeSettled &&
+        !(await settlesWithin(copilotProbeSettled, settleMs))
+      )
+        throw new Error('The Copilot use probe has not settled.');
       // CAN-9909 B4-0: the agent host's stop phase closes the brokers; this
       // also covers a host that never started. A record write still pending
       // keeps the endpoint, as the writers above do. A rejected close has
@@ -10495,6 +11994,7 @@ async function startOwnedDaemon(
       await closePublication();
       uninstallRowSource();
       uninstallDetectedPlans();
+      uninstallWorkflowChatSealing?.();
       uninstallChatPorts?.();
       uninstallDelegationPorts?.();
       rootPresence?.close();
@@ -10526,6 +12026,13 @@ async function startOwnedDaemon(
     if (account)
       setImmediate(() => {
         void account.start().catch(() => false);
+      });
+    // CAN-10736: the delete commits and checkpoints synchronously, so it
+    // starts only once the daemon reports ready.
+    if (linearMirror)
+      setImmediate(() => {
+        if (ownedVault.signal.aborted || stopping) return;
+        void clearLinearMirrorAfterReady(linearMirror);
       });
     return running;
   } catch (error) {

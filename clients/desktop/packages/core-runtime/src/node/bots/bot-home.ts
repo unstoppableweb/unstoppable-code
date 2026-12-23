@@ -36,7 +36,14 @@ import {
 } from '@canopy/protocol/canopy-core/core/bots/record';
 import {
   BOT_WORK_AT_ONCE_DEFAULT,
+  BotActiveHoursSchema,
+  DEFAULT_BOT_ACTIVE_HOURS,
+  DEFAULT_BOT_SUGGESTIONS_PER_DAY,
+  defaultBotActiveHours,
   normalizeBotWorkAtOnce,
+  type BotActiveHours,
+  type BotCheckInsSetting,
+  type BotSuggestionsPerDay,
   type BotSettingsSaveParams,
   type BotSharedUpdateState,
   type BotTriggersGetResult,
@@ -1526,6 +1533,23 @@ export interface BotSettingsFile {
    * keeps it as stored.
    */
   readonly createdFromTemplate: BotTemplateProvenance | null;
+  /**
+   * Whether the Bot checks in on its own when a work item is due, and when
+   * the person chose Not now on the chat's offer. Off until the person turns
+   * it on. Written only when on or dismissed.
+   */
+  readonly checkIns: BotCheckInsSetting;
+  /**
+   * When the Bot may check in or offer a suggestion; `null` is any time. A
+   * missing or unreadable value reads as weekdays, 9:00 AM to 6:00 PM.
+   * Written only when it differs from that default.
+   */
+  readonly activeHours: BotActiveHours | null;
+  /**
+   * How many unprompted suggestions a check-in may offer per rolling 24
+   * hours: 0, 1 or 3. Anything else reads as 1. Written only when not 1.
+   */
+  readonly suggestionsPerDay: BotSuggestionsPerDay;
 }
 
 export type BotShareCleanupRead =
@@ -1544,7 +1568,18 @@ export type BotSettingsPatch = Partial<
     | 'botMode'
     | 'resumeAfterUsageLimits'
     | 'answersTelegram'
+    | 'activeHours'
+    | 'suggestionsPerDay'
   > & {
+    /**
+     * A change to check-ins, applied inside the write: turn them on or off,
+     * or record Not now on the chat's offer (stamped with the writer's
+     * clock; the first time stays).
+     */
+    readonly checkInsChange: {
+      readonly enabled?: boolean;
+      readonly dismissOffer?: true;
+    };
     /** CAN-10161: records the card as shown unless it already was. */
     readonly botModeIntroSeenAt: string;
     /**
@@ -2159,7 +2194,52 @@ export function normalizeBotSettings(
     createdFromTemplate: parseBotTemplateProvenance(
       isRecord(value) ? value.createdFromTemplate : undefined,
     ),
+    checkIns: parseBotCheckIns(isRecord(value) ? value.checkIns : undefined),
+    activeHours: parseBotActiveHours(
+      isRecord(value) ? value.activeHours : undefined,
+    ),
+    suggestionsPerDay: parseBotSuggestionsPerDay(
+      isRecord(value) ? value.suggestionsPerDay : undefined,
+    ),
   };
+}
+
+function parseBotCheckIns(value: unknown): BotCheckInsSetting {
+  if (!isRecord(value) || typeof value.enabled !== 'boolean')
+    return { enabled: false, offerDismissedAt: null };
+  const dismissed = value.offerDismissedAt;
+  return {
+    enabled: value.enabled,
+    offerDismissedAt:
+      typeof dismissed === 'string' && !Number.isNaN(Date.parse(dismissed))
+        ? new Date(dismissed).toISOString()
+        : null,
+  };
+}
+
+/** A stored `null` is any time; a missing or unreadable value, the default. */
+function parseBotActiveHours(value: unknown): BotActiveHours | null {
+  if (value === null) return null;
+  const parsed = BotActiveHoursSchema.safeParse(value);
+  return parsed.success ? parsed.data : defaultBotActiveHours();
+}
+
+function parseBotSuggestionsPerDay(value: unknown): BotSuggestionsPerDay {
+  return value === 0 || value === 1 || value === 3
+    ? value
+    : DEFAULT_BOT_SUGGESTIONS_PER_DAY;
+}
+
+function isDefaultBotActiveHours(value: BotActiveHours | null): boolean {
+  return (
+    value !== null &&
+    value.start === DEFAULT_BOT_ACTIVE_HOURS.start &&
+    value.end === DEFAULT_BOT_ACTIVE_HOURS.end &&
+    value.days.length === DEFAULT_BOT_ACTIVE_HOURS.days.length &&
+    [...value.days]
+      .sort()
+      .every((day, index) => day === DEFAULT_BOT_ACTIVE_HOURS.days[index])
+  );
 }
 
 export function parseBotShareForCleanup(raw: string): BotShareCleanupRead {
@@ -2268,11 +2348,25 @@ export function botSettingsForWrite(
         storedProvenance === undefined
           ? patch.createdFromTemplate
           : storedProvenance,
+      checkIns: {
+        enabled: patch.checkInsChange?.enabled ?? current.checkIns.enabled,
+        // Not now is recorded once: the first time stays.
+        offerDismissedAt:
+          current.checkIns.offerDismissedAt ??
+          (patch.checkInsChange?.dismissOffer === true
+            ? now.toISOString()
+            : null),
+      },
+      activeHours:
+        patch.activeHours !== undefined
+          ? patch.activeHours
+          : current.activeHours,
+      suggestionsPerDay: patch.suggestionsPerDay ?? current.suggestionsPerDay,
     },
     brandInternalName,
   );
   // A Bot left at the defaults keeps its file as it was (CAN-10100,
-  // CAN-10151, CAN-10161, CAN-10174, CAN-10495).
+  // CAN-10151, CAN-10161, CAN-10174, CAN-10495, and the check-in settings).
   const {
     workAtOnce,
     botMode,
@@ -2281,6 +2375,9 @@ export function botSettingsForWrite(
     triggers,
     answersTelegram,
     createdFromTemplate,
+    checkIns,
+    activeHours,
+    suggestionsPerDay,
     ...rest
   } = settings;
   // A new record is written as read; a stored one, byte for byte.
@@ -2305,6 +2402,13 @@ export function botSettingsForWrite(
     ...(writtenProvenance === undefined
       ? {}
       : { createdFromTemplate: writtenProvenance }),
+    ...(checkIns.enabled || checkIns.offerDismissedAt !== null
+      ? { checkIns }
+      : {}),
+    ...(isDefaultBotActiveHours(activeHours) ? {} : { activeHours }),
+    ...(suggestionsPerDay === DEFAULT_BOT_SUGGESTIONS_PER_DAY
+      ? {}
+      : { suggestionsPerDay }),
   };
   const written =
     patch.share === undefined &&
@@ -2838,10 +2942,11 @@ export async function readBotTriggerView(
 /**
  * CAN-10646: what `core.bots.settings.save` writes for the default Bot. Its
  * instructions, plugins, mode and retention have their own owners (its
- * Defaults tab), so its own Bot settings are only these.
+ * Defaults tab), so its own Bot settings are only these: its triggers and
+ * its check-in settings (every Bot has a work record and check-ins).
  */
 const DEFAULT_BOT_SETTINGS_KINDS: ReadonlySet<BotSettingsSaveParams['kind']> =
-  new Set(['triggers']);
+  new Set(['triggers', 'checkIns', 'activeHours', 'suggestionsPerDay']);
 
 /** The one check every `core.bots.settings.save` host runs first. */
 export function assertBotSettingsKindWritable(

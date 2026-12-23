@@ -59,6 +59,11 @@ import {
   readLocalModelGatewayKind,
   updateLocalModelGateway,
 } from '../lib/local-model-gateway-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import {
+  readModelGatewayDeviceSnapshot,
+  updateModelGatewayDevice,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import {
   isModelGatewayUsedOnThisComputer,
   setModelGatewayUsedOnThisComputer,
@@ -425,7 +430,9 @@ async function deviceGatewayBackend(
 ): Promise<GatewayBackend> {
   if (action.scope.kind !== 'personal')
     throw new Error('Signed-in account required');
-  const organizationId = await getLocalModelGatewayOrganizationId();
+  const organizationId = MODEL_GATEWAY_OWNED_CUSTODY
+    ? (await readModelGatewayDeviceSnapshot()).organizationId
+    : await getLocalModelGatewayOrganizationId();
   if (
     'expectedOrganizationId' in action.scope &&
     action.scope.expectedOrganizationId !== organizationId
@@ -445,10 +452,16 @@ async function deviceGatewayBackend(
       subscribeCanopyCloudAccountChanges((next) => {
         if (!accountUsesDeviceModelGateway(next)) abort();
       }),
-    readConfig: async () => ({
-      gateway: await readLocalModelGateway(),
-      gatewayKind: await readLocalModelGatewayKind(),
-    }),
+    readConfig: async () => {
+      if (!MODEL_GATEWAY_OWNED_CUSTODY)
+        return {
+          gateway: await readLocalModelGateway(),
+          gatewayKind: await readLocalModelGatewayKind(),
+        };
+      // One read: the config and its kind agree.
+      const device = await readModelGatewayDeviceSnapshot();
+      return { gateway: device.gateway, gatewayKind: device.gatewayKind };
+    },
     // The device gateway stays single (CAN-10010): no gateway id, and a
     // connect always keeps the key.
     connect: ({ baseUrl, kind, apiKey }, signal) =>
@@ -466,7 +479,11 @@ async function deviceGatewayBackend(
       Promise.reject(new Error("This computer's AI gateway is a single one.")),
     write: async ({ expectedRevision, patch, models, replaceModels }) => {
       await requireDeviceScope();
-      await updateLocalModelGateway({
+      await (
+        MODEL_GATEWAY_OWNED_CUSTODY
+          ? updateModelGatewayDevice
+          : updateLocalModelGateway
+      )({
         expectedOrganizationId: organizationId,
         expectedRevision,
         ...personalGatewayPatch(patch),

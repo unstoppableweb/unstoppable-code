@@ -125,6 +125,36 @@ export function sidebarNavItemClassName(
   }${touchTarget ? ' min-h-11' : ''}`;
 }
 
+/** How tall a sidebar row is; a coarse pointer raises each to 44px. */
+const SIDEBAR_ROW_HEIGHT_CLASSNAME = {
+  row: 'h-8',
+  tall: 'h-10',
+  'two-line': 'min-h-11 py-1',
+} as const;
+
+/**
+ * The sidebar's one pressable row, for `ControlButton`: a page, an account, a
+ * notice, or a link under a list. `grid` picks the column its label starts
+ * on: `nav` for the rows above the lists, `list` for a row inside one, whose
+ * first child is the 20px leading slot.
+ */
+export function sidebarRowClassName({
+  selected = false,
+  grid = 'nav',
+  height = 'row',
+  touchTarget = false,
+}: {
+  selected?: boolean;
+  grid?: 'nav' | 'list';
+  height?: keyof typeof SIDEBAR_ROW_HEIGHT_CLASSNAME;
+  /** 44px at every pointer, for a touch layout. */
+  touchTarget?: boolean;
+}): string {
+  return `focus-ring flex w-full min-w-0 items-center overflow-hidden whitespace-nowrap rounded-row text-left text-s font-normal ${SIDEBAR_ROW_HEIGHT_CLASSNAME[height]} ${touchTarget ? 'min-h-11' : 'pointer-coarse:min-h-11'} ${grid === 'nav' ? 'gap-2 px-2' : `${SIDEBAR_ROW_GRID_CLASSNAME} pr-1.5`} ${
+    selected ? SIDEBAR_ITEM_SELECTED_CLASSNAME : SIDEBAR_NAV_ITEM_IDLE_CLASSNAME
+  } aria-[haspopup]:aria-expanded:bg-subtle aria-[current=page]:bg-muted disabled:cursor-not-allowed disabled:opacity-40`;
+}
+
 /**
  * One icon-only nav item: the narrow-width sidebar strip that holds Search,
  * the destinations, and More on one line under New task. A 44px square at

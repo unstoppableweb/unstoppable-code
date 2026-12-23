@@ -17,7 +17,11 @@ import {
 import { readWithStoredPreferenceSource } from '@canopy/core-runtime/node/preferences/daemon-document';
 import { normalizeAccountProxyConnection } from '@canopy/core-runtime/node/preferences/domain';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
-import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
+import {
+  isReadablePreferencesEnvelopeVersion,
+  PREFERENCES_ENVELOPE_READ_VERSIONS,
+  readPreferencesEnvelopeRecord,
+} from '@canopy/protocol/preferences';
 import {
   cloudAccountSnapshotProvenance,
   type CloudAccountAuthority,
@@ -74,6 +78,10 @@ import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated'
  *   `DAEMON_CONNECTOR_READ_CLAUDE_NEGATIVE_AUTH_MAX_AGE_MS` and without a
  *   user-supplied API key) refuses before launch; failed or stale negative
  *   observations defer to the live worker init probe.
+ * - In `daemon` custody (CAN-10760) that cached status is not read at all: at
+ *   route resolution and again before dispatch the login is checked live, and
+ *   the work must be the person's own. An organization's read is refused even
+ *   where its policy allows the model, as an organization's chat turn is.
  * - Windows environment variable lookups fold case-insensitively.
  * - Device-only `local-model-gateway.json` applies only when no account names
  *   a Personal organization.
@@ -102,6 +110,16 @@ export interface DaemonConnectorReadDecisionDeps {
   >;
   /** Daemon-owned native provider auth state machine (`providerAuthState.snapshot()`). */
   readonly providerAuth?: () => CoreProviderAuthSnapshot | undefined;
+  /**
+   * `daemon` custody's live check of the Claude login and of who may use it
+   * (CAN-10760), which then replaces `providerAuth`; it rejects unless the work
+   * is the person's own and Claude is signed in. Returns the last owner
+   * check for dispatch. Absent in desktop custody.
+   */
+  readonly requireLiveClaudeLogin?: (
+    work: DaemonConnectorReadWork,
+    signal: AbortSignal,
+  ) => Promise<() => Promise<void>>;
   /** Daemon process environment (`() => options.environment`). */
   readonly environment: () => Readonly<Record<string, string | undefined>>;
   /** Daemon data root (for fail-closed markers when cloud custody is unavailable). */
@@ -118,6 +136,17 @@ export interface DaemonConnectorReadDecisionDeps {
   readonly now?: () => number;
 }
 
+/** Whose work a connector read is, for {@link DaemonConnectorReadDecisionDeps}. */
+export interface DaemonConnectorReadWork {
+  /**
+   * The owner its policy was decided for; `null` is unknown. Absent when the
+   * request names only a workspace, and its owner was not known then: the
+   * workspace's records decide.
+   */
+  readonly owner?: WorkOwner | null;
+  readonly workspaceId?: string;
+}
+
 interface PinnedCloudAdmission {
   readonly authority: Pick<CloudAccountAuthority, 'read' | 'onAccountChanged'>;
   readonly pin: string;
@@ -129,6 +158,12 @@ interface ConnectorReadAdmissionStore {
   readonly expectedCustody: WorkerAgentHelperConnectorReadCustody | undefined;
   pinned?: PinnedCloudAdmission;
   invalidated?: boolean;
+  /** The helper's own signal, from route resolution: cancel and deadline. */
+  signal?: AbortSignal;
+  /** The workspace the request names, if it names one. */
+  workspaceId?: string;
+  /** Whether the request itself names an owner, an unknown one included. */
+  ownerNamed?: boolean;
   unsubscribe?: () => void;
 }
 
@@ -208,7 +243,7 @@ function hasNonEmptyEnvValue(
   return false;
 }
 
-function governedModelIdOf(model: string): string {
+export function governedModelIdOf(model: string): string {
   const { aliases } = DAEMON_PREFERENCE_MODEL_PINS;
   const canonical = Object.prototype.hasOwnProperty.call(aliases, model)
     ? aliases[model]
@@ -352,6 +387,25 @@ function matchesExpectedCustody(
   );
 }
 
+/**
+ * Whether the account is no longer the one the request names. A busy or
+ * unverified account is not: the same request may pass once it settles.
+ */
+function accountReplaced(
+  read: CloudAccountAuthorityRead,
+  expected: WorkerAgentHelperConnectorReadCustody,
+): boolean {
+  if (read.kind === 'unavailable') return false;
+  const record = read.kind === 'ok' ? read.record : null;
+  if (expected.kind === 'signed_out') return record !== null;
+  return (
+    read.kind !== 'ok' ||
+    record === null ||
+    cloudAccountRouteIdentity(record) !== expected.routeIdentity ||
+    read.credentialGeneration !== expected.credentialGeneration
+  );
+}
+
 async function readAuthoritySettled(
   authority: Pick<CloudAccountAuthority, 'read'>,
 ): Promise<CloudAccountAuthorityRead> {
@@ -463,13 +517,13 @@ export async function readGatewayMarkerRequiresGateway(
  * a retained `local-model-gateway.json` only applies while no active Cloud
  * account names a Personal organization.
  */
-function accountUsesDeviceModelGatewayRecord(
+export function accountUsesDeviceModelGatewayRecord(
   record: CloudAccountRecord | null,
 ): boolean {
   return normalizeOrgId(record?.personalOrganizationId) === null;
 }
 
-async function readLocalDeviceGatewayOnlyMode(
+export async function readLocalDeviceGatewayOnlyMode(
   secureDataRoot: string | undefined,
 ): Promise<boolean> {
   if (!secureDataRoot) return true;
@@ -562,27 +616,93 @@ function storedRouteIsNative(envelope: unknown): boolean {
   );
 }
 
-async function verifyNativePreferences(
-  deps: DaemonConnectorReadDecisionDeps,
+/** A temporary refusal on the live connector path. */
+export class ConnectorReadUncheckedError extends HelperConnectorReadRouteError {}
+/** The admission or account this request names is gone: only a new one helps. */
+export class ConnectorReadStaleError extends ConnectorReadUncheckedError {}
+export class NativePreferencesCorruptError extends HelperConnectorReadRouteError {}
+export const PREFERENCES_REPAIR = 'The preferences.json file needs repair.';
+/** Good settings this build can't read. Never call them broken. */
+export class NativePreferencesNewerError extends HelperConnectorReadRouteError {}
+export const PREFERENCES_NEWER =
+  'These preferences were saved by a newer version.';
+const NEWEST_PREFERENCES_VERSION = Math.max(
+  ...PREFERENCES_ENVELOPE_READ_VERSIONS,
+);
+
+/** Only the exact primary text observed by the typed read proves a parse
+ * failure. A missing observation could instead mean an I/O failure. */
+export async function readNativePreferenceSource<T>(
+  read: () => Promise<T>,
+): Promise<{ value: T; primaryText: string | null }> {
+  const result = await readWithStoredPreferenceSource(read);
+  if (result.value === undefined && result.primaryText !== null) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.primaryText);
+    } catch {
+      throw new NativePreferencesCorruptError();
+    }
+    if (
+      isRecord(parsed) &&
+      typeof parsed.version === 'number' &&
+      !isReadablePreferencesEnvelopeVersion(parsed.version)
+    ) {
+      if (parsed.version > NEWEST_PREFERENCES_VERSION)
+        throw new NativePreferencesNewerError();
+      return result;
+    }
+    if (!isRecord(parsed) || !isRecord(parsed.preferences))
+      throw new NativePreferencesCorruptError();
+  }
+  return result;
+}
+
+function uncheckedRoute(live: boolean): HelperConnectorReadRouteError {
+  return live
+    ? new ConnectorReadUncheckedError()
+    : new HelperConnectorReadRouteError();
+}
+
+/** The admission or account changed: the request that names it can't pass. */
+function staleRoute(live: boolean): HelperConnectorReadRouteError {
+  return live
+    ? new ConnectorReadStaleError()
+    : new HelperConnectorReadRouteError();
+}
+
+export async function verifyNativePreferences(
+  deps: Pick<DaemonConnectorReadDecisionDeps, 'dataRoot' | 'readPreferences'>,
+  live: boolean,
 ): Promise<string> {
   // readTyped waits for queued writes. Never attach a newer revision to
   // an older decision. Retry only the read, before the final posting check.
+  let nonNative = false;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       const revision = preferenceRevision(deps.dataRoot);
-      const { value: preferences, primaryText } =
-        await readWithStoredPreferenceSource(deps.readPreferences);
+      const { value: preferences, primaryText } = await (live
+        ? readNativePreferenceSource(deps.readPreferences)
+        : readWithStoredPreferenceSource(deps.readPreferences));
       if (!preferences) break;
       let validSource = revision === 'absent';
       if (primaryText !== null) {
-        validSource = storedRouteIsNative(JSON.parse(primaryText));
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(primaryText);
+        } catch {
+          if (live) throw new NativePreferencesCorruptError();
+          break;
+        }
+        validSource = storedRouteIsNative(parsed);
       } else if (!validSource) {
         // Readers outside the daemon document still need positive evidence
         // from the same revision. A last-good copy cannot authorize a poll.
         const file = await readOptionalJsonFile(
           join(deps.dataRoot, 'preferences.json'),
         );
-        validSource = file.kind === 'ok' && storedRouteIsNative(file.value);
+        if (file.kind !== 'ok') break;
+        validSource = storedRouteIsNative(file.value);
       }
       if (preferenceRevision(deps.dataRoot) !== revision) continue;
       if (
@@ -591,12 +711,19 @@ async function verifyNativePreferences(
         !isClaudeAccountProxyActive(preferences)
       )
         return revision;
+      nonNative = true;
       break;
     }
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof NativePreferencesCorruptError ||
+      error instanceof NativePreferencesNewerError
+    )
+      throw error;
     // Unreadable source or authority cannot establish the native route.
   }
-  throw new HelperConnectorReadRouteError();
+  if (nonNative) throw new HelperConnectorReadRouteError();
+  throw uncheckedRoute(live);
 }
 
 async function prepareDispatch(
@@ -604,23 +731,50 @@ async function prepareDispatch(
   store: ConnectorReadAdmissionStore | undefined,
 ): Promise<() => void> {
   const custody = store?.expectedCustody;
-  if (!store?.pinned || !custody || store.invalidated)
-    throw new HelperConnectorReadRouteError();
+  const live = deps.requireLiveClaudeLogin !== undefined;
+  if (!store?.pinned || !custody) throw new HelperConnectorReadRouteError();
+  if (store.invalidated) throw staleRoute(live);
   const { authority, effectiveOwner, scope, pin } = store.pinned;
-  if (deps.cloudAccount() !== authority)
-    throw new HelperConnectorReadRouteError();
+  if (deps.cloudAccount() !== authority) throw staleRoute(live);
+  let recheckOwner: (() => Promise<void>) | undefined;
+  // First, since it may take seconds: the reads below stay close to the post.
+  if (deps.requireLiveClaudeLogin) {
+    if (!store.signal) throw new HelperConnectorReadRouteError();
+    const { workspaceId } = store;
+    const recordsDecide =
+      effectiveOwner === null &&
+      store.ownerNamed !== true &&
+      workspaceId !== undefined;
+    recheckOwner = await deps.requireLiveClaudeLogin(
+      {
+        ...(!recordsDecide && { owner: effectiveOwner }),
+        ...(workspaceId !== undefined && { workspaceId }),
+      },
+      store.signal,
+    );
+  }
   const files = new Map<string, string>();
-  const watch = (path: string): void => {
-    files.set(path, fileRevision(path));
+  const revisionOf = (path: string): string => {
+    try {
+      return fileRevision(path);
+    } catch {
+      throw uncheckedRoute(live);
+    }
   };
-  let preferencesRevision = await verifyNativePreferences(deps);
+  const watch = (path: string): void => {
+    files.set(path, revisionOf(path));
+  };
+  let preferencesRevision = await verifyNativePreferences(deps, live);
 
   const read = await readAuthoritySettled(authority);
   if (snapshotPinOf(read) !== pin) {
     // Account, credential generation, provenance, or policy/gateway snapshot
-    // changed since admission: fail closed.
-    throw new HelperConnectorReadRouteError();
+    // changed since admission: fail closed. Only another account is final.
+    throw accountReplaced(read, custody)
+      ? staleRoute(live)
+      : uncheckedRoute(live);
   }
+  if (read.kind === 'unavailable') throw uncheckedRoute(live);
   if (!matchesExpectedCustody(read, store.expectedCustody)) {
     throw new HelperConnectorReadRouteError();
   }
@@ -670,21 +824,31 @@ async function prepareDispatch(
   }
   if (activeAccountRecord === null || usesDeviceGateway) {
     const latestAuthority = deps.cloudAccount();
-    if (latestAuthority !== authority) {
-      throw new HelperConnectorReadRouteError();
-    }
+    if (latestAuthority !== authority) throw staleRoute(live);
     const latestRead = await readAuthoritySettled(latestAuthority);
     if (
       snapshotPinOf(latestRead) !== pin ||
       !matchesExpectedCustody(latestRead, store.expectedCustody)
     ) {
-      throw new HelperConnectorReadRouteError();
+      throw accountReplaced(latestRead, custody)
+        ? staleRoute(live)
+        : uncheckedRoute(live);
     }
   }
   // A concurrent save may change only unrelated settings. Refresh the typed
   // route decision once. Any further revision at post needs a new poll.
-  if (preferenceRevision(deps.dataRoot) !== preferencesRevision)
-    preferencesRevision = await verifyNativePreferences(deps);
+  const preferencesChanged = (): boolean => {
+    try {
+      return preferenceRevision(deps.dataRoot) !== preferencesRevision;
+    } catch {
+      throw uncheckedRoute(live);
+    }
+  };
+  if (preferencesChanged())
+    preferencesRevision = await verifyNativePreferences(deps, live);
+
+  // The account queue and preference reads can outlast an owner change.
+  if (recheckOwner) await recheckOwner();
 
   // The caller executes this synchronously after its final await, including
   // any queue and host-start continuations. Never return an async callback.
@@ -692,23 +856,24 @@ async function prepareDispatch(
     const env = deps.environment();
     if (
       hasNonEmptyEnvValue(env, 'ANTHROPIC_BASE_URL', deps.os) ||
-      hasConfirmedClaudeSignOutWithoutUserKey(deps, env) ||
-      deps.cloudAccount() !== authority
+      (!deps.requireLiveClaudeLogin &&
+        hasConfirmedClaudeSignOutWithoutUserKey(deps, env))
     )
       throw new HelperConnectorReadRouteError();
     for (const [path, revision] of files) {
-      if (fileRevision(path) === revision) continue;
+      if (revisionOf(path) === revision) continue;
       if (path === join(deps.dataRoot, MODEL_POLICY_MARKER_FILE))
         throw new HelperPolicyBlockedError(POLICY_MARKER_BLOCKED_MESSAGE);
-      throw new HelperConnectorReadRouteError();
+      throw uncheckedRoute(live);
     }
+    // The request names its admission and account, so a repeat fails too.
     if (
-      preferenceRevision(deps.dataRoot) !== preferencesRevision ||
+      deps.cloudAccount() !== authority ||
       !connectorReadAdmissionCurrent(deps.dataRoot, custody) ||
       store.invalidated
-    ) {
-      throw new HelperConnectorReadRouteError();
-    }
+    )
+      throw staleRoute(live);
+    if (preferencesChanged()) throw uncheckedRoute(live);
   };
 }
 
@@ -832,6 +997,11 @@ export function createDaemonConnectorReadPorts(
         throw new HelperConnectorReadRouteError();
       }
       const store = admissionStorage.getStore();
+      if (store) {
+        store.signal = signal;
+        store.workspaceId = request.workspaceId;
+        store.ownerNamed = request.workOwner !== undefined;
+      }
       const check = await prepareDispatch(deps, store);
       check();
       return {

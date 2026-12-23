@@ -1,20 +1,37 @@
 'use client';
 
-import { ControlButton } from '../../primitives/Button';
+import { Button, ControlButton, type ButtonInk } from '../../primitives/Button';
 import {
   forwardRef,
   type ButtonHTMLAttributes,
   type JSX,
   type ReactNode,
 } from 'react';
-import type { ComposerIconButtonTone } from '../../primitives/control-button-shared';
-export type { ComposerIconButtonTone } from '../../primitives/control-button-shared';
 
 /**
- * The pressed state of a tone: the wash stays on and the ink at full
- * strength. The + menu holding an attention item is an active `warning`; the
- * microphone listening is an active `destructive`.
+ * Ink and hover surface. `default` rests in the secondary ink with a subtle
+ * hover; `strong` rests in the primary ink, for a control that sits beside
+ * the composer's primary-ink + (the microphone). `warning` and `destructive`
+ * carry an intent. `pending` is a
+ * control mid-transition (a microphone starting): the secondary ink with no
+ * hover feedback, since the click will interrupt rather than act.
  */
+export type ComposerIconButtonTone =
+  | 'default'
+  | 'strong'
+  | 'pending'
+  | 'warning'
+  | 'destructive';
+
+const TONE_INKS: Record<
+  Exclude<ComposerIconButtonTone, 'destructive'>,
+  ButtonInk
+> = {
+  default: 'default',
+  strong: 'primary',
+  pending: 'static',
+  warning: 'warning',
+};
 
 interface ComposerIconButtonProps extends Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
@@ -22,51 +39,85 @@ interface ComposerIconButtonProps extends Omit<
 > {
   constrainLabel?: boolean;
   children: ReactNode;
-  /** Uses the 32px circular geometry from the Home composer toolbar. */
-  capsule?: boolean;
-  /**
-   * Gives room for a primary icon and a trailing disclosure icon, with 2px
-   * between them.
-   */
+  /** The toolbar chip with an icon and its disclosure, and no label. */
   wide?: boolean;
-  /**
-   * A labeled capsule: intrinsic width above the wide minimum, the 12px label
-   * type, and 4px between icon, label, and disclosure.
-   */
+  /** The toolbar chip with an icon and a label. */
   autoWidth?: boolean;
   tone?: ComposerIconButtonTone;
+  /**
+   * The on state: light blue, or the tone's own wash. The + menu holding an
+   * attention item is an active `warning`; the microphone listening is an
+   * active `destructive`.
+   */
   active?: boolean;
 }
 
-/** Canonical icon-only action used by composer-adjacent controls. */
+/**
+ * A round icon control in the composer: the shared 32px icon-only `Button`,
+ * with the tones the composer needs. With a label or a disclosure it is the
+ * composer's 32px chip instead.
+ */
 export const ComposerIconButton = forwardRef<
   HTMLButtonElement,
   ComposerIconButtonProps
 >(function ComposerIconButton(
   {
     children,
-    capsule = false,
     wide = false,
     autoWidth = false,
     tone = 'default',
     active = false,
-    type = 'button',
     constrainLabel = false,
+    'aria-label': ariaLabel,
     ...props
   },
   ref,
 ): JSX.Element {
+  if (wide || autoWidth) {
+    return (
+      <ControlButton
+        ref={ref}
+        aria-label={ariaLabel}
+        data-composer-icon-button="true"
+        presentation="composer-toolbar-chip"
+        appearance={{
+          variant: 'capsule',
+          tight: wide,
+          active,
+          activeTone: tone === 'warning' ? 'warning' : 'accent',
+          ink:
+            tone === 'strong'
+              ? 'primary'
+              : tone === 'warning'
+                ? 'warning'
+                : 'secondary',
+        }}
+        className={constrainLabel ? 'max-w-48' : undefined}
+        {...props}
+      >
+        {children}
+      </ControlButton>
+    );
+  }
   return (
-    <ControlButton
+    <Button
       ref={ref}
-      type={type}
+      size="md"
+      iconOnly
+      {...(tone === 'destructive'
+        ? { variant: 'ghost-destructive' }
+        : { variant: 'ghost', ink: TONE_INKS[tone] })}
+      on={active}
+      aria-label={ariaLabel ?? ''}
       data-composer-icon-button="true"
-      presentation="composer-icon"
-      appearance={{ tone, active, capsule, wide, autoWidth, constrainLabel }}
+      // On a touch screen the control grows to 44px (the touch floor) and its
+      // icon to 20px, the regular Lucide size, so the glyph doesn't sit small
+      // in the larger target.
+      touchArea="grown-with-icon"
       {...props}
     >
       {children}
-    </ControlButton>
+    </Button>
   );
 });
 

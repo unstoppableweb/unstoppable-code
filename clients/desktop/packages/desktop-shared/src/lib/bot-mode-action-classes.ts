@@ -479,6 +479,11 @@ export const BOT_TOOL_CLASSES: {
   run_check: BY_PLAN,
   // The call is the record and its handler only checks the input.
   record_decision: READ,
+  // The Bot's own work record: it changes only the Bot's list, which the
+  // person sees and can pause, stop or delete, so it runs in every mode.
+  track_work: READ,
+  list_work: READ,
+  suggest: READ,
 });
 
 /** True for a tool whose class comes from the plan its call would run. */

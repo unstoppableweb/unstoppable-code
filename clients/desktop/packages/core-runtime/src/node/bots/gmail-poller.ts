@@ -78,6 +78,8 @@ export interface GmailPollerDeps {
   readonly shellEnabled: () => boolean;
   readonly locked: () => boolean;
   readonly visible: () => Promise<readonly { kind: string; botId: BotId }[]>;
+  /** In daemon custody, the Bots allowed to use the person's own login now. */
+  readonly personalBots?: () => Promise<ReadonlySet<BotId>>;
   readonly settings: (botId: BotId) => Promise<BotGmailTriggerSettings | null>;
   readonly host: (
     task: BotGmailTask,
@@ -107,7 +109,10 @@ interface Search {
 
 export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
   const controller = new AbortController();
-  const stateDir = (): string => join(deps.dataRoot, 'gmail-triggers');
+  // A poll replaces every cursor, and listeners on the same label share
+  // one. A Personal-only poll must neither drop nor advance desktop cursors.
+  const stateDir = (): string =>
+    join(deps.dataRoot, 'gmail-triggers', deps.personalBots ? 'personal' : '');
   const cursorPath = (): string => join(stateDir(), 'cursor.json');
   const statusPath = (): string => join(stateDir(), 'status.json');
 
@@ -169,8 +174,11 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
 
   async function listeningBots(): Promise<ListeningBot[]> {
     const bots: ListeningBot[] = [];
-    // CAN-10646: the default Bot listens too.
-    for (const bot of await deps.visible()) {
+    const visible = await deps.visible();
+    const personal = deps.personalBots ? await deps.personalBots() : undefined;
+    // CAN-10646: in desktop custody the default Bot listens too.
+    for (const bot of visible) {
+      if (personal && !personal.has(bot.botId)) continue;
       const gmail = await readGmail(bot.botId);
       if (gmail !== null) bots.push({ botId: bot.botId, gmail });
     }
@@ -329,6 +337,9 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     );
     const caughtUp = startedAt - reference > GMAIL_CAUGHT_UP_GAP_MS;
 
+    // A Bot can move while a page or the ledger lookup is in flight.
+    if (deps.personalBots && !(await deps.personalBots()).has(bot.botId))
+      return { settled: false, capped: false, caughtUp: false };
     const lookup = await deps.host(
       { kind: 'lookup', botId: bot.botId, keys: admitted.map(dedupeKeyOf) },
       controller.signal,
@@ -350,6 +361,8 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
       .map((record) => gmailEvent(bot.botId, record));
     if (events.length === 0) return { settled: true, capped: false, caughtUp };
 
+    if (deps.personalBots && !(await deps.personalBots()).has(bot.botId))
+      return { settled: false, capped: false, caughtUp: false };
     if (gate() !== null || controller.signal.aborted) return null;
     const result = await deps.host(
       { kind: 'deliver', events, over, caughtUp },
@@ -401,6 +414,18 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
       let pageToken: string | null = null;
       let failed = false;
       for (let page = 0; page < MAX_PAGES && stop === null; page += 1) {
+        // A previous search or page may have taken minutes. Leave a stale
+        // search at its old cursor and plan it afresh on the next poll.
+        if (deps.personalBots) {
+          const personal = await deps.personalBots();
+          if (search.bots.some((bot) => !personal.has(bot.botId))) {
+            failure ??= { kind: 'error', reason: 'failed' };
+            failed = true;
+            break;
+          }
+          stop = gate();
+          if (signal.aborted || stop !== null) break;
+        }
         const answer: BotGmailAnswer = await deps.host(
           {
             kind: 'read',

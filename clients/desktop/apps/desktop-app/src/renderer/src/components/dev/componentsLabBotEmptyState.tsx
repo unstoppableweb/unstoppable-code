@@ -54,7 +54,7 @@ const states: readonly {
   readonly props: BotEmptyStateProps;
 }[] = [
   {
-    label: 'Orchestrator: no pencil on Starts when or Works in',
+    label: 'Orchestrator: its default job, with a pencil',
     props: {
       ...CUSTOM,
       name: 'Orchestrator',
@@ -64,7 +64,10 @@ const states: readonly {
       pinNames: [],
     },
   },
-  { label: 'Custom Bot, only messages start it', props: CUSTOM },
+  {
+    label: 'Custom Bot, only messages start it; two tiles split the row',
+    props: CUSTOM,
+  },
   {
     label: 'Triggers, Telegram and a schedule; Mode (Bot modes on)',
     props: {
@@ -74,7 +77,7 @@ const states: readonly {
     },
   },
   {
-    label: 'No job, no project',
+    label: 'No job: Not described yet, with a pencil; no project',
     props: { ...CUSTOM, description: null, pinCount: 0, pinNames: [] },
   },
   {
@@ -97,13 +100,17 @@ const states: readonly {
       hint: BOT_EMPTY_STATE_COPY.hintPlain,
     },
   },
+  {
+    label: 'Web Portal, no job: no job line',
+    props: { ...READ_ONLY, description: null },
+  },
 ];
 
 export function BotEmptyStateSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
       title="Bot empty state"
-      hint="An empty Bot chat. Hover or focus a pencil to read Edit in settings; the grid takes 1, 2 or 3 columns with its width."
+      hint="An empty Bot chat. The pencil after the job opens General, where a Bot's description is edited (Instructions for the Orchestrator). Hover or focus a pencil to read Edit in settings; the grid takes 1, 2 or 3 columns with its width, never more than its tiles."
     >
       {states.map((state) => (
         <SpecimenCell key={state.label} label={state.label}>

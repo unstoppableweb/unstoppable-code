@@ -22,7 +22,13 @@ import {
   readLocalOnlyBuildEnv,
   readSelfHostBuildEnv,
 } from '../../scripts/lib/local-only-build-env.mjs';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'fs';
 import { execFileSync } from 'child_process';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'path';
@@ -775,6 +781,11 @@ const w5CommitLogWorkerEntry = resolve(
   'apps/core-daemon/src/w5-commit-log-worker.ts',
 );
 
+const sqliteStoreWorkerEntry = resolve(
+  repoRoot,
+  'apps/core-daemon/src/sqlite-store-worker.ts',
+);
+
 const chatLearningWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/memory/local/transcript-learning-worker.ts',
@@ -895,6 +906,15 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
       this.addWatchFile(externalProjectsStoreReadWorkerEntry);
       this.addWatchFile(ledgerStorageWorkerEntry);
       this.addWatchFile(w5CommitLogWorkerEntry);
+      this.addWatchFile(sqliteStoreWorkerEntry);
+      const store = resolve(
+        repoRoot,
+        'packages/core-runtime/src/node/sqlite-store',
+      );
+      for (const entry of readdirSync(store, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.ts'))
+          this.addWatchFile(resolve(store, entry.name));
+      }
       this.addWatchFile(interruptedWorkScanWorkerEntry);
       this.addWatchFile(archiveIoWorkerEntry);
       this.addWatchFile(localMemoryParseWorkerEntry);
@@ -909,6 +929,13 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
         resolve(
           repoRoot,
           'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
+        ),
+      );
+      // The Orchestrator's prompt text left main's graph (CAN-9907).
+      this.addWatchFile(
+        resolve(
+          repoRoot,
+          'apps/desktop-app/src/main/app-advisor/system-prompt.ts',
         ),
       );
       // The Bot run restart resume leaf left main's graph (CAN-10055).
@@ -999,6 +1026,10 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'w5-commit-log-worker.js',
           },
           {
+            entry: sqliteStoreWorkerEntry,
+            outfile: 'sqlite-store-worker.js',
+          },
+          {
             entry: chatLearningWorkerEntry,
             outfile: 'local-memory-chat-learning-worker.js',
           },
@@ -1048,6 +1079,15 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
               'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
             ),
             outfile: 'pr-split-planner-prompt.js',
+          },
+          {
+            // The Orchestrator's prompt text, stateless, loaded with its first
+            // turn by app-advisor/system-prompt-lazy.ts (CAN-9907).
+            entry: resolve(
+              repoRoot,
+              'apps/desktop-app/src/main/app-advisor/system-prompt.ts',
+            ),
+            outfile: 'system-prompt.js',
           },
           {
             // Bot run restart resume, loaded on first use by
@@ -1457,7 +1497,9 @@ export default defineConfig(({ mode }) => {
             forbiddenModules: [
               '/src/renderer/src/AppAdvisorWindowApp.tsx',
               '/src/renderer/src/components/command-palette/CommandPalette.tsx',
+              '/src/renderer/src/components/command-palette/CommandPalette.tsx?palette-retry',
               '/src/renderer/src/components/file-search-palette/FileSearchPalette.tsx',
+              '/src/renderer/src/components/file-search-palette/FileSearchPalette.tsx?palette-retry',
             ],
           },
           {

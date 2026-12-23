@@ -1,4 +1,5 @@
 import type * as InMemoryApprovalDaemonModule from '../../__tests__/helpers/in-memory-approval-daemon';
+import type * as ChatIngestRouteModule from '../../canopy-runtime/daemon-chat-ingest-route';
 import {
   registerApprovalSecretConsumer,
   resetPendingApprovalsForTests,
@@ -60,6 +61,9 @@ const mockWatcherState: {
 
 let mockChatPort: unknown = null;
 
+/** Runs as a message to another chat commits, before its admission check. */
+let beforeSendAdmission: (() => void) | undefined;
+
 // The production core-daemon approval module behind main's route, in-process:
 // only the transport is replaced (CAN-9909).
 jest.mock(
@@ -82,6 +86,24 @@ jest.mock('../../lib/workspace-registry', () => ({
   ...jest.requireActual<object>('../../lib/workspace-registry'),
   isCoworkWorkspace: (): boolean => false,
 }));
+
+// CAN-9909 Z-ING-b: the compiled rows send an approval card's turn pause to
+// core-daemon. This world keeps chats in process (pauseTurnsInProcess), so
+// its pauses stay with main's chat state.
+jest.mock('../../canopy-runtime/daemon-chat-ingest-route', () => {
+  const actual = jest.requireActual<typeof ChatIngestRouteModule>(
+    '../../canopy-runtime/daemon-chat-ingest-route',
+  );
+  return {
+    ...actual,
+    commitChatTurnPause: (
+      ...[pause, inProcess]: Parameters<typeof actual.commitChatTurnPause>
+    ): Promise<void> =>
+      actual.commitChatTurnPause(pause, inProcess, {
+        route: () => 'in_process',
+      }),
+  };
+});
 
 jest.mock('../../project-discovery/bots', () => ({
   isBotAccessAllowed: (): Promise<boolean> => Promise.resolve(false),
@@ -402,12 +424,23 @@ import type {
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
+import type { AgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   createDesktopEnvironmentPort,
   desktopEnvironmentPortDeps,
 } from '../desktop-environment-port';
 import { DESKTOP_AGENT_ACTION_LIMITS } from '../desktop-limits-port';
 import { chatSendAdmissionCheck } from '../../services/chat-send-admission';
+import {
+  markChatApprovalStateChanged,
+  markWorkspaceApprovalRulesChanged,
+} from '../../approvals/rule-revisions';
+import {
+  clearLiveApprovalMode,
+  setLiveApprovalMode,
+} from '../../approvals/live-approval-modes';
+import * as chatTarget from '../../project-discovery/chat-target';
+import * as senderContext from '../../agent-messaging/sender-context';
 import { createDesktopSplitPort } from '../desktop-split-port';
 import { createDesktopSettingsPort } from '../desktop-settings-port';
 import { createDesktopRemoteControlDialogPort } from '../desktop-remote-control-dialog-port';
@@ -445,7 +478,47 @@ import {
   type SharedArtifact,
   type SharedRunCommentState,
 } from '@canopy/protocol/canopy-core';
-import { getChatStateService } from '../../services/chat-state-service';
+import {
+  getChatStateService,
+  resetChatStateServiceForTests,
+} from '../../services/chat-state-service';
+import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+
+const inProcessRoute = (): AgentHostRoute => 'in_process';
+
+/**
+ * The compiled rows less the two chat writer rows, as a host that keeps chats
+ * in process reads them: Electron main writes its own chats.
+ */
+const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
+  ({ id }) =>
+    !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
+);
+
+/**
+ * CAN-6995: an approval card pauses its calling turn through main's chat
+ * state, which the compiled rows refuse to build: core-daemon owns chats.
+ * The boundaries below run main's chat state on a host that keeps chats in
+ * process, and stub the pause itself (CAN-5827).
+ */
+function pauseTurnsInProcess(): { restore: () => Promise<void> } {
+  const chats = createChatStateServiceFixture({
+    ownershipRows: IN_PROCESS_CHAT_ROWS,
+  });
+  resetChatStateServiceForTests(chats.service);
+  const pause = jest
+    .spyOn(chats.service, 'commitTurnPause')
+    .mockResolvedValue(undefined);
+  return {
+    restore: async (): Promise<void> => {
+      pause.mockRestore();
+      resetChatStateServiceForTests();
+      await chats.dispose();
+    },
+  };
+}
 
 function sharedRunCommentsFake(): AgentSharedRunCommentsPort<CanopyInjectedToolRuntime> {
   let state = commentState([]).comments;
@@ -573,6 +646,8 @@ function makeDesktopHost(world: ConformanceWorld): {
   control: AgentConformanceWorldControl;
   /** Chats the host started that the world did not seed. */
   startedChatIds: () => string[];
+  /** The text of each user message a chat holds, in order. */
+  userMessages: (chatId: string) => string[];
 } {
   const workspaceId = world.workspace.workspaceId;
   const scopes = new Map<string, ScopeState>();
@@ -825,6 +900,7 @@ function makeDesktopHost(world: ConformanceWorld): {
         case 'chat.send_message': {
           const tab = state.tabs.find((entry) => entry.id === command.chatId);
           if (!tab) return Promise.resolve(result(request, state, 'not_found'));
+          beforeSendAdmission?.();
           const refusal = chatSendAdmissionCheck({
             projectId: request.projectId,
             worktreeId: request.worktreeId,
@@ -919,6 +995,12 @@ function makeDesktopHost(world: ConformanceWorld): {
     getChatStatePort: () => port,
     chatServices: { getPort: () => port },
     chatCommandPort: port,
+    // CAN-6995: the compiled rows route chat reads to core-daemon. This
+    // world's chats live in its in-process chat port, Electron main's
+    // in-process read host, so the reads name that route.
+    chatStateReadRoute: { route: inProcessRoute },
+    chatContentReadRoute: { route: inProcessRoute },
+    chatAttachmentPreviewRoute: { route: inProcessRoute },
   });
 
   const withdrawnModels = new Set<string>();
@@ -1125,6 +1207,16 @@ function makeDesktopHost(world: ConformanceWorld): {
   return {
     runtime,
     control,
+    userMessages: (chatId): string[] =>
+      Array.from(scopes.values()).flatMap((state) =>
+        (state.tabs.find((tab) => tab.id === chatId)?.messages ?? [])
+          .filter((message) => message.role === 'user')
+          .flatMap((message) =>
+            message.blocks.flatMap((block) =>
+              block.type === 'text' ? [block.text] : [],
+            ),
+          ),
+      ),
     startedChatIds: (): string[] =>
       Array.from(scopes.values()).flatMap((state) =>
         state.tabs
@@ -1260,6 +1352,165 @@ describe('desktop agent action host', () => {
         'shared_run.comment.update',
       ]),
     );
+  });
+});
+
+// CAN-10315: with many chats, an "always allow" saved in another project can
+// land while a message to another chat is checked. The send reads the
+// approvals again and admits it once against them, instead of refusing it
+// as stale; approvals that keep changing still refuse it, with nothing sent.
+describe('a message to another chat while approvals change', () => {
+  const MESSAGE = 'Review the open pull request.';
+  const spies: jest.SpyInstance[] = [];
+  // Resolving the target and the sender is project discovery's work, out of
+  // scope here: the target is the world's idle chat c2, and the sender is
+  // the calling chat.
+  beforeEach(() => {
+    spies.length = 0;
+    spies.push(
+      jest
+        .spyOn(chatTarget, 'resolveAuthorizedChatTarget')
+        .mockImplementation((address) =>
+          Promise.resolve({
+            address: { ...address },
+            projectType: 'code',
+            scope: {
+              workspaceId: address.projectId,
+              worktreeId: address.taskId,
+              chatId: address.chatId,
+            },
+            title: 'Idle chat',
+            acceptsInput: true,
+          }),
+        ),
+      jest
+        .spyOn(senderContext, 'sendingTurnBotModeOrigins')
+        .mockResolvedValue([]),
+      jest
+        .spyOn(senderContext, 'buildAgentSenderRequest')
+        .mockImplementation((source, acceptedInputId) =>
+          Promise.resolve({
+            agentSenderProvenance: {
+              version: 1,
+              sender: {
+                kind: 'project',
+                projectType: 'code',
+                projectId: source.projectId,
+                taskId: source.worktreeId,
+                chatId: source.chatId,
+              },
+              owner: { kind: 'personal' },
+              capturedAt: CREATED_AT,
+              acceptedInputId,
+            },
+          }),
+        ),
+      jest
+        .spyOn(senderContext, 'revalidateAgentSenderRequest')
+        .mockResolvedValue(undefined),
+    );
+  });
+  afterEach(() => {
+    beforeSendAdmission = undefined;
+    for (const spy of spies) spy.mockRestore();
+  });
+
+  async function send(
+    host: ReturnType<typeof makeDesktopHost>,
+    world: ConformanceWorld,
+    toolUseId: string,
+  ): Promise<unknown> {
+    const result = await host.surface.execute(
+      'dispatch_action',
+      {
+        action: {
+          type: 'projects.send_message',
+          projectId: world.workspace.workspaceId,
+          taskId: 't1',
+          chatId: 'c2',
+          text: MESSAGE,
+        },
+      },
+      {
+        host: host.runtime,
+        scope: { ...world.current },
+        turnKey: `turn-${toolUseId}`,
+        toolUseId,
+        actorKey: 'conformance-actor',
+      },
+    );
+    return JSON.parse(result.text);
+  }
+
+  it('reads the approvals again and sends the message once', async () => {
+    const world = loadConformanceWorld();
+    const host = makeDesktopHost(world);
+    let commits = 0;
+    beforeSendAdmission = (): void => {
+      commits += 1;
+      if (commits === 1)
+        markWorkspaceApprovalRulesChanged(world.foreign.workspaceId);
+    };
+    const json = await send(host, world, 'recheck-once');
+    expect(json).toMatchObject({
+      ok: true,
+      result: { disposition: 'started' },
+    });
+    // One refused commit-time check, then one admitted.
+    expect(commits).toBe(2);
+    expect(
+      host.userMessages('c2').filter((text) => text === MESSAGE),
+    ).toHaveLength(1);
+  });
+
+  it('refuses it, with nothing sent, when the calling chat switched to Ask while it was checked', async () => {
+    const world = loadConformanceWorld();
+    const host = makeDesktopHost(world);
+    const caller = {
+      projectId: world.current.workspaceId,
+      worktreeId: world.current.worktreeId,
+      chatId: world.current.chatId,
+    };
+    let switched = false;
+    beforeSendAdmission = (): void => {
+      if (switched) return;
+      switched = true;
+      setLiveApprovalMode(
+        caller.projectId,
+        caller.worktreeId,
+        caller.chatId,
+        'ask',
+      );
+      markChatApprovalStateChanged(caller);
+    };
+    try {
+      const json = await send(host, world, 'recheck-stricter');
+      expect(json).toMatchObject({
+        ok: false,
+        error: { code: 'authorization_conflict' },
+      });
+      expect(host.userMessages('c2')).not.toContain(MESSAGE);
+    } finally {
+      clearLiveApprovalMode(caller.projectId, caller.worktreeId, caller.chatId);
+    }
+  });
+
+  it('still refuses after three checks, with nothing sent, while the approvals keep changing', async () => {
+    const world = loadConformanceWorld();
+    const host = makeDesktopHost(world);
+    let commits = 0;
+    beforeSendAdmission = (): void => {
+      commits += 1;
+      markWorkspaceApprovalRulesChanged(world.foreign.workspaceId);
+    };
+    const json = await send(host, world, 'recheck-churn');
+    expect(json).toMatchObject({
+      ok: false,
+      error: { code: 'stale_ui_state' },
+    });
+    // Each attempt reached the commit-time check.
+    expect(commits).toBe(3);
+    expect(host.userMessages('c2')).not.toContain(MESSAGE);
   });
 });
 
@@ -1771,21 +2022,19 @@ describe('shared run comments desktop boundaries', () => {
 
   // The calling chat isn't in this world's chat state; pausing its turn
   // while a card stands is chat state's own concern (CAN-5827).
-  let pause: jest.SpyInstance;
+  let inProcessChats: ReturnType<typeof pauseTurnsInProcess>;
   beforeEach(() => {
     sender.send.mockClear();
     resetApprovals();
-    pause = jest
-      .spyOn(getChatStateService(), 'commitTurnPause')
-      .mockResolvedValue(undefined);
+    inProcessChats = pauseTurnsInProcess();
     setDesktopChatWaitPresence({
       getMainWindow: () => chatWindow,
       remoteControllerAttached: () => false,
     });
   });
-  afterEach(() => {
+  afterEach(async () => {
     for (const session of sessions.splice(0)) session.dispose();
-    pause.mockRestore();
+    await inProcessChats.restore();
     setDesktopChatWaitPresence(null);
   });
 
@@ -2559,7 +2808,7 @@ describe('installed item removal approvals in the calling chat', () => {
 
   // The calling chat isn't in this world's chat state; pausing its turn
   // while a card stands is chat state's own concern (CAN-5827).
-  let pause: jest.SpyInstance;
+  let inProcessChats: ReturnType<typeof pauseTurnsInProcess>;
   beforeEach(() => {
     sender.send.mockClear();
     resetApprovals();
@@ -2570,20 +2819,18 @@ describe('installed item removal approvals in the calling chat', () => {
     mockInstalledItems.forceRemoval
       .mockReset()
       .mockResolvedValue({ serverId: 'removals-server', status: 'complete' });
-    pause = jest
-      .spyOn(getChatStateService(), 'commitTurnPause')
-      .mockResolvedValue(undefined);
+    inProcessChats = pauseTurnsInProcess();
     setDesktopChatWaitPresence({
       getMainWindow: () => chatWindow,
       remoteControllerAttached: () => false,
     });
   });
-  afterEach(() => {
+  afterEach(async () => {
     for (const controller of controllers.splice(0)) controller.abort();
     for (const session of sessions.splice(0)) session.dispose();
     resetApprovals();
     mockInstalledItems.active = false;
-    pause.mockRestore();
+    await inProcessChats.restore();
     setDesktopChatWaitPresence(null);
   });
 

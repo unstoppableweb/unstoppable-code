@@ -15,10 +15,12 @@ export type DaemonVaultFamily =
   | 'cloud-account'
   | 'remote-control-device-key'
   | 'remote-control-device-key.mirror'
+  | 'remote-control-host-key'
   | 'workflow-vault-keys'
   | 'mcp-server'
   | 'model-gateway'
-  | 'local-model-gateway';
+  | 'local-model-gateway'
+  | 'mcp-oauth-tokens';
 
 export type VaultCredentialKind =
   CoreIntegrationCredentialSetParams['credentialKind'];
@@ -66,9 +68,10 @@ export interface DaemonVaultFamilyRow {
    * (compared in constant time) and is otherwise a `conflict` that writes
    * nothing, and with clear `never` a cleared family (its entry deleted out
    * of band) takes the seed, also served only with `owned` custody;
-   * `newest-wins`: per record, the newest
-   * `updatedAt` wins and tombstones count (declared for the future
-   * `mcp-oauth-tokens` row, CAN-10239; not implemented); `none`: no seed.
+   * `newest-wins`: per record, the newer `updatedAt` wins and a tombstone
+   * counts with its `at`; served only with `owned` custody, and only by a
+   * family that merges its own document (`mcp-oauth-tokens`, CAN-10239);
+   * the generic authority refuses it; `none`: no seed.
    * A seed this core doesn't serve is refused, never treated as another mode.
    */
   readonly seed:
@@ -175,10 +178,8 @@ export const GITHUB_PAT_OWNED_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
- * The Linear API token (CAN-10292): a mirror of main's legacy file, seeded
- * over `credential.set` and fenced by its custody journal (q-15 C′), never a
- * sidecar. `executionRead: 'debt'` stays inert under mirror custody (CF-0r
- * answers `custodyLegacy`).
+ * Legacy mirror shape for compatibility. Production keeps only the writer
+ * for cleanup, never a second wire route or source of execution secrets.
  */
 export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
   family: 'linear-token',
@@ -200,19 +201,13 @@ export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
- * CAN-10593 (L-3): the Linear token under owned custody, following
- * `github-pat.owned`: its own family name and journal, so builds before it
- * neither read nor delete it. Its one write here is the seed, fenced to
- * main's file: the import. A plain `credential.set` or `clear` is
- * unsupported; L-3b adds the owned save as its own instruction.
- * Reserved (inert) until L-3b activates it with main's
- * `LINEAR_TOKEN_OWNED_CUSTODY` and demotes the mirror row to `wire: none`,
- * keeping that row's writer for the cleanup.
+ * Owned Linear custody. A separate family and journal isolate older builds.
+ * credential.set only imports. The peer-only save handles explicit mutations.
  */
 export const LINEAR_TOKEN_OWNED_FAMILY_ROW: DaemonVaultFamilyRow =
   Object.freeze({
     family: 'linear-token.owned',
-    state: 'reserved',
+    state: 'active',
     owner: 'CAN-10593',
     wire: Object.freeze({ op: 'credential.set', kind: 'linear.apiToken' }),
     custody: 'owned',
@@ -286,6 +281,36 @@ export const REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW: DaemonVaultFamilyRow =
     journalSlot: 'remote-control-device-key.mirror',
   } as const);
 
+/**
+ * CAN-4513 P9 (CAN-10637): Electron main's Copilot account, imported once
+ * sealed to the spawn secret over `core.vault.copilot.import` and held by the
+ * vault pilot, which serves its `readPurposes` to the local recipient. Only
+ * the compiled per-OS sealed-import switch selects it, and the pilot state's
+ * own combined transaction writes it: `writer()` refuses `migration` custody.
+ * q-3(c) reverses q-1 for Copilot: like q-11's Windows device key (above), the
+ * spawn-secret seal has no exact-build-principal guarantee, on every OS; the
+ * device key keeps macOS's B3 copy slot.
+ */
+export const COPILOT_ACCOUNT_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
+  family: 'copilot-account',
+  state: 'active',
+  owner: 'CAN-4513',
+  wire: Object.freeze({ op: 'none' }),
+  custody: 'migration',
+  seed: 'none',
+  clear: 'never',
+  codec: 'secret',
+  label: null,
+  // Documents the file only; the daemon composes its path.
+  legacy: Object.freeze({ fileName: 'copilot-account.enc' }),
+  readPurposes: Object.freeze(['quota', 'models', 'turn']),
+  epoch: true,
+  selection: 'composition',
+  executionRead: 'none',
+  maxBytes: VAULT_SECRET_MAX_BYTES,
+  journalSlot: null,
+} as const);
+
 /** Main's workflow key file under the data root, as the daemon composes its path. */
 export const WORKFLOW_VAULT_KEYS_FILE = 'workflow-vault-keys-v1.bin';
 
@@ -323,20 +348,20 @@ export const WORKFLOW_VAULT_KEYS_FAMILY_ROW: DaemonVaultFamilyRow =
   } as const);
 
 /**
- * CAN-10581 (M-1a): reserves the MCP server secrets family, one document of
- * every server's non-empty stored-secret slots with their destinations
+ * CAN-10581: the MCP server secrets family, one document of every server's
+ * non-empty stored-secret slots with their destinations
  * (`mcp-server-secrets-document.ts`), the OAuth client secret included.
- * Inert: no writer, journal, seed or reader is composed, and the
- * `stored-secret` `mcp.server` read-table row stays family null, so
- * execution reads still come from the plaintext server files. M-1b owns
- * the document and sets `selection: 'composition'` as a daemon flag
- * activates the row; until then a reserved row mints nothing either way,
- * and null keeps the daemon golden's composition-row list unchanged.
+ * M-1b: the daemon's MCP server repository writes it in each save, delete
+ * and removal turn and in each value read whose entry differs from the
+ * file, and folds the server files in at startup; no seed, wire write or
+ * clear serves it. The `stored-secret` `mcp.server` read-table row reads it
+ * per reference, merged with the files, which keep their plaintext until
+ * M-1d. Only the daemon's own flag (`mcpServerSecrets`) selects it.
  */
 export const MCP_SERVER_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
   Object.freeze({
     family: 'mcp-server',
-    state: 'reserved',
+    state: 'active',
     owner: 'CAN-10581',
     wire: Object.freeze({ op: 'none' }),
     custody: 'owned',
@@ -347,11 +372,41 @@ export const MCP_SERVER_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
     legacy: null,
     readPurposes: Object.freeze([VAULT_FAMILY_EXECUTION_PURPOSE]),
     epoch: false,
-    selection: null,
+    selection: 'composition',
     executionRead: 'debt',
-    // The user-environment-secrets bound, below the vault's 1 MB entry.
+    // The user-environment-secrets bound, below the vault's 1 MB entry. A
+    // larger document is never written; the files keep their plaintext.
     maxBytes: 900_000,
     journalSlot: 'mcp-server',
+  } as const);
+
+/**
+ * CAN-10761: the Ed25519 key (PKCS#8 DER) of a computer that hosts Remote
+ * Control without the desktop app, set up through the CLI. The daemon makes
+ * it and keeps it: no seed, wire write, clear or read serves it, and nothing
+ * returns it over the wire. Never the desktop's key
+ * (`remote-control-device-key`), which Electron main keeps. Only the
+ * daemon's own composition selects its writer.
+ */
+export const REMOTE_CONTROL_HOST_KEY_FAMILY_ROW: DaemonVaultFamilyRow =
+  Object.freeze({
+    family: 'remote-control-host-key',
+    state: 'active',
+    owner: 'CAN-10761',
+    wire: Object.freeze({ op: 'none' }),
+    custody: 'owned',
+    seed: 'none',
+    clear: 'never',
+    codec: 'secret',
+    label: 'Remote Control host key',
+    legacy: null,
+    readPurposes: Object.freeze([]),
+    epoch: false,
+    selection: 'composition',
+    executionRead: 'none',
+    // An Ed25519 PKCS#8 key is 48 bytes.
+    maxBytes: 256,
+    journalSlot: 'remote-control-host-key',
   } as const);
 
 /**
@@ -403,6 +458,7 @@ export const MODEL_GATEWAY_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
  * (`local-model-gateway-document.ts`). Account `device`: it survives sign-out
  * and account replacement. Reserved (inert) like `model-gateway`; only its
  * create-only seed is served until leg G-1b adds its custody.
+ * CAN-10670 (G-1b) adds its device custody; the row stays reserved.
  */
 export const LOCAL_MODEL_GATEWAY_FAMILY_ROW: DaemonVaultFamilyRow =
   Object.freeze({
@@ -428,6 +484,44 @@ export const LOCAL_MODEL_GATEWAY_FAMILY_ROW: DaemonVaultFamilyRow =
   } as const);
 
 /**
+ * The daemon's MCP sign-in token authority's own read of its document
+ * (CAN-10239); never served by `core.vault.executionSecret.read`.
+ */
+export const MCP_OAUTH_TOKEN_AUTHORITY_PURPOSE = 'mcp-oauth-token-authority';
+
+/** Electron main's MCP sign-in token file, in each folder it reads. */
+export const MCP_OAUTH_TOKENS_FILE = 'mcp-oauth-tokens.json';
+
+/**
+ * CAN-10812 (CAN-10239 slice 2, S2-1): main's MCP sign-in tokens as one
+ * document (`mcp-oauth/token-document.ts`), with a tombstone for every
+ * clear. Reserved (inert): no production composition writes, reads or seeds
+ * it until S2-3 composes the token authority over its document port and
+ * activates the row. Its seed is `newest-wins`, merged per record by the
+ * family itself (`mcp-oauth/token-vault-family.ts`). Never an ADR 7 module:
+ * the `mcp-oauth-tokens` migration slot id stays only in the catalog.
+ */
+export const MCP_OAUTH_TOKENS_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
+  family: 'mcp-oauth-tokens',
+  state: 'reserved',
+  owner: 'CAN-10239',
+  wire: Object.freeze({ op: 'family' }),
+  custody: 'owned',
+  seed: 'newest-wins',
+  clear: 'allowed',
+  codec: 'document',
+  label: 'MCP sign-ins',
+  legacy: Object.freeze({ fileName: MCP_OAUTH_TOKENS_FILE }),
+  readPurposes: Object.freeze([MCP_OAUTH_TOKEN_AUTHORITY_PURPOSE]),
+  epoch: false,
+  selection: null,
+  executionRead: 'debt',
+  // The mcp-server bound, below the vault's 1 MB entry.
+  maxBytes: 900_000,
+  journalSlot: 'mcp-oauth-tokens',
+} as const);
+
+/**
  * Closed custody table; reserving a family does not move its legacy writer.
  * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
  * the daemon's independent login record. An active `selection: 'composition'`
@@ -438,27 +532,16 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
   Object.freeze([
     GITHUB_PAT_FAMILY_ROW,
     GITHUB_PAT_OWNED_FAMILY_ROW,
-    LINEAR_TOKEN_FAMILY_ROW,
+    Object.freeze({
+      ...LINEAR_TOKEN_FAMILY_ROW,
+      wire: Object.freeze({ op: 'none' }),
+      seed: 'none',
+      readPurposes: Object.freeze([]),
+      executionRead: 'none',
+    } as const),
     LINEAR_TOKEN_OWNED_FAMILY_ROW,
     USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
-    Object.freeze({
-      family: 'copilot-account',
-      state: 'reserved',
-      owner: 'CAN-4513',
-      wire: Object.freeze({ op: 'none' }),
-      custody: 'migration',
-      seed: 'none',
-      clear: 'never',
-      codec: 'secret',
-      label: null,
-      legacy: null,
-      readPurposes: Object.freeze([]),
-      epoch: false,
-      selection: null,
-      executionRead: 'none',
-      maxBytes: VAULT_SECRET_MAX_BYTES,
-      journalSlot: null,
-    } as const),
+    COPILOT_ACCOUNT_FAMILY_ROW,
     Object.freeze({
       family: 'cloud-account',
       state: 'reserved',
@@ -501,24 +584,28 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
     REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
     WORKFLOW_VAULT_KEYS_FAMILY_ROW,
     MCP_SERVER_SECRETS_FAMILY_ROW,
+    REMOTE_CONTROL_HOST_KEY_FAMILY_ROW,
     MODEL_GATEWAY_FAMILY_ROW,
     LOCAL_MODEL_GATEWAY_FAMILY_ROW,
+    MCP_OAUTH_TOKENS_FAMILY_ROW,
   ]);
 
 /**
  * The `ifAbsent` meaning a row's seed is served with, or null when it is
- * refused. `create-only` and `install-once` take effect with `owned` custody
- * (CF-0b): under `mirror` the read fence deletes any copy the legacy
- * generation outran, so such a seed would claim a copy the next read deletes.
- * `converge` is never served with `owned` custody: it would overwrite the
- * vault's only copy.
+ * refused. `create-only`, `install-once` and `newest-wins` take effect with
+ * `owned` custody (CF-0b): under `mirror` the read fence deletes any copy the
+ * legacy generation outran, so such a seed would claim a copy the next read
+ * deletes. `converge` is never served with `owned` custody: it would
+ * overwrite the vault's only copy.
  */
 export function servedVaultFamilySeed(
   row: DaemonVaultFamilyRow,
-): 'converge' | 'create-only' | 'install-once' | null {
+): 'converge' | 'create-only' | 'install-once' | 'newest-wins' | null {
   if (row.seed === 'converge' && row.custody !== 'owned') return 'converge';
   if (
-    (row.seed === 'create-only' || row.seed === 'install-once') &&
+    (row.seed === 'create-only' ||
+      row.seed === 'install-once' ||
+      row.seed === 'newest-wins') &&
     row.custody === 'owned'
   )
     return row.seed;

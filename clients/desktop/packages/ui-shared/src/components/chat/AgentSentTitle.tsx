@@ -261,8 +261,8 @@ function ChatAgentSentTitle({
     <ControlButton
       type="button"
       data-testid="agent-sent-title"
-      presentation="agent-sent-title"
-      appearance={{ inline: !!inline }}
+      presentation="agent-block-output"
+      appearance={{ layout: inline ? 'line' : 'title', touch: 'contained' }}
       onClick={(event) => {
         // The bubble around the title has its own click behavior.
         event.stopPropagation();
@@ -508,7 +508,9 @@ export const AgentSentFromLine = memo(function AgentSentFromLine({
   const tooltip = line.kind === 'chat' && line.tooltip !== '';
   const nameNode = (
     <span
-      className="inline-flex min-w-0 items-center gap-1 fg-secondary"
+      // A name that opens its chat takes the button's ink, which darkens on
+      // hover.
+      className={`inline-flex min-w-0 items-center gap-1 ${canOpen ? '' : 'fg-secondary'}`}
       tabIndex={tooltip && !canOpen ? 0 : undefined}
     >
       {glyph}
@@ -534,8 +536,8 @@ export const AgentSentFromLine = memo(function AgentSentFromLine({
         {canOpen && chatSender !== null ? (
           <ControlButton
             type="button"
-            presentation="agent-sent-title"
-            appearance={{ inline: true }}
+            presentation="agent-block-output"
+            appearance={{ layout: 'line', touch: 'contained' }}
             onClick={(event) => {
               // The bubble below the line has its own click behavior.
               event.stopPropagation();

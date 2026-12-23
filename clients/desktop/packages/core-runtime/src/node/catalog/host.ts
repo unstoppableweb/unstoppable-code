@@ -475,6 +475,7 @@ export interface ComputeMcpToolsSourceFingerprintInput {
     | 'oauth'
     | 'httpAuthHandler'
     | 'curated'
+    | 'updatedAt'
   >;
   readonly config: Pick<
     McpServerConfigData,
@@ -486,11 +487,44 @@ export interface ComputeMcpToolsSourceFingerprintInput {
   readonly connection?: McpToolsSourceFingerprintAccountConnection;
 }
 
+/** Prefixes every {@link computeMcpToolsSourceFingerprint} result. */
+export const MCP_TOOLS_SOURCE_FINGERPRINT_PREFIX = 'v2:';
+
 /**
- * Stable hash of every server/config field that can affect `tools/list`.
+ * The `tools-cache.json` entries a writer republishes. Unprefixed
+ * fingerprints hashed secret values and never match again, so every writer,
+ * in either host, drops them under the cache lock (CAN-10797). Entries with
+ * no fingerprint hold no secret hash and stay.
+ */
+export function withoutLegacyMcpToolsCacheEntries<
+  T extends { readonly sourceFingerprint?: string },
+>(entries: Readonly<Record<string, T>>): Record<string, T> {
+  return Object.fromEntries(
+    Object.entries(entries).filter(
+      ([, entry]) =>
+        entry.sourceFingerprint === undefined ||
+        entry.sourceFingerprint.startsWith(MCP_TOOLS_SOURCE_FINGERPRINT_PREFIX),
+    ),
+  );
+}
+
+function sortedKeys(
+  record: Readonly<Record<string, unknown>> | undefined,
+): string[] | undefined {
+  return record === undefined ? undefined : Object.keys(record).sort();
+}
+
+/**
+ * Stable hash of the server/config fields that can affect `tools/list`.
  * Shared between Electron main and the core daemon so both hosts compute
  * identical `tools-cache.json` fingerprints, including the `account` object
  * when the resolved auth handler is `'account'`.
+ *
+ * Secret-valued fields (headers, env vars, the bearer token and the OAuth
+ * client secret) contribute only their keys or presence, never their values:
+ * a host holding a stripped file and one holding merged vault values agree,
+ * and the cache never stores a hash of a secret (CAN-10797). The definition's
+ * `updatedAt`, which every save bumps, is what invalidates a value-only edit.
  */
 export function computeMcpToolsSourceFingerprint(
   input: ComputeMcpToolsSourceFingerprintInput,
@@ -503,7 +537,8 @@ export function computeMcpToolsSourceFingerprint(
     accountConnectionId,
     connection,
   } = input;
-  return createHash('sha256')
+  const oauth = definition.oauth;
+  const digest = createHash('sha256')
     .update(
       JSON.stringify({
         definition: {
@@ -511,16 +546,30 @@ export function computeMcpToolsSourceFingerprint(
           command: definition.command,
           args: definition.args,
           url: definition.url,
-          headers: definition.headers,
-          oauth: definition.oauth,
+          headerKeys: sortedKeys(definition.headers),
+          oauth:
+            oauth === undefined
+              ? undefined
+              : {
+                  clientId: oauth.clientId,
+                  clientSecret: oauth.clientSecret !== undefined,
+                  callbackPort: oauth.callbackPort,
+                  vendorRegisteredRedirect: oauth.vendorRegisteredRedirect,
+                  authorizationUrl: oauth.authorizationUrl,
+                  tokenUrl: oauth.tokenUrl,
+                  scopes: oauth.scopes,
+                  audience: oauth.audience,
+                  usePkce: oauth.usePkce,
+                },
           httpAuthHandler: definition.httpAuthHandler,
+          updatedAt: definition.updatedAt,
         },
         config: {
           enabled: config.enabled,
-          envVars: config.envVars,
+          envVarKeys: sortedKeys(config.envVars),
           extraArgs: config.extraArgs,
-          extraHeaders: config.extraHeaders,
-          authToken: config.authToken,
+          extraHeaderKeys: sortedKeys(config.extraHeaders),
+          authToken: config.authToken !== undefined,
         },
         oauthRevision,
         handler,
@@ -540,6 +589,7 @@ export function computeMcpToolsSourceFingerprint(
       }),
     )
     .digest('hex');
+  return `${MCP_TOOLS_SOURCE_FINGERPRINT_PREFIX}${digest}`;
 }
 
 /**

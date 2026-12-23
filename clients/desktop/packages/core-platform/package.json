@@ -23,6 +23,7 @@
     "./directory-flush": "./src/directory-flush.ts",
     "./bundled-gh": "./src/bundled-gh.ts",
     "./provider-cli-launcher": "./src/provider-cli-launcher.ts",
+    "./cursor-credentials": "./src/cursor-credentials.ts",
     "./owner-lock-file": "./src/owner-lock-file.ts",
     "./marketplace-lock": "./src/marketplace-lock.ts",
     "./windows-shells": "./src/windows-shells.ts",
@@ -48,6 +49,8 @@
     "./trash": "./src/trash/index.ts",
     "./internal-root-cold": "./src/internal-root-cold/index.ts",
     "./secret-protection/owner": "./src/secret-protection/owner.ts",
+    "./secret-protection/selection": "./src/secret-protection/selection.ts",
+    "./secret-protection/server": "./src/secret-protection/server.ts",
     "./user-environment": "./src/user-environment/index.ts",
     "./packaged-runtime": "./src/packaged-runtime.ts"
   },

@@ -15,6 +15,10 @@ import {
   probeCursorRuntimeStatus,
   type CursorReadOutcome,
 } from '../cursor/runtime-availability';
+import {
+  onCursorSignInRequiredChanged,
+  peekCursorSignInRequired,
+} from '../cursor/sign-in-state';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 
@@ -92,7 +96,9 @@ export function peekRemoteControlProviderSetup(
     const state = deriveProviderSetupState({
       available: availability[provider],
       signInRequired:
-        provider === 'antigravity' && peekAntigravitySignIn() === 'required',
+        (provider === 'antigravity' &&
+          peekAntigravitySignIn() === 'required') ||
+        (provider === 'cursor' && peekCursorSignInRequired()),
       facts: facts.get(provider),
     });
     if (state) statuses[provider] = state;
@@ -114,6 +120,9 @@ async function readAntigravityFacts(): Promise<ProviderSetupFacts> {
   };
 }
 
+/** Bounds the account re-check a signed-out Cursor login gets on refresh. */
+const CURSOR_ACCOUNT_RECHECK_MS = 30_000;
+
 /**
  * Reads Cursor through the one Cursor read point, the availability probe
  * (daemon answers only). Its outcome, success or failure, commits Cursor's
@@ -131,6 +140,22 @@ async function readCursorFacts(): Promise<ProviderSetupFacts | null> {
     logMainProcessWarn('[provider-setup-status] Cursor status read failed', {
       error: error instanceof Error ? error.message : String(error),
     });
+  }
+  // While a connected runtime's login reads signed out, a refresh (Check
+  // again included) asks core-daemon for the account, so a login restored
+  // outside the app shows ready again. A failed or slow probe keeps the last
+  // confirmed state. A disconnected or missing runtime is never probed.
+  if (peekCursorSignInRequired() && peekCursorRuntimeAvailability() === true) {
+    try {
+      const { readCursorAccount } = await import('../cursor/connection');
+      await readCursorAccount(AbortSignal.timeout(CURSOR_ACCOUNT_RECHECK_MS), {
+        fresh: true,
+      });
+    } catch (error) {
+      logMainProcessWarn('[provider-setup-status] Cursor account read failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   return null;
 }
@@ -253,11 +278,17 @@ function storeRead(
 
 async function readFacts(): Promise<boolean> {
   let changed = false;
+  // Cursor commits and publishes on its own as its read completes, and its
+  // read can include a slow account re-check, so it runs alongside the rest
+  // of this scan instead of holding back the other providers.
+  let cursorRead: Promise<unknown> | undefined;
   for (const provider of REMOTE_CONTROL_MANAGED_PROVIDERS) {
     if (provider === 'cursor') {
-      // Cursor commits and publishes on its own as its read completes,
-      // never with (or held for) the rest of this scan.
-      await refreshCursorSetupFacts();
+      cursorRead = refreshCursorSetupFacts().catch((error: unknown) => {
+        logMainProcessWarn('[provider-setup-status] Cursor read failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       continue;
     }
     const generation = beginRead(provider);
@@ -273,6 +304,7 @@ async function readFacts(): Promise<boolean> {
   }
   refreshedAt = Date.now();
   if (changed) publishProviderSetupProjections();
+  await cursorRead;
   return changed;
 }
 
@@ -289,6 +321,7 @@ function cursorKey(): string {
   return JSON.stringify([
     facts.get('cursor') ?? null,
     peekCursorRuntimeAvailability() ?? null,
+    peekCursorSignInRequired(),
   ]);
 }
 
@@ -324,6 +357,11 @@ function commitCursorReads(): void {
     const read = cursorFactsOf(outcome);
     if (!sameFacts(facts.get('cursor'), read))
       facts = new Map(facts).set('cursor', read);
+    publishCursorIfMoved();
+  });
+  // A confirmed expired login, or a sign-in that clears it, moves Cursor's
+  // readiness without a runtime read.
+  onCursorSignInRequiredChanged(() => {
     publishCursorIfMoved();
   });
 }

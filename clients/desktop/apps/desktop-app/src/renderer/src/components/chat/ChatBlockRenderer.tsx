@@ -137,6 +137,7 @@ import { PluginMention } from './PluginMention';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 import { ChatMarkdownLink } from './ChatMarkdownLink';
+import { isSupportedAppLink } from '@canopy/desktop-shared/lib/default-app-links';
 import { openOrchestratorResponseLink } from './chat-message-link-actions';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
@@ -935,16 +936,26 @@ const MENTION_MARKDOWN_COMPONENTS: MarkdownOverrides = {
   },
 };
 
-const MENTION_MARKDOWN_OPTIONS = markdownOptions(MENTION_MARKDOWN_COMPONENTS, {
+// A chat link may name a local `file:` URL or a supported app link
+// (CAN-10318); ChatMarkdownLink decides what each opens, on a click only.
+const CHAT_LINK_TARGETS = {
   allowLocalFileLinks: true,
-});
+  allowFileUrlLinks: true,
+  keepLinkTarget: isSupportedAppLink,
+} as const;
+
+const MENTION_MARKDOWN_OPTIONS = markdownOptions(
+  MENTION_MARKDOWN_COMPONENTS,
+  CHAT_LINK_TARGETS,
+);
 const MENTION_MARKDOWN_OPTIONS_WITH_LINE_BREAKS = withSoftLineBreaks(
   MENTION_MARKDOWN_OPTIONS,
 );
 
-const MARKDOWN_OPTIONS = markdownOptions(MARKDOWN_COMPONENTS, {
-  allowLocalFileLinks: true,
-});
+const MARKDOWN_OPTIONS = markdownOptions(
+  MARKDOWN_COMPONENTS,
+  CHAT_LINK_TARGETS,
+);
 
 /**
  * A chat's Markdown options, whose images obey the chat's file target: a

@@ -667,11 +667,9 @@ function registerB2bGolden6(): void {
       ).toBe(true);
     });
 
-    it("serves chat:transient-retry-get-snapshot from main's retry service with win32: true and never asks the daemon (CQ-2b-2)", () => {
-      // transientRetry stays in Electron main until Val's
-      // transient-error-retry-service work lands (Ruling 17:38 OQ2): the
-      // daemon schedules no retries, so its empty answer must never hide
-      // main's entries under the daemon route.
+    it('reads the daemon retry snapshot for chat:transient-retry-get-snapshot under the daemon route, win32: true, main in process (CAN-9908)', async () => {
+      // CAN-9908: the daemon's scheduler owns daemon-hosted turns' retries,
+      // so under the daemon route the renderer hydrates its banners there.
       const routeModule = loadOptionalDesktopRouteModule(
         'daemon-chat-sessions-route.ts',
       );
@@ -680,10 +678,57 @@ function registerB2bGolden6(): void {
         linux: true,
         win32: true,
       });
-      expect(routeModule?.readDaemonChatTransientRetrySnapshot).toBeUndefined();
+      const readFn = routeModule?.readDaemonChatTransientRetrySnapshot as
+        | ((options?: {
+            route?: () => 'daemon' | 'in_process';
+            platform?: () => 'darwin' | 'linux' | 'win32';
+            session?: () => Promise<{ query: jest.Mock }>;
+          }) => Promise<unknown[] | null>)
+        | undefined;
+      expect(typeof readFn).toBe('function');
+      if (typeof readFn !== 'function') return;
+      const state = {
+        provider: 'claude',
+        active: true,
+        attempt: 2,
+        maxAttempts: 5,
+        nextRetryAt: 1_000,
+        exhausted: false,
+      };
+      const query = jest.fn(() =>
+        Promise.resolve({
+          entries: [{ projectId: 'p1', worktreeId: 'w1', chatId: 'c1', state }],
+        }),
+      );
+      const open = (): Promise<{ query: jest.Mock }> =>
+        Promise.resolve({ query });
+      expect(
+        await readFn({
+          route: () => 'in_process',
+          platform: () => 'win32',
+          session: open,
+        }),
+      ).toBeNull();
+      expect(query).not.toHaveBeenCalled();
+      expect(
+        await readFn({
+          route: () => 'daemon',
+          platform: () => 'win32',
+          session: open,
+        }),
+      ).toEqual([
+        {
+          projectId: 'p1',
+          worktreeId: 'w1',
+          chatId: 'c1',
+          data: { type: 'canopy_transient_retry_state', ...state },
+        },
+      ]);
+      expect(query).toHaveBeenCalledWith(OP, {});
       const block = extractIpcHandlerBlock('chatTransientRetryGetSnapshot');
-      expect(block).toContain('getTransientRetryStateSnapshot()');
-      expect(block).not.toMatch(/DaemonChat/);
+      expect(block).toContain('readDaemonChatTransientRetrySnapshot()');
+      // In process only: main's own scheduler.
+      expect(block).toMatch(/\?\?\s*getTransientRetryStateSnapshot\(\)/);
     });
   });
 }
@@ -692,6 +737,39 @@ function registerB2bGolden7(): void {
   const OP = 'core.chat.transientRetry.cancel';
 
   describe(`B2-B Op 16 desktop route: ${OP} (CAN-9199)`, () => {
+    it('CAN-9908 R1 only an authorized unconditional desktop Stop cancels a waiting retry chat-wide', async () => {
+      const { stopDaemonLaunchedTurn } =
+        await import('../daemon-chat-send-launch');
+      const target = { projectId: 'p1', worktreeId: 'w1', chatId: 'c1' };
+      const cancelRetry = jest.fn(() => Promise.resolve());
+      const deps: Parameters<typeof stopDaemonLaunchedTurn>[1] = {
+        oneWindow: false,
+        caller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-web-contents:7',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop' as const,
+          grants: ['core.chat.write' as const],
+        }),
+        route: () => 'daemon' as const,
+        platform: () => 'win32' as const,
+        cancelRetry,
+      };
+      await stopDaemonLaunchedTurn(target, {
+        ...deps,
+        caller: () => undefined,
+      });
+      await stopDaemonLaunchedTurn(target, { ...deps, oneWindow: true });
+      await stopDaemonLaunchedTurn(
+        { ...target, expectedUserMessageId: 'stale' },
+        deps,
+      );
+      expect(cancelRetry).not.toHaveBeenCalled();
+      await stopDaemonLaunchedTurn(target, deps);
+      expect(cancelRetry).toHaveBeenCalledTimes(1);
+      expect(extractIpcHandlerBlock('chatCancel')).toContain('cancelRetry:');
+    });
+
     it('keeps Ruling 16:28 R1 RC tunnel contract frozen (REMOTE_PROTOCOL_VERSION = 34)', () => {
       assertR1TunnelContractFrozen('chat:transient-retry-cancel');
     });
@@ -706,9 +784,7 @@ function registerB2bGolden7(): void {
       ).toBe(true);
     });
 
-    it("cancels main's retry for chat:transient-retry-cancel with win32: true and never asks the daemon (CQ-2b-2)", () => {
-      // A daemon {cancelled:false} must not swallow a banner dismiss while
-      // main holds the real retry (Ruling 17:38 OQ2, Ruling 17:45 Q1).
+    it('cancels the daemon retry for chat:transient-retry-cancel under the daemon route, win32: true, main in process (CAN-9908)', async () => {
       const routeModule = loadOptionalDesktopRouteModule(
         'daemon-chat-sessions-route.ts',
       );
@@ -717,16 +793,51 @@ function registerB2bGolden7(): void {
         linux: true,
         win32: true,
       });
-      expect(routeModule?.cancelDaemonChatTransientRetry).toBeUndefined();
+      const cancelFn = routeModule?.cancelDaemonChatTransientRetry as
+        | ((
+            target: { projectId: string; worktreeId: string; chatId: string },
+            options?: {
+              route?: () => 'daemon' | 'in_process';
+              platform?: () => 'darwin' | 'linux' | 'win32';
+              session?: () => Promise<{ instruction: jest.Mock }>;
+            },
+          ) => Promise<{ cancelled: boolean } | null>)
+        | undefined;
+      expect(typeof cancelFn).toBe('function');
+      if (typeof cancelFn !== 'function') return;
+      const instruction = jest.fn(() => Promise.resolve({ cancelled: true }));
+      const open = (): Promise<{ instruction: jest.Mock }> =>
+        Promise.resolve({ instruction });
+      const target = { projectId: 'p1', worktreeId: 'w1', chatId: 'c1' };
+      expect(
+        await cancelFn(target, {
+          route: () => 'in_process',
+          platform: () => 'win32',
+          session: open,
+        }),
+      ).toBeNull();
+      expect(instruction).not.toHaveBeenCalled();
+      expect(
+        await cancelFn(target, {
+          route: () => 'daemon',
+          platform: () => 'win32',
+          session: open,
+        }),
+      ).toEqual({ cancelled: true });
+      expect(instruction).toHaveBeenCalledWith(OP, {
+        scope: { workspaceId: 'p1', worktreeId: 'w1' },
+        chatId: 'c1',
+      });
       const block = extractIpcHandlerBlock('chatTransientRetryCancel');
       expect(block).toContain("validateId(req.projectId, 'projectId')");
       expect(block).toContain("validateId(req.worktreeId, 'worktreeId')");
       expect(block).toContain("validateId(req.chatId, 'chatId')");
       expect(block).toContain('assertWritableScope(req.projectId)');
+      expect(block).toContain('await cancelDaemonChatTransientRetry(target)');
+      // In process only: main's own scheduler.
       expect(block).toContain(
         "cancelTransientRetryForChat(req, 'banner-dismiss')",
       );
-      expect(block).not.toMatch(/DaemonChat/);
     });
   });
 }

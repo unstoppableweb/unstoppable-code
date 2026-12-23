@@ -91,7 +91,15 @@ import {
   ensureDefaultWorktreeLayout,
 } from './default-layout';
 import { DEFAULT_TERMINAL_GROUP_ID } from './panel-group-ids';
-import { retargetTemplateForWorktree } from './default-layout-template';
+import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
+import {
+  namedLayoutsFor,
+  saveLayoutTemplateAsDefault,
+} from './default-layout-save';
+import {
+  retargetTemplateForWorktree,
+  templateHasChatHost,
+} from './default-layout-template';
 import {
   prepareBrowserPanelMigration,
   readBrowserStateAhead,
@@ -961,7 +969,9 @@ function collectPoppedOutWindows(
 function snapshotLiveWorktreePanelLayout(
   worktreeKey: string,
 ): SerializablePanelLayoutFile | null {
-  const file = usePanelLayoutStore.getState().serializeLayout(worktreeKey);
+  const file = usePanelLayoutStore
+    .getState()
+    .serializeLayout(worktreeKey, { forPersistence: true });
   if (file === null) return null;
   const poppedOut = collectPoppedOutWindows(worktreeKey);
   // New tabs are never written (older builds reject the kind).
@@ -1710,7 +1720,11 @@ async function loadSavedDefaultTemplate(
   // non-string `planId`), which the protocol validator below would reject
   // as the WHOLE file. Sanitize plan-only raw entries first so one bad
   // entry never discards the rest of the saved default.
-  const sanitized = sanitizeRawPlanPanelBindings(response.layout);
+  return readLayoutTemplate(response.layout);
+}
+
+function readLayoutTemplate(raw: unknown): SerializablePanelLayoutFile | null {
+  const sanitized = sanitizeRawPlanPanelBindings(raw);
   const migrated = migratePanelLayout(sanitized);
   // A hand-edited default may also carry a shape-valid but semantically
   // invalid or duplicate plan entry; prune those post-migration rather than
@@ -2896,8 +2910,43 @@ function snapshotFamilyLayoutState(worktreeKey: string): string {
   );
 }
 
+export async function readWorkspaceDefaultId(
+  worktreeKey: string,
+): Promise<string | null> {
+  const template = await loadSavedDefaultTemplate(worktreeKey);
+  if (!template || !templateHasChatHost(template)) return null;
+  // The desktop default can also be written outside the layout menu.
+  // Keep the independent copy accessible if its named source disappears.
+  const saved = stableStringify(template);
+  try {
+    return (
+      namedLayoutsFor(worktreeKey).matchDefault(
+        (layout) => stableStringify(layout) === saved,
+      ) ?? 'saved'
+    );
+  } catch (error) {
+    reportClientAppError(error);
+    return 'saved';
+  }
+}
+
+export async function setWorkspaceDefault(
+  worktreeKey: string,
+  id: string,
+): Promise<boolean> {
+  const named = namedLayoutsFor(worktreeKey);
+  const template = readLayoutTemplate(named.load(id));
+  if (!template || !templateHasChatHost(template)) return false;
+  if (!(await saveLayoutTemplateAsDefault(worktreeKey, template))) return false;
+  named.rememberDefault(id);
+  return true;
+}
+
 export async function resetLayoutToDefault(
   worktreeKey: string,
+  // The existing agent action uses the saved default with a built-in fallback.
+  // An explicit choice in the editor must never substitute one for the other.
+  target: 'default' | 'initial' | 'saved' | { readonly id: string } = 'default',
 ): Promise<boolean> {
   if (getWorkspaceLayoutMode(worktreeKey) === 'minimal') return false;
   if (usePanelLayoutStore.getState().layouts[worktreeKey] === undefined) {
@@ -2920,7 +2969,17 @@ export async function resetLayoutToDefault(
   // default. Only a confirmed missing or unusable template falls back.
   const generation = panelHydrationGeneration(worktreeKey);
   const familyStateBefore = snapshotFamilyLayoutState(worktreeKey);
-  const savedDefaultTemplate = await loadSavedDefaultTemplate(worktreeKey);
+  const savedDefaultTemplate =
+    typeof target === 'object'
+      ? readLayoutTemplate(namedLayoutsFor(worktreeKey).load(target.id))
+      : target === 'initial'
+        ? null
+        : await loadSavedDefaultTemplate(worktreeKey);
+  if (
+    (target === 'saved' || typeof target === 'object') &&
+    (!savedDefaultTemplate || !templateHasChatHost(savedDefaultTemplate))
+  )
+    return false;
   if (
     !isPanelHydrationGenerationCurrent(worktreeKey, generation) ||
     snapshotFamilyLayoutState(worktreeKey) !== familyStateBefore

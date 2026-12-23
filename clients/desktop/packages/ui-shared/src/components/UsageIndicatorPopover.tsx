@@ -621,14 +621,10 @@ export default function UsagePopover({
                 // content edge from the band's near-full bleed.
                 className="mx-[calc(0.75rem-var(--border-hairline))] h-[var(--border-hairline)] shrink-0 bg-line-quaternary"
               />
-              {/* The whole band is the link: hovering anywhere on it lights the
-                label and its chevron. The band's clipped corners would cut a
-                focus ring, so keyboard focus tints the band instead. */}
               <UsageActionRow
                 label="See detailed breakdown"
                 onClick={onSeeDetails}
                 testId="usage-indicator-see-details"
-                band
               />
             </div>
           </div>

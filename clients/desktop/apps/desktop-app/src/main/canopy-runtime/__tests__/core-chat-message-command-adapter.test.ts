@@ -8,6 +8,7 @@ import type {
   ChatCommandResult,
   ChatStateCommandPort,
 } from '@canopy/desktop-shared/types';
+import * as agentHost from '@canopy/desktop-shared/node/agent-host-route/selector';
 import { createDesktopRuntime } from '../desktop-runtime';
 import {
   DAEMON_CHAT_QUEUE_PLATFORMS,
@@ -25,6 +26,23 @@ import {
   createChatCommandDispatchOptions,
   dispatchTrustedChatCommand,
 } from '../core-chat-command-adapter';
+import {
+  dispatchTrustedChatQueueCancel,
+  dispatchTrustedChatQueueForce,
+  dispatchTrustedChatQueueUpdate,
+} from '../core-chat-queue-dispatch';
+import {
+  enqueueResumeQueueOnDaemon,
+  getResumeQueueFromDaemon,
+  loadResumeQueueFromDaemon,
+  saveResumeQueueToDaemon,
+} from '../../services/resume-queue-storage';
+import { ResumeQueueService } from '../../services/resume-queue-service';
+import { usageLimitDaemon } from '../../__tests__/helpers/usage-limit-daemon';
+import type { ResumeQueueSnapshot } from '@canopy/desktop-shared/types';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   DAEMON_CHAT_LIVE_TURN_PLATFORMS,
   readDaemonChatQueueSnapshot,
@@ -74,6 +92,16 @@ function createPort(result: ChatCommandResult): {
 }
 
 describe('chat message command adapter', () => {
+  // The legacy port serves these commands in process, including Run now,
+  // whose live-turn route reads the selector directly. The daemon cases
+  // below inject their own routes for the operations under test.
+  beforeEach(() => {
+    jest.spyOn(agentHost, 'selectAgentHostRoute').mockReturnValue('in_process');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const receipt: ChatCommandResult = {
     commandId: 'command-1',
     revision: 8,
@@ -2343,6 +2371,362 @@ describe('chat message command adapter', () => {
         expect(command).not.toHaveBeenCalled();
       } finally {
         await runtime.shutdown();
+      }
+    });
+  });
+
+  describe('CAN-9908 dedicated chat queue IPC dispatchers', () => {
+    it('routes edit, lock, cancel and force directly to their canonical daemon queue instructions', async () => {
+      const daemonCancel = jest.fn(
+        (
+          params: CanopyInstructionParams<'core.chat.queue.entry.cancel'>,
+        ): Promise<CanopyInstructionResult<'core.chat.queue.entry.cancel'>> =>
+          Promise.resolve({
+            commandId: params.commandId,
+            revision: 5,
+            outcome: 'applied',
+          }),
+      );
+      const daemonUpdate = jest.fn(
+        (
+          params: CanopyInstructionParams<'core.chat.queue.entry.update'>,
+        ): Promise<CanopyInstructionResult<'core.chat.queue.entry.update'>> =>
+          Promise.resolve({
+            commandId: params.commandId,
+            revision: 6,
+            outcome: 'applied',
+          }),
+      );
+      const daemonForce = jest.fn(
+        (
+          _op: string,
+          params: CanopyInstructionParams<'core.chat.queue.entry.force'>,
+        ): Promise<CanopyInstructionResult<'core.chat.queue.entry.force'>> =>
+          Promise.resolve({
+            commandId: params.commandId,
+            revision: 7,
+            outcome: 'applied',
+          }),
+      );
+      const { port, command } = createPort({
+        commandId: 'unused',
+        revision: 1,
+        outcome: 'applied',
+      });
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        chatQueueRoute: {
+          route: () => 'daemon',
+          platform: () => 'darwin',
+          daemon: { cancel: daemonCancel, update: daemonUpdate },
+        },
+      });
+      try {
+        const editRes = await dispatchTrustedChatQueueUpdate(
+          {
+            schemaVersion: 1,
+            commandId: 'q-edit-1',
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            command: {
+              type: 'chat.edit_queued_message',
+              chatId: 'chat-1',
+              queuedMessageId: 'entry-1',
+              text: 'updated text',
+              attachmentPaths: ['/tmp/example.png'],
+            },
+          },
+          { port, dispatcher: runtime, caller },
+        );
+        expect(editRes).toMatchObject({
+          commandId: 'q-edit-1',
+          revision: 6,
+          outcome: 'applied',
+        });
+        expect(daemonUpdate).toHaveBeenCalledTimes(1);
+        expect(daemonUpdate.mock.calls[0]?.[0]).toMatchObject({
+          chatId: 'chat-1',
+          entryId: 'entry-1',
+          mutation: {
+            kind: 'edit',
+            text: 'updated text',
+            attachments: {
+              mode: 'replace',
+              attachmentPaths: ['/tmp/example.png'],
+            },
+          },
+        });
+
+        const lockRes = await dispatchTrustedChatQueueUpdate(
+          {
+            schemaVersion: 1,
+            commandId: 'q-lock-1',
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            command: {
+              type: 'chat.set_queued_message_edit_lock',
+              chatId: 'chat-1',
+              queuedMessageId: 'entry-1',
+              locked: true,
+            },
+          },
+          { port, dispatcher: runtime, caller },
+        );
+        expect(lockRes).toMatchObject({
+          commandId: 'q-lock-1',
+          revision: 6,
+          outcome: 'applied',
+        });
+        expect(daemonUpdate).toHaveBeenCalledTimes(2);
+        expect(daemonUpdate.mock.calls[1]?.[0]).toMatchObject({
+          mutation: { kind: 'lock', locked: true },
+        });
+
+        const cancelRes = await dispatchTrustedChatQueueCancel(
+          {
+            schemaVersion: 1,
+            commandId: 'q-cancel-1',
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            command: {
+              type: 'chat.cancel_queued_message',
+              chatId: 'chat-1',
+              queuedMessageId: 'entry-1',
+            },
+          },
+          { port, dispatcher: runtime, caller },
+        );
+        expect(cancelRes).toMatchObject({
+          commandId: 'q-cancel-1',
+          revision: 5,
+          outcome: 'applied',
+        });
+        expect(daemonCancel).toHaveBeenCalledTimes(1);
+
+        const routedLiveTurns = routeChatLiveTurnInstructions(
+          { 'core.chat.queue.entry.force': jest.fn() },
+          async (_scope, run) => run(),
+          {
+            route: () => 'daemon',
+            platform: () => 'win32',
+            session: () =>
+              Promise.resolve({
+                instruction: daemonForce as never,
+                query: jest.fn() as never,
+              }),
+          },
+        );
+        const forceDispatcher = {
+          isShuttingDown: (): boolean => false,
+          daemonChatStatePort: undefined,
+          instruction: (
+            name: string,
+            params: unknown,
+            options: {
+              caller: typeof caller;
+              metadata: { idempotencyKey: string };
+            },
+          ): Promise<unknown> => {
+            expect(name).toBe('core.chat.queue.entry.force');
+            const forceHandler = routedLiveTurns['core.chat.queue.entry.force'];
+            if (!forceHandler) {
+              throw new Error('Expected core.chat.queue.entry.force handler');
+            }
+            return Promise.resolve(
+              forceHandler(
+                params as CanopyInstructionParams<'core.chat.queue.entry.force'>,
+                {
+                  caller: options.caller,
+                  metadata: options.metadata,
+                  signal: new AbortController().signal,
+                } as never,
+              ),
+            );
+          },
+        };
+        const forceRes = await dispatchTrustedChatQueueForce(
+          {
+            schemaVersion: 1,
+            commandId: 'q-force-1',
+            projectId: 'project-1',
+            worktreeId: 'worktree-1',
+            command: {
+              type: 'chat.force_queued_message',
+              chatId: 'chat-1',
+              queuedMessageId: 'entry-1',
+            },
+          },
+          { port, dispatcher: forceDispatcher as never, caller },
+        );
+        expect(forceRes).toMatchObject({
+          commandId: 'q-force-1',
+          revision: 7,
+          outcome: 'applied',
+        });
+        expect(daemonForce).toHaveBeenCalledWith(
+          'core.chat.queue.entry.force',
+          expect.objectContaining({
+            commandId: 'q-force-1',
+            chatId: 'chat-1',
+            entryId: 'entry-1',
+          }),
+          expect.anything(),
+        );
+        expect(command).not.toHaveBeenCalled();
+
+        // Rejects wrong command type before touching the dispatcher.
+        await expect(
+          dispatchTrustedChatQueueCancel(
+            {
+              schemaVersion: 1,
+              commandId: 'q-bad-1',
+              projectId: 'project-1',
+              worktreeId: 'worktree-1',
+              command: {
+                type: 'chat.force_queued_message',
+                chatId: 'chat-1',
+                queuedMessageId: 'entry-1',
+              },
+            },
+            { port, dispatcher: runtime, caller },
+          ),
+        ).rejects.toMatchObject({
+          payload: { kind: 'invalid_argument' },
+        });
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+  });
+
+  describe('CAN-9908 resume-queue:get and resume-queue:enqueue daemon route', () => {
+    it('routes snapshot reads and enqueues through core-daemon and recovers from an outage', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'can9908-desktop-rq-'));
+      const previousDataDir = process.env.CANOPY_DATA_DIR;
+      const previousReachable = usageLimitDaemon.reachable;
+      process.env.CANOPY_DATA_DIR = root;
+      usageLimitDaemon.reset();
+      try {
+        const changed: ResumeQueueSnapshot[] = [];
+        const service = new ResumeQueueService({
+          load: loadResumeQueueFromDaemon,
+          save: saveResumeQueueToDaemon,
+          getSnapshot: getResumeQueueFromDaemon,
+          enqueue: enqueueResumeQueueOnDaemon,
+          now: (): number => 1_700_000_000_000,
+          changed: (snap): void => {
+            changed.push(snap);
+          },
+          dispatch: (): Promise<'resumed'> => Promise.resolve('resumed'),
+          reconcile: (): Promise<{ status: 'waiting' }> =>
+            Promise.resolve({ status: 'waiting' }),
+        });
+
+        const empty = await service.readSnapshot();
+        expect(empty).toEqual({
+          version: 1,
+          revision: 0,
+          paused: false,
+          entries: [],
+        });
+
+        const item = {
+          target: {
+            kind: 'chat' as const,
+            projectId: 'app-advisor',
+            worktreeId: 'home',
+            chatId: 'resume-chat-1',
+          },
+          interruptionId: '1001',
+          title: 'Interrupted Chat',
+          workspaceName: 'Workspace',
+          providers: ['claude' as const],
+        };
+
+        const afterEnqueue = await service.enqueue([item]);
+        expect(afterEnqueue.revision).toBe(1);
+        expect(afterEnqueue.entries).toHaveLength(1);
+        expect(afterEnqueue.entries[0]).toMatchObject({
+          target: item.target,
+          interruptionId: '1001',
+          status: 'waiting',
+        });
+
+        const fetched = await service.readSnapshot();
+        expect(fetched).toEqual(afterEnqueue);
+
+        // A daemon outage during readSnapshot keeps the cached snapshot,
+        // unpaused, and the same service recovers once the daemon is back.
+        usageLimitDaemon.reachable = false;
+        const duringOutage = await service.readSnapshot();
+        expect(duringOutage).toEqual(afterEnqueue);
+        expect(duringOutage.paused).toBe(false);
+        expect(duringOutage.error).toBeUndefined();
+
+        // An enqueue during the outage rejects typed, without pausing.
+        const second = {
+          ...item,
+          target: { ...item.target, chatId: 'resume-chat-2' },
+          interruptionId: '1002',
+        };
+        await expect(service.enqueue([second])).rejects.toMatchObject({
+          payload: { code: 'core.agent.usageLimit.unavailable' },
+        });
+        expect(service.snapshot().paused).toBe(false);
+        expect(service.snapshot().error).toBeUndefined();
+
+        usageLimitDaemon.reachable = true;
+        expect(await service.readSnapshot()).toEqual(afterEnqueue);
+        const afterRecovery = await service.enqueue([second]);
+        expect(afterRecovery.paused).toBe(false);
+        expect(
+          afterRecovery.entries.map((entry) => entry.interruptionId),
+        ).toEqual(['1001', '1002']);
+        expect(changed.some((snap) => snap.paused)).toBe(false);
+
+        // A cold start during an outage does not latch initialize(): the next
+        // call on the same instance loads the intact daemon queue.
+        usageLimitDaemon.reachable = false;
+        const coldChanged: ResumeQueueSnapshot[] = [];
+        const cold = new ResumeQueueService({
+          load: loadResumeQueueFromDaemon,
+          save: saveResumeQueueToDaemon,
+          getSnapshot: getResumeQueueFromDaemon,
+          enqueue: enqueueResumeQueueOnDaemon,
+          now: (): number => 1_700_000_000_001,
+          changed: (snap): void => {
+            coldChanged.push(snap);
+          },
+          dispatch: (): Promise<'resumed'> => Promise.resolve('resumed'),
+          reconcile: (): Promise<{ status: 'waiting' }> =>
+            Promise.resolve({ status: 'waiting' }),
+        });
+        await expect(cold.initialize()).rejects.toMatchObject({
+          payload: { code: 'core.agent.usageLimit.unavailable' },
+        });
+        expect(cold.snapshot().paused).toBe(false);
+        await expect(cold.enqueue([item])).rejects.toMatchObject({
+          payload: { code: 'core.agent.usageLimit.unavailable' },
+        });
+        expect(cold.snapshot().paused).toBe(false);
+        usageLimitDaemon.reachable = true;
+        await cold.initialize();
+        expect(cold.snapshot()).toEqual(afterRecovery);
+        expect(await cold.readSnapshot()).toEqual(afterRecovery);
+        expect(coldChanged.some((snap) => snap.paused)).toBe(false);
+
+        // Corrupt daemon state still pauses (fails closed, nothing discarded).
+        await writeFile(join(root, 'resume-queue.json'), '{not json');
+        const corrupt = await cold.readSnapshot();
+        expect(corrupt.paused).toBe(true);
+        expect(corrupt.error).toContain('could not be saved or loaded');
+        expect(corrupt.entries).toHaveLength(2);
+      } finally {
+        usageLimitDaemon.reachable = previousReachable;
+        usageLimitDaemon.reset();
+        if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+        else process.env.CANOPY_DATA_DIR = previousDataDir;
+        await rm(root, { recursive: true, force: true });
       }
     });
   });

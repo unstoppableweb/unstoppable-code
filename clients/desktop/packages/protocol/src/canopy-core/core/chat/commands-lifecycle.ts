@@ -335,6 +335,11 @@ const forkAction = z.strictObject({
   /** Fast mode for the session an `in-place` continue creates. */
   fastMode: z.boolean().optional(),
   destinationCreate: forkDestination.optional(),
+  /**
+   * `false` commits the fork without making it the scope's active tab
+   * (CAN-10546: a background Bot turn's fork). Absent or `true` activates it.
+   */
+  activate: z.boolean().optional(),
 });
 
 const envelope = {

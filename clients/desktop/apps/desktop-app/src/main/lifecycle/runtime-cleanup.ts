@@ -26,7 +26,11 @@ export const DRAINED_PROCESS_EXIT_DEADLINE_MS = 30_000;
  */
 export class DrainedProcessExitGuard {
   private drainedAt: number | null = null;
-  private cleanupComplete = false;
+  private cleanup:
+    | 'pending'
+    | 'quit-requested'
+    | 'sqlite-settled'
+    | 'complete' = 'pending';
   private exited = false;
 
   constructor(
@@ -48,12 +52,22 @@ export class DrainedProcessExitGuard {
 
   /** Cleanup ends with its own app.quit(); that quit is not a repeated one. */
   public markCleanupComplete(): void {
-    this.cleanupComplete = true;
+    this.cleanup = 'complete';
+  }
+
+  public markSqliteShutdownSettled(): void {
+    const requested = this.cleanup === 'quit-requested';
+    this.cleanup = 'sqlite-settled';
+    if (requested) this.forceExit('completed');
   }
 
   /** Returns true when a repeated quit request ended the process. */
-  public handleRepeatedQuit(): boolean {
-    if (this.drainedAt === null || this.cleanupComplete) return false;
+  public handleRepeatedQuit(hasRegisteredStores: boolean): boolean {
+    if (this.drainedAt === null || this.cleanup === 'complete') return false;
+    if (hasRegisteredStores && this.cleanup !== 'sqlite-settled') {
+      this.cleanup = 'quit-requested';
+      return false;
+    }
     this.forceExit('completed');
     return true;
   }
@@ -76,6 +90,15 @@ export class DrainedProcessExitGuard {
     }
     this.options.exit();
   }
+}
+
+export function handleRepeatedQuitEvent(
+  event: { preventDefault(): void },
+  guard: DrainedProcessExitGuard | null,
+  hasRegisteredSqliteStores: () => boolean,
+): void {
+  if (!guard?.handleRepeatedQuit(hasRegisteredSqliteStores()))
+    event.preventDefault();
 }
 
 /** Required drains are observed, never bypassed. Only explicitly ancillary

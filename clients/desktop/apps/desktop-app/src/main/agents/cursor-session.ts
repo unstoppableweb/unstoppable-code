@@ -88,7 +88,16 @@ import {
   recordCursorMcpCapabilities,
   resolveMcpExecutable,
 } from '@canopy/core-runtime/node/agent/providers/cursor';
-import { getManagedCursorRuntime } from '../cursor/connection';
+import {
+  forgetCachedCursorAccount,
+  getCursorAccountGeneration,
+  getManagedCursorRuntime,
+} from '../cursor/connection';
+import {
+  beginCursorSignInObservation,
+  peekCursorSignInRequired,
+  settleCursorSignIn,
+} from '../cursor/sign-in-state';
 import { cursorDataPolicyMessage } from '../cursor/model-data-policy';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { clampThinkingLevelToDeclared } from '@canopy/protocol/thinking';
@@ -772,6 +781,13 @@ export class CursorProvider implements AgentProvider {
             invocableLabels.has(command.id),
           ),
         );
+        // A refusal that lands after the account changed belongs to the old
+        // account and must not revoke the new one's state.
+        const accountGeneration = getCursorAccountGeneration();
+        // Taken when the turn authenticates over ACP, where its refusal is
+        // gathered: an account read that started earlier is older evidence,
+        // and one that starts later is newer.
+        let signInObservation: number | undefined;
         const outcome = await runCursorTurn(
           {
             cwd: opts.cwd,
@@ -798,6 +814,9 @@ export class CursorProvider implements AgentProvider {
             clientName: 'canopy-cursor-chat',
             onContinuation: () => {
               isContinuation = true;
+            },
+            onAuthenticate: () => {
+              signInObservation = beginCursorSignInObservation();
             },
             async allowsNativeLintPaths(paths) {
               const policyKey = currentApproval.policyContextKey?.();
@@ -1380,6 +1399,37 @@ export class CursorProvider implements AgentProvider {
           },
         );
         sessionId = outcome.sessionId;
+        // A refused login revokes the catalog, the discovery cache and the
+        // account read like the picker's discovery does, so Settings and the
+        // picker ask to log in instead of serving cached models.
+        if (
+          outcome.loginRefused &&
+          accountGeneration === getCursorAccountGeneration()
+        ) {
+          const { invalidateCursorModels } = await import('../cursor/models');
+          // Checked again after the await, right before revoking: a sign-in
+          // may have committed meanwhile.
+          if (
+            accountGeneration === getCursorAccountGeneration() &&
+            signInObservation !== undefined
+          ) {
+            settleCursorSignIn(signInObservation, true);
+          }
+          // The observation order decides only the flag. Whenever the login
+          // ends up needing a sign-in, by this refusal or a newer signed-out
+          // read, the account cache and catalog are revoked too.
+          if (
+            accountGeneration === getCursorAccountGeneration() &&
+            peekCursorSignInRequired()
+          ) {
+            forgetCachedCursorAccount(false);
+            // Clears the discovery cache synchronously; only the drain waits.
+            const draining = invalidateCursorModels({ loginRefused: true });
+            initCursorModels([]);
+            broadcastModelRegistryUpdated();
+            await draining;
+          }
+        }
         if (outcome.inheritedContextDelivered && outcome.sessionId)
           await forkContext.delivered(profile, outcome.sessionId);
         // The CLI's settings notice hides which setting: for a model whose

@@ -1,7 +1,10 @@
+import { checkBotTool, type BotToolSources } from './tool-check';
 import { join } from 'node:path';
 import {
   BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
   BOT_APPROVAL_QUERY_DEFINITIONS,
+  type BotToolCheckParams,
+  type BotToolCheckResult,
   type BotApprovalAnswerParams,
   type BotApprovalAnswerResult,
   type BotApprovalClaimParams,
@@ -35,6 +38,7 @@ export const BOT_MODE_EXCEPTIONS_FILE_NAME = 'bot-mode-exceptions.json';
 
 export interface CoreBotsApprovalsModuleOptions {
   readonly dataRoot: string;
+  readonly botTools?: BotToolSources;
   readonly isEnabled: () => boolean;
   readonly refreshEnabled?: () => Promise<boolean>;
   readonly deliverWatcherMessage: (
@@ -53,6 +57,10 @@ export interface CoreBotsApprovalsModuleOptions {
 export interface CoreBotsApprovalsModuleResult {
   readonly module: RuntimeModule;
   readonly store: BotApprovalStore;
+  readonly checkTool: (
+    params: BotToolCheckParams,
+    signal?: AbortSignal,
+  ) => Promise<BotToolCheckResult>;
   readonly notices: BotApprovalNoticeDelivery;
 }
 
@@ -112,6 +120,12 @@ export function createCoreBotsApprovalsModule(
     }
   }
 
+  const checkTool = (
+    params: BotToolCheckParams,
+    signal?: AbortSignal,
+  ): Promise<BotToolCheckResult> =>
+    serve(() => checkBotTool(params, options.botTools, store, signal));
+
   const module = defineRuntimeModule({
     name: 'core.bots.approvals',
     plane: 'core',
@@ -154,6 +168,8 @@ export function createCoreBotsApprovalsModule(
           }),
       },
       instructions: {
+        'core.bots.approvals.checkTool': (params, context) =>
+          checkTool(params, context.signal),
         'core.bots.approvals.resolve': (
           params: BotApprovalResolveParams,
         ): Promise<BotApprovalResolveResult> =>
@@ -192,5 +208,5 @@ export function createCoreBotsApprovalsModule(
       streams: {},
     },
   });
-  return { module, store, notices };
+  return { module, store, notices, checkTool };
 }

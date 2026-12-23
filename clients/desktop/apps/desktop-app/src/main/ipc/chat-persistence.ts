@@ -4,6 +4,7 @@ import {
 } from '../canopy-runtime/daemon-routable-caller';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { chatLifecycleScopeReserved } from '@canopy/desktop-shared/node/agent-host-route/chat-lifecycle';
+import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import { retiredChatScopeReason } from '../lib/retired-chat-scope-guard';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
@@ -511,10 +512,58 @@ export function registerChatPersistenceHandlers(
 
   registerIpcHandler<[ChatArchiveTabRequest], ArchivedChatSummary[]>(
     IPC_CHANNELS.chatArchiveTab,
-    async (_event, req) => {
+    async (event, req) => {
       validateWorktreeChatScope(req.projectId, req.worktreeId);
       assertWritableScope(req.projectId);
       validateId(req.tabId, 'chatId');
+
+      // CAN-9908: under the daemon agent host the archive commits in
+      // core-daemon, which checks main's close-blocking work, tears down the
+      // chat's session and revokes its secrets over its owner channel
+      // (chat-close-owner-responder.ts), as it does for every client.
+      const archiveScope = {
+        projectId: req.projectId,
+        worktreeId: req.worktreeId,
+      };
+      // Only the daemon route asks who the sender is: an archive in this
+      // process must not start refusing a sender main cannot place.
+      const caller =
+        selectAgentHostRoute() === 'daemon'
+          ? runtime?.resolveCaller(event)
+          : undefined;
+      if (
+        runtime &&
+        caller &&
+        (await archiveCommandOnDaemon(event, archiveScope, caller))
+      ) {
+        const result = await dispatchTrustedChatCommand(
+          {
+            schemaVersion: 1,
+            commandId: randomUUID(),
+            ...archiveScope,
+            command: {
+              type: 'chat.archive_tab',
+              tabId: req.tabId,
+              ...(req.unread ? { unread: true } : {}),
+              ...(req.keepSession === true ? { keepSession: true } : {}),
+            },
+          },
+          {
+            ...createChatCommandDispatchOptions(
+              chatStatePortOf(runtime),
+              runtime.dispatcher,
+              caller,
+            ),
+            archiveHost: 'daemon',
+          },
+        );
+        if (
+          result.outcome !== 'applied' &&
+          result.outcome !== 'already_applied'
+        )
+          throw new Error(result.reason ?? 'The chat could not be archived.');
+        return archiveSummaries(req);
+      }
 
       const chatState = getChatStateService();
       await chatState.assertPrimaryTabsUnprotected(

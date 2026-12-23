@@ -18,10 +18,6 @@ import {
   type StoredSecretSlot,
   toStoredSecretValue,
 } from '../lib/stored-secrets';
-import {
-  controllerCredentialFreeUrl,
-  mergeControllerUrl,
-} from '../remote-control/host/controller-remote-urls';
 
 /**
  * CAN-4411 F4: MCP server replies carry stored-secret references in place of
@@ -197,139 +193,8 @@ export function mcpServerSecretResolver(
   );
 }
 
-function resolveRecord(
-  record: Record<string, SecretValueInput> | undefined,
-  resolver: StoredSecretResolver,
-  destination: string,
-): Record<string, string> | undefined {
-  return mapRecord(record, (_key, value) =>
-    resolver.resolve(value, destination),
-  );
-}
-
-/**
- * Replaces every kept value in a save with the value `current` stores. Each
- * one must come from this server and still go to the destination it was
- * stored for: the same URL and OAuth endpoint origins for HTTP servers, the
- * same command, args and configuration args for command servers.
- */
-export function resolveMcpServerInput(
-  serverId: string,
-  next: McpServerDataView,
-  current: McpServerData | undefined,
-): McpServerData {
-  if (!Array.isArray(next.configs)) {
-    throw new Error('Invalid server: configs must be an array');
-  }
-  const resolver = mcpServerSecretResolver(serverId, current);
-  const { headers: headerInputs, oauth, ...definition } = next.definition;
-  const http = httpDestination(next.definition);
-  const headers = resolveRecord(headerInputs, resolver, http);
-  const resolvedOAuth = (): McpServerDefinitionData['oauth'] => {
-    if (oauth === undefined) return undefined;
-    const { clientSecret, ...rest } = oauth;
-    return clientSecret === undefined
-      ? rest
-      : { ...rest, clientSecret: resolver.resolve(clientSecret, http) };
-  };
-  const resolvedOAuthConfig = resolvedOAuth();
-  return {
-    definition: {
-      ...definition,
-      ...(headers !== undefined ? { headers } : {}),
-      ...(resolvedOAuthConfig !== undefined
-        ? { oauth: resolvedOAuthConfig }
-        : {}),
-    },
-    configs: next.configs.map((config): McpServerConfigData => {
-      const destination = configDestination(next.definition, config);
-      const { envVars, extraHeaders, authToken, ...rest } = config;
-      return {
-        ...rest,
-        envVars: resolveRecord(envVars, resolver, destination) ?? {},
-        extraHeaders: resolveRecord(extraHeaders, resolver, destination) ?? {},
-        ...(authToken !== undefined
-          ? { authToken: resolver.resolve(authToken, destination) }
-          : {}),
-      };
-    }),
-  };
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-// Only a controller sees this: tell it where the change can be made.
-export const CONTROLLER_SERVER_URL_CHANGED =
-  "Couldn't save this server. Its saved URLs hold a credential, so change them on the computer you're controlling.";
-
-/**
- * A save a remote-control controller sent (CAN-7082). The controller gets a
- * saved server's URL and OAuth endpoints without their credential parts, so
- * each one it sent back exactly as it got it keeps the value `current`
- * stores, byte for byte. One it changed is refused while the stored value
- * held a credential and the new one carries none of its own: the old
- * credential never goes to a new URL, and silently dropping it would break
- * the connection. A stored URL the controller got as `''` (it fails closed)
- * and left out of the save is kept: an edit form drops an empty field.
- */
-export function mergeControllerServerUrls(
-  next: McpServerDataView,
-  current: McpServerData | undefined,
-): McpServerDataView {
-  const merge = (
-    sent: string | undefined,
-    stored: string | undefined,
-  ): string | undefined => {
-    if (stored === undefined) return sent;
-    if (sent === undefined)
-      return controllerCredentialFreeUrl(stored) === '' ? stored : undefined;
-    const merged = mergeControllerUrl(sent, [stored]);
-    if (merged.kind === 'changed')
-      throw new StoredSecretError(
-        'stored_secret_destination_changed',
-        CONTROLLER_SERVER_URL_CHANGED,
-      );
-    return merged.kind === 'carry' ? merged.value : sent;
-  };
-  const { definition } = next;
-  const stored = current?.definition;
-  const url = merge(definition.url, stored?.url);
-  const oauth =
-    definition.oauth === undefined
-      ? undefined
-      : {
-          ...definition.oauth,
-          ...optionalField(
-            'authorizationUrl',
-            merge(
-              definition.oauth.authorizationUrl,
-              stored?.oauth?.authorizationUrl,
-            ),
-          ),
-          ...optionalField(
-            'tokenUrl',
-            merge(definition.oauth.tokenUrl, stored?.oauth?.tokenUrl),
-          ),
-        };
-  return {
-    ...next,
-    definition: {
-      ...definition,
-      ...optionalField('url', url),
-      ...(oauth !== undefined ? { oauth } : {}),
-    },
-  };
-}
-
-function optionalField<K extends string>(
-  key: K,
-  value: string | undefined,
-): Partial<Record<K, string>> {
-  const field: Partial<Record<K, string>> = {};
-  if (value !== undefined) field[key] = value;
-  return field;
 }
 
 /**

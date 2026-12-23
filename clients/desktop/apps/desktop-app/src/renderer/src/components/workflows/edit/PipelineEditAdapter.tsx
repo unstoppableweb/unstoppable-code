@@ -186,20 +186,24 @@ function PipelineNameEditor({
     );
   }
   return (
-    <ControlButton
-      type="button"
-      onClick={(): void => {
-        nameBeforeEdit.current = name;
-        typedName.current = name;
-        setEditing(true);
-      }}
-      aria-label={`Rename ${label}`}
-      // Capped at the heading's width, so a long name ends in an ellipsis
-      // instead of running under the save state and the actions.
-      presentation="workflow-rename"
-    >
-      {label}
-    </ControlButton>
+    // The mask covers the button's accessible name too.
+    <span className={`flex min-w-0 max-w-full ${REPLAY_MASK_CLASS}`}>
+      <ControlButton
+        type="button"
+        onClick={(): void => {
+          nameBeforeEdit.current = name;
+          typedName.current = name;
+          setEditing(true);
+        }}
+        aria-label={`Rename ${label}`}
+        // Capped at the heading's width, so a long name ends in an ellipsis
+        // instead of running under the save state and the actions.
+        presentation="mcp-card-title"
+        appearance={{ text: 'inherit', overflow: 'truncate' }}
+      >
+        {label}
+      </ControlButton>
+    </span>
   );
 }
 

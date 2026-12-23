@@ -1,5 +1,4 @@
-import { ControlButton } from '@canopy/ui-shared/components';
-import { WorktreeApplyControlSurface } from '@canopy/ui-shared/components';
+import { SplitButton } from '@canopy/ui-shared/primitives';
 import { Stack, Heading, Surface } from '@canopy/ui-shared/components';
 import {
   Button,
@@ -37,7 +36,6 @@ import {
   RocketLaunchIcon,
   Link as AppCatalogLink,
   QuestionMarkIcon as AppCatalogQuestionMarkIcon,
-  ChevronDownMediumIcon as AppCatalogChevronDownMediumIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { workspaceHealthIssueClassName } from './workspace-health-styles';
@@ -394,45 +392,48 @@ export function AddToWorktreeActionControls({
   }
 
   const canChooseExisting = !sourceInspectWorktreeId && worktrees.length > 0;
+  const applyLabel = (
+    <>
+      {feedback.phase === 'applying' && <LoadingSpinner />}
+      {buttonLabel}
+    </>
+  );
 
   return (
     <div className="relative">
-      <WorktreeApplyControlSurface>
-        <ControlButton
-          type="button"
+      {canChooseExisting ? (
+        <SplitButton
+          ref={existingTriggerRef}
+          variant="primary"
+          size="sm"
+          disabled={disabled}
+          onClick={() => onAddToWorktree({ mode: 'new' })}
+          menuLabel="Select an existing worktree"
+          menuKind="listbox"
+          menuOpen={existingDropdownOpen}
+          onMenuToggle={() =>
+            onExistingDropdownOpenChange(!existingDropdownOpen)
+          }
+          menuTestId="add-to-existing-worktree-trigger"
+        >
+          {applyLabel}
+        </SplitButton>
+      ) : (
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={disabled}
           onClick={() =>
             onAddToWorktree(
               sourceInspectWorktreeId
-                ? {
-                    mode: 'existing',
-                    worktreeId: sourceInspectWorktreeId,
-                  }
+                ? { mode: 'existing', worktreeId: sourceInspectWorktreeId }
                 : { mode: 'new' },
             )
           }
-          disabled={disabled}
-          presentation="worktree-apply"
-          appearance={Boolean(sourceInspectWorktreeId)}
         >
-          {feedback.phase === 'applying' && <LoadingSpinner />}
-          {buttonLabel}
-        </ControlButton>
-        {canChooseExisting && (
-          <ControlButton
-            ref={existingTriggerRef}
-            type="button"
-            onClick={() => onExistingDropdownOpenChange(!existingDropdownOpen)}
-            disabled={disabled}
-            aria-label="Select an existing worktree"
-            aria-haspopup="listbox"
-            aria-expanded={existingDropdownOpen}
-            data-testid="add-to-existing-worktree-trigger"
-            presentation="worktree-apply-menu"
-          >
-            <AppCatalogChevronDownMediumIcon size="sm" />
-          </ControlButton>
-        )}
-      </WorktreeApplyControlSurface>
+          {applyLabel}
+        </Button>
+      )}
       {canChooseExisting && (
         <Picker
           open={existingDropdownOpen}

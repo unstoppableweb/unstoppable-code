@@ -7,8 +7,11 @@
  * Delete. Presentational: hosts pass what they read and the writes they
  * already have.
  */
-import { useRef, useState, type JSX, type ReactNode } from 'react';
-import type { BotScheduleRow } from '@canopy/protocol/bots/bot-schedules';
+import { Fragment, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  botScheduleIsOn,
+  type BotScheduleRow,
+} from '@canopy/protocol/bots/bot-schedules';
 import {
   BOT_TRIGGER_EVENT_KINDS,
   botTriggerEventChange,
@@ -28,6 +31,7 @@ import {
   Heading,
   Menu,
   MenuItem,
+  StatusLabel,
   ToggleSwitch,
   Tooltip,
 } from '@canopy/ui-shared/components';
@@ -100,7 +104,8 @@ export interface BotTriggerRow {
    * name, project names); then `masked` is set and both show only masked.
    */
   readonly title: string;
-  readonly detail: string;
+  /** A schedule's wait the person must act on takes the attention ink. */
+  readonly detail: ReactNode;
   readonly masked?: boolean;
   /**
    * The row's name in labels and the Delete confirm, never the person's own
@@ -195,20 +200,27 @@ export function botTriggerRows(input: {
       : null;
   const actions = input.scheduleActions;
   for (const schedule of input.schedules ?? []) {
-    const on =
-      schedule.status.kind === 'on' ||
-      schedule.status.kind === 'waiting-for-usage-limit';
     const next =
       schedule.nextRunAt === undefined
         ? ''
         : formatNextRun(Date.parse(schedule.nextRunAt), input.now);
+    // CAN-5727: a schedule held for credits says so in the attention ink.
     const detail = [
       schedule.name,
+      schedule.status.kind === 'waiting-for-credits' ? (
+        <StatusLabel key="credits" tone="attention">
+          {BOT_SCHEDULES_COPY.waitingForCredits}
+        </StatusLabel>
+      ) : null,
       next === '' ? null : BOT_SCHEDULES_COPY.next(next),
       foreignZone,
     ]
-      .filter((part): part is string => part !== null)
-      .join(' · ');
+      .filter((part): part is NonNullable<typeof part> => part !== null)
+      .flatMap((part, index) =>
+        index === 0
+          ? [part]
+          : [<Fragment key={`sep-${String(index)}`}> · </Fragment>, part],
+      );
     const words = scheduleWords(schedule);
     rows.push({
       id: `schedule-${schedule.id}`,
@@ -218,7 +230,7 @@ export function botTriggerRows(input: {
       name: words ?? BOT_TRIGGERS_TABLE_COPY.schedule,
       detail,
       masked: true,
-      on,
+      on: botScheduleIsOn(schedule.status),
       busy: input.pendingScheduleIds?.has(schedule.id) === true,
       ...(actions === undefined
         ? {}

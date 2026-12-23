@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { app } from 'electron';
 import { pipelineCloudRunsFromManifest } from '@canopy/app-core';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonCloudRuns } from '@canopy/core-runtime/node/cloud-account/activation';
 import {
   CanopyClientError,
   createCanopyClient,
@@ -266,12 +267,18 @@ let cached: {
  * false.
  */
 export function readPipelineCloudRunsAvailability(
-  source: CloudPipelineRunCalls = productionCalls(),
+  source?: CloudPipelineRunCalls,
   now: number = Date.now(),
 ): Promise<PipelineCloudRunsAvailability> {
+  // CAN-9910: with daemon Cloud custody, core-daemon asks the hosted web
+  // core on its own Cloud account (core.pipeline.cloudRuns.availability.get)
+  // and keeps the answer per account and credential generation, so a
+  // sign-in or switch is read at once; main keeps no copy. E2E builds
+  // without it, and an injected source, read the manifest here.
+  if (source === undefined && daemonCloudRuns) return readDaemonAvailability();
   if (cached !== null && now - cached.at < AVAILABILITY_TTL_MS)
     return cached.answer;
-  const answer = source
+  const answer = (source ?? productionCalls())
     .manifest()
     .then((operations) => ({
       pipelineCloudRuns:
@@ -284,6 +291,19 @@ export function readPipelineCloudRunsAvailability(
     });
   cached = { at: now, answer };
   return answer;
+}
+
+/** Fails closed: any refusal or outage reads as no cloud runs. */
+async function readDaemonAvailability(): Promise<PipelineCloudRunsAvailability> {
+  try {
+    const { pipelineShareTargetsDaemon } =
+      await import('./daemon-share-targets-route');
+    const { pipelineCloudRuns } =
+      await pipelineShareTargetsDaemon.cloudRunsAvailability();
+    return { pipelineCloudRuns };
+  } catch {
+    return { pipelineCloudRuns: false };
+  }
 }
 
 /**

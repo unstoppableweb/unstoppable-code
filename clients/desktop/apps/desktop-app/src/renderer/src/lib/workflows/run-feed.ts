@@ -394,6 +394,8 @@ const FAILURE_REASON_DETAIL: Readonly<
   memory_pressure: "Couldn't start: memory was low",
   service_unavailable:
     "Couldn't start: the app's background service wasn't running",
+  // CAN-5727: the schedule now waits for credits instead of running again.
+  no_credits: "Couldn't finish: out of credits",
 };
 
 function describeMissed(run: ScheduledActivityRun): string {

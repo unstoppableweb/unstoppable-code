@@ -308,6 +308,15 @@ const BACKGROUND_SERVICE_STATUS_SHAPE = {
   settingsHeld: z.literal(true).optional(),
   operationTrackingLost: z.literal(true).optional(),
   /**
+   * The service runs on its own and answers with that computer's own Claude
+   * login, until it exits (CAN-10760). Advisory like `settingsHeld`.
+   */
+  ownLogin: z.literal(true).optional(),
+  /** Random dismissal key, unrelated to the account or the machine. */
+  chatNoticeId: z.string().uuid().optional(),
+  /** Chats route to the service, but it cannot run Claude turns on this OS. */
+  serviceChatsUnavailable: z.literal(true).optional(),
+  /**
    * With `reason` `security_policy_blocked`: the security software found on
    * the computer, if any. Without `securityToolCertain`, it only appears to
    * be what blocked the service.
@@ -357,6 +366,9 @@ const RemoteBackgroundServiceStatusSchema = z.object({
   backupWarning: z.string().optional(),
   settingsHeld: z.unknown().optional(),
   operationTrackingLost: z.unknown().optional(),
+  ownLogin: z.unknown().optional(),
+  chatNoticeId: z.unknown().optional(),
+  serviceChatsUnavailable: z.unknown().optional(),
   securityTools: z.unknown().optional(),
   securityToolCertain: z.unknown().optional(),
   securityPolicyLikely: z.unknown().optional(),
@@ -427,7 +439,9 @@ export function projectRemoteBackgroundService(
   return status.state === 'unavailable' ||
     status.backupWarning !== undefined ||
     status.settingsHeld === true ||
-    status.operationTrackingLost === true
+    status.operationTrackingLost === true ||
+    status.ownLogin === true ||
+    status.serviceChatsUnavailable === true
     ? status
     : undefined;
 }
@@ -463,11 +477,15 @@ export function readRemoteBackgroundService(
     backupWarning,
     settingsHeld,
     operationTrackingLost,
+    ownLogin,
+    chatNoticeId,
+    serviceChatsUnavailable,
     securityTools,
     securityToolCertain,
     securityPolicyLikely,
     ...status
   } = parsed.data;
+  const noticeId = z.string().uuid().safeParse(chatNoticeId);
   const knownSecurityTools = readRemoteSecurityTools(securityTools);
   const knownLaunch = readRemoteLaunchFacts(launch);
   const knownReason = UnreachableReasonSchema.safeParse(reason);
@@ -491,6 +509,11 @@ export function readRemoteBackgroundService(
       }),
     ...(settingsHeld === true && { settingsHeld }),
     ...(operationTrackingLost === true && { operationTrackingLost }),
+    ...((ownLogin === true || serviceChatsUnavailable === true) &&
+      noticeId.success && { chatNoticeId: noticeId.data }),
+    ...(serviceChatsUnavailable === true
+      ? { serviceChatsUnavailable }
+      : ownLogin === true && { ownLogin }),
     ...(knownSecurityTools !== undefined && {
       securityTools: knownSecurityTools,
     }),

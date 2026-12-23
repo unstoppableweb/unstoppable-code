@@ -1,5 +1,8 @@
-import type { PanelCollapseEdge } from '../../panels/registry-types';
-import type { Grid } from '../../panels/grid';
+import type {
+  PanelCollapseEdge,
+  PanelRootDropEdge,
+} from '../../panels/registry-types';
+import type { Box, Grid } from '../../panels/grid';
 import type { PanelLeafView } from '../../panels/grid-leaf-adapter';
 
 /**
@@ -35,6 +38,12 @@ export interface PanelGridController {
    * stable across mutations is what keeps group content from remounting.
    */
   getLeafElement(groupId: string): HTMLElement | null;
+  /** The resulting grid cell, or null if docking here would change nothing. */
+  readonly projectEdgeDrop?: (
+    target: string | null,
+    edge: PanelRootDropEdge,
+    movingGroup?: string,
+  ) => Box | null;
   /** Only maximal compact subtrees, resolved against the current engine tree. */
   getCollapsedBranches?(): readonly {
     groupIds: readonly string[];

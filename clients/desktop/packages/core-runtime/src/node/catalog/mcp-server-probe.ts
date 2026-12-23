@@ -29,6 +29,7 @@ import type {
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import {
   computeMcpToolsSourceFingerprint,
+  withoutLegacyMcpToolsCacheEntries,
   type FindMcpAccountConnection,
 } from './mcp-server-fingerprint';
 import {
@@ -970,6 +971,36 @@ export interface McpServerProbeServiceOptions {
   readonly accountMcpProbe?: McpAccountProbePort;
 }
 
+/** A server file as a probe read it, with the routing it resolves to. */
+interface RoutedServer {
+  readonly server: McpServerData;
+  readonly indexEntry?: Pick<
+    McpServerIndexEntry,
+    'scope' | 'authHandler' | 'accountConnectionId'
+  >;
+  /** HTTP servers only. */
+  readonly handler?: McpHttpAuthHandler;
+}
+
+interface ResolvedProbeDefinition {
+  /** The definition and config as the file holds them: what fingerprints hash. */
+  baseDefinition: McpServerDefinitionData;
+  baseConfig?: McpServerConfigData;
+  definition: McpServerDefinitionData;
+  envVars: Record<string, string>;
+  config?: McpServerConfigData;
+  send?: McpAccountProbeSend;
+  /**
+   * The account and credential generation an account route was resolved
+   * under: its health's owner, and the custody its result must still match.
+   */
+  probedCustody?: McpAccountProbeCustody;
+  /** The account connection an account route probes. */
+  accountConnectionId?: string;
+  /** That connection's settings revision, as the route read them. */
+  accountConnectionRevision?: string;
+}
+
 export class McpServerProbeService {
   /**
    * `accountId` tags an account-handler probe's result (CAN-10372); see
@@ -1109,48 +1140,39 @@ export class McpServerProbeService {
     serverId: string,
     configId?: string,
     account?: { readonly expectedAccountId?: string; signal?: AbortSignal },
-  ): Promise<{
-    baseDefinition: McpServerDefinitionData;
-    definition: McpServerDefinitionData;
-    envVars: Record<string, string>;
-    config?: McpServerConfigData;
-    send?: McpAccountProbeSend;
-    /**
-     * The account and credential generation an account route was resolved
-     * under: its health's owner, and the custody its result must still match.
-     */
-    probedCustody?: McpAccountProbeCustody;
-    /** The account connection an account route probes. */
-    accountConnectionId?: string;
-    /** That connection's settings revision, as the route read them. */
-    accountConnectionRevision?: string;
-  }> {
-    const file = await this.repository.readServerRaw(serverId);
-    const { definition, configs } = file.server;
-    const config = configId
-      ? configs.find((candidate) => candidate.id === configId)
-      : (configs.find((candidate) => candidate.enabled) ?? configs[0]);
+  ): Promise<ResolvedProbeDefinition> {
+    const selectConfig = (
+      configs: readonly McpServerConfigData[],
+    ): McpServerConfigData | undefined =>
+      configId
+        ? configs.find((candidate) => candidate.id === configId)
+        : (configs.find((candidate) => candidate.enabled) ?? configs[0]);
     // CAN-10372: an account-handler server is probed only through its Cloud
     // MCP proxy route, as main's temporary route did; never its raw upstream.
-    const indexEntry =
-      definition.type === 'http'
-        ? await this.repository.readAccountRoutingEntry(definition.id)
-        : undefined;
-    const handler =
-      definition.type === 'http'
-        ? getMcpHttpAuthDefault(
-            definition,
-            indexEntry,
-            await this.repository.readDefaultHttpAuthHandler(),
-          )
-        : undefined;
-    // A bound caller asked for an account probe: main routed it as one, so
-    // a handler this file resolves otherwise (main acting on a preference
-    // not stored here yet) refuses before any stored credential is merged
-    // or the raw upstream contacted. A retry routes it afresh.
-    if (account?.expectedAccountId !== undefined && handler !== 'account')
-      throw new McpAccountProbeRefusedError(MCP_ACCOUNT_PROBE_REROUTED_MESSAGE);
-    if (handler === 'account') {
+    const readRouted = async (): Promise<RoutedServer> => {
+      const { server } = await this.repository.readServerRaw(serverId);
+      if (server.definition.type !== 'http') return { server };
+      const indexEntry = await this.repository.readAccountRoutingEntry(
+        server.definition.id,
+      );
+      const handler = getMcpHttpAuthDefault(
+        server.definition,
+        indexEntry,
+        await this.repository.readDefaultHttpAuthHandler(),
+      );
+      return indexEntry === undefined
+        ? { server, handler }
+        : { server, indexEntry, handler };
+    };
+    // CAN-10372: the proxy route sends no stored value, so it never waits on
+    // the vault. Config headers and OAuth never reach the proxy (main's
+    // parity).
+    const probeThroughAccount = async ({
+      server,
+      indexEntry,
+    }: RoutedServer): Promise<ResolvedProbeDefinition> => {
+      const baseDefinition = server.definition;
+      const config = selectConfig(server.configs);
       if (!config)
         throw new McpAccountProbeRefusedError(
           MCP_ACCOUNT_PROBE_CONFIG_REQUIRED_MESSAGE,
@@ -1161,8 +1183,8 @@ export class McpServerProbeService {
         );
       const route = await this.accountMcpProbe.resolve(
         {
-          ...(definition.curated?.key !== undefined
-            ? { curatedKey: definition.curated.key }
+          ...(baseDefinition.curated?.key !== undefined
+            ? { curatedKey: baseDefinition.curated.key }
             : {}),
           ...(indexEntry?.accountConnectionId !== undefined
             ? { accountConnectionId: indexEntry.accountConnectionId }
@@ -1182,10 +1204,10 @@ export class McpServerProbeService {
           route.signInRequired === true,
         );
       return {
-        baseDefinition: definition,
-        // Config headers and OAuth never reach the proxy (main's parity).
+        baseDefinition,
+        baseConfig: config,
         definition: {
-          ...definition,
+          ...baseDefinition,
           url: route.url,
           headers: undefined,
           oauth: undefined,
@@ -1201,15 +1223,38 @@ export class McpServerProbeService {
         accountConnectionId: route.connectionId,
         accountConnectionRevision: route.connectionRevision,
       };
-    }
+    };
+    const first = await readRouted();
+    // A bound caller asked for an account probe: main routed it as one, so
+    // a handler this file resolves otherwise (main acting on a preference
+    // not stored here yet) refuses before any stored credential is merged
+    // or the raw upstream contacted. A retry routes it afresh.
+    if (account?.expectedAccountId !== undefined && first.handler !== 'account')
+      throw new McpAccountProbeRefusedError(MCP_ACCOUNT_PROBE_REROUTED_MESSAGE);
+    if (first.handler === 'account') return probeThroughAccount(first);
+    // Requests are built from the vault's values (CAN-10581 M-1c-1).
+    const merge = await this.repository.readRawSecretsMerger(account?.signal);
+    // The read may have waited behind a save: build from the file and its
+    // routing as they are now, never the structure that save replaced.
+    const routed = await readRouted();
+    // A caller gone by then starts no probe.
+    account?.signal?.throwIfAborted();
+    // Rerouted while the read waited; only an unbound caller gets here.
+    if (routed.handler === 'account') return probeThroughAccount(routed);
+    // Fingerprints hash the file as read (CAN-10581 M-1c-1).
+    const baseDefinition = routed.server.definition;
+    const baseConfig = selectConfig(routed.server.configs);
+    const { definition, configs } = merge(serverId, routed.server);
+    const config = selectConfig(configs);
     if (!config) {
       if (configId) {
         throw new McpConfigNotFoundError('config');
       }
-      return { baseDefinition: definition, definition, envVars: {} };
+      return { baseDefinition, definition, envVars: {} };
     }
     return {
-      baseDefinition: definition,
+      baseDefinition,
+      ...(baseConfig ? { baseConfig } : {}),
       definition: mergeConfigIntoDefinition(definition, config),
       envVars: config.envVars,
       config,
@@ -1275,7 +1320,11 @@ export class McpServerProbeService {
   ): Promise<void> {
     const filePath = this.repository.toolsCachePath();
     const runLocked = async (): Promise<void> => {
-      const cache = await this.readToolsCache();
+      const read = await this.readToolsCache();
+      const cache: ToolsCacheFile = {
+        version: 1,
+        entries: withoutLegacyMcpToolsCacheEntries(read.entries),
+      };
       cache.entries[`${serverId}:${configId}`] = {
         tools: [...entry.tools],
         discoveredAt: entry.discoveredAt,
@@ -2312,6 +2361,7 @@ export class McpServerProbeService {
     const {
       definition: def,
       baseDefinition,
+      baseConfig,
       config,
       envVars,
       send,
@@ -2349,17 +2399,17 @@ export class McpServerProbeService {
     // writes that entry, under its own fingerprint (CAN-10372).
     if (
       result.success &&
-      config &&
+      baseConfig &&
       result.tools &&
       probedCustody === undefined
     ) {
       try {
-        await this.writeToolsCacheEntry(serverId, config.id, {
+        await this.writeToolsCacheEntry(serverId, baseConfig.id, {
           tools: result.tools,
           discoveredAt: new Date().toISOString(),
           sourceFingerprint: await this.computeToolsSourceFingerprint(
             baseDefinition,
-            config,
+            baseConfig,
             'missing',
             signal,
           ),
@@ -2680,6 +2730,7 @@ export class McpServerProbeService {
 
   async listDetected(
     selections: CatalogMcpServerDetectedSelections,
+    signal?: AbortSignal,
   ): Promise<CatalogMcpServerDetectedListResult> {
     const warnings: string[] = [];
     const defaultHandler = await this.repository.readDefaultHttpAuthHandler();
@@ -2727,8 +2778,15 @@ export class McpServerProbeService {
       }
     }
 
+    // With the vault's values (CAN-10581 M-1c-1), its document read once and
+    // first: the read may wait behind a save, so every file is read after it.
+    const withSecrets =
+      standaloneRefs.size > 0
+        ? await this.repository.readRawSecretsMerger(signal)
+        : (_id: string, server: McpServerData): McpServerData => server;
     const servers: CatalogDetectedMcpServerInfo[] = [];
     for (const ref of standaloneRefs.values()) {
+      signal?.throwIfAborted();
       let file;
       try {
         file = await this.repository.readServerRaw(ref.serverId);
@@ -2736,14 +2794,13 @@ export class McpServerProbeService {
         warnings.push(`MCP server "${ref.serverId}" could not be loaded.`);
         continue;
       }
-      const config = file.server.configs.find(
-        (entry) => entry.id === ref.configId,
-      );
+      const server = withSecrets(ref.serverId, file.server);
+      const config = server.configs.find((entry) => entry.id === ref.configId);
       if (!config) {
         warnings.push(`MCP server "${ref.serverId}" could not be loaded.`);
         continue;
       }
-      const definition = file.server.definition;
+      const definition = server.definition;
       const indexEntry = await this.repository.readAccountIndexEntry(
         definition.id,
       );

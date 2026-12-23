@@ -41,11 +41,21 @@ import {
   type FilePreviewResponse,
 } from '@canopy/desktop-shared/types';
 import type * as ResolveWorktree from '../../lib/resolve-worktree';
+import type * as TerminalTranscriptRoute from '../../canopy-runtime/daemon-chat-terminal-transcript-route';
 import type * as AtomicFile from '../../lib/atomic-file';
 import type * as SessionManager from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 type Handler = (event: unknown, request: unknown) => unknown;
 const handlers = new Map<string, Handler>();
+// CAN-6995: the terminal transcript sync case runs on a host that keeps
+// chats in process (its IN_PROCESS_CHAT_ROWS fixture), so the sync stays on
+// main's own path rather than the daemon route the compiled rows select.
+jest.mock('../../canopy-runtime/daemon-chat-terminal-transcript-route', () => ({
+  ...jest.requireActual<typeof TerminalTranscriptRoute>(
+    '../../canopy-runtime/daemon-chat-terminal-transcript-route',
+  ),
+  routesTerminalTranscriptToDaemon: (): boolean => false,
+}));
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
     handlers.set(channel, handler);
@@ -167,6 +177,13 @@ import {
   type ChatSecretScope,
 } from '../chat-secret-store';
 import { secretSafePromptSuggestion } from '../prompt-suggestion';
+import {
+  registerWorkspaceTypes,
+  resetWorkspaceRegistry,
+} from '../../lib/workspace-registry';
+import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
+import { ContentLineageUnavailableError } from '../content-lineage';
+import { noteSenderContentShared } from '../../agent-messaging/sender-lineage';
 import { agentSecretUseTools } from '../secret-tool-runtime';
 import { isRunWithSecretsSupported } from '../feature-gate';
 import { stopRunningSecretCommands } from '../running-commands';
@@ -192,6 +209,9 @@ import {
 import { ChatSecretStorageBackstop } from '../storage-redaction';
 import { quoteDotenvValue, secretsFileText } from '../secrets-file-format';
 import { writePrivateFileAtomically } from '../private-file';
+import type { WorkerFilesystemDocumentBytesReadResult } from '@canopy/protocol/canopy-core';
+import { readFilesystemDocumentBytesChunk } from '@canopy/core-runtime/node';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { registerFilePreviewHandlers } from '../../ipc/file-preview';
@@ -224,6 +244,19 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 import { isCanopyAuthFailureEventData } from '@canopy/protocol/auth-recovery';
 import { RemoteControlFileReadRangeReplySchema } from '@canopy/protocol/remote-control/file-read-range';
+import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
+import { resetChatStateServiceForTests } from '../../services/chat-state-service';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+
+/**
+ * The compiled rows less the two chat writer rows, as a host that keeps chats
+ * in process reads them: Electron main writes its own chats.
+ */
+const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
+  ({ id }) =>
+    !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
+);
 import {
   isAiCreditsNoBillingSourceEventData,
   isAiCreditsRoutingStatusEventData,
@@ -999,8 +1032,9 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     const never = { ...scope, chatId: 'chat-never' };
     expect(timed.valuesForgotten(never)).toBe(false);
     expect(await secretSafeTaskOutput(page, undefined, never)).toEqual(page);
-    // A next prompt suggestion is withheld in every chat while any chat's
-    // values were forgotten lately: a fork may still hold one in context.
+    // A next prompt suggestion is withheld in every chat of the worktree
+    // while one's values were forgotten lately: a fork may still hold one in
+    // context (CAN-10777).
     expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBeNull();
     expect(await secretSafeTaskOutput(page, undefined, {})).toEqual({
       status: 'not_found',
@@ -4966,14 +5000,36 @@ describe('file downloads for phones (file:read-range)', () => {
       rootMap: new Map([['repo', fileRoot]]),
     });
     registerFilePreviewHandlers(
-      createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
-      () => ({
-        principalId: 'local',
-        clientInstanceId: 'remote-bridge:7',
-        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-        interfaceKind: 'desktop',
-        grants: ['worker.filesystem.read'],
+      createDesktopRuntime({
+        shutdownTimeoutMs: 1_000,
+        // Exercise the real byte reader with this secret store's fixture.
+        // The route suite separately exercises lease and catalog admission.
+        daemonDocumentBytesRoute: () => ({
+          readDocumentBytesChunk: async (
+            params,
+            { caller },
+            { sender },
+          ): Promise<WorkerFilesystemDocumentBytesReadResult> => {
+            expect(caller.clientInstanceId).toBe(`remote-bridge:${sender.id}`);
+            expect(params.maxFileBytes).toBe(100 * MiB);
+            return (
+              await readFilesystemDocumentBytesChunk({
+                ...params,
+                roots: [
+                  { id: fileRoot.repoId, absolutePath: fileRoot.absolutePath },
+                ],
+              })
+            ).result;
+          },
+          readDocumentBytes: (): Promise<never> =>
+            Promise.reject(new Error('Unexpected whole-file read')),
+          dispose: (): void => undefined,
+        }),
       }),
+      () =>
+        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 7 }, [
+          'worker.filesystem.read',
+        ]),
     );
   });
 
@@ -5011,6 +5067,19 @@ describe('file downloads for phones (file:read-range)', () => {
     await expect(range(path, payload.length, version)).resolves.toMatchObject({
       kind: 'bytes',
       returnedBytes: 0,
+    });
+  });
+
+  it('returns changed when the pinned version no longer matches', async () => {
+    const path = join(realpathSync(root), 'download.bin');
+    writeFileSync(path, 'before');
+    const first = RemoteControlFileReadRangeReplySchema.parse(
+      await range(path, 0),
+    );
+    if (first.kind !== 'bytes') throw new Error('Expected the first range');
+    writeFileSync(path, 'after');
+    await expect(range(path, 1, first.version)).resolves.toEqual({
+      kind: 'changed',
     });
   });
 
@@ -5788,6 +5857,13 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     };
     const dataDir = process.env.CANOPY_DATA_DIR;
     process.env.CANOPY_DATA_DIR = join(dir, 'data');
+    // CAN-6995: main's terminal transcript sync reads and writes the chat
+    // through main's chat state, which exists only on a host that keeps
+    // chats in process; the compiled rows refuse its construction.
+    const chats = createChatStateServiceFixture({
+      ownershipRows: IN_PROCESS_CHAT_ROWS,
+    });
+    resetChatStateServiceForTests(chats.service);
     try {
       // The CLI's own log, read as hooks fire: the failed Edit's call comes
       // in one sync and its result in the next, after a line caught half
@@ -5955,6 +6031,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         .sort((a, b) => b - a);
       expect([helper, step]).toEqual([sdk.length * 2, loop.length]);
     } finally {
+      resetChatStateServiceForTests();
+      await chats.dispose();
       if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = dataDir;
     }
@@ -6182,5 +6260,825 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = dataDir;
     }
+  });
+});
+
+describe('next prompt suggestions and forgotten values (CAN-10777)', () => {
+  const elsewhere: ChatSecretScope = {
+    projectId: 'project-2',
+    worktreeId: 'worktree-2',
+    chatId: 'chat-elsewhere',
+  };
+
+  // Code projects: their worktrees are separate checkouts.
+  beforeEach(() => {
+    registerWorkspaceTypes(
+      new Map([
+        ['project-1', 'single-repo'],
+        ['project-2', 'single-repo'],
+        ['project-cowork', 'cowork'],
+      ]),
+    );
+  });
+  afterEach(() => {
+    resetWorkspaceRegistry();
+  });
+
+  it('withholds it across a Cowork project, whose work entries share a folder, and a project of unknown type', async () => {
+    const now = 1_000_000;
+    const cowork = storeAt('lineage-cowork', { now: () => now });
+    setChatSecretStoreForTests(cowork);
+    const entry = {
+      projectId: 'project-cowork',
+      worktreeId: 'entry-1',
+      chatId: 'chat-entry-1',
+    };
+    await cowork.put(entry, { API_TOKEN: CANARY });
+    await cowork.endChat(entry);
+    expect(
+      await secretSafePromptSuggestion(
+        { ...entry, worktreeId: 'entry-2', chatId: 'chat-entry-2' },
+        'Now ship it',
+      ),
+    ).toBeNull();
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    const unknown = storeAt('lineage-unknown-type', { now: () => now });
+    setChatSecretStoreForTests(unknown);
+    const unregistered = {
+      projectId: 'project-unregistered',
+      worktreeId: 'worktree-a',
+      chatId: 'chat-a',
+    };
+    await unknown.put(unregistered, { API_TOKEN: CANARY });
+    await unknown.endChat(unregistered);
+    expect(
+      await secretSafePromptSuggestion(
+        { ...unregistered, worktreeId: 'worktree-b', chatId: 'chat-b' },
+        'Now ship it',
+      ),
+    ).toBeNull();
+  });
+
+  it("offers a suggestion in a chat no forgotten chat's context reached", async () => {
+    const now = 1_000_000;
+    const timed = storeAt('lineage-unrelated', { now: () => now });
+    setChatSecretStoreForTests(timed);
+    await timed.put(scope, { API_TOKEN: CANARY });
+    await timed.endChat(scope);
+    expect(await secretSafePromptSuggestion(scope, 'Now ship it')).toBeNull();
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    // Across a restart too.
+    const restarted = storeAt('lineage-unrelated', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+  });
+
+  it('withholds it in every chat a forgotten value can reach: its worktree, its id elsewhere, and wherever its scope sent content', async () => {
+    let now = 1_000_000;
+    const timed = storeAt('lineage-reach', { now: () => now });
+    setChatSecretStoreForTests(timed);
+    await timed.put(scope, { API_TOKEN: CANARY });
+    // A fork, or a restore under a new id, stays in the worktree; so does a
+    // file the chat wrote in its checkout.
+    const fork = { ...scope, chatId: 'chat-fork' };
+    // A moved chat keeps its id in another worktree.
+    const moved = { ...scope, worktreeId: 'worktree-moved' };
+    const sibling = { ...scope, worktreeId: 'worktree-sibling', chatId: 'x' };
+    await timed.endChat(scope);
+    expect(await secretSafePromptSuggestion(fork, 'Now ship it')).toBeNull();
+    expect(await secretSafePromptSuggestion(moved, 'Now ship it')).toBeNull();
+    // Another worktree of the project, no content sent: offered.
+    expect(await secretSafePromptSuggestion(sibling, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    // Content from the scope went to another chat (a copy into another
+    // worktree, a send, a read of its transcript): every chat is withheld,
+    // across a restart, and a scope holding nothing writes no mark.
+    await timed.noteContentShared({ projectId: 'project-quiet' });
+    expect(
+      existsSync(join(dir, 'lineage-reach', 'chat-secrets-lineage.json')),
+    ).toBe(true);
+    const before = readFileSync(
+      join(dir, 'lineage-reach', 'chat-secrets-lineage.json'),
+      'utf8',
+    );
+    expect(before).not.toContain('project-quiet');
+    await timed.noteContentShared({
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    });
+    expect(
+      readFileSync(
+        join(dir, 'lineage-reach', 'chat-secrets-lineage.json'),
+        'utf8',
+      ),
+    ).not.toContain(CANARY);
+    expect(await secretSafePromptSuggestion(sibling, 'Now ship it')).toBeNull();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    const restarted = storeAt('lineage-reach', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // A whole project's content (a chat search) reaches its worktrees' losses,
+    // and a moved chat's mark follows its id.
+    const searched = storeAt('lineage-project', { now: () => now });
+    setChatSecretStoreForTests(searched);
+    await searched.put(moved, { API_TOKEN: CANARY });
+    await searched.endChat(moved);
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    await searched.noteContentShared({ projectId: scope.projectId });
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    const byId = storeAt('lineage-chat-id', { now: () => now });
+    setChatSecretStoreForTests(byId);
+    await byId.put(moved, { API_TOKEN: CANARY });
+    await byId.endChat(moved);
+    await byId.noteContentShared({
+      projectId: 'project-new-home',
+      worktreeId: 'worktree-new-home',
+      chatId: moved.chatId,
+    });
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // The window ends with the loss's seven days.
+    now += CHAT_SECRET_TTL_MS + 1;
+    setChatSecretStoreForTests(restarted);
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+  });
+
+  it("withholds it in every chat when a loss can't be traced", async () => {
+    let now = 1_000_000;
+    // A value given before lineage tracking began: a store an earlier
+    // release wrote, without this tracking's mark.
+    const old = storeAt('lineage-untracked', { now: () => now });
+    await old.put(scope, { API_TOKEN: CANARY });
+    const file = join(dir, 'lineage-untracked', 'chat-secrets.json');
+    const written = readFileSync(file, 'utf8');
+    const earlier = written.replace(/"lineage":\d+,/, '');
+    expect(earlier).not.toBe(written);
+    writeFileSync(file, earlier);
+    now += 1;
+    const upgraded = storeAt('lineage-untracked', { now: () => now });
+    setChatSecretStoreForTests(upgraded);
+    await upgraded.ensureLoaded();
+    // Stamped with the new start, so the next load doesn't restart again.
+    const lineage: unknown = JSON.parse(
+      readFileSync(
+        join(dir, 'lineage-untracked', 'chat-secrets-lineage.json'),
+        'utf8',
+      ),
+    );
+    expect(lineage).toMatchObject({ since: now });
+    expect(readFileSync(file, 'utf8')).toContain(`"lineage":${now}`);
+    await upgraded.endChat(scope);
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // A loss an earlier release recorded, with no lineage.
+    mkdirSync(join(dir, 'lineage-legacy'), { recursive: true });
+    writeFileSync(
+      join(dir, 'lineage-legacy', 'chat-secrets-forgotten.json'),
+      `${JSON.stringify({
+        version: 1,
+        datedLosses: true,
+        records: [{ scope, at: now }],
+      })}\n`,
+    );
+    const legacy = storeAt('lineage-legacy', { now: () => now });
+    setChatSecretStoreForTests(legacy);
+    await legacy.ensureLoaded();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // A lineage record that can't be read, which is never written over
+    // while the store holds a value.
+    const unreadable = join(dir, 'lineage-unreadable');
+    const seeded = storeAt('lineage-unreadable', { now: () => now });
+    await seeded.put(scope, { API_TOKEN: CANARY });
+    writeFileSync(join(unreadable, 'chat-secrets-lineage.json'), '{ not json');
+    const damagedLineage = storeAt('lineage-unreadable', { now: () => now });
+    setChatSecretStoreForTests(damagedLineage);
+    // With no recent loss it withholds nothing.
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    await damagedLineage.noteContentShared({ projectId: scope.projectId });
+    await damagedLineage.endChat(scope);
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    expect(
+      readFileSync(join(unreadable, 'chat-secrets-lineage.json'), 'utf8'),
+    ).toBe('{ not json');
+    // Holding nothing and with no recent loss, it is replaced.
+    const empty = join(dir, 'lineage-heal');
+    mkdirSync(empty, { recursive: true });
+    writeFileSync(join(empty, 'chat-secrets-lineage.json'), '{ not json');
+    const healed = storeAt('lineage-heal', { now: () => now });
+    await healed.ensureLoaded();
+    expect(
+      JSON.parse(
+        readFileSync(join(empty, 'chat-secrets-lineage.json'), 'utf8'),
+      ),
+    ).toEqual({ version: 1, since: now, shared: [] });
+    // A secrets file's values leaving redaction: a copy of the file may be
+    // anywhere.
+    const filed = storeAt('lineage-file', { now: () => now });
+    setChatSecretStoreForTests(filed);
+    const path = join(realpathSync(root), '.env.lineage');
+    await filed.put(scope, { API_TOKEN: CANARY });
+    await filed.registerSecretFile(scope, path, [
+      { name: 'API_TOKEN', value: CANARY },
+    ]);
+    now += CHAT_SECRET_TTL_MS + 1;
+    await filed.sweepExpired();
+    rmSync(path, { force: true });
+    await filed.sweepExpired();
+    now += CHAT_SECRET_TTL_MS + 1;
+    await filed.sweepExpired();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // A damaged store's lost values.
+    writeFileSync(file, '{ not json');
+    const damaged = storeAt('lineage-untracked', { now: () => now });
+    setChatSecretStoreForTests(damaged);
+    await damaged.ensureLoaded();
+    await damaged.put(
+      { ...scope, chatId: 'chat-repair' },
+      { FRESH: 'canary-repair-value' },
+    );
+    expect(damaged.isDamaged()).toBe(false);
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+  });
+
+  it('traces values held only in memory this session, and withholds it in and from chats that read other chats by design', async () => {
+    let now = 1_000_000;
+    const session = storeAt('lineage-memory', { now: () => now });
+    setChatSecretStoreForTests(session);
+    await session.put(scope, { API_TOKEN: CANARY }, { sessionOnly: true });
+    now += 1;
+    const restarted = storeAt('lineage-memory', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(restarted.valuesForgotten(scope)).toBe(true);
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    // A Bot's, the Orchestrator's or a workflow assistant's chat reads and
+    // is sent other chats' content: withheld while any loss is recent.
+    for (const reader of [
+      { projectId: 'app-advisor', worktreeId: 'global', chatId: 'advisor' },
+      {
+        projectId: 'bot--01jqz8x9y0abcdefghjkmnpqrs',
+        worktreeId: 'home',
+        chatId: 'bot-chat',
+      },
+      // A code review chat runs in another chat's checkout.
+      {
+        projectId: 'code-review-chat',
+        worktreeId: 'worktree-2',
+        chatId: 'review-chat',
+      },
+    ])
+      expect(
+        await secretSafePromptSuggestion(reader, 'Now ship it'),
+      ).toBeNull();
+    // What one sends on makes every loss reach every chat: it may carry a
+    // file of a checkout no hook marked.
+    const relayed = storeAt('lineage-relay', { now: () => now });
+    setChatSecretStoreForTests(relayed);
+    await relayed.put(scope, { API_TOKEN: CANARY });
+    await relayed.noteContentShared({
+      projectId: 'code-review-chat',
+      worktreeId: scope.worktreeId,
+      chatId: 'review-chat',
+    });
+    await relayed.endChat(scope);
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // And a loss in one reaches every chat.
+    const bots = storeAt('lineage-bot', { now: () => now });
+    setChatSecretStoreForTests(bots);
+    const botChat = {
+      projectId: 'app-advisor',
+      worktreeId: 'global',
+      chatId: 'advisor',
+    };
+    await bots.put(botChat, { API_TOKEN: CANARY });
+    await bots.endChat(botChat);
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+  });
+
+  it('keeps a mark while its loss counts, however late the loss is seen, and writes a mark whose first write failed', async () => {
+    let now = 1_000_000;
+    const late = storeAt('lineage-late', { now: () => now });
+    setChatSecretStoreForTests(late);
+    await late.put(scope, { API_TOKEN: CANARY });
+    await late.noteContentShared({
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    });
+    // The app was closed when the value expired: the sweep sees the loss
+    // ten days on, and it counts for seven days from then.
+    now += 10 * 24 * 60 * 60 * 1000;
+    await late.sweepExpired();
+    now += 5 * 24 * 60 * 60 * 1000;
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    const restarted = storeAt('lineage-late', { now: () => now });
+    setChatSecretStoreForTests(restarted);
+    await restarted.ensureLoaded();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    now += 3 * 24 * 60 * 60 * 1000;
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    // A mark whose write failed refuses; the retry writes it.
+    const retry = storeAt('lineage-retry', { now: () => now });
+    setChatSecretStoreForTests(retry);
+    await retry.put(scope, { API_TOKEN: CANARY });
+    const folder = join(dir, 'lineage-retry');
+    chmodSync(folder, 0o500);
+    try {
+      await expect(
+        retry.noteContentShared({ projectId: scope.projectId }),
+      ).rejects.toThrow();
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+    await retry.noteContentShared({ projectId: scope.projectId });
+    expect(
+      readFileSync(join(folder, 'chat-secrets-lineage.json'), 'utf8'),
+    ).toContain('"source":{"projectId":"project-1"}');
+    await retry.endChat(scope);
+    const reread = storeAt('lineage-retry', { now: () => now });
+    setChatSecretStoreForTests(reread);
+    await reread.ensureLoaded();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+  });
+
+  it('keeps marks while the store loads, and restarts tracking rather than refuse when the store will not load', async () => {
+    let now = 1_000_000;
+    const day = 24 * 60 * 60 * 1000;
+    const held = storeAt('lineage-load', { now: () => now });
+    setChatSecretStoreForTests(held);
+    await held.put(scope, { API_TOKEN: CANARY });
+    await held.noteContentShared({
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+    });
+    // A memory-only value elsewhere: the next load writes its marker back.
+    await held.put(
+      { projectId: 'project-3', worktreeId: 'worktree-3', chatId: 'chat-3' },
+      { OTHER: OTHER_CANARY },
+      { sessionOnly: true },
+    );
+    // Reopened twenty days on, before any sweep: the mark still counts once
+    // the value's loss is seen.
+    now += 20 * day;
+    const reopened = storeAt('lineage-load', { now: () => now });
+    setChatSecretStoreForTests(reopened);
+    await reopened.ensureLoaded();
+    await reopened.sweepExpired();
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // A store that won't load: the content goes, and tracking starts again,
+    // so values given before count as untraced.
+    const folder = join(dir, 'lineage-unloadable');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(
+      join(folder, 'chat-secrets.json'),
+      JSON.stringify({ version: 99, chats: [] }),
+    );
+    const unloadable = storeAt('lineage-unloadable', { now: () => now });
+    setChatSecretStoreForTests(unloadable);
+    await expect(
+      unloadable.noteContentShared({ projectId: scope.projectId }),
+    ).resolves.toBeUndefined();
+    expect(
+      JSON.parse(
+        readFileSync(join(folder, 'chat-secrets-lineage.json'), 'utf8'),
+      ),
+    ).toEqual({ version: 1, since: now, shared: [] });
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+  });
+
+  it("marks the sender before an agent's message goes, and refuses it when the mark can't be written", async () => {
+    const now = 1_000_000;
+    const senders = storeAt('lineage-sender', { now: () => now });
+    setChatSecretStoreForTests(senders);
+    await senders.put(scope, { API_TOKEN: CANARY });
+    await noteSenderContentShared({ kind: 'project_root', source: scope });
+    const folder = join(dir, 'lineage-sender');
+    expect(
+      readFileSync(join(folder, 'chat-secrets-lineage.json'), 'utf8'),
+    ).toContain('"chatId":"chat-1"');
+    await senders.endChat(scope);
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
+    // A mark that can't be written refuses the message, typed.
+    const refused = storeAt('lineage-sender-refused', { now: () => now });
+    setChatSecretStoreForTests(refused);
+    await refused.put(scope, { API_TOKEN: CANARY });
+    const refusedFolder = join(dir, 'lineage-sender-refused');
+    chmodSync(refusedFolder, 0o500);
+    try {
+      await expect(
+        noteSenderContentShared({ kind: 'project_root', source: scope }),
+      ).rejects.toBeInstanceOf(ContentLineageUnavailableError);
+    } finally {
+      chmodSync(refusedFolder, 0o700);
+    }
+  });
+
+  /**
+   * Every agent action and injected tool, by how a chat's content can reach
+   * another chat through it. A new one fails here until it is classified,
+   * so a channel can't open without a lineage mark or a stated reason.
+   */
+  it('classifies every agent action and injected tool by how it moves chat content', () => {
+    const classified: Record<string, readonly string[]> = {
+      // Writes a lineage mark before the content moves.
+      marks: [
+        'bots.get_last_user_message',
+        'bots.get_last_agent_response',
+        'bots.read_history',
+        'bots.send_message',
+        'bots.create_task',
+        'bots.create_task_chat',
+        'bots.propose',
+        'chat.history.search',
+        'chat.history.excerpt',
+        'pipeline.run',
+        'pipeline.execution_resume',
+        'projects.get_last_user_message',
+        'projects.get_last_agent_response',
+        'projects.read_history',
+        'projects.send_message',
+        'projects.schedule_message',
+        'projects.create_task',
+        'projects.create_task_chat',
+        'chat.transcript.page',
+        'chat.content.read',
+        'chat.transcript.blocks.page',
+        'skills.create_custom',
+        'skills.update_custom',
+        'skills.share_custom',
+        'skills.update_shared',
+        'pipeline.create',
+        'pipeline.update',
+        'pipeline.share',
+        'pipeline.update_shared',
+        'automation.create',
+        'automation.update',
+        'read_chat_excerpt',
+        'search_chats',
+        'save_memory',
+        'setup_watchers',
+        'start_branched_agent',
+      ],
+      // Reads what a marked write stored, or replays content already sent.
+      markedAtWrite: [
+        'projects.steer_queued_message',
+        'skills.list',
+        'skills.read',
+        'skills.read_file',
+        'pipeline.list',
+        'pipeline.get',
+        'pipeline.duplicate',
+        'automation.list',
+        'automation.get',
+        'automation.run_now',
+        'pipeline.execution_retry',
+        'pipeline.execution_retry_matrix_job',
+        'pipeline.execution_chain',
+        'read_memory',
+        'search_memory',
+        'read_pipeline_yaml',
+      ],
+      // Stays within the caller's own chat, its delegates or its worktree.
+      ownScope: [
+        'worktree.run_script',
+        'get_script_output',
+        'request_secrets',
+        'run_with_secrets',
+        'write_secrets_file',
+        'start_forked_agent',
+        'delegate_task',
+        'get_delegate_output',
+        'inspect_delegate',
+        'list_delegates',
+        'message_delegate',
+        'request_steering',
+        'stop_delegate',
+        'build_or_update_code_graph',
+        'compare_change_impact',
+        'detect_changed_symbols',
+        'explain_code_symbol',
+        'get_code_graph_context',
+        'get_impact_radius',
+        'get_review_context',
+        'query_code_graph',
+        'search_code_graph',
+        // The Feed is kept per worktree or work entry (its checkout), or the
+        // Orchestrator's entry; its Summaries go to people.
+        'add_ledger_entry',
+        'update_ledger_entry',
+        'search_ledger_entries',
+        // The caller's task runs, the global runs it started and its owner's
+        // cloud runs: step sessions can't be given secrets, and a run's
+        // inputs were marked when it started.
+        'pipeline.execution_list_for_worktree',
+        'pipeline.execution_list',
+        'pipeline.execution_get',
+      ],
+      // Only a Bot, the Orchestrator or a workflow assistant reaches it: their
+      // chats are withheld whenever any loss is recent, and what they send on
+      // makes every loss reach every chat.
+      readsOtherChatsScope: [
+        'conversation.read',
+        'slack_thread.read',
+        'slack_thread.open_file',
+      ],
+      // Carries no chat's text into another chat.
+      noChatContent: [
+        'bots.list',
+        'bots.get',
+        'bots.monitor.list',
+        'bots.monitor.stop',
+        'capability_package.analyze',
+        'cloud_chats.open',
+        'navigation.open_editor_setup',
+        'workspace.get',
+        'worktree.list',
+        'models.list',
+        'experiments.get_choice',
+        'experiments.set_enabled',
+        'installed_items.list_status',
+        'installed_items.set_status',
+        'installed_items.uninstall',
+        'installed_items.list_mcp_removals',
+        'installed_items.inspect_mcp_removal',
+        'installed_items.force_mcp_removal',
+        'inventory_sync.get_state',
+        'inventory_sync.set_enabled',
+        'pipeline.execution_cancel',
+        'pipeline.execution_cancel_matrix_variant',
+        'pipeline.history',
+        'remote_control.open_dialog',
+        'remote_control.close_dialog',
+        'settings.open',
+        'settings.ai_gateway.get',
+        'settings.ai_gateway.connect',
+        'settings.ai_gateway.update',
+        'script_actions.list',
+        'script_actions.open_review',
+        'script_actions.rescan',
+        'script_actions.set_pin',
+        'script_actions.set_shortcut',
+        'shared_artifact.list_audiences',
+        'sidebar.item_groups.list',
+        'sidebar.item_groups.list_items',
+        'sidebar.item_groups.set_item',
+        'sidebar.item_groups.update',
+        'sharing.open_dialog',
+        'skills.delete_custom',
+        'skills.delete_shared',
+        'pipeline.delete',
+        'pipeline.delete_shared',
+        'pipeline.set_enabled',
+        'worktree.get_settings',
+        'worktree.list_scripts',
+        'hook.pause',
+        'hook.resume',
+        'automation.disable',
+        'automation.delete',
+        'ask_user_question',
+        'delete_watchers',
+        'dispatch_action',
+        'get_git_preferences',
+        'get_github_pull_request_status',
+        'load_deferred_tools',
+        'preview_visual',
+        'schedule_wakeup',
+        'search_actions',
+        'search_deferred_tools',
+        'search_watchers',
+        'set_auto_archive',
+        'set_base_branch',
+        'set_work_entry_auto_delete',
+        'show_capabilities',
+        'show_files',
+        'show_visual',
+        'watch_command',
+        'watch_github_items',
+        ...[
+          'profile.preview_clear',
+          'profile.clear',
+          'profile.job_get',
+          'profile.job_cancel',
+          'profile.list',
+          'profile.get',
+          'profile.switch',
+          'list',
+          'open',
+          'navigate',
+          'back',
+          'forward',
+          'reload',
+          'stop',
+          'get_dialog',
+          'handle_dialog',
+          'click',
+          'fill',
+          'press',
+          'focus',
+          'wait_for',
+          'screenshot',
+          'input_snapshot',
+          'inspect',
+          'get_console',
+          'get_network',
+          'start_recording',
+          'stop_recording',
+          'open_external',
+          'hover',
+          'scroll',
+          'drag',
+          'set_checked',
+          'select_option',
+          'type',
+          'list_transfers',
+          'cancel_transfer',
+          'save_download',
+          'upload_files',
+          'request_files',
+          'drop_files',
+          'save_pdf',
+        ].map((action) => `browser.${action}`),
+      ],
+      // Accepted limits, named in the PR's security notes (CAN-10826).
+      acceptedLimit: [
+        // Marked when it starts; a Bot's later updates aren't.
+        'bots.monitor.start',
+        'projects.list',
+        'projects.list_tasks',
+        'projects.list_task_chats',
+        'bots.list_tasks',
+        'bots.list_task_chats',
+        'cloud_chats.list',
+        'chat.list',
+        'chat.get',
+        'pull_request.review.publish',
+        'shared_artifact.publish',
+        'shared_artifact.republish',
+        'shared_run.comment.list',
+        'shared_run.comment.create',
+        'shared_run.comment.reply',
+        'shared_run.comment.update',
+        'skills.list_shared',
+        'skills.read_shared',
+        'skills.import_shared',
+        'tracked-plan.import',
+        'get_file_comments',
+        'respond_to_file_comment',
+        'manage_delegate_worktree',
+      ],
+      // Not served on desktop: removed, or another host's.
+      unsupported: [
+        'chat.create',
+        'chat.send_message',
+        'chat.interrupt',
+        'chat.cancel',
+        'chat.archive',
+        'memory.search',
+        'memory.read',
+        'memory.save',
+        'pull_request.create',
+      ],
+    };
+    const ledger = readFileSync(
+      join(
+        __dirname,
+        '../../../../../../docs/agent-actions/agent-actions-ledger.yaml',
+      ),
+      'utf8',
+    );
+    const actions = new Set(
+      [...ledger.matchAll(/^ {2}- \{type: ([a-z0-9_.-]+),/gm)].map(
+        (match) => match[1],
+      ),
+    );
+    const legacy = /^legacy: \{family: [a-z-]+, types: \[([^\]]*)\]\}$/m.exec(
+      ledger,
+    );
+    for (const type of legacy?.[1].split(', ') ?? []) actions.add(type);
+    expect(actions.size).toBeGreaterThan(100);
+    const surfaces = [
+      ...actions,
+      ...Object.keys(CANOPY_INJECTED_TOOL_REGISTRY),
+    ];
+    const listed = Object.values(classified).flat();
+    expect(
+      listed.filter((surface, index) => listed.indexOf(surface) !== index),
+    ).toEqual([]);
+    expect(surfaces.filter((surface) => !listed.includes(surface))).toEqual([]);
+    expect(listed.filter((surface) => !surfaces.includes(surface))).toEqual([]);
+  });
+
+  it('ends a mark once only values given after it remain', async () => {
+    let now = 1_000_000;
+    const day = 24 * 60 * 60 * 1000;
+    const relay = storeAt('lineage-relay-ends', { now: () => now });
+    setChatSecretStoreForTests(relay);
+    await relay.put(scope, { API_TOKEN: CANARY });
+    // A code review chat sends something on: a store-wide mark.
+    await relay.noteContentShared({
+      projectId: 'code-review-chat',
+      worktreeId: scope.worktreeId,
+      chatId: 'review-chat',
+    });
+    now += 8 * day;
+    await relay.sweepExpired();
+    // A value given after the mark, in another project, then lost.
+    now += 4 * day;
+    const later = {
+      projectId: 'project-later',
+      worktreeId: 'worktree-later',
+      chatId: 'chat-later',
+    };
+    await relay.put(later, { OTHER: OTHER_CANARY });
+    now += 4 * day;
+    await relay.endChat(later);
+    // The mark is past its 14 days and holds nothing given before it: the
+    // later loss reaches only its own lineage.
+    expect(await secretSafePromptSuggestion(elsewhere, 'Now ship it')).toBe(
+      'Now ship it',
+    );
+    expect(
+      await secretSafePromptSuggestion(
+        { ...later, chatId: 'chat-later-sibling' },
+        'Now ship it',
+      ),
+    ).toBeNull();
+  });
+
+  it('keeps a mark for values given within its renewal day', async () => {
+    let now = 1_000_000;
+    const hour = 60 * 60 * 1000;
+    const day = 24 * hour;
+    const renew = storeAt('lineage-renew', { now: () => now });
+    setChatSecretStoreForTests(renew);
+    const holder = { ...scope, chatId: 'chat-holder' };
+    await renew.put(holder, { API_TOKEN: CANARY });
+    const source = { projectId: scope.projectId, worktreeId: scope.worktreeId };
+    await renew.noteContentShared(source);
+    // An hour on, another chat of the worktree is given a value; its
+    // content goes out again inside the mark's day, unrenewed.
+    now += hour;
+    const given = { ...scope, chatId: 'chat-given' };
+    await renew.put(given, { OTHER: OTHER_CANARY });
+    now += hour;
+    await renew.noteContentShared(source);
+    await renew.endChat(holder);
+    // The later value is lost long after the mark's 14 days begin.
+    now += 13 * day;
+    await renew.endChat(given);
+    now += 2 * day;
+    expect(
+      await secretSafePromptSuggestion(elsewhere, 'Now ship it'),
+    ).toBeNull();
   });
 });

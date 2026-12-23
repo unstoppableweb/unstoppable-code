@@ -65,6 +65,11 @@ export const LIVE_SHARE_READ_FEATURES = {
    * the `accountAvatarUrlPrefix` a profile's avatar must start with.
    */
   identity: 'identity',
+  /**
+   * `sharedWithMe.list`: each share's `activityAt` and whether the caller has
+   * `opened` it (CAN-10740), for the viewer's unread and new-invite dots.
+   */
+  activity: 'activity',
 } as const;
 
 /** A read's `features`: unknown names are ignored, so later ones add fields. */
@@ -218,6 +223,18 @@ export const LiveShareSharedWithMeSchema = z.strictObject({
   /** The owner's device the viewer connects to. */
   hostDeviceId: z.string().regex(DEVICE_ID_PATTERN),
   sharedAt: isoInstant,
+  /**
+   * When the owner's computer last reported activity in the entry
+   * (`share.touch`, CAN-10740); null when it never has. Only when the read
+   * asked for {@link LIVE_SHARE_READ_FEATURES.activity}.
+   */
+  activityAt: isoInstant.nullable().optional(),
+  /**
+   * Whether the caller has opened the share (`sharedWithMe.open`); a share
+   * never opened is a new invite. Only when the read asked for
+   * {@link LIVE_SHARE_READ_FEATURES.activity}.
+   */
+  opened: z.boolean().optional(),
 });
 export type LiveShareSharedWithMe = z.output<
   typeof LiveShareSharedWithMeSchema
@@ -237,6 +254,13 @@ export const LiveShareSharedWithMeResultSchema = z.strictObject({
     .url({ protocol: /^https?$/ })
     .max(2048)
     .optional(),
+  /**
+   * The web's time of this read (CAN-10740), only when the read asked for
+   * {@link LIVE_SHARE_READ_FEATURES.activity}: a viewer compares each
+   * share's `activityAt` with when it last had the share open in the web's
+   * time, never its own clock's.
+   */
+  readAt: isoInstant.optional(),
 });
 export type LiveShareSharedWithMeResult = z.output<
   typeof LiveShareSharedWithMeResultSchema
@@ -262,6 +286,49 @@ export const LiveShareSharedWithMeOpenResultSchema = z.strictObject({
 });
 export type LiveShareSharedWithMeOpenResult = z.output<
   typeof LiveShareSharedWithMeOpenResultSchema
+>;
+
+/**
+ * The owner's computer saw activity in a shared entry (CAN-10740): a chat
+ * turn, a message or a new chat. The web records its own time, so the
+ * entry's viewers can mark it unread in "Shared with you". Only the share's
+ * owner can touch it; anything else reads as not_found.
+ */
+export const LiveShareTouchParamsSchema = z.strictObject({
+  shareId: z.uuid(),
+});
+export type LiveShareTouchParams = z.output<typeof LiveShareTouchParamsSchema>;
+
+export const LiveShareTouchResultSchema = z.strictObject({
+  /**
+   * False when the share's activity was recorded moments ago: the web keeps
+   * at most one write per share every {@link LIVE_SHARE_TOUCH_MIN_INTERVAL_MS}.
+   */
+  touched: z.boolean(),
+});
+export type LiveShareTouchResult = z.output<typeof LiveShareTouchResultSchema>;
+
+/** A share's activity is written at most this often (CAN-10740). */
+export const LIVE_SHARE_TOUCH_MIN_INTERVAL_MS = 10_000;
+
+/**
+ * The caller removes a share from their own "Shared with you" list
+ * (CAN-10738). Only the list changes: the owner's grant stands, the owner
+ * is told nothing, and the owner adding this person again brings it back.
+ */
+export const LiveShareSharedWithMeDismissParamsSchema = z.strictObject({
+  grantId: z.uuid(),
+});
+export type LiveShareSharedWithMeDismissParams = z.output<
+  typeof LiveShareSharedWithMeDismissParamsSchema
+>;
+
+export const LiveShareSharedWithMeDismissResultSchema = z.strictObject({
+  /** True when this call removed it; false when it already was. */
+  dismissed: z.boolean(),
+});
+export type LiveShareSharedWithMeDismissResult = z.output<
+  typeof LiveShareSharedWithMeDismissResultSchema
 >;
 
 /** Operation-specific error codes. */
@@ -351,6 +418,14 @@ export const CORE_LIVE_SHARE_INSTRUCTIONS = defineCanopyInstructionRegistry(
       result: LiveShareDeleteResultSchema,
       error: ownerErrors,
     }),
+    'core.liveShare.share.touch': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.liveShare.owner'],
+      idempotency: 'inherent',
+      params: LiveShareTouchParamsSchema,
+      result: LiveShareTouchResultSchema,
+      error: ownerErrors,
+    }),
     'core.liveShare.viewer.add': defineCanopyInstruction({
       ...BASE,
       requiredGrants: ['core.liveShare.owner'],
@@ -381,6 +456,16 @@ export const CORE_LIVE_SHARE_INSTRUCTIONS = defineCanopyInstructionRegistry(
       idempotency: 'inherent',
       params: LiveShareSharedWithMeOpenParamsSchema,
       result: LiveShareSharedWithMeOpenResultSchema,
+      error: inherentOperationErrorSchema([
+        LIVE_SHARE_ERROR_CODES.storeUnavailable,
+      ]),
+    }),
+    'core.liveShare.sharedWithMe.dismiss': defineCanopyInstruction({
+      ...BASE,
+      requiredGrants: ['core.liveShare.viewer'],
+      idempotency: 'inherent',
+      params: LiveShareSharedWithMeDismissParamsSchema,
+      result: LiveShareSharedWithMeDismissResultSchema,
       error: inherentOperationErrorSchema([
         LIVE_SHARE_ERROR_CODES.storeUnavailable,
       ]),

@@ -25,6 +25,10 @@ import {
   type WorkerAgentTurnControlHandlers,
 } from '@canopy/core-runtime/node/agent/turns';
 import { createWorkerAgentHandlers } from '@canopy/core-runtime/node/agent/worker-handlers';
+import {
+  daemonAgentTurnInstructions,
+  type DaemonAgentTurnRouteOptions,
+} from './daemon-agent-turn-route';
 import { createDesktopProviderHost } from '../agent-providers/desktop-provider-host';
 import { createDesktopUsageLimitsHost } from '../agent-providers/desktop-usage-limits-host';
 
@@ -36,6 +40,18 @@ export type WorkerAgentAdapter = {
     WorkerAgentTurnControlHandlers['instructions'] &
     WorkerAgentSignInHandlers['instructions'];
 };
+
+/** A run main staged or serves; read at dispatch, before any forward. */
+async function isMainOwnedTurnRun(turnRunId: string): Promise<boolean> {
+  const [host, routes] = await Promise.all([
+    import('../agent-runs/turn-worker-host'),
+    import('../agent-runs/turn-route-registry'),
+  ]);
+  return (
+    host.servedTurnRun(turnRunId) !== undefined ||
+    routes.hasServedRunRoute(turnRunId)
+  );
+}
 
 // The helper and agent-run hosts import back into this runtime, so load them
 // at dispatch.
@@ -52,6 +68,8 @@ export function createWorkerAgentAdapter(options: {
   providerHost?: WorkerAgentProviderHost;
   /** Cached passive usage source; defaults to the current desktop worker host. */
   usageHost?: WorkerAgentUsageLimitsHost;
+  /** The daemon owner connection for forwarded turns; defaults to the leased one. */
+  daemonTurns?: Omit<DaemonAgentTurnRouteOptions, 'mainOwnsRun'>;
 }): WorkerAgentAdapter {
   const loadHelpers =
     options.loadHelpers ??
@@ -105,6 +123,16 @@ export function createWorkerAgentAdapter(options: {
       loadSignInWorker,
       loadRuns,
       sinkFor: options.sinkFor,
+      // Main keeps every turn it stages or serves (hook, gh, rebase, App
+      // Advisor, pipeline editor and in-process chat sends). Only a launch
+      // main never staged goes to the daemon, which serves it only for a
+      // send its own chat host admitted.
+      ...(!options.loadRuns && {
+        forwardTurns: daemonAgentTurnInstructions(options.sinkFor, {
+          ...options.daemonTurns,
+          mainOwnsRun: isMainOwnedTurnRun,
+        }),
+      }),
     }).instructions,
   };
 }

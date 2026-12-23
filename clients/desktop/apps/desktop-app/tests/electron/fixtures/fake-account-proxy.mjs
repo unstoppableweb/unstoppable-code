@@ -112,8 +112,10 @@ export function defaultFakeProxyState(now = Date.now()) {
 
 /** The models the fake publishes for each Claude credential. */
 const FAKE_CLAUDE_MODELS = [
+  'claude-sonnet-5-6',
   'claude-sonnet-5-5',
   'claude-sonnet-5',
+  'claude-opus-5-6',
   'claude-opus-5-5',
 ];
 

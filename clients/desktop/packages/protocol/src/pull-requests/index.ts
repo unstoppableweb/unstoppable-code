@@ -1,3 +1,4 @@
+export * from './activity';
 // Pure pull request helpers shared by the desktop app and the cloud server
 // (REG-3025). Hoisted from `@canopy/desktop-shared` so `apps/web`, which may
 // not import desktop-shared, judges checks, merge readiness and PR content the

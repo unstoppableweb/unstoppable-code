@@ -9,6 +9,7 @@ import {
   type OperationOwner,
   type OperationRecord,
   type WorkerAgentSubagentRunParams,
+  type WorkerAgentSubagentRunResult,
   type WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 
@@ -45,9 +46,18 @@ export interface CoreSubagentBeginRequest {
   owner: OperationOwner;
   parentOperationId: string | null;
 }
+type SubagentOutput = NonNullable<
+  Extract<WorkerAgentSubagentRunResult, { status: 'completed' }>['output']
+>;
+/** `output` is what a daemon-served child answered; never kept on the ledger. */
 export type CoreSubagentRunResult =
-  | { status: 'completed'; ref: SubagentRunRef }
-  | { status: 'failed'; ref: SubagentRunRef; error: CanopyErrorPayload }
+  | { status: 'completed'; ref: SubagentRunRef; output?: SubagentOutput }
+  | {
+      status: 'failed';
+      ref: SubagentRunRef;
+      error: CanopyErrorPayload;
+      output?: SubagentOutput;
+    }
   | { status: 'cancelled'; ref: SubagentRunRef };
 
 const SUBAGENT_FAILED: CanopyErrorPayload = {
@@ -243,12 +253,23 @@ export class CoreSubagentRuns {
     const status =
       result?.status ??
       (dispatched.operation.status === 'cancelled' ? 'cancelled' : 'failed');
+    const output =
+      result?.status === 'completed' || result?.status === 'failed'
+        ? result.output
+        : undefined;
     if (status === 'completed') {
       await this.finish(ref.operationId, {
         status: 'completed',
-        ...(result ? { outcome: result } : {}),
+        ...(result
+          ? {
+              outcome: {
+                subagentRunId: result.subagentRunId,
+                status: result.status,
+              },
+            }
+          : {}),
       });
-      return { status: 'completed', ref };
+      return { status: 'completed', ref, ...(output && { output }) };
     }
     if (status === 'cancelled') {
       await this.finish(ref.operationId, { status: 'cancelled' });
@@ -261,7 +282,7 @@ export class CoreSubagentRuns {
           ? toErrorPayload(dispatched.operation.error)
           : OUTCOME_UNKNOWN;
     await this.finish(ref.operationId, { status: 'failed', error });
-    return { status: 'failed', ref, error };
+    return { status: 'failed', ref, error, ...(output && { output }) };
   }
 
   private async settleRefused(

@@ -283,6 +283,21 @@ export function registerPrSplitPlannerDaemonHelperSuite(): void {
       expect(inMain).not.toHaveBeenCalled();
     });
 
+    it('says why Split PR cannot plan on a daemon in daemon custody, and sends nothing (CAN-10760)', async () => {
+      const planner = await load();
+      const { DaemonSelfCustodyHelperError } =
+        await import('../daemon-agent-custody');
+      Object.assign(jest.requireMock<object>('../electron-daemon-owner'), {
+        ensureDaemonAgentOwnerSettlement: (): Promise<never> =>
+          Promise.reject(new DaemonSelfCustodyHelperError()),
+      });
+      await expect(
+        planner.planPrSplit({ projectId: 'p1', worktreeId: 'w1' }),
+      ).rejects.toThrow('while the background service runs on its own');
+      expect(instruction).not.toHaveBeenCalled();
+      expect(inMain).not.toHaveBeenCalled();
+    });
+
     it('fails the plan typed when the daemon is unreachable, with nothing run in main', async () => {
       const planner = await load();
       instruction.mockRejectedValueOnce(new Error('socket closed'));

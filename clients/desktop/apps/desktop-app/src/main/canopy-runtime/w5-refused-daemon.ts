@@ -97,6 +97,9 @@ async function anotherBuildAtBound(
   signal: AbortSignal,
 ): Promise<W5RefusedDaemonOutcome> {
   const appBuildVersion = getDesktopInstrumentationConfig().appVersion;
+  // CAN-10787: a service manager runs it and would only start it again.
+  if (found.descriptor.lifetime === 'service')
+    return attachAnotherBuild(anotherBuild, 'service_lifetime');
   if (
     !stopsOlderBuildDaemons() ||
     !isOlderCanopyBuild(anotherBuild.buildVersion, appBuildVersion)
@@ -156,7 +159,11 @@ async function anotherBuildAtBound(
  */
 function attachAnotherBuild(
   anotherBuild: AnotherBuild,
-  reason: 'not_stoppable' | 'identity_unconfirmed' | 'signal_refused',
+  reason:
+    | 'not_stoppable'
+    | 'identity_unconfirmed'
+    | 'signal_refused'
+    | 'service_lifetime',
 ): 'admitted' {
   admitElectronDaemonOfAnotherBuild(anotherBuild.instance);
   logMainProcessWarn(

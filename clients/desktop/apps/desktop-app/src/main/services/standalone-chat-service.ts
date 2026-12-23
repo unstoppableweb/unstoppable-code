@@ -42,7 +42,6 @@ import {
   type WorkEntryChatSummaryListItem,
 } from '../lib/cowork-work-entries';
 import { peekRemoteControlProviderAvailability } from '../auth/provider-auth-state';
-import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   getActiveChatIds,
   getActiveSessionInfos,
@@ -59,11 +58,15 @@ import {
   scheduledMessageChatKey,
 } from '../automations/service';
 import { notificationSpaceIdFor } from '../lib/space-notification-gate';
-import { getChatStateService } from './chat-state-service';
+import { getAdmittedChatStateService } from './chat-state-service';
 import {
-  backgroundTaskCount,
-  summaryTurnActive,
-} from '@canopy/agent-transcript/lib/background-work';
+  readSessionChatScope,
+  sessionChatBackgroundTasks,
+  sessionChatTurnFromState,
+  type SessionChatTurn,
+} from './session-chat-scope-reads';
+import { isChatStateConstructionAdmitted } from './chat-state-construction-gate';
+import { summaryTurnActive } from '@canopy/agent-transcript/lib/background-work';
 import {
   foregroundTurnUserMessageId,
   type PersistedChatTurnState,
@@ -424,6 +427,11 @@ function projectWorkEntryFields(
 export interface StandaloneDaemonQueue {
   readonly snapshots: readonly ChatQueueUpdatedEvent[];
   readonly runningChatIds: ReadonlySet<string>;
+  /**
+   * CAN-9908: each chat's canonical turn from the daemon's snapshot, on a
+   * daemon-owned build; absent when it was not read.
+   */
+  readonly turnByChatId?: Readonly<Record<string, SessionChatTurn>>;
 }
 
 /**
@@ -528,17 +536,29 @@ function buildStandaloneChatSummary(
   const workEntryId = options?.workEntry?.entryId;
   const daemonQueue = options?.daemonQueue;
   // The canonical turn decides, as for worktree chats (turn-state phase 41b).
-  const chatState = getChatStateService();
+  // CAN-9908: a daemon-owned build has no main turn state; the daemon's
+  // snapshot turn decides there, and its queue read reports running chats.
+  const chatState = getAdmittedChatStateService();
   const canonicalTurn =
-    workEntryId !== undefined
+    workEntryId !== undefined && chatState
       ? chatState.getTurnState({
           projectId,
           worktreeId: workEntryId,
           chatId: tab.id,
         })
       : undefined;
+  const turn = chatState
+    ? sessionChatTurnFromState(canonicalTurn)
+    : daemonQueue?.turnByChatId?.[tab.id];
+  // Main's approval and scheduled-send facts need no turn state on a
+  // daemon-owned build. Daemon turns raise no approvals yet (the daemon turn
+  // harness denies every ask but the bound AskUserQuestion), so main's empty
+  // approval list is accurate there.
+  const showTurnFacts =
+    workEntryId !== undefined &&
+    (turn !== undefined || (chatState === null && daemonQueue !== undefined));
   const hasActiveChat =
-    options?.hasActiveChat === undefined && canonicalTurn === undefined
+    options?.hasActiveChat === undefined && turn === undefined
       ? undefined
       : summaryTurnActive(
           options?.hasActiveChat === true ||
@@ -550,7 +570,7 @@ function buildStandaloneChatSummary(
                     worktreeId: workEntryId,
                     chatId: tab.id,
                   }))),
-          canonicalTurn?.phase,
+          turn?.phase,
         );
   const lastTurnEnd = projectRemoteControlLastTurnEnd(tab);
   const lastMessageAt = tab.transcript
@@ -641,7 +661,7 @@ function buildStandaloneChatSummary(
     // here so the wire shape stays deterministic.
     archived: false,
     ...(hasActiveChat !== undefined ? { hasActiveChat } : {}),
-    ...(canonicalTurn && workEntryId !== undefined
+    ...(showTurnFacts && workEntryId !== undefined
       ? {
           awaitingApproval: hasPendingApprovalForChat({
             projectId,
@@ -660,10 +680,10 @@ function buildStandaloneChatSummary(
                 ) ?? { count: 0 },
               }
             : {}),
-          backgroundTasks: backgroundTaskCount(
-            canonicalTurn.background.managed,
-            canonicalTurn.background.native,
-          ),
+          // Sent whenever the turn is known, zero included.
+          ...(turn
+            ? { backgroundTasks: sessionChatBackgroundTasks(turn) }
+            : {}),
         }
       : {}),
     hasUnread: tab.unread === true,
@@ -811,11 +831,27 @@ export async function listStandaloneChats(options?: {
       if (entry.chats.length === 0) continue;
       // CAN-9199 CQ-2c-S: under the `daemon` route core-daemon owns this
       // queue. A failed read fails the snapshot, never an empty queue.
-      const daemonQueue =
+      const queue =
         (await readStandaloneDaemonQueue({
           projectId: project.id,
           worktreeId: entry.entryId,
         })) ?? undefined;
+      // CAN-9908: on a daemon-owned build the rows' turn facts come from the
+      // daemon's snapshot. Unread, a row leaves them out (absent, never 0)
+      // rather than failing the listing.
+      const daemonQueue =
+        queue && !isChatStateConstructionAdmitted()
+          ? {
+              ...queue,
+              turnByChatId: await readSessionChatScope(
+                project.id,
+                entry.entryId,
+              ).then(
+                (read) => read.daemon?.turnByChatId,
+                () => undefined,
+              ),
+            }
+          : queue;
       for (const chat of entry.chats) {
         summaries.push(
           await withLiveSessionQuestions(
@@ -921,7 +957,7 @@ export async function withStandalonePendingQuestions(
 ): Promise<RemoteControlStandaloneChatSummary> {
   if (chat.workEntryId === undefined || chat.pendingQuestions !== undefined)
     return chat;
-  const tabsFile = await readChatTabsFile(
+  const { tabsFile } = await readSessionChatScope(
     chat.projectLocalId,
     chat.workEntryId,
     { chatIds: [chat.chatId], pageOnly: true },

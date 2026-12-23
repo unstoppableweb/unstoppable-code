@@ -1,6 +1,5 @@
-import { costRowClasses } from '../../primitives/control-button-shared';
-import { ControlButton } from '../../primitives/Button';
-import { useId, type JSX, type ReactNode } from 'react';
+import { useId, type JSX } from 'react';
+import { ListRow, ListRowStatic } from '../../primitives/ListRow';
 import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { ArchivedStateIcon } from '../../icons/ArchivedStateIcon';
 import { ThinkingSpinner } from '../../primitives/ThinkingSpinner';
@@ -77,14 +76,13 @@ interface CostRowPartIds {
   readonly amount: string;
 }
 
-function CostRowContents({
+/** The row's first line: the name, its marks and the amount at the end. */
+function CostRowLabel({
   name,
   archived,
   running,
   startedLabel,
   amountLabel,
-  segments,
-  scale,
   density,
   muted,
   maskName,
@@ -96,8 +94,6 @@ function CostRowContents({
     | 'archived'
     | 'running'
     | 'amountLabel'
-    | 'segments'
-    | 'scale'
     | 'density'
     | 'muted'
     | 'maskName'
@@ -115,30 +111,23 @@ function CostRowContents({
     ) : null;
 
   return (
-    <>
-      <span className="flex w-full min-w-0 items-center gap-1.5 text-xs">
-        <span
-          id={ids.name}
-          {...(maskName ? {} : { title: name })}
-          className={`${maskName ? `${REPLAY_MASK_CLASS} ` : ''}min-w-0 truncate ${muted ? 'fg-secondary' : 'fg-primary'}`}
-        >
-          {name}
-        </span>
-        {marker}
-        {start}
-        <span
-          id={ids.amount}
-          className="ml-auto shrink-0 pl-2 tabular-nums fg-secondary"
-        >
-          {amountLabel}
-        </span>
+    <span className="flex w-full min-w-0 items-center gap-1.5 text-xs">
+      <span
+        id={ids.name}
+        {...(maskName ? {} : { title: name })}
+        className={`${maskName ? `${REPLAY_MASK_CLASS} ` : ''}min-w-0 truncate ${muted ? 'fg-secondary' : 'fg-primary'}`}
+      >
+        {name}
       </span>
-      <CostSplitBar
-        segments={segments}
-        label={maskName ? 'Cost' : `${name} cost`}
-        scale={scale}
-      />
-    </>
+      {marker}
+      {start}
+      <span
+        id={ids.amount}
+        className="ml-auto shrink-0 pl-2 tabular-nums fg-secondary"
+      >
+        {amountLabel}
+      </span>
+    </span>
   );
 }
 
@@ -177,45 +166,54 @@ export function CostRow({
         ].join(' '),
       }
     : { 'aria-label': accessibleName };
-  const content: ReactNode = (
-    <CostRowContents
+  const label = (
+    <CostRowLabel
       name={name}
       archived={archived}
       running={running}
       startedLabel={startedLabel}
       amountLabel={amountLabel}
-      segments={segments}
-      scale={scale}
       density={density}
       muted={muted}
       maskName={maskName}
       ids={ids}
     />
   );
+  // Under the whole first line, the amount included, so the bars of a list
+  // share one width and compare.
+  const bar = (
+    <span className={`block ${density === 'card' ? 'pt-1' : 'pt-1.5 pb-0.5'}`}>
+      <CostSplitBar
+        segments={segments}
+        label={maskName ? 'Cost' : `${name} cost`}
+        scale={scale}
+      />
+    </span>
+  );
 
   if (onOpen !== undefined) {
     return (
-      <ControlButton
-        type="button"
+      <ListRow
         onClick={onOpen}
         {...naming}
         aria-current={selected ? 'true' : undefined}
         data-testid={testId}
-        presentation="cost-row-open"
-        appearance={{ density, selected }}
+        selected={selected}
+        description={bar}
       >
-        {content}
-      </ControlButton>
+        {label}
+      </ListRow>
     );
   }
 
   return (
-    <div
+    <ListRowStatic
       aria-current={selected ? 'true' : undefined}
       data-testid={testId}
-      className={costRowClasses(density, selected, false)}
+      selected={selected}
+      description={bar}
     >
-      {content}
-    </div>
+      {label}
+    </ListRowStatic>
   );
 }

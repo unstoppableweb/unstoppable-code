@@ -36,6 +36,7 @@ import {
 import {
   requireAppliedWorktreeInventory,
   sidebarGroupItemId,
+  sidebarGroupPinnedIds,
   sidebarGroupRegistryItems,
   type SidebarGroupWorkEntryRow,
 } from './registry-reconcile';
@@ -225,6 +226,7 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
     const groups = options.orderGroups({
       groups: views.groups,
       order: items.map(sidebarGroupItemId),
+      pinnedIds: sidebarGroupPinnedIds(items),
     });
     return CoreSidebarGroupListResultSchema.parse({ groups });
   }

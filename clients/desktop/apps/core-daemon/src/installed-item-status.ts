@@ -1,12 +1,19 @@
 import {
   CanopyOperationError,
   type CanopyDispatcherHandlerMap,
+  type CanopyDispatcherInstructionHandlerMap,
 } from '@canopy/core-runtime';
+import { isDeepStrictEqual } from 'node:util';
 import {
+  type CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   type CORE_CATALOG_INSTALLED_ITEM_QUERIES,
+  type CatalogInstalledItemSetStatusParams,
+  type CatalogInstalledItemSetStatusResult,
   type InstalledItemStatusFacts,
+  type InstalledItemStatusIntent,
   ORGANIZATION_LAYER_PEER_GRANT,
 } from '@canopy/protocol/canopy-core';
+import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import {
   aggregateInstalledItemStatus,
   canonicalInstalledItemRef,
@@ -21,6 +28,8 @@ import {
   accountMcpConnectionForRef,
   organizationIdOfSkillSource,
 } from './catalog-selection';
+import { desktopSharedPluginSelectionsNormalizer as normalizePluginSelections } from './canopy-json-source';
+import { fenceHolds } from './mcp-servers';
 
 type Intent = Pick<
   PreferencesData,
@@ -35,17 +44,21 @@ export type InstalledItemPreferenceReader = () =>
     }>
   | undefined;
 
+function requireDesktopPeer(grants: readonly string[]): void {
+  if (!grants.includes(ORGANIZATION_LAYER_PEER_GRANT))
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      message: 'Installed item status requires the desktop peer.',
+      retry: { kind: 'never' },
+    });
+}
+
 export function installedItemStatusHandlers(
   read: InstalledItemPreferenceReader | undefined,
 ): CanopyDispatcherHandlerMap<typeof CORE_CATALOG_INSTALLED_ITEM_QUERIES> {
   return {
     'core.catalog.installedItems.listStatus': async (facts, context) => {
-      if (!context.caller.grants.includes(ORGANIZATION_LAYER_PEER_GRANT))
-        throw new CanopyOperationError({
-          kind: 'permission_denied',
-          message: 'Installed item status requires the desktop peer.',
-          retry: { kind: 'never' },
-        });
+      requireDesktopPeer(context.caller.grants);
       const current = await read?.();
       if (!current || current.authority === 'unreadable')
         throw new CanopyOperationError({
@@ -57,6 +70,138 @@ export function installedItemStatusHandlers(
       return listStatus(facts, current.preferences);
     },
   };
+}
+
+/** The document `installed-items:set-status` commits its intent to. */
+export interface InstalledItemIntentDocument {
+  readTyped(): Promise<{
+    authority: 'ok' | 'absent' | 'unreadable';
+    preferences: PreferencesData;
+  }>;
+  updateTyped(
+    updater: (latest: PreferencesData) => Partial<PreferencesData> | null,
+  ): Promise<unknown>;
+}
+
+const INTENT_FIELDS = [
+  'disabledInstalledItems',
+  'globalPluginSelections',
+  'parkedCodexPlugins',
+] as const;
+
+/** Each field as the core compares it: absent is empty, selections normalized. */
+function comparable(
+  field: (typeof INTENT_FIELDS)[number],
+  value: unknown,
+): unknown {
+  if (field === 'globalPluginSelections')
+    return normalizePluginSelections(value);
+  return value ?? [];
+}
+
+function currentIntent(
+  preferences: PreferencesData,
+): InstalledItemStatusIntent {
+  return {
+    disabledInstalledItems: preferences.disabledInstalledItems ?? [],
+    globalPluginSelections: normalizePluginSelections(
+      preferences.globalPluginSelections,
+    ),
+    parkedCodexPlugins: preferences.parkedCodexPlugins ?? [],
+  };
+}
+
+function installedItemsUnavailable(message: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'core.catalog.installedItems.unavailable',
+    message,
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * `installed-items:set-status`'s intent commits (CAN-9911). The scope fence
+ * main's admission names and the document's compare-and-set are decided in
+ * one turn of this core's workspace context: a moved scope refuses before any
+ * write, and fails closed when the context or the document is unavailable.
+ */
+export function installedItemSetStatusHandlers(options: {
+  readonly preferences: () => InstalledItemIntentDocument | undefined;
+  readonly workspaceContext:
+    | Pick<DaemonWorkspaceContextStore, 'hold'>
+    | undefined;
+}): CanopyDispatcherInstructionHandlerMap<
+  typeof CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS
+> {
+  return {
+    'core.catalog.installedItems.setStatus': async (params, context) => {
+      requireDesktopPeer(context.caller.grants);
+      const document = options.preferences();
+      const store = options.workspaceContext;
+      if (!document || !store)
+        throw installedItemsUnavailable(
+          'Installed item preferences are unavailable.',
+        );
+      return store.hold((current) => {
+        if (!fenceHolds(current, params.scopeFence))
+          throw new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.catalog.installedItems.scopeChanged',
+            message:
+              'The workspace context changed during the status operation.',
+            retry: { kind: 'never' },
+          });
+        return commitIntent(document, params);
+      });
+    },
+  };
+}
+
+async function commitIntent(
+  document: InstalledItemIntentDocument,
+  { expected, next }: CatalogInstalledItemSetStatusParams,
+): Promise<CatalogInstalledItemSetStatusResult> {
+  const read = await document.readTyped();
+  if (read.authority === 'unreadable')
+    throw installedItemsUnavailable(
+      'Installed item preferences are unavailable.',
+    );
+  let conflict: InstalledItemStatusIntent | undefined;
+  const update = document.updateTyped((latest) => {
+    conflict = undefined;
+    const patch: Partial<PreferencesData> = {};
+    for (const field of INTENT_FIELDS) {
+      if (!(field in next)) continue;
+      if (
+        !isDeepStrictEqual(
+          comparable(field, latest[field]),
+          comparable(field, expected[field]),
+        )
+      ) {
+        conflict = currentIntent(latest);
+        return null;
+      }
+    }
+    if (next.disabledInstalledItems !== undefined)
+      patch.disabledInstalledItems = next.disabledInstalledItems;
+    if (next.globalPluginSelections !== undefined)
+      patch.globalPluginSelections = normalizePluginSelections(
+        next.globalPluginSelections,
+      );
+    if (next.parkedCodexPlugins !== undefined)
+      patch.parkedCodexPlugins = next.parkedCodexPlugins;
+    return patch;
+  });
+  // A refused or failed save is unconfirmed, so it is never replayed.
+  await update.catch(() => {
+    throw installedItemsUnavailable(
+      'Installed item preferences could not be confirmed as saved.',
+    );
+  });
+  return conflict === undefined
+    ? { outcome: 'committed' }
+    : { outcome: 'conflict', current: conflict };
 }
 
 // A list has no mutation fallback. Resolve identity and effective status

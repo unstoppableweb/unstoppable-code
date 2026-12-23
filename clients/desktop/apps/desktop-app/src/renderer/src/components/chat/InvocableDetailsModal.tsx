@@ -140,7 +140,7 @@ export function InvocableDetailsButton({
         type="button"
         data-testid="using-skill-details"
         aria-label={`Open ${target.label} details`}
-        presentation="transcript-command-token"
+        presentation="ledger-file"
         onClick={() => setOpen(true)}
       >
         {children}

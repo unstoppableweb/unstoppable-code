@@ -65,6 +65,11 @@ export async function withServedRunRoute<
   return run;
 }
 
+/** Whether this process serves that run; registered before its dispatch. */
+export function hasServedRunRoute(turnRunId: string): boolean {
+  return servedRuns.has(turnRunId);
+}
+
 /** How many served runs hold route state; zero once every run has ended. */
 export function servedRunRouteCount(): number {
   return servedRuns.size;

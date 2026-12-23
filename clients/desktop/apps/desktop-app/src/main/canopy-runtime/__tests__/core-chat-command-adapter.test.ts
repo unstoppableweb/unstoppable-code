@@ -1,11 +1,14 @@
 import { setChatStateCommandPort } from '../../ipc/chat-state';
+import type * as ArchiveBookkeeping from '../../lib/chat-archive-bookkeeping';
 import type * as SchedulePolicy from '../../automations/schedule-mutation-policy';
 import type * as SendLaunchModule from '../daemon-chat-send-launch';
 import { createDesktopRuntime } from '../desktop-runtime';
 import { registerDaemonChatSessionsRouteSuite } from './daemon-chat-sessions-route-suite';
 import { registerDaemonBuiltinGhChatRouteSuite } from './daemon-builtin-gh-chat-route-suite';
+import { registerDaemonHostSendRouteSuite } from './daemon-host-send-route-suite';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type {
   ChatCommand,
@@ -23,6 +26,8 @@ import {
   CoreChatCreateParamsSchema,
   CoreChatLifecycleResultSchema,
   CoreChatUpdateParamsSchema,
+  chatSendCommandId,
+  chatTurnLaunchRequestId,
 } from '@canopy/protocol/canopy-core';
 import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
 import { listFileTreeRoots } from '../../services/files-service';
@@ -89,7 +94,7 @@ import { createCanopyFramedConnection } from '@canopy/core-transport';
 import { serveCanopyControlStream } from '@canopy/core-runtime/node';
 import type * as StandaloneChatService from '../../services/standalone-chat-service';
 import type * as LaunchRoute from '../daemon-chat-turn-launch-route';
-import type * as AgentHostRouteSelector from '@canopy/desktop-shared/node/agent-host-route/selector';
+import * as AgentHostRouteSelector from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -98,6 +103,15 @@ import {
 jest.mock('../../services/files-service', () => ({
   listFileTreeRoots: jest.fn(),
 }));
+
+beforeAll(() => {
+  // Isolate the chat hosts, but share both read-only schema entry points.
+  // Rebuilding the catalog for every route fixture exhausts the Jest heap.
+  const protocol = jest.requireActual<object>('@canopy/protocol/canopy-core');
+  const core = jest.requireActual<object>('@canopy/protocol/canopy-core/core');
+  jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+  jest.doMock('@canopy/protocol/canopy-core/core', () => core);
+});
 
 const grants: 'core.chat.write'[] = ['core.chat.write'];
 const caller = {
@@ -641,7 +655,10 @@ describe('core chat command router', () => {
   it('admits a file-tab command before a later message in the same scope', async () => {
     const { port, command } = makePort();
     setChatStateCommandPort(port);
-    const runtime = createDesktopRuntime({ chatCommandPort: port });
+    const runtime = createDesktopRuntime({
+      chatCommandPort: port,
+      chatMessagingRoute: { route: () => 'in_process' },
+    });
     let releaseRoots: (() => void) | undefined;
     jest.mocked(listFileTreeRoots).mockImplementationOnce(
       () =>
@@ -1611,6 +1628,16 @@ function deliveryPort(): {
 }
 
 describe('chat.input_delivery_action through core.chat.inputDelivery.action (CAN-9077)', () => {
+  // Input delivery follows the live-turn selector, even with a local port.
+  beforeEach(() => {
+    jest
+      .spyOn(AgentHostRouteSelector, 'selectAgentHostRoute')
+      .mockReturnValue('in_process');
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it.each<[string, Partial<Omit<ActionCommand, 'type'>>]>([
     ['a save with its edit token', {}],
     ['a draft save', { action: 'save-draft', text: 'Draft' }],
@@ -2048,7 +2075,8 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
     | 'core.chat.create'
     | 'core.chat.update'
     | 'core.chat.fork'
-    | 'core.chat.archive';
+    | 'core.chat.archive'
+    | 'core.chat.delete';
   const envelope = (
     commandId: string,
     action: Record<string, unknown>,
@@ -2100,6 +2128,9 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
         Promise.resolve(receipt(commandIdOf(params))),
       ),
       'core.chat.archive': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.delete': jest.fn((params: unknown) =>
         Promise.resolve(receipt(commandIdOf(params))),
       ),
       'core.chat.create': jest.fn((params: unknown) =>
@@ -2176,7 +2207,7 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
     },
   );
 
-  it('Batch 1 retains fork extensions, portal, cowork and archive revocation, and validates new IDs and keys before sending', async () => {
+  it('Batch 1 retains fork extensions, portal, cowork and a Cowork archive, and validates new IDs and keys before sending', async () => {
     const { routed, write, inProcess } = harness();
     const local = { ...context('cmd'), caller: localCaller };
     for (const extra of [
@@ -2196,8 +2227,14 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
       { projectId: 'cowork-ws' },
     ])
       await routed['core.chat.fork'](envelope('cmd', fork, extra), local);
+    // CAN-9908: an archive routes with the daemon's close hooks; a
+    // workspace the daemon does not serve keeps it in main.
     await routed['core.chat.archive'](
-      envelope('cmd', { type: 'chat.archive_tab', tabId: 'tab' }),
+      envelope(
+        'cmd',
+        { type: 'chat.archive_tab', tabId: 'tab' },
+        { projectId: 'cowork-ws' },
+      ),
       local,
     );
     expect(inProcess['core.chat.fork']).toHaveBeenCalledTimes(8);
@@ -2253,7 +2290,7 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
     ]);
   });
 
-  it('answers in process under the compiled in_process route', async () => {
+  it('answers in process under the in_process route', async () => {
     const { inProcess, write, routed } = harness('in_process');
     const params = envelope('c1', { type: 'chat.create_tab', tabId: 'tab' });
     await expect(
@@ -2444,6 +2481,648 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
       expect(inProcess[operation]).toHaveBeenCalled();
     }
     expect(write).not.toHaveBeenCalled();
+  });
+
+  const replacementTab = {
+    type: 'chat.create_tab',
+    tabId: 'next',
+    title: 'New chat',
+    providerType: 'codex',
+    model: 'gpt-5',
+    modelConfig: { thinkingLevel: 'high' },
+    pluginSelections: {
+      collectionIds: ['tools'],
+      skillRefs: [],
+      pluginRefs: [],
+      mcpServerRefs: [],
+    },
+    deferredToolsAllowed: false,
+    interfaceMode: 'canopy',
+    approvalMode: 'ask',
+    aiCreditsRouting: { active: true, scope: 'persistent', activatedAt: 123 },
+  };
+  const replacement = {
+    replacementTabId: replacementTab.tabId,
+    replacementTab,
+  };
+  const closeLast = { type: 'chat.close_tab', tabId: 'tab', mode: 'archive' };
+  const closeAll = {
+    type: 'chat.close_tabs',
+    targets: [
+      { tabId: 'a', mode: 'archive' },
+      { tabId: 'b', mode: 'discard_empty' },
+    ],
+  };
+  it.each<[string, Record<string, unknown>]>([
+    ['close', closeLast],
+    ['bulk', closeAll],
+    ['hydrated close-last', { ...closeLast, ...replacement }],
+    ['hydrated close-all', { ...closeAll, ...replacement }],
+  ])(
+    'CAN-9908 admits daemon-only %s through legacy IPC without compatibility writes',
+    async (_label, action) => {
+      const { port, command } = makePort();
+      const { write, routed, inProcess } = harness();
+      setChatLifecycleDaemonProbe(
+        chatLifecycleRoutesToDaemon({
+          route: () => 'daemon',
+          platform: () => 'win32',
+          workspaceType,
+        }),
+      );
+      const commandId = 'legacy-close';
+      await expect(
+        dispatchChatCommandForLegacyIpc(
+          {
+            schemaVersion: 1,
+            commandId,
+            projectId: 'project',
+            worktreeId: 'worktree',
+            command: action,
+          },
+          {
+            daemonOnly: true,
+            caller: localCaller,
+            port,
+            instruction: (name, params) => {
+              expect(name).toBe('core.chat.delete');
+              return routed['core.chat.delete'](params, {
+                ...context(commandId),
+                caller: localCaller,
+              });
+            },
+          },
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied', revision: 9 });
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(write.mock.calls[0]?.[0]).toMatchObject({
+        operation: 'core.chat.delete',
+        params: { commandId, action },
+      });
+      expect(command).not.toHaveBeenCalled();
+      expect(inProcess['core.chat.delete']).not.toHaveBeenCalled();
+    },
+  );
+
+  describe('CAN-9908 R1 desktop owner', () => {
+    const target = {
+      projectId: 'project',
+      worktreeId: 'worktree',
+      chatId: 'chat',
+    };
+    const archivedAt = '2026-12-10T12:34:56.789Z';
+    const ports = {
+      hasTerminalTurn: (): Promise<boolean> => Promise.resolve(false),
+      loadBookkeeping: (): Promise<typeof ArchiveBookkeeping> =>
+        import('../../lib/chat-archive-bookkeeping'),
+    };
+
+    afterEach(() => {
+      jest.dontMock('../daemon-delegation-control-route');
+      jest.dontMock('@canopy/core-runtime/node/agent/session');
+      jest.dontMock('../../agent-secrets/lifecycle');
+      jest.dontMock('../../chat-search/service');
+      jest.dontMock('../../deferred-tools/reload-coordinator');
+      jest.dontMock('../../ledger/session-end-sweep-ports');
+      jest.dontMock('../../lib/chat-snapshot-reader');
+      jest.dontMock('../../lib/chat-archive-bookkeeping');
+    });
+
+    it('CAN-9908 refuses a cold manual archive until the daemon confirms delegation cleanup', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const control = jest.fn();
+        jest.doMock('../../agent-secrets/lifecycle', () => ({}));
+        jest.doMock('../daemon-delegation-control-route', () => ({
+          selectDaemonDelegationControl: (): boolean => true,
+          closeDelegationScopeInDaemon: control,
+        }));
+        const session = await import('@canopy/core-runtime/node/agent/session');
+        const { desktopDelegationLifecycle } =
+          await import('../../agents/delegation/lifecycle');
+        session.installDelegationLifecycle(desktopDelegationLifecycle);
+        expect(session.hasDelegationLifecycle()).toBe(false);
+        const { DaemonControlNotOfferedError } =
+          await import('../core-managed-delegation-adapter');
+        const { markUnreachable } =
+          await import('../electron-daemon-connection');
+        const { CanopyClientError } = await import('@canopy/core-client');
+        const {
+          answerChatCloseOwnerRequest,
+          createElectronChatCloseOwnerHost,
+        } = await import('../chat-close-owner-responder');
+        const { createPipelineOwnerChannel } =
+          await import('@canopy/core-runtime/node/pipeline/execution/owner-channel');
+        const { createDaemonChatCloseHooks } =
+          await import('../../../../../core-daemon/src/chat-host-close-hooks');
+        const { withDaemonChatClose } =
+          await import('../../../../../core-daemon/src/__tests__/chat-host-lifecycle-route-suite');
+        const owner = createPipelineOwnerChannel();
+        const host = createElectronChatCloseOwnerHost({
+          ...ports,
+          getPort: () => null,
+        });
+        const teardown = jest
+          .spyOn(host, 'teardown')
+          .mockResolvedValue(undefined);
+        const revoke = jest
+          .spyOn(host, 'revokeSecrets')
+          .mockResolvedValue(undefined);
+        jest.spyOn(host, 'handback').mockResolvedValue(true);
+        jest.spyOn(owner, 'ownerSubscribed').mockReturnValue(true);
+        jest.spyOn(owner.broker, 'servesOwner').mockReturnValue(true);
+        jest
+          .spyOn(owner.broker, 'raiseOwner')
+          .mockImplementation((envelope) =>
+            answerChatCloseOwnerRequest(envelope, host),
+          );
+        const dataRoot = await mkdtemp(join(tmpdir(), 'chat-close-owner-'));
+        const hooks = createDaemonChatCloseHooks({ owner, dataRoot });
+        try {
+          await withDaemonChatClose(
+            hooks.ports,
+            dataRoot,
+            async ({ target, read, close }) => {
+              const before = await read();
+              expect(before).toMatchObject({
+                tabs: [target.chatId],
+                archived: [],
+              });
+              control
+                .mockRejectedValueOnce(new DaemonControlNotOfferedError())
+                .mockRejectedValueOnce(
+                  new CanopyClientError({
+                    kind: 'unavailable',
+                    code: 'core.managedDelegation.ownerUnavailable',
+                    message: 'No delegation owner',
+                    retry: { kind: 'never' },
+                  }),
+                )
+                .mockRejectedValueOnce(
+                  markUnreachable(
+                    new Error('Lost connection'),
+                    'connection_lost',
+                  ),
+                )
+                .mockResolvedValueOnce(undefined)
+                .mockResolvedValueOnce({ ok: true });
+              for (const id of [
+                'unavailable',
+                'no-owner',
+                'lost',
+                'unconfirmed',
+              ]) {
+                await expect(close(id)).rejects.toMatchObject({
+                  payload: {
+                    kind: 'capability_unavailable',
+                    details: { reason: 'close_hooks_unavailable' },
+                  },
+                });
+                expect(control).toHaveBeenLastCalledWith(target);
+                expect(await read()).toEqual(before);
+                expect(teardown).not.toHaveBeenCalled();
+                expect(revoke).not.toHaveBeenCalled();
+              }
+              await expect(close('confirmed')).resolves.toMatchObject({
+                outcome: 'applied',
+              });
+              expect((await read()).archived).toEqual([target.chatId]);
+              expect(control).toHaveBeenCalledTimes(5);
+              expect(teardown).toHaveBeenCalledTimes(1);
+            },
+          );
+        } finally {
+          hooks.close();
+          await rm(dataRoot, { recursive: true, force: true });
+        }
+      });
+    });
+
+    it.each<[string, string[]]>([
+      ['manual archive', ['chat']],
+      ['bulk close', ['chat', 'other']],
+    ])(
+      'CAN-9908 fences cold delegations once for a null-service %s',
+      async (_label, chatIds) => {
+        await jest.isolateModulesAsync(async () => {
+          const close = jest.fn().mockResolvedValue({ ok: true });
+          jest.doMock('../daemon-delegation-control-route', () => ({
+            selectDaemonDelegationControl: (): boolean => true,
+            closeDelegationScopeInDaemon: close,
+          }));
+          const destroy = jest.fn();
+          const blocked = jest.fn().mockReturnValue(null);
+          jest.doMock('@canopy/core-runtime/node/agent/session', () => ({
+            chatCloseBlockReason: blocked,
+            destroySession: destroy,
+            buildSessionKey: (): string => 'session',
+            markSessionTeardownCause: jest.fn(),
+          }));
+          jest.doMock('../../agent-secrets/lifecycle', () => ({}));
+          jest.doMock('../../lib/chat-archive-bookkeeping', () => ({
+            cancelArchivedChatDeferredToolsReload: jest.fn(),
+            removeArchivedChatDelegateWatchers: jest.fn(),
+          }));
+          const {
+            answerChatCloseOwnerRequest,
+            createElectronChatCloseOwnerHost,
+          } = await import('../chat-close-owner-responder');
+          const host = createElectronChatCloseOwnerHost({
+            ...ports,
+            getPort: () => null,
+          });
+          const prepare = (
+            keepSession: boolean,
+          ): ReturnType<typeof answerChatCloseOwnerRequest> =>
+            answerChatCloseOwnerRequest(
+              {
+                request: {
+                  action: 'owner.chat.close.prepare',
+                  projectId: target.projectId,
+                  worktreeId: target.worktreeId,
+                  chatIds: [...chatIds],
+                  keepSession,
+                },
+              },
+              host,
+            );
+
+          await prepare(true);
+          blocked.mockImplementation((_project, _worktree, id) =>
+            id === chatIds.at(-1) ? 'delegates' : null,
+          );
+          await expect(prepare(false)).resolves.toMatchObject({
+            result: { value: { blocked: [{ chatId: chatIds.at(-1) }] } },
+          });
+          expect(close).not.toHaveBeenCalled();
+          blocked.mockReturnValue(null);
+          close.mockRejectedValueOnce(new Error('scope still active'));
+          await expect(prepare(false)).rejects.toThrow('scope still active');
+          expect(destroy).not.toHaveBeenCalled();
+          close.mockClear();
+
+          await prepare(false);
+          const targets = chatIds.map((chatId) => ({ ...target, chatId }));
+          expect(close.mock.calls).toEqual(targets.map((item) => [item]));
+          for (const item of targets) {
+            await answerChatCloseOwnerRequest(
+              {
+                request: {
+                  action: 'owner.chat.close.teardown',
+                  ...item,
+                  archived: true,
+                  keepSession: false,
+                },
+              },
+              host,
+            );
+          }
+          expect(destroy.mock.calls).toEqual(
+            chatIds.map((id) => [
+              'project',
+              'worktree',
+              id,
+              { retainDelegations: true },
+            ]),
+          );
+          expect(close).toHaveBeenCalledTimes(chatIds.length);
+        });
+      },
+    );
+
+    it('keys Ledger handback by the committed archive time even on replay', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const notify = jest.fn().mockResolvedValue('recorded');
+        jest.doMock('../../ledger/session-end-sweep-ports', () => ({
+          notifyLedgerSessionEnded: notify,
+        }));
+        jest.doMock('../../agent-secrets/lifecycle', () => ({}));
+        jest.doMock('../../chat-search/service', () => ({}));
+        jest.doMock('../../deferred-tools/reload-coordinator', () => ({}));
+        const {
+          answerChatCloseOwnerRequest,
+          createElectronChatCloseOwnerHost,
+        } = await import('../chat-close-owner-responder');
+        const request = {
+          action: 'owner.chat.close.handback' as const,
+          ...target,
+          archivedAt,
+        };
+        const host = createElectronChatCloseOwnerHost(ports);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await answerChatCloseOwnerRequest({ request }, host);
+        }
+        const transition = {
+          target: { projectId: 'project', worktreeId: 'worktree' },
+          actor: { kind: 'chat', originKey: 'chat' },
+          recipient: { kind: 'user' },
+          reason: 'chat_archived',
+          transitionKey: `chat-archive:project:worktree:chat:${archivedAt}`,
+          transitionAt: archivedAt,
+        };
+        expect(notify.mock.calls).toEqual([[transition], [transition]]);
+      });
+    });
+
+    it('schedules idle release without a main service and retains restored chats', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const release = jest.fn<void, [unknown, () => Promise<string>]>();
+        const idle = jest.fn();
+        const getService = jest.fn(() => null);
+        const reload = jest.fn(() => false);
+        const read = jest.fn();
+        jest.doMock('@canopy/core-runtime/node/agent/session', () => ({
+          markChatSessionIdle: idle,
+          agentSessionRuntime: jest
+            .fn()
+            .mockReturnValue({ releaseChatSessionWhenIdle: release }),
+        }));
+        jest.doMock('../../agent-secrets/lifecycle', () => ({}));
+        jest.doMock('../../chat-search/service', () => ({}));
+        jest.doMock('../../ledger/session-end-sweep-ports', () => ({}));
+        jest.doMock('../../deferred-tools/reload-coordinator', () => ({
+          deferredToolsReloadCoordinator: { hasActiveReload: reload },
+        }));
+        jest.doMock('../../lib/chat-snapshot-reader', () => ({
+          desktopChatReader: jest
+            .fn()
+            .mockReturnValue({ grants: ['core.chat.read'] }),
+          readChatSnapshot: read,
+        }));
+        const {
+          answerChatCloseOwnerRequest,
+          createElectronChatCloseOwnerHost,
+        } = await import('../chat-close-owner-responder');
+        await expect(
+          answerChatCloseOwnerRequest(
+            {
+              request: {
+                action: 'owner.chat.close.teardown',
+                ...target,
+                archived: true,
+                keepSession: true,
+              },
+            },
+            createElectronChatCloseOwnerHost({ ...ports, getPort: getService }),
+          ),
+        ).resolves.toMatchObject({ result: { value: { settled: true } } });
+        expect(getService).toHaveReturnedWith(null);
+        expect(idle).toHaveBeenCalledWith('project', 'worktree', 'chat');
+        expect(release).toHaveBeenCalledWith(target, expect.any(Function));
+        const confirm = release.mock.calls[0][1];
+        const archived = {
+          workspaceId: 'project',
+          worktreeId: 'worktree',
+          archives: [{ chatId: 'chat', archivedAt }],
+          tabs: { items: [] },
+          runtimeByChatId: {},
+          queue: [],
+        };
+        reload.mockReturnValueOnce(true);
+        await expect(confirm()).resolves.toBe('wait');
+        expect(read).not.toHaveBeenCalled();
+        read.mockResolvedValueOnce({
+          ...archived,
+          runtimeByChatId: {
+            chat: { status: 'starting', queuedMessageIds: [] },
+          },
+        });
+        await expect(confirm()).resolves.toBe('wait');
+        read.mockResolvedValueOnce({
+          ...archived,
+          queue: [{ chatId: 'chat', entries: [{ id: 'pending' }] }],
+        });
+        await expect(confirm()).resolves.toBe('wait');
+        read.mockResolvedValueOnce(archived);
+        await expect(confirm()).resolves.toBe('release');
+        expect(read).toHaveBeenLastCalledWith(
+          { projectId: target.projectId, worktreeId: target.worktreeId },
+          { grants: ['core.chat.read'] },
+          target.chatId,
+        );
+        read.mockResolvedValueOnce({
+          ...archived,
+          tabs: { items: [{ chatId: 'chat' }] },
+        });
+        await expect(confirm()).resolves.toBe('retain');
+        read.mockResolvedValueOnce({ ...archived, archives: [] });
+        await expect(confirm()).resolves.toBe('retain');
+      });
+    });
+  });
+
+  it('CAN-9908: routes closes the daemon serves whole, with its close hooks, and keeps the rest in Electron main', async () => {
+    const { inProcess, write, routed } = harness();
+    for (const [operation, action] of [
+      ['core.chat.archive', { type: 'chat.archive_tab', tabId: 'tab' }],
+      [
+        'core.chat.archive',
+        { type: 'chat.archive_tab', tabId: 'tab', keepSession: true },
+      ],
+      [
+        'core.chat.delete',
+        { type: 'chat.close_tab', tabId: 'tab', mode: 'archive' },
+      ],
+      [
+        'core.chat.delete',
+        {
+          type: 'chat.close_tab',
+          tabId: 'tab',
+          mode: 'discard_empty',
+          replacementTabId: 'next',
+        },
+      ],
+      ['core.chat.delete', closeAll],
+      ['core.chat.delete', { ...closeLast, ...replacement }],
+      ['core.chat.delete', { ...closeAll, ...replacement }],
+    ] as const) {
+      const id = `c9908-${String(write.mock.calls.length)}`;
+      await expect(
+        routed[operation](envelope(id, action), {
+          ...context(id),
+          caller: localCaller,
+        }),
+      ).resolves.toMatchObject({ revision: 9 });
+    }
+    expect(write.mock.calls.map(([target]) => target.operation)).toEqual([
+      'core.chat.archive',
+      'core.chat.archive',
+      'core.chat.delete',
+      'core.chat.delete',
+      'core.chat.delete',
+      'core.chat.delete',
+      'core.chat.delete',
+    ]);
+    expect(inProcess['core.chat.delete']).not.toHaveBeenCalled();
+
+    // A used chat's discard, inconsistent or nonportable replacements and
+    // the web core's tab-scoped close aren't daemon commands.
+    write.mockClear();
+    for (const action of [
+      { type: 'chat.close_tab', tabId: 'tab', mode: 'discard' },
+      {
+        type: 'chat.close_tabs',
+        targets: [
+          { tabId: 'a', mode: 'archive' },
+          { tabId: 'b', mode: 'discard' },
+        ],
+      },
+      // An unpaired create omits the ID used by the close transaction.
+      { ...closeLast, replacementTab },
+      { ...closeLast, ...replacement, replacementTabId: 'different' },
+      {
+        ...closeAll,
+        ...replacement,
+        replacementTab: { ...replacementTab, seedTab: { messages: [] } },
+      },
+      {
+        ...closeLast,
+        ...replacement,
+        replacementTab: {
+          ...replacementTab,
+          aiCreditsRouting: { active: true },
+        },
+      },
+      { type: 'chat.close_tab', tabId: 'tab', mode: 'archive', scope: 'tab' },
+    ])
+      expect(
+        daemonRoutedLifecycle(
+          'core.chat.delete',
+          envelope('c9908-main', action),
+          () => 'single-repo',
+        ),
+      ).toBeUndefined();
+    await routed['core.chat.delete'](
+      envelope('c9908-main', {
+        type: 'chat.close_tab',
+        tabId: 'tab',
+        mode: 'discard',
+      }),
+      { ...context('c9908-main'), caller: localCaller },
+    );
+    expect(inProcess['core.chat.delete']).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('CAN-9908: main answers the daemon close hooks from its own state', async () => {
+    const { answerChatCloseOwnerRequest } =
+      await import('../chat-close-owner-responder');
+    const scope = { projectId: 'project', worktreeId: 'worktree' };
+    const torn: unknown[] = [];
+    const host = {
+      closeBlockReason: jest.fn((_p: string, _w: string, chatId: string) =>
+        Promise.resolve(
+          chatId === 'busy'
+            ? ('delegates' as const)
+            : chatId === 'term'
+              ? ('terminal' as const)
+              : null,
+        ),
+      ),
+      closeDelegations: jest.fn(),
+      revokeSecrets: jest.fn((target: { chatId: string }) =>
+        target.chatId === 'locked'
+          ? Promise.reject(new Error('vault'))
+          : Promise.resolve(),
+      ),
+      handback: jest.fn(() => Promise.resolve(true)),
+      teardown: jest.fn((target: unknown, how: unknown) => {
+        torn.push([target, how]);
+        return Promise.resolve();
+      }),
+    };
+    await expect(
+      answerChatCloseOwnerRequest(
+        {
+          request: {
+            action: 'owner.chat.close.prepare',
+            ...scope,
+            chatIds: ['idle', 'busy', 'term', 'busy'],
+            keepSession: false,
+          },
+        },
+        host,
+      ),
+    ).resolves.toEqual({
+      result: {
+        status: 'owner',
+        value: {
+          kind: 'chat.close.prepare',
+          blocked: [
+            { chatId: 'busy', reason: 'delegates' },
+            { chatId: 'term', reason: 'terminal' },
+          ],
+        },
+      },
+    });
+    // The duplicate is checked once.
+    expect(host.closeBlockReason).toHaveBeenCalledTimes(3);
+    await expect(
+      answerChatCloseOwnerRequest(
+        {
+          request: {
+            action: 'owner.chat.close.revokeSecrets',
+            ...scope,
+            chatId: 'idle',
+          },
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({
+      result: { value: { kind: 'chat.close.revokeSecrets', revoked: true } },
+    });
+    // A vault failure is never reported as revoked.
+    await expect(
+      answerChatCloseOwnerRequest(
+        {
+          request: {
+            action: 'owner.chat.close.revokeSecrets',
+            ...scope,
+            chatId: 'locked',
+          },
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({
+      result: { value: { kind: 'chat.close.revokeSecrets', revoked: false } },
+    });
+    await expect(
+      answerChatCloseOwnerRequest(
+        {
+          request: {
+            action: 'owner.chat.close.teardown',
+            ...scope,
+            chatId: 'idle',
+            keepSession: true,
+            archived: true,
+          },
+        },
+        host,
+      ),
+    ).resolves.toMatchObject({
+      result: { value: { kind: 'chat.close.teardown', settled: true } },
+    });
+    expect(torn).toEqual([
+      [
+        { ...scope, chatId: 'idle' },
+        { keepSession: true, archived: true },
+      ],
+    ]);
+    // An unreadable close-block check fails the request (the daemon then
+    // commits nothing).
+    host.closeBlockReason.mockRejectedValueOnce(new Error('unreadable'));
+    await expect(
+      answerChatCloseOwnerRequest(
+        {
+          request: {
+            action: 'owner.chat.close.prepare',
+            ...scope,
+            chatIds: ['idle'],
+            keepSession: false,
+          },
+        },
+        host,
+      ),
+    ).rejects.toThrow('unreadable');
   });
 
   it('keeps a workspace with no registered type in Electron main', () => {
@@ -2703,6 +3382,9 @@ describe('daemon chat lifecycle route (CAN-9199 S28)', () => {
         Promise.resolve(receipt(commandIdOf(params))),
       ),
       'core.chat.archive': jest.fn((params: unknown) =>
+        Promise.resolve(receipt(commandIdOf(params))),
+      ),
+      'core.chat.delete': jest.fn((params: unknown) =>
         Promise.resolve(receipt(commandIdOf(params))),
       ),
       'core.chat.create': jest.fn(() => Promise.reject(new Error('main'))),
@@ -3200,6 +3882,7 @@ describe('daemon chat lifecycle route through the desktop dispatcher (CAN-9199 S
 
 // CAN-9199 B2-B: desktop routes of the live session operations.
 registerDaemonChatSessionsRouteSuite();
+registerDaemonHostSendRouteSuite();
 // CAN-9912 L6: PR status bar chats under the daemon route.
 registerDaemonBuiltinGhChatRouteSuite();
 
@@ -5498,6 +6181,14 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     grants: ['core.chat.read' as const, 'core.chat.write' as const],
   };
   const scope = { workspaceId: 'project-1', worktreeId: 'worktree-1' };
+  const sha256 = (input: string): string =>
+    createHash('sha256').update(input).digest('hex');
+  const sendId = (chatId: string, messageId: string): string =>
+    chatSendCommandId(chatId, messageId, sha256);
+  const turnId = (chatId: string, messageId: string): string =>
+    chatTurnLaunchRequestId(chatId, messageId, sha256);
+  // core-daemon's validateId charset.
+  const DAEMON_ID = /^[a-z0-9][a-z0-9-]*$/;
   const receipt = { attemptRef: 'att-1', admissionGeneration: 1 };
   const binding = {
     attemptRef: 'att-1',
@@ -5598,6 +6289,37 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     return (error as CanopyOperationError).payload as never;
   }
 
+  it("narrows a composer send's mode to the chat's committed one before it reaches the daemon (CAN-4469)", async () => {
+    const send = await route();
+    const intentMode = (h: { send: jest.Mock }): unknown =>
+      (
+        h.send.mock.calls[0] as [
+          { launchIntent: { approval: { mode: string } } },
+        ]
+      )[0].launchIntent.approval.mode;
+    const committed = jest.fn(() => Promise.resolve('ask' as const));
+    const stale = harness();
+    await send(composer('m-stale', { approvalMode: 'full-access' }), {
+      ...(stale.deps as object),
+      committedApprovalMode: committed,
+    } as never);
+    expect(committed).toHaveBeenCalledWith({
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+      userMessageId: 'm-stale',
+    });
+    expect(intentMode(stale)).toBe('ask');
+
+    // Near miss: a stricter send keeps its own mode under a looser chat.
+    const stricter = harness();
+    await send(composer('m-strict', { approvalMode: 'ask' }), {
+      ...(stricter.deps as object),
+      committedApprovalMode: () => Promise.resolve('full-access'),
+    } as never);
+    expect(intentMode(stricter)).toBe('ask');
+  });
+
   it('a composer send commits through core.chat.message.send, then launches its admitted turn, and never reaches the main chat queue or send engine', async () => {
     const send = await route();
     const h = harness();
@@ -5607,8 +6329,8 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     expect(h.send).toHaveBeenCalledWith(
       {
         scope,
-        commandId: 'chat-send:chat-1:m-1',
-        _meta: { idempotencyKey: 'chat-send:chat-1:m-1' },
+        commandId: sendId('chat-1', 'm-1'),
+        _meta: { idempotencyKey: sendId('chat-1', 'm-1') },
         chatId: 'chat-1',
         messageId: 'm-1',
         text: 'hello',
@@ -5623,11 +6345,16 @@ describe('main chat send under the daemon route launches through core.chat.turn.
             contextWindow: null,
           },
           approval: { mode: 'auto', policyRevision: 3 },
+          mode: { planMode: null, codexProposalMode: null },
+          capabilities: { deferredToolsAllowed: null },
+          harness: { providerType: null, executionHarness: null },
+          resume: false,
+          reseed: false,
         },
       },
       {
         caller: windowCaller,
-        metadata: { idempotencyKey: 'chat-send:chat-1:m-1' },
+        metadata: { idempotencyKey: sendId('chat-1', 'm-1') },
       },
     );
     expect(h.launch).toHaveBeenCalledTimes(1);
@@ -5751,7 +6478,8 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     expect(ids).toHaveLength(2);
     expect(ids[1]).toEqual(ids[0]);
     expect(ids[0][0]).toBe(ids[0][1]);
-    expect(ids[0][0]).toBe('chat-turn:chat-1:m-3');
+    expect(ids[0][0]).toBe(turnId('chat-1', 'm-3'));
+    expect(ids[0][0]).toMatch(DAEMON_ID);
 
     // A replay after a definite answer (a restart, or the renderer's
     // already_accepted path) launches under the same id again.
@@ -5932,6 +6660,97 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     ).rejects.toBe(unconfirmed);
   });
 
+  it('CAN-9908 L2 an ordinary composer send and its follow-up launch with every composer setting, under ids the daemon accepts', async () => {
+    const send = await route();
+    const h = harness();
+    // What the composer sends (L0 route report, layer 2), and on a
+    // follow-up the session state it echoes.
+    const ordinary = {
+      inputMode: 'typed',
+      planMode: false,
+      deferredToolsAllowed: true,
+      providerType: 'codex',
+      executionHarness: 'codex',
+      codexProposalMode: 'optional',
+      interfaceMode: 'canopy',
+      pluginSelections: {},
+    };
+    await expect(send(composer('m-l2', ordinary), h.deps)).resolves.toEqual({
+      disposition: 'dispatched',
+    });
+    await expect(
+      send(
+        composer('m-l2b', {
+          ...ordinary,
+          inputMode: 'voice',
+          planMode: true,
+          sdkSessionId: 'thread-1',
+          codexReconstructionSeedId: 'seed-1',
+          globalInstructionsSnapshot: 'snapshot',
+          sessionApprovalRules: [],
+        }),
+        h.deps,
+      ),
+    ).resolves.toEqual({ disposition: 'dispatched' });
+    const [first, second] = h.send.mock.calls as [
+      { commandId: string; launchIntent: unknown },
+    ][];
+    expect(first?.[0].commandId).toBe(sendId('chat-1', 'm-l2'));
+    expect(first?.[0].launchIntent).toMatchObject({
+      mode: { planMode: false, codexProposalMode: 'optional' },
+      capabilities: { deferredToolsAllowed: true },
+      harness: { providerType: 'codex', executionHarness: 'codex' },
+      inputMode: 'typed',
+      // No session named: the daemon starts fresh (CAN-9343).
+      resume: false,
+      reseed: false,
+    });
+    expect(second?.[0].launchIntent).toMatchObject({
+      mode: { planMode: true, codexProposalMode: 'optional' },
+      inputMode: 'voice',
+      // A session named: only the choice crosses, never the id.
+      resume: true,
+      reseed: true,
+    });
+    // A Codex seed named alone is its own choice; it never resumes the
+    // stored session.
+    await send(
+      composer('m-l2d', { ...ordinary, codexReconstructionSeedId: 'seed-2' }),
+      h.deps,
+    );
+    expect(
+      (h.send.mock.calls[2] as [{ launchIntent: unknown }])[0].launchIntent,
+    ).toMatchObject({ resume: false, reseed: true });
+    // The echoed session state never crosses: the daemon resumes the
+    // session its own chat store holds.
+    expect(JSON.stringify(h.send.mock.calls)).not.toContain('thread-1');
+    expect(JSON.stringify(h.launch.mock.calls)).not.toContain('snapshot');
+    for (const call of h.send.mock.calls as [{ commandId: string }][])
+      expect(call[0].commandId).toMatch(DAEMON_ID);
+    for (const call of h.launch.mock.calls)
+      expect(launchId(call)).toMatch(DAEMON_ID);
+
+    // A Copilot chat's send goes through the same launch.
+    await expect(
+      send(
+        composer('m-l2c', {
+          providerType: 'copilot',
+          executionHarness: 'copilot',
+        }),
+        h.deps,
+      ),
+    ).resolves.toEqual({ disposition: 'dispatched' });
+    expect(
+      (h.launch.mock.calls[3] as [{ intent: unknown }])[0].intent,
+    ).toMatchObject({
+      harness: { providerType: 'copilot', executionHarness: 'copilot' },
+    });
+
+    // Near miss: chat and message ids that join to the same text are two
+    // presses under two ids.
+    expect(sendId('a-b', 'c')).not.toBe(sendId('a', 'b-c'));
+  });
+
   it('a cwd that does not resolve refuses cwd_unbound before any read or send', async () => {
     const send = await route();
     const h = harness();
@@ -5954,16 +6773,31 @@ describe('main chat send under the daemon route launches through core.chat.turn.
       'file references',
       { fileReferences: [{ displayPath: 'a', absolutePath: '/a' }] },
     ],
-    ['an input mode', { inputMode: 'voice' }],
-    ['watcher facts', { watcherDeliveryId: 'w-1' }],
-    ['plan mode', { planMode: true }],
-    ['session approval rules', { sessionApprovalRules: [] }],
+    ['the Claude Code terminal interface', { interfaceMode: 'claude-code' }],
+    [
+      'a plugin selection',
+      {
+        pluginSelections: {
+          pluginRefs: [{ marketplaceId: 'm', pluginName: 'p' }],
+        },
+      },
+    ],
+    ['an unknown input mode', { inputMode: 'telepathy' }],
+    [
+      // A daemon launch carries no session rules yet; a deny rule dropped
+      // under full access would let its tool run.
+      'session approval rules',
+      {
+        sessionApprovalRules: [
+          { tool: 'Bash', pattern: 'rm *', decision: 'deny' },
+        ],
+      },
+    ],
     ['an unknown model setting', { modelConfig: { effort: 'max' } }],
     [
       'two thinking levels that disagree',
       { modelConfig: { thinkingLevel: 'low' } },
     ],
-    ['an automation initiation', { initiationSource: 'automation' }],
   ])(
     'a send carrying %s still refuses host_state_unwired under the daemon route',
     async (_label, extra) => {
@@ -5974,6 +6808,25 @@ describe('main chat send under the daemon route launches through core.chat.turn.
       ).resolves.toMatchObject({
         kind: 'capability_unavailable',
         details: { reason: 'host_state_unwired' },
+      });
+      expect(h.findWorkerRoot).not.toHaveBeenCalled();
+      expect(h.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['watcher facts', { watcherDeliveryId: 'w-1' }],
+    ['an automation initiation', { initiationSource: 'automation' }],
+  ])(
+    "a composer send carrying %s, main's own facts, refuses host_send_untrusted before any read (CAN-9908)",
+    async (_label, extra) => {
+      const send = await route();
+      const h = harness();
+      await expect(
+        refusal(send(composer('m-4h', extra), h.deps)),
+      ).resolves.toMatchObject({
+        kind: 'capability_unavailable',
+        details: { reason: 'host_send_untrusted' },
       });
       expect(h.findWorkerRoot).not.toHaveBeenCalled();
       expect(h.send).not.toHaveBeenCalled();
@@ -6000,6 +6853,11 @@ describe('main chat send under the daemon route launches through core.chat.turn.
         contextWindow: 'maximum',
       },
       approval: { mode: 'auto', policyRevision: 3 },
+      mode: { planMode: null, codexProposalMode: null },
+      capabilities: { deferredToolsAllowed: null },
+      harness: { providerType: null, executionHarness: null },
+      resume: false,
+      reseed: false,
     });
     expect(JSON.stringify(h.launch.mock.calls)).not.toContain('/host/only/');
 
@@ -6178,6 +7036,31 @@ describe('main chat send under the daemon route launches through core.chat.turn.
           deps(stop),
         ),
       ).resolves.toEqual({ outcome: 'stop_requested' });
+    });
+
+    it('only a still-paired plain remote Stop dismisses a waiting retry', async () => {
+      const stopTurn = await stopRoute();
+      const stop = jest.fn();
+      const cancelRetry = jest.fn().mockResolvedValue(undefined);
+      const remote = deps(stop, {
+        caller: () =>
+          remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 9 }, [
+            'core.chat.write',
+          ]),
+        remoteStopAuthorized: () => true,
+        cancelRetry,
+      });
+      const request = cancel('remote-stop');
+      await stopTurn(request, { ...remote, remoteStopAuthorized: () => false });
+      await stopTurn(request, { ...remote, oneWindow: true });
+      await stopTurn(
+        cancel('remote-stop', { expectedUserMessageId: 'another' }),
+        remote,
+      );
+      expect(cancelRetry).not.toHaveBeenCalled();
+      await expect(stopTurn(request, remote)).resolves.toBeUndefined();
+      expect(cancelRetry).toHaveBeenCalledTimes(1);
+      expect(stop).not.toHaveBeenCalled();
     });
 
     it('a chat with no launch, an exact Stop of another turn, a remote, one-window or in_process Stop never sends the attempt arm', async () => {

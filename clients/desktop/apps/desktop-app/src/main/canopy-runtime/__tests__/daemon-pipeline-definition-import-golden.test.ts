@@ -2,6 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { registerPipelineWorktreeReadsDesktopSuite } from './pipeline-worktree-reads-desktop-suite';
 import { registerAutomationManageDesktopSuite } from './automation-manage-desktop-suite';
 import { registerSummaryRouteDesktopSuite } from './summary-route-desktop-suite';
+import { registerPipelineShareTargetsDesktopSuite } from './pipeline-share-targets-desktop-suite';
 import * as path from 'node:path';
 import {
   createCanopyDispatcher,
@@ -13958,3 +13959,6 @@ registerAutomationManageDesktopSuite();
 
 // CAN-9910: desktop worktree summary write routes on core-daemon.
 registerSummaryRouteDesktopSuite();
+
+// CAN-9910: the share pickers and cloud runs availability on core-daemon.
+registerPipelineShareTargetsDesktopSuite();

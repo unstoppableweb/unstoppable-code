@@ -62,6 +62,9 @@ import type { VaultReadRepository } from '../../../../../packages/core-runtime/s
 import type { VaultStore } from '../../../../../packages/core-runtime/src/node/vault/repository/store';
 import type { StoreFolder } from '../../../../../packages/core-runtime/src/node/vault/repository/__tests__/store-fixtures';
 import type * as CopilotCleanupModule from '../../../../../packages/core-runtime/src/node/vault/copilot-cleanup';
+import type * as CopilotConnectionAccessModule from '../copilot/daemon-copilot-connection-access';
+import type * as CopilotConnectionRouteModule from '../copilot/daemon-copilot-connection-route';
+import type * as DaemonAccessModule from '../canopy-runtime/electron-daemon-access';
 
 const mockFaults: { read?: string; rename?: string } = {};
 
@@ -402,7 +405,10 @@ import {
   CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
   CORE_MODEL_HARNESS_OVERRIDES_GRANT,
+  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
+  WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
+import { createWorkerAgentCopilotConnectionModule } from '../../../../../packages/core-runtime/src/node/agent/providers/copilot-connection-admission';
 import { daemonModelHarnessPolicy } from '../../../../core-daemon/src/model-harness-assignments';
 import {
   AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION,
@@ -537,18 +543,97 @@ function bootDaemon(): void {
     store: logged,
     policy: daemonModelHarnessPolicy,
   });
+  // CAN-9909: the daemon also admits every Copilot connection attempt
+  // (`worker.agent.copilotConnection.*`), as its bundled graph composes it.
+  const copilotConnection = createWorkerAgentCopilotConnectionModule();
   mockDaemon.dispatcher = createCanopyDispatcher({
-    profile: 'core',
+    profile: 'core+worker',
     definitions: {
       queries: CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
-      instructions: CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+      instructions: {
+        ...CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+        ...WORKER_AGENT_COPILOT_CONNECTION_INSTRUCTION_DEFINITIONS,
+      },
       streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
     },
     handlers: {
       queries: assignments.handlers.queries,
-      instructions: assignments.handlers.instructions,
+      instructions: {
+        ...assignments.handlers.instructions,
+        ...copilotConnection.handlers.instructions,
+      },
       streams: assignments.handlers.streams,
     },
+  });
+}
+
+/** Main's Copilot connection caller, as its route session presents it. */
+const COPILOT_CONNECTION_CALLER = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-main:copilot-connection',
+  authorityId: 'daemon-authority',
+  interfaceKind: 'desktop' as const,
+  grants: [WORKER_AGENT_COPILOT_CONNECTION_GRANT],
+};
+
+/** Each installed route's reset, run after the test (CAN-9909). */
+const copilotConnectionRouteResets: (() => void)[] = [];
+
+/**
+ * CAN-9909 (Option A): installs main's Copilot connection route in the
+ * current isolated module registry, as daemon-copilot-connection-golden-suite
+ * does. Every attempt is admitted, settled or cancelled by the golden's
+ * daemon dispatcher over main's daemon session, so the handlers run only
+ * under a ticket the daemon issued. Call it inside `isolateModulesAsync`,
+ * before the IPC module loads.
+ */
+async function installCopilotConnectionRoute(): Promise<void> {
+  const routeModule: typeof CopilotConnectionRouteModule =
+    await import('../copilot/daemon-copilot-connection-route');
+  const access: typeof CopilotConnectionAccessModule =
+    await import('../copilot/daemon-copilot-connection-access');
+  const daemonAccess: typeof DaemonAccessModule =
+    await import('../canopy-runtime/electron-daemon-access');
+  const connections = daemonAccess.getElectronDaemonConnections();
+  access.setCopilotConnectionDaemonRouteForTests(
+    routeModule.createCopilotConnectionDaemonRoute({
+      sessions: {
+        run: async (_operation, call) => {
+          const signal = AbortSignal.timeout(10_000);
+          const session = await connections.get(
+            COPILOT_CONNECTION_CALLER,
+            signal,
+          );
+          return call(session.client, {
+            metadata: {
+              deadlineAt: new Date(Date.now() + 10_000).toISOString(),
+            },
+            signal,
+          });
+        },
+      },
+    }),
+  );
+  copilotConnectionRouteResets.push(() =>
+    access.setCopilotConnectionDaemonRouteForTests(undefined),
+  );
+}
+
+function resetCopilotConnectionRoutes(): void {
+  for (const reset of copilotConnectionRouteResets.splice(0)) reset();
+}
+
+/** The Copilot connection actions main asked the daemon to admit, in order. */
+function admittedActions(): string[] {
+  return mockDaemon.wire.flatMap(({ name, params }): string[] => {
+    if (
+      name !== 'worker.agent.copilotConnection.admit' ||
+      typeof params !== 'object' ||
+      params === null
+    )
+      return [];
+    const action: unknown = Reflect.get(params, 'action');
+    return typeof action === 'string' ? [action] : [];
   });
 }
 
@@ -1413,10 +1498,13 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
 // handlers run as production code, in an isolated registry with only
 // the Copilot connection service, the owning window lookup and the model
 // broadcasts replaced: each reaches its service read for the owning window,
-// and a sender with no window is still refused.
+// and a sender with no window is still refused. CAN-9909: each read runs
+// under a ticket the golden's daemon admitted for that window and action.
 describe('Copilot connection reads (CAN-9459)', () => {
   const ACCOUNT = { host: 'github.com', login: 'person' };
   const MODELS = [{ id: 'copilot-gpt', label: 'GPT' }];
+
+  afterEach(resetCopilotConnectionRoutes);
 
   /** A renderer sender whose window exists unless `windowless`. */
   function sender(windowless = false): {
@@ -1464,12 +1552,16 @@ describe('Copilot connection reads (CAN-9459)', () => {
       expect(reads).toEqual(['account', 'models']);
       // A model list refreshes the model registry for every window.
       expect(published).toBe(1);
+      // CAN-9909: the daemon admitted each read before it ran.
+      expect(admittedActions()).toEqual(['account', 'models']);
 
-      // The owning-window check stays: a sender with no window reads nothing.
+      // The owning-window check stays: a sender with no window reads nothing,
+      // and asks the daemon for nothing.
       await expect(call(account, sender(true))).rejects.toThrow(
         'Copilot setup window is unavailable.',
       );
       expect(reads).toEqual(['account', 'models']);
+      expect(admittedActions()).toEqual(['account', 'models']);
     }
 
     try {
@@ -1503,6 +1595,7 @@ describe('Copilot connection reads (CAN-9459)', () => {
             return Promise.resolve(MODELS);
           },
         }));
+        await installCopilotConnectionRoute();
         const shared = await import('@canopy/desktop-shared/types');
         const { registerCopilotConnectionHandlers } =
           await import('../ipc/copilot-connection');
@@ -1561,6 +1654,7 @@ describe('Copilot connection reads (CAN-9459)', () => {
             Promise.reject(outcomes.shift() ?? new Error('unexpected call')),
           listCopilotModels: (): Promise<unknown[]> => Promise.resolve([]),
         }));
+        await installCopilotConnectionRoute();
         const shared = await import('@canopy/desktop-shared/types');
         const { toIpcRejection } = await import('../ipc/app-error-rejection');
         const { registerCopilotConnectionHandlers } =
@@ -2447,6 +2541,8 @@ describe('the AI Gateway model catalog on core-daemon (CAN-9909)', () => {
 // never falls back to legacy custody, and selecting the vault revokes legacy
 // runtimes and advances the generation open handles are admitted against.
 describe('Copilot connection routing by durable selection (CAN-10601)', () => {
+  afterEach(resetCopilotConnectionRoutes);
+
   type Backend = CopilotConnectionBackend;
   function backend(name: string, calls: string[]): Backend {
     const status: CopilotConnectionStatus = {
@@ -2574,6 +2670,8 @@ describe('Copilot connection routing by durable selection (CAN-10601)', () => {
         const { BrowserWindow } = await import('electron');
         Reflect.set(BrowserWindow, 'fromWebContents', () => ({}));
         try {
+          // CAN-9909: each handler runs under the daemon's admission ticket.
+          await installCopilotConnectionRoute();
           const { registerCopilotConnectionHandlers } =
             await import('../ipc/copilot-connection');
           const connection = await import('../copilot/connection');
@@ -2657,6 +2755,11 @@ describe('Copilot connection routing by durable selection (CAN-10601)', () => {
             'vault:disconnect',
             'vault:revoke',
             'vault:connect',
+          ]);
+          // CAN-9909: each setup ran under its own daemon admission.
+          expect(admittedActions().slice(-2)).toEqual([
+            'disconnect',
+            'connect',
           ]);
           calls.length = 0;
 
@@ -2851,7 +2954,6 @@ describe('Copilot import, actual use and source cleanup (CAN-10601)', () => {
         prepare: () => Promise.resolve(false),
         abandon: () => Promise.resolve(),
       },
-      platform: 'darwin',
       capable: () => true,
       classifyProbeFailure: () => 'network',
       completed: (evidence) => report?.(evidence),
@@ -3298,7 +3400,6 @@ describe('Copilot import, actual use and source cleanup (CAN-10601)', () => {
             await snapshot();
           },
         },
-        platform: 'darwin',
         // An incapable runtime fails the probe after the host prepared.
         capable: () => false,
         classifyProbeFailure: () => 'network',
@@ -3476,7 +3577,6 @@ describe('Copilot import, actual use and source cleanup (CAN-10601)', () => {
             await host.abandon(identity);
           },
         },
-        platform: 'darwin',
         capable: () => false,
         classifyProbeFailure: () => 'network',
         start: () => Promise.reject(new Error('No runtime starts')),

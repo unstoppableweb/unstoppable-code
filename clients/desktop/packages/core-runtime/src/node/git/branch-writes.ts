@@ -255,6 +255,26 @@ export interface GitBranchDeletePort {
   /** Effect: `update-ref -d refs/heads/<branch> <tip>`. */
   deleteBranchRef(this: void, branch: string, tip: string): Promise<void>;
   /**
+   * The object id `refs/heads/<branch>` points at, undefined when the
+   * branch is absent. Absent, a `forceAtTip` delete is refused (CAN-10710).
+   */
+  branchTip?(this: void, branch: string): Promise<string | undefined>;
+  /**
+   * Effect: `branch -D <branch>` in the C locale with `core.abbrev` at
+   * `hashLength`, answering Git's output, whose `Deleted branch <branch>
+   * (was <id>).` line names the full object id it deleted (CAN-10710).
+   */
+  forceDeleteBranchReporting?(
+    this: void,
+    branch: string,
+    hashLength: number,
+  ): Promise<string>;
+  /**
+   * Effect: `branch --no-track <branch> <commit>`, which Git refuses when the
+   * branch exists, so it never moves one (CAN-10710).
+   */
+  createBranchAt?(this: void, branch: string, commit: string): Promise<void>;
+  /**
    * Branches no delete may remove: the repository's default branch and each
    * recorded worktree's base branch (CAN-4731). Rejects when they can't be
    * read, so the delete fails closed. Absent, only checkouts protect.
@@ -636,7 +656,8 @@ export function parseGitCheckedOutBranches(
 export type GitBranchDeletion =
   | { readonly kind: 'merged' }
   | { readonly kind: 'force' }
-  | { readonly kind: 'tip'; readonly tip: string };
+  | { readonly kind: 'tip'; readonly tip: string }
+  | { readonly kind: 'forceAtTip'; readonly tip: string };
 
 /**
  * Deletes local branch `branch`, never a remote one. Every kind first
@@ -644,6 +665,8 @@ export type GitBranchDeletion =
  * without relying on Git's own refusal (CAN-4731). `merged` then runs
  * `branch -d`, which Git refuses for an unmerged branch; only `force` runs
  * `branch -D`. `tip` deletes the ref only while it still points at `tip`.
+ * `forceAtTip` reads the branch's tip and runs `branch -D` only when it is
+ * `tip`, so Git's own refusal keeps a branch any worktree uses (CAN-10710).
  * A name {@link gitBranchDeleteName} refuses, such as one containing `@{`
  * that Git would resolve past these checks, is refused before any of them
  * on every path.
@@ -670,7 +693,84 @@ export async function deleteGitBranch(
     await port.deleteBranchRef(branch, deletion.tip);
     return;
   }
+  if (deletion.kind === 'forceAtTip') {
+    await deleteGitBranchAtTip(port, branch, deletion.tip);
+    return;
+  }
   await port.deleteBranch(branch, deletion.kind === 'force');
+}
+
+/**
+ * The object id Git's `branch -D` output names for `branch`, in the C
+ * locale with full-length ids; undefined when no such line parses.
+ */
+export function parseGitDeletedBranch(
+  output: string,
+  branch: string,
+  hashLength: number,
+): string | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    const prefix = `Deleted branch ${branch} (was `;
+    if (!line.startsWith(prefix) || !line.endsWith(').')) continue;
+    const id = line.slice(prefix.length, -').'.length);
+    if (id.length === hashLength && /^[0-9a-f]+$/.test(id)) return id;
+  }
+  return undefined;
+}
+
+/**
+ * `forceAtTip` (CAN-10710): reads the branch's tip and, only when it is
+ * `tip`, runs `branch -D`, whose own refusal keeps a branch any worktree uses
+ * (checked out, rebasing, bisecting, or queued by `rebase --update-refs`).
+ * The read and the delete are separate Git commands, so the commit Git says
+ * it deleted is checked too: when it isn't `tip` (the branch moved in
+ * between), or Git's output doesn't name it, the branch is recreated where it
+ * was (at `tip` when unnamed), only while no branch of that name exists
+ * again, and the delete is refused. A failed recreate is refused naming the
+ * commit, so it is never lost silently. Nothing is retried.
+ *
+ * The check restores a branch moved before Git reads the ref, not one moved
+ * inside `branch -D` itself: Git's `delete_branches` (builtin/branch.c)
+ * reports the id it read, then deletes through `refs_delete_refs` (refs.c)
+ * with no expected old id. That window is an accepted edge, recorded in the
+ * `core.worktree.create` divergence row (CAN-10710).
+ */
+async function deleteGitBranchAtTip(
+  port: GitBranchDeletePort,
+  branch: string,
+  tip: string,
+): Promise<void> {
+  const { branchTip, forceDeleteBranchReporting, createBranchAt } = port;
+  if (
+    branchTip === undefined ||
+    forceDeleteBranchReporting === undefined ||
+    createBranchAt === undefined ||
+    (await branchTip(branch)) !== tip
+  )
+    throw new GitBranchWriteRefusal(
+      'head-changed',
+      `Branch "${branch}" no longer points at ${tip}.`,
+      GIT_BRANCH_HEAD_CHANGED_MESSAGE,
+    );
+  const deleted = parseGitDeletedBranch(
+    await forceDeleteBranchReporting(branch, tip.length),
+    branch,
+    tip.length,
+  );
+  if (deleted === tip) return;
+  const restoreAt = deleted ?? tip;
+  try {
+    await createBranchAt(branch, restoreAt);
+  } catch {
+    // Any failure, an interrupted host included, names the commit.
+    const message = `Branch "${branch}" was deleted at ${restoreAt} and could not be recreated; its commit is ${restoreAt}.`;
+    throw new GitBranchWriteRefusal('head-changed', message, message);
+  }
+  const message =
+    deleted === undefined
+      ? `Branch "${branch}" was deleted, but Git didn't name the commit it deleted, so it was recreated at ${tip}.`
+      : `Branch "${branch}" moved to ${deleted} before it was deleted, so it was recreated there.`;
+  throw new GitBranchWriteRefusal('head-changed', message, message);
 }
 
 /** A branch name a delete may run with: never empty, an option, NUL-bearing or containing `@{`. */

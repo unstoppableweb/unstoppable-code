@@ -75,6 +75,9 @@ import {
 } from '../approvals/rule-revisions';
 import { setRemoteControllerNameResolver } from '../remote-control/host/remote-sender-label';
 import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 const mockEditRetainedTerminalAgentInput = jest
   .fn<Promise<void>, [unknown]>()
   .mockResolvedValue(undefined);
@@ -105,6 +108,36 @@ const mockOllamaDaemon: {
   usages: [],
   preferences: { mode: 'manual', port: 11534, executablePath: '' },
 };
+// CAN-6995: this file qualifies Electron main's in-process send path: its
+// chat queue, chat state and IPC handlers. The compiled rows hand chats to
+// core-daemon, where main never builds its queue, so the file runs on the
+// in-process rows (the compiled rows less the two chat writer rows), as
+// chat-storage-newer-manifest does. Cases that cover the daemon route still
+// select it per case. Lazy: the hosting module reads these rows while it
+// loads.
+jest.mock('@canopy/core-runtime/storage', () => {
+  const actual = jest.requireActual<typeof StorageModule>(
+    '@canopy/core-runtime/storage',
+  );
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
+  return {
+    __esModule: true,
+    ...actual,
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const chatWriters: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).CHAT_STORAGE_WRITER_NAMESPACES,
+        );
+        inProcess = actual.STORAGE_OWNERSHIP.filter(
+          (row) => !chatWriters.has(row.id),
+        );
+      }
+      return inProcess;
+    },
+  };
+});
 jest.mock('../ollama/daemon-ollama-route', () => {
   const actual = jest.requireActual<typeof DaemonOllamaRouteModule>(
     '../ollama/daemon-ollama-route',
@@ -1390,6 +1423,10 @@ import { clearUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import { sendToWindow, sendToWindowDetailed } from '../lib/window-send';
 import { readPersistedChatDispatchMetadata } from '../lib/chat-tabs-reader';
 import { getChatQueueService } from '../services/chat-queue-service';
+import * as appErrorPolicy from '../ipc/app-error-policy';
+import { CanopyClientError } from '@canopy/core-client';
+import { typedChatDaemonError } from '../canopy-runtime/daemon-chat-session';
+import * as daemonSendRoute from '../canopy-runtime/daemon-chat-send-launch';
 import { toIpcRejection } from '../ipc/app-error-rejection';
 import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
 import {
@@ -4105,6 +4142,56 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     expect(mockHoldLocalSendForWorktreeSetup).not.toHaveBeenCalled();
     expect(submit).not.toHaveBeenCalled();
     expect(mockedGetOrCreateSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps only fixed ownership refusals from the daemon client on stable chat IPC', async () => {
+    const stable = jest
+      .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
+      .mockReturnValue(false);
+    const route = jest
+      .spyOn(agentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    const launch = jest.spyOn(daemonSendRoute, 'routeChatSendToDaemon');
+    try {
+      for (const [organizationWorkUnserved, sendOwnerUnknown] of [
+        [true, false],
+        [false, true],
+        [false, false],
+      ] as const) {
+        launch.mockRejectedValueOnce(
+          typedChatDaemonError(
+            new CanopyClientError({
+              kind: 'failed_precondition',
+              code: 'core.chat.turn.launch.refused',
+              details: {
+                reason: 'model_policy_unavailable',
+                organizationWorkUnserved,
+                sendOwnerUnknown,
+              },
+              message: 'private diagnostic',
+              retry: { kind: 'never' },
+            }),
+          ),
+        );
+        const failure: unknown = await Promise.resolve(
+          getHandler(IPC_CHANNELS.chatSendMessage)(undefined, send),
+        ).catch((error: unknown) => error);
+        expect(launch).toHaveBeenCalled();
+        const wire = toIpcRejection(
+          IPC_CHANNELS.chatSendMessage,
+          failure,
+        ).message;
+        expect(wire).not.toContain('private diagnostic');
+        expect(wire.includes("This is an organization's work")).toBe(
+          organizationWorkUnserved,
+        );
+        expect(wire.includes('Send the message again')).toBe(sendOwnerUnknown);
+      }
+    } finally {
+      launch.mockRestore();
+      route.mockRestore();
+      stable.mockRestore();
+    }
   });
 
   it("under the daemon route a send is the daemon's alone: refused typed before the main chat queue, transcript or session (CAN-9199 CQ-2b-1a)", async () => {
@@ -10310,6 +10397,110 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     } finally {
       mockOneWindowSenders.delete(7);
     }
+  });
+
+  // CAN-9907: with the daemon down, a turn Electron main runs still stops.
+  describe('chat:cancel under the daemon route with the daemon down', () => {
+    const chat = {
+      projectId: 'proj',
+      worktreeId: 'worktree',
+      chatId: 'main-turn-chat',
+    };
+    const down = new Error('the daemon is down');
+    const spies: jest.SpyInstance[] = [];
+    beforeEach(async () => {
+      const retry =
+        await import('../canopy-runtime/daemon-chat-sessions-route');
+      spies.push(
+        jest
+          .spyOn(agentHostRoute, 'selectAgentHostRoute')
+          .mockReturnValue('daemon'),
+        jest.spyOn(retry, 'stopDaemonChatRetry').mockRejectedValue(down),
+        jest
+          .spyOn(retry, 'cancelDaemonChatTransientRetry')
+          .mockRejectedValue(down),
+      );
+      // The window's own caller; without one the daemon is never asked.
+      registerChatHandlers(makeWindowAccessors(), {
+        resolveCaller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-web-contents:1',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.chat.write'],
+        }),
+      } as unknown as DesktopCanopyRuntimeAccessors);
+    });
+    afterEach(() => {
+      for (const spy of spies.splice(0)) spy.mockRestore();
+      registerChatHandlers(makeWindowAccessors());
+    });
+    const stop = (extra: object = {}): Promise<unknown> =>
+      Promise.resolve(
+        getHandler(IPC_CHANNELS.chatCancel)(
+          { sender: { id: 1 } },
+          { ...chat, ...extra },
+        ),
+      );
+
+    it("stops main's turn and reports no error", async () => {
+      const sessions = await import('@canopy/core-runtime/node/agent/session');
+      // The mocked runtime has no provider turns, so main's Stop asks for the
+      // turn's cancel as soon as its provider marks it active.
+      const runtime = sessions.agentSessionRuntime();
+      const ownCancel = Object.getOwnPropertyDescriptor(
+        runtime,
+        'cancelActiveChatTurn',
+      );
+      Reflect.set(runtime, 'cancelActiveChatTurn', () => false);
+      const requested = jest
+        .spyOn(sessions, 'requestChatTurnCancel')
+        .mockImplementation(() => undefined);
+      spies.push(
+        requested,
+        jest
+          .spyOn(getChatQueueService(), 'runningTurnUserMessageId')
+          .mockReturnValue('main-turn'),
+      );
+      try {
+        await expect(
+          stop({ expectedUserMessageId: 'main-turn' }),
+        ).resolves.toEqual({ outcome: 'stop_requested' });
+        // Main's own turn, and only that one, is stopped.
+        expect(requested.mock.calls).toEqual([
+          [expect.stringContaining(chat.chatId), 'main-turn'],
+        ]);
+      } finally {
+        if (ownCancel)
+          Object.defineProperty(runtime, 'cancelActiveChatTurn', ownCancel);
+        else Reflect.deleteProperty(runtime, 'cancelActiveChatTurn');
+      }
+    });
+
+    it("reports the daemon's error when main has no turn to stop", async () => {
+      await expect(stop({ expectedUserMessageId: 'gone-turn' })).rejects.toBe(
+        down,
+      );
+      await expect(stop()).rejects.toBe(down);
+    });
+
+    it('counts a live turn of any provider and a send still preparing as a turn to stop', async () => {
+      const { hasChatTurnToStop } = await import('../lib/chat-turn-stop');
+      const { beginChatTurnPreparation } =
+        await import('../lib/chat-turn-preparation');
+      expect(hasChatTurnToStop(chat)).toBe(false);
+      const preparing = beginChatTurnPreparation(chat);
+      expect(hasChatTurnToStop(chat)).toBe(true);
+      preparing.finish();
+      expect(hasChatTurnToStop(chat)).toBe(false);
+      // No Claude fence and no bound turn ownership, as for a Codex session.
+      const { getActiveChatIds } = jest.requireMock<
+        typeof SessionManagerModule
+      >('@canopy/core-runtime/node/agent/session');
+      jest.mocked(getActiveChatIds).mockReturnValueOnce([chat.chatId]);
+      expect(hasChatTurnToStop(chat)).toBe(true);
+      expect(hasChatTurnToStop(chat)).toBe(false);
+    });
   });
 
   // CAN-7877: the older answer, dismissal and plan-exit calls settle a

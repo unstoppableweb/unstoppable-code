@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   WorkerPipelineNativeRouteEvidenceSchema,
+  resolveGatewayPipelineModel,
   resolveNativePipelineModel,
   pipelineModelCatalogIdentity,
   type WorkerPipelineExecutionStartParams,
@@ -22,6 +23,7 @@ import {
   type AiCreditsAttribution,
 } from '../agents/ai-credits-routing';
 import { BRAND } from '@canopy/brand/current';
+import { PIPELINE_GATEWAY_SURVIVAL } from '../lib/pipeline-gateway-survival';
 import { resolveEnforcementOwner } from '../agents/work-owner';
 
 export type NativePipelineRouteBlocker =
@@ -41,6 +43,11 @@ export type NativePipelineRouteBlocker =
 export interface NativePipelineRouteInspection {
   readonly evidence?: WorkerPipelineNativeRouteEvidence;
   readonly blockers: readonly NativePipelineRouteBlocker[];
+  /**
+   * CAN-10602: every `gateway` blocker is a gateway model that an inspection
+   * with the daemon's account could admit, so admission waits for it.
+   */
+  readonly accountGateway?: true;
 }
 
 /** A redirect or a transport proxy is not a self-contained vendor route. */
@@ -105,6 +112,10 @@ export async function inspectNativePipelineLaunch(input: {
   const blockers = new Set<NativePipelineRouteBlocker>();
   const routes: WorkerPipelineNativeRouteEvidence['routes'] = [];
   let governed = params.owner !== 'personal';
+  // Only an account gateway route refused for want of the daemon's account
+  // waits for it; any other `gateway` blocker no account removes.
+  let accountGatewayRefused = false;
+  let otherGatewayRefused = false;
   if (governed && !managed) blockers.add('policy');
   if (hasEnvironmentRoute(environment)) blockers.add('environment-route');
   if (
@@ -137,6 +148,61 @@ export async function inspectNativePipelineLaunch(input: {
       blockers.add('ollama');
       continue;
     }
+    // CAN-10602: an AI gateway model the daemon can route after quit.
+    const gateway =
+      PIPELINE_GATEWAY_SURVIVAL && !resolved && selection.model !== null
+        ? resolveGatewayPipelineModel(selection.model, catalog)
+        : undefined;
+    if (gateway && selection.model !== null) {
+      const decision = await inspectPipelineNativeRouting(
+        gateway.requestModel,
+        selection.harness,
+        {
+          environmentRuntime: 'pipeline',
+          ...(params.workspaceId !== null && {
+            workspaceId: params.workspaceId,
+          }),
+          ...(params.worktreeId !== null && { worktreeId: params.worktreeId }),
+          executionContext: params.owner,
+        },
+        managed,
+        true,
+      );
+      if (decision.kind === 'app-dependent') {
+        if (decision.accountGateway) accountGatewayRefused = true;
+        else if (decision.reason === 'gateway') otherGatewayRefused = true;
+        blockers.add(decision.reason);
+        continue;
+      }
+      if (
+        decision.kind !== 'gateway' ||
+        decision.runtimeModel !== gateway.runtimeModel ||
+        decision.organizationId !== gateway.organizationId
+      ) {
+        otherGatewayRefused = true;
+        blockers.add('gateway');
+        continue;
+      }
+      if (decision.governed) governed = true;
+      routes.push({
+        selection: selection.model,
+        requestModel: gateway.requestModel,
+        runtimeModel: gateway.runtimeModel,
+        harness: selection.harness,
+        source: 'ai-gateway',
+        effectiveRoute: 'gateway',
+        // The gateway key is daemon-held; the child gets a broker route.
+        authentication: 'vendor-profile',
+        gateway: {
+          variant: decision.variant,
+          organizationId: decision.organizationId,
+          ...(decision.gatewayId !== undefined && {
+            gatewayId: decision.gatewayId,
+          }),
+        },
+      });
+      continue;
+    }
     if (!resolved || resolved.harness !== selection.harness) {
       blockers.add('unsupported-route');
       continue;
@@ -154,7 +220,14 @@ export async function inspectNativePipelineLaunch(input: {
       true,
     );
     if (decision.kind === 'app-dependent') {
+      if (decision.reason === 'gateway') otherGatewayRefused = true;
       blockers.add(decision.reason);
+      continue;
+    }
+    // Only a gateway model's inspection answers a gateway route (above).
+    if (decision.kind === 'gateway') {
+      otherGatewayRefused = true;
+      blockers.add('gateway');
       continue;
     }
     if (decision.governed) governed = true;
@@ -211,10 +284,21 @@ export async function inspectNativePipelineLaunch(input: {
     policyScope
   )
     blockers.add('policy');
-  if (blockers.size > 0) return { blockers: [...blockers] };
   const hasCredits = routes.some(
     (route) => route.effectiveRoute === 'ai-credits',
   );
+  const hasGateway = routes.some((route) => route.effectiveRoute === 'gateway');
+  // The daemon admits AI Credits and a gateway only apart, as the app routes.
+  if (hasCredits && hasGateway) {
+    otherGatewayRefused = true;
+    blockers.add('gateway');
+  }
+  if (blockers.size > 0)
+    return {
+      blockers: [...blockers],
+      ...(accountGatewayRefused &&
+        !otherGatewayRefused && { accountGateway: true }),
+    };
   const attribution: AiCreditsAttribution | undefined =
     managed && hasCredits
       ? await resolveRoutingOverrideAttribution({
@@ -251,10 +335,10 @@ export async function inspectNativePipelineLaunch(input: {
     policy: governed ? 'required' : 'account-independent-personal',
     // Custody provisioning proves the target understands managed evidence.
     // Keep the original strict v1 shape for native launches on older daemons.
-    ...(managed && {
-      policyScope,
-      expectedAccountIdentity: input.expectedAccountIdentity,
-    }),
+    // A gateway route was judged under this scope, managed or not (CAN-10602);
+    // the daemon's own default is the wider union.
+    ...((managed || hasGateway) && { policyScope }),
+    ...(managed && { expectedAccountIdentity: input.expectedAccountIdentity }),
     ...(attribution && {
       aiCreditsAttribution: {
         ...(attribution.workspaceName && {
@@ -269,7 +353,7 @@ export async function inspectNativePipelineLaunch(input: {
         providerName: `${BRAND.displayName} AI Credits`,
       },
     }),
-    gateway: 'absent',
+    gateway: hasGateway ? 'required' : 'absent',
     accountProxy: 'absent',
     aiCredits: routes.some((route) => route.effectiveRoute === 'ai-credits')
       ? 'required'
@@ -280,4 +364,37 @@ export async function inspectNativePipelineLaunch(input: {
   return evidence.success
     ? { evidence: evidence.data, blockers: [] }
     : { blockers: ['unknown'] };
+}
+
+/**
+ * The launch's route inspection, again with the daemon's account (CAN-6997)
+ * only when that account could remove every blocker: policy and AI Credits,
+ * and a gateway blocker only for an account gateway route (CAN-10602). A
+ * device-only gateway run never waits for the account.
+ */
+export async function inspectNativePipelineLaunchForAccount(
+  input: Omit<
+    Parameters<typeof inspectNativePipelineLaunch>[0],
+    'managedAccount' | 'expectedAccountIdentity'
+  >,
+  admissionIdentity: () => Promise<string | undefined>,
+): Promise<NativePipelineRouteInspection> {
+  const independent = await inspectNativePipelineLaunch(input);
+  if (
+    independent.blockers.length === 0 ||
+    independent.blockers.some(
+      (blocker) =>
+        blocker !== 'policy' &&
+        blocker !== 'ai-credits' &&
+        (blocker !== 'gateway' || independent.accountGateway !== true),
+    )
+  )
+    return independent;
+  const accountIdentity = await admissionIdentity();
+  if (accountIdentity === undefined) return independent;
+  return inspectNativePipelineLaunch({
+    ...input,
+    managedAccount: true,
+    expectedAccountIdentity: accountIdentity,
+  });
 }

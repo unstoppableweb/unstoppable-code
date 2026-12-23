@@ -231,8 +231,11 @@ export function ThinkingLevelControl(
         type="button"
         onClick={handleAdvance}
         disabled={disabled}
-        presentation="thinking-level-cycle"
-        appearance={{ capsule: !!capsule, isActive }}
+        presentation="composer-toolbar-chip"
+        appearance={{
+          variant: capsule ? 'capsule' : 'chip',
+          ink: isActive ? 'primary' : 'secondary',
+        }}
         aria-label={ariaLabel ?? `Thinking: ${labelText}; click to cycle`}
         data-testid={testId}
         data-thinking-level={normalizedValue ?? 'default'}
@@ -638,13 +641,14 @@ export function ThinkingLevelPanelPicker({
                 ).toLowerCase()}`}
                 delay="long"
               >
-                <ControlButton
-                  presentation="icon-toggle"
-                  appearance={{
-                    pressed: fastMode.on,
-                    activeTone: ultraFast ? 'special' : 'accent',
-                    placement: 'panel-corner',
-                  }}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  iconShape="nested"
+                  // 8px from the top and right edges of a panel padded 12px.
+                  className="-my-1 -mr-1"
+                  ink={ultraFast ? 'special' : 'default'}
                   aria-pressed={fastMode.on}
                   aria-label={fastModeName}
                   disabled={fastMode.disabled === true}
@@ -659,7 +663,7 @@ export function ThinkingLevelPanelPicker({
                   ) : (
                     <FastModeIcon size={16} />
                   )}
-                </ControlButton>
+                </Button>
               </Tooltip>
             ) : null}
           </div>

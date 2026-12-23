@@ -38,7 +38,6 @@ import {
   SegmentedControl,
   TabBar,
   Tooltip,
-  ControlButton,
   EmptyState,
   useBotIdentity,
   type TabBarItem,
@@ -817,16 +816,18 @@ export const AutomationsPanel = memo(function AutomationsPanel({
               <div className="flex shrink-0 items-center gap-1">
                 {!isCowork && (
                   <Tooltip label={worktreeToggleLabel} delay="long">
-                    <ControlButton
-                      presentation="icon-toggle"
-                      appearance={{ pressed: worktreeOnly }}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconOnly
+                      iconShape="nested"
                       aria-pressed={worktreeOnly}
                       aria-label={worktreeToggleLabel}
                       onClick={(): void => setWorktreeOnly((prev) => !prev)}
                       data-testid="automations-panel-worktree-toggle"
                     >
-                      {<BranchIcon size="sm" aria-hidden="true" />}
-                    </ControlButton>
+                      <BranchIcon size="sm" aria-hidden="true" />
+                    </Button>
                   </Tooltip>
                 )}
                 {header?.canCreate && (

@@ -436,6 +436,12 @@ export interface ChatStorageImportOptions {
   captureMutationIds?: readonly string[];
   merge?: boolean;
   mutationId?: string;
+  /**
+   * CAN-6995 (M2): leave the source scope's legacy recovery evidence behind.
+   * That evidence is the whole scope's legacy files, so a split that imports
+   * one chat into another scope must not carry other chats' transcripts.
+   */
+  omitRecoveryEvidence?: boolean;
   sourceChatIds?: Readonly<Record<string, string>>;
   settleFork?: boolean;
   /** Archive committed history and leave undispatched inputs in the source. */
@@ -4427,16 +4433,26 @@ export class ChatStateV2Backend {
           ...(current.live.pendingQuestions ?? []),
           ...(indexes.live.pendingQuestions ?? []),
         ];
+        // CAN-6995 (I2): the destination's own pending approvals stay beside
+        // the incoming chats', as its pending questions do.
+        const approvals = [
+          ...(current.live.pendingApprovals ?? []),
+          ...(indexes.live.pendingApprovals ?? []),
+        ];
+        if (approvals.length > 0) indexes.live.pendingApprovals = approvals;
+        else delete indexes.live.pendingApprovals;
       }
       indexes.recovery.mutationIds = boundedIds(
         current.recovery.mutationIds,
         [mutationId, ...(options.captureMutationIds ?? [])],
         4096,
       );
-      const evidence = await source.copyRecoveryEvidenceTo(
-        this.store,
-        current.recovery.legacyEvidence ?? [],
-      );
+      const evidence = options.omitRecoveryEvidence
+        ? (current.recovery.legacyEvidence ?? [])
+        : await source.copyRecoveryEvidenceTo(
+            this.store,
+            current.recovery.legacyEvidence ?? [],
+          );
       if (evidence.length) indexes.recovery.legacyEvidence = evidence;
       const targetArtifacts = this.storage.transcripts.artifacts;
       const targetDelegations = this.storage.transcripts.delegations;

@@ -102,6 +102,11 @@ export interface AgentSessionRuntimePort {
     projectId: string,
     worktreeId: string,
   ) => boolean;
+  readonly getChatSessionLiveness: (
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ) => { foreground: boolean; background: boolean };
   readonly getChatTurnConcurrencySnapshot: () => ChatTurnConcurrencySnapshot;
   readonly hasActiveChatTurnsForProject: (projectId: string) => boolean;
   readonly hasActiveChatTurnsForWorktree: (
@@ -519,6 +524,8 @@ export const hasActiveChatTurns: AgentSessionRuntimePort['hasActiveChatTurns'] =
   /* @__PURE__ */ fwd((r) => r.hasActiveChatTurns);
 export const hasActiveChatWork: AgentSessionRuntimePort['hasActiveChatWork'] =
   /* @__PURE__ */ fwd((r) => r.hasActiveChatWork);
+export const getChatSessionLiveness: AgentSessionRuntimePort['getChatSessionLiveness'] =
+  /* @__PURE__ */ fwd((r) => r.getChatSessionLiveness);
 export const getChatTurnConcurrencySnapshot: AgentSessionRuntimePort['getChatTurnConcurrencySnapshot'] =
   /* @__PURE__ */ fwd((r) => r.getChatTurnConcurrencySnapshot);
 export const hasActiveChatTurnsForWorktree: AgentSessionRuntimePort['hasActiveChatTurnsForWorktree'] =

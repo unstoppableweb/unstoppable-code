@@ -5,7 +5,8 @@ import { restoreStartupEnvironmentForRelaunch } from '@canopy/execution-engine/p
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { UnsavedCloseGuard } from '../lifecycle/unsaved-close-guard';
 import { lookUpSelection } from '../lib/look-up-selection';
-import { registerIpcHandler } from './register';
+import { onIpcMessage, registerIpcHandler } from './register';
+import { requestAlignmentFeedback } from '../lib/alignment-feedback';
 import { workspaceStartup } from '../lib/workspace-startup';
 
 export interface AppWindowUnsavedCloseOptions {
@@ -84,6 +85,17 @@ export function registerAppWindowHandlers(
       );
     },
   );
+
+  onIpcMessage<[]>(IPC_CHANNELS.appWindowAlignmentFeedback, (event) => {
+    if (
+      hostPlatformOperatingSystem() !== 'darwin' ||
+      event.sender.isDestroyed() ||
+      event.senderFrame !== event.sender.mainFrame ||
+      event.sender !== webContents.getFocusedWebContents()
+    )
+      return;
+    requestAlignmentFeedback();
+  });
 
   registerIpcHandler<[], void>(IPC_CHANNELS.appStartupUnlocked, () => {
     onStartupUnlocked();

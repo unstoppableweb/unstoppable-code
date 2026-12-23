@@ -413,7 +413,8 @@ export function registerElectronDaemonHostPrepareRuntimeSuite(): void {
         jest.restoreAllMocks();
       });
 
-      it.each(['sent', 'unconfirmed'] as const)(
+      // CAN-10787: a service daemon is never stopped; its manager updates it.
+      it.each(['sent', 'unconfirmed', 'service_lifetime'] as const)(
         'own-daemon update stop after update-install quit drains connections returns %s (CAN-8315)',
         async (expected) => {
           const harness = await createPrepareRuntimeHarness();
@@ -459,6 +460,9 @@ export function registerElectronDaemonHostPrepareRuntimeSuite(): void {
                   harness.runtimeDirectory,
                   'core-00000000-0000-0000-0000-000000000001.token',
                 ),
+                ...(expected === 'service_lifetime' && {
+                  lifetime: 'service',
+                }),
               };
               const file = join(harness.runtimeDirectory, 'core.json');
               await writeFile(file, JSON.stringify(descriptor), {
@@ -479,13 +483,17 @@ export function registerElectronDaemonHostPrepareRuntimeSuite(): void {
                 expect(send).toHaveBeenCalledTimes(1);
                 expect(send).toHaveBeenCalledWith(descriptor.pid);
               } else expect(send).not.toHaveBeenCalled();
-              expect(inspect).toHaveBeenCalledWith(
-                descriptor.pid,
-                expect.anything(),
-              );
+              if (expected === 'service_lifetime')
+                expect(inspect).not.toHaveBeenCalled();
+              else
+                expect(inspect).toHaveBeenCalledWith(
+                  descriptor.pid,
+                  expect.anything(),
+                );
+              // One read, then the confirmation's re-read before a signal.
               expect(
                 harness.permissions.filter((request) => request.path === file),
-              ).toHaveLength(2);
+              ).toHaveLength(expected === 'service_lifetime' ? 1 : 2);
               expect(
                 harness.permissions.every(
                   (request) => request.action === 'verify',

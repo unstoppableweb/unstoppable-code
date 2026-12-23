@@ -38,6 +38,7 @@ export interface ServeLocalWorkerBindingOptions {
   readonly dispatcher: CanopyDispatcher;
   /** The worker dispatcher's maps; the dispatcher exposes only its queries. */
   readonly definitions: WorkerBindingDefinitions;
+  readonly boundOperations?: () => ReturnType<typeof bindOperations>;
   /** The trusted owning core every request runs as; grants are checked here too. */
   readonly caller: CanopyCallerDescriptor;
   /** The worker end of the binding. */
@@ -69,6 +70,7 @@ export interface LocalWorkerBindingServer {
 export function serveLocalWorkerBinding({
   dispatcher,
   definitions,
+  boundOperations,
   caller: callerInput,
   connection,
   receipts,
@@ -78,7 +80,7 @@ export function serveLocalWorkerBinding({
   const caller = CanopyCallerDescriptorSchema.parse(callerInput);
   Object.freeze(caller.grants);
   Object.freeze(caller);
-  const operations = bindOperations(definitions);
+  const operations = boundOperations?.() ?? bindOperations(definitions);
   const served = new Map<CanopyJsonRpcId, AbortController>();
   const queries = new Set<Promise<void>>();
   const stopped = new AbortController();

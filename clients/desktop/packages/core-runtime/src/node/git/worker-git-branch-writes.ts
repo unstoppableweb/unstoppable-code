@@ -176,6 +176,7 @@ const DELETE_CODES: FamilyCodes<WorkerGitBranchDeleteErrorCode> = {
     'invalid-name': 'worker.git.branch.invalidName',
     'checked-out': 'worker.git.branch.checkedOut',
     protected: 'worker.git.branch.protected',
+    'head-changed': 'worker.git.branch.headChanged',
   },
 };
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { TextLink, ControlButton } from '@canopy/ui-shared/components';
+import { ListRowStatic, ListRow, TextLink } from '@canopy/ui-shared/components';
 import {
   useCallback,
   useEffect,
@@ -320,77 +320,83 @@ function MarketplaceSourceDetailBody({
 
   const renderPlugin = (plugin: MarketplaceSourcePlugin): JSX.Element => {
     const errorKey = marketplaceSourcePluginErrorKey(source.id, plugin.key);
-    const label = (
-      <>
-        <span
-          className={`block truncate text-s fg-primary ${REPLAY_MASK_CLASS}`}
-        >
-          {plugin.name}
-        </span>
-        {plugin.description && (
-          <span
-            className={`mt-0.5 line-clamp-2 block text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
-          >
-            {plugin.description}
+    const label = <span className={REPLAY_MASK_CLASS}>{plugin.name}</span>;
+    const facts = [plugin.version && `v${plugin.version}`, plugin.author]
+      .filter(Boolean)
+      .join(' · ');
+    const slots = {
+      shape: 'square',
+      description:
+        plugin.description || facts ? (
+          <>
+            {plugin.description && (
+              <span
+                className={`line-clamp-2 block whitespace-normal ${REPLAY_MASK_CLASS}`}
+              >
+                {plugin.description}
+              </span>
+            )}
+            {facts && (
+              <span
+                className={`mt-0.5 block truncate text-3xs fg-tertiary ${REPLAY_MASK_CLASS}`}
+              >
+                {facts}
+              </span>
+            )}
+          </>
+        ) : undefined,
+      actionsReveal: false,
+      actions:
+        canInstall && plugin.installState ? (
+          <span className="flex items-center pr-2">
+            <PluginInstallStatusCell
+              pluginName={plugin.key}
+              needsInstall={sourcePluginNeedsInstall(plugin)}
+              installing={installingKey === plugin.key}
+              disabled={operation !== undefined || bulk.running}
+              error={state.pluginErrors[errorKey]}
+              onInstall={() => void state.installPlugin(source.id, plugin.key)}
+            />
           </span>
-        )}
-        {(plugin.version || plugin.author) && (
-          <span
-            className={`mt-0.5 block text-3xs fg-tertiary ${REPLAY_MASK_CLASS}`}
-          >
-            {[plugin.version && `v${plugin.version}`, plugin.author]
-              .filter(Boolean)
-              .join(' · ')}
-          </span>
-        )}
-      </>
-    );
+        ) : undefined,
+    } as const;
     return (
       <li
         key={plugin.key}
-        className="flex items-start justify-between gap-3 py-2"
         data-testid="marketplace-source-plugin"
         data-plugin-key={plugin.key}
       >
         {isInteractive(plugin) ? (
-          <ControlButton
-            presentation="directory-entry-open"
+          <ListRow
+            {...slots}
             onClick={() => onOpenPlugin?.(source.id, plugin.key)}
           >
             {label}
-          </ControlButton>
+          </ListRow>
         ) : (
-          <div className="min-w-0 flex-1">{label}</div>
+          <ListRowStatic {...slots}>{label}</ListRowStatic>
         )}
-        {canInstall && plugin.installState && (
-          <PluginInstallStatusCell
-            pluginName={plugin.key}
-            needsInstall={sourcePluginNeedsInstall(plugin)}
-            installing={installingKey === plugin.key}
-            disabled={operation !== undefined || bulk.running}
-            error={state.pluginErrors[errorKey]}
-            onInstall={() => void state.installPlugin(source.id, plugin.key)}
-          />
-        )}
-        {state.pluginErrors[errorKey] && (
-          <Notice
-            errorSource="marketplace-source-detail"
-            errorRecordingDisabled={state.recordedErrors.has(
-              state.pluginErrors[errorKey],
-            )}
-            intent="destructive"
-            actions={
-              <NoticeButton onClick={() => void state.reload()}>
-                Refresh status
-              </NoticeButton>
-            }
-          >
-            {/* An install failure can quote paths and command output. */}
-            <span className={REPLAY_BLOCK_CLASS}>
-              {state.pluginErrors[errorKey]}
-            </span>
-          </Notice>
-        )}
+        <div className="px-3 pb-2 empty:hidden">
+          {state.pluginErrors[errorKey] && (
+            <Notice
+              errorSource="marketplace-source-detail"
+              errorRecordingDisabled={state.recordedErrors.has(
+                state.pluginErrors[errorKey],
+              )}
+              intent="destructive"
+              actions={
+                <NoticeButton onClick={() => void state.reload()}>
+                  Refresh status
+                </NoticeButton>
+              }
+            >
+              {/* An install failure can quote paths and command output. */}
+              <span className={REPLAY_BLOCK_CLASS}>
+                {state.pluginErrors[errorKey]}
+              </span>
+            </Notice>
+          )}
+        </div>
       </li>
     );
   };
@@ -620,7 +626,7 @@ function MarketplaceSourceDetailBody({
                 >
                   Recommended ({groups.recommended.length})
                 </Heading>
-                <ul className="divide-y">
+                <ul className="-mx-3 divide-y">
                   {groups.recommended.map(renderPlugin)}
                 </ul>
               </section>
@@ -635,7 +641,9 @@ function MarketplaceSourceDetailBody({
                   {groups.recommended.length > 0 ? 'More plugins' : 'Plugins'} (
                   {groups.others.length})
                 </Heading>
-                <ul className="divide-y">{groups.others.map(renderPlugin)}</ul>
+                <ul className="-mx-3 divide-y">
+                  {groups.others.map(renderPlugin)}
+                </ul>
               </section>
             )}
           </div>

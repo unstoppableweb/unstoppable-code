@@ -22,6 +22,8 @@ import type { OperationServicePort } from '@canopy/core-runtime/node/operations'
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
   WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX,
+  type CanopyAgentCustodyMode,
+  isBotHelperKind,
   isLeasedHelperKind,
   WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
   WorkerAgentHelperConnectorReadResultSchema,
@@ -36,6 +38,12 @@ import {
   type DaemonHelperHost,
   type BrokeredHelperBinding,
 } from './agent-helper-runs';
+import type { DaemonSelfCustody } from './agent-self-custody';
+import {
+  claudeLoginProblemOf,
+  claudeCustodyAdvice,
+  custodyRefusalOf,
+} from './agent-self-custody-claude';
 import {
   createDaemonAgentWorker,
   type DaemonAgentWorker,
@@ -43,6 +51,12 @@ import {
 import { createDaemonAgentHostPort } from './execution-hosts';
 import {
   bindConnectorReadAdmission,
+  ConnectorReadStaleError,
+  ConnectorReadUncheckedError,
+  NativePreferencesCorruptError,
+  NativePreferencesNewerError,
+  PREFERENCES_NEWER,
+  PREFERENCES_REPAIR,
   withConnectorReadAdmission,
   type DaemonConnectorReadDecisionDeps,
 } from './connector-read-helper-policy';
@@ -54,7 +68,7 @@ import type { createExecutionProcessServices } from '@canopy/core-platform';
  * Electron main sends `worker.agent.helper.request` on its owner connection
  * for every kind in `HELPER_DAEMON_KINDS`, except on an account proxy, model
  * gateway or AI Credits route without lease support (QR-4). Generators,
- * Split PR and New Bot jobs use an owner ticket on these routes. The request is
+ * Split PR and all three Bot helpers use an owner ticket on these routes. The request is
  * plain data. The daemon runs it through its structured helper
  * host: the stored-policy check and route resolution go back to the owner
  * over `worker.agent.hostRequests` (QR-4: proxy, gateway and AI Credits
@@ -124,6 +138,60 @@ function isConnectorReadRouteError(error: unknown): boolean {
   );
 }
 
+/**
+ * The connector read needs the person's own Claude sign-in. `error` is the
+ * refusal of `daemon` custody's check, which also says what is wrong.
+ */
+function connectorReadRouteRefused(error?: unknown): CanopyOperationError {
+  const problem = claudeLoginProblemOf(error);
+  const advice =
+    error instanceof NativePreferencesCorruptError
+      ? PREFERENCES_REPAIR
+      : error instanceof NativePreferencesNewerError
+        ? PREFERENCES_NEWER
+        : claudeCustodyAdvice(error);
+  if (advice)
+    return new CanopyOperationError({
+      kind: 'capability_unavailable',
+      code: 'worker.agent.helperConnectorReadRoute',
+      message: advice,
+      details: { reason: 'route_unsupported' },
+      retry: { kind: 'never' },
+    });
+  // Not a refusal of the login: nothing ran, and asking again may pass,
+  // though not with an admission or account that is gone.
+  if (problem === 'unchecked' || error instanceof ConnectorReadUncheckedError)
+    return new CanopyOperationError({
+      kind: 'capability_unavailable',
+      code: 'worker.agent.helperUnavailable',
+      message: 'The Claude sign-in could not be checked. Try again.',
+      details: { reason: 'login_unchecked' },
+      retry: {
+        kind:
+          error instanceof ConnectorReadStaleError ? 'never' : 'same_request',
+      },
+    });
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    code: 'worker.agent.helperConnectorReadRoute',
+    message:
+      problem === 'unsupported'
+        ? 'This helper runs only on a Claude subscription login, for work allowed to use it.'
+        : 'This helper runs only on your own Claude sign-in.',
+    ...(problem && {
+      details: {
+        reason:
+          problem === 'signed_out'
+            ? 'native_auth'
+            : custodyRefusalOf(error).reason === 'route_unsupported'
+              ? 'route_unsupported'
+              : 'subscription_required',
+      },
+    }),
+    retry: { kind: 'never' },
+  });
+}
+
 /** Runs one portable request on the daemon's structured helper service. */
 export async function runDaemonHelperRequest(
   service: StructuredHelperService,
@@ -132,6 +200,7 @@ export async function runDaemonHelperRequest(
   signal: AbortSignal,
   revalidateConnectorReadBeforeDispatch?: ConnectorReadDispatchGuard,
 ): Promise<WorkerAgentHelperRequestResult> {
+  const bot = isBotHelperKind(params.kind);
   const job = params.kind === 'bot_job_suggestion';
   if (
     params.routing.proxyTicket &&
@@ -168,9 +237,11 @@ export async function runDaemonHelperRequest(
         systemPrompt: params.systemPrompt,
         userMessage: params.userMessage,
         schema: params.schema,
-        maxTurns: job ? Math.min(params.maxTurns, 2) : params.maxTurns,
-        timeoutMs: job ? Math.min(params.timeoutMs, 30_000) : params.timeoutMs,
-        ...(job && { ephemeralSession: true }),
+        maxTurns: bot ? Math.min(params.maxTurns, 2) : params.maxTurns,
+        timeoutMs: bot
+          ? Math.min(params.timeoutMs, job ? 30_000 : 60_000)
+          : params.timeoutMs,
+        ...(bot && { ephemeralSession: true }),
         localMemoryEnabled: params.localMemoryEnabled,
         routing: params.routing,
         policyRefusalMessage: POLICY_REFUSED,
@@ -217,6 +288,9 @@ export async function runDaemonHelperRequest(
     } catch (error) {
       if (signal.aborted) throw error;
       if (connectorReadParams !== undefined) {
+        // Before the deadline case below: a check it cut short is a refusal.
+        if (claudeLoginProblemOf(error) !== undefined)
+          throw connectorReadRouteRefused(error);
         if (error instanceof DaemonConnectorReadUnavailableError) {
           return {
             kind: params.kind,
@@ -265,14 +339,8 @@ export async function runDaemonHelperRequest(
             }),
           };
         }
-        if (isConnectorReadRouteError(error)) {
-          throw new CanopyOperationError({
-            kind: 'capability_unavailable',
-            code: 'worker.agent.helperConnectorReadRoute',
-            message: 'This helper runs only on your own Claude sign-in.',
-            retry: { kind: 'never' },
-          });
-        }
+        if (isConnectorReadRouteError(error))
+          throw connectorReadRouteRefused(error);
       }
       if (params.routing.proxyTicket && error instanceof DaemonHelperRunError)
         throw new CanopyOperationError({
@@ -349,6 +417,8 @@ export interface DaemonHelperRequestOptions {
   readonly os: PlatformOperatingSystem;
   readonly environment: () => Readonly<Record<string, string | undefined>>;
   readonly dataRoot: string;
+  /** The daemon's resolved secure data root, for the helpers' Codex denies. */
+  readonly secureDataRoot?: string;
   readonly executionServices: () => ReturnType<
     typeof createExecutionProcessServices
   >;
@@ -356,6 +426,10 @@ export interface DaemonHelperRequestOptions {
   readonly ownership: readonly StorageOwnershipRow[];
   /** Daemon-local policy and native-route dependencies for connector reads. */
   readonly connectorRead?: DaemonConnectorReadDecisionDeps;
+  /** Whose login the helpers run on; missing, they are held to `daemon`'s. */
+  readonly agentCustody?: CanopyAgentCustodyMode;
+  /** `daemon` custody's own answers (CAN-10760); absent is `desktop`. */
+  readonly selfCustody?: DaemonSelfCustody;
 }
 
 /**
@@ -393,6 +467,10 @@ export function composeDaemonHelperRequests(
           os: options.os,
           services: processes,
           cwd: options.dataRoot,
+          ...(options.secureDataRoot !== undefined && {
+            secureDataRoot: options.secureDataRoot,
+          }),
+          ...(options.agentCustody && { agentCustody: options.agentCustody }),
         }),
         dataRoot: options.dataRoot,
         pidFiles: options.pidFiles,
@@ -412,6 +490,7 @@ export function composeDaemonHelperRequests(
     ...(options.connectorRead !== undefined && {
       connectorRead: options.connectorRead,
     }),
+    ...(options.selfCustody && { selfCustody: options.selfCustody }),
   });
   return {
     ...host,

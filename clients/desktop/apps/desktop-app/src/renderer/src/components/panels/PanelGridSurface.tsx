@@ -1,13 +1,23 @@
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
-import { ArchivedChatsControl } from '@/components/chat/ArchivedChatsControl';
 import { useChatTabRename } from '@/components/chat/ChatTabRenameDialog';
 import { useTerminalRename } from '@canopy/ui-app/terminal-core';
 import { PanelAddTabMenu } from '@/components/panels/PanelAddTabMenu';
 import { ExportSessionConfirmationModal } from '@/components/shared/ExportSessionConfirmationModal';
 import { ShareRunModal } from '@/components/shared/ShareRunModal';
-import { PanelGridLoadingCard } from '@canopy/ui-shared/components/panels';
-import { ConfirmDialog } from '@canopy/ui-shared/components';
+import {
+  PanelCloseIcon,
+  PanelGridLoadingCard,
+  type PanelTabBarProps,
+} from '@canopy/ui-shared/components/panels';
+import {
+  ConfirmDialog,
+  type TabContextMenuItem,
+} from '@canopy/ui-shared/components';
+import { BOT_CONVERSATIONS_COPY } from '@canopy/ui-app/bots';
+import {
+  closeAllBotConversationTabs,
+  closeBotConversationTab,
+} from '@/components/bots/useBotStripConversations';
 import {
   archiveCloudTask,
   cloudTaskArchiveFailure,
@@ -16,6 +26,7 @@ import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posth
 import { useExportSessionAction } from '@/hooks/useExportSessionAction';
 import { useShareRunAction } from '@/hooks/useShareRunAction';
 import { dispatchBrowserViewBoundsInvalidated } from '@/lib/browserViewBounds';
+import { ActivityCardRoot } from '@/components/activity/ActivityCardControl';
 import { panelErrorBoundaryHost } from '@/lib/desktop-error-boundary-host';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { formatFileReferencePath } from '@/lib/file-reference-paths';
@@ -38,6 +49,7 @@ import {
   closePanelTabs,
   initChatPanelSync,
 } from '@/lib/panels/chat-panel-sync';
+import { useCanBatchClosePanelTab } from '@/lib/panels/use-batch-close-panel-tab';
 import { isLastTabOfFixedGroup } from '@/lib/panels/fixed-group-close';
 import {
   createBrowserPanel,
@@ -129,7 +141,6 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useRef,
   useState,
   type JSX,
   type ReactNode,
@@ -162,18 +173,9 @@ export interface PanelGridSurfaceProps {
    */
   onNewChatTab?: (groupId: string) => void;
   /**
-   * Puts the Activity button at the end of each tab strip. For a host whose
-   * top bar belongs to another window (App Advisor docked in the main
-   * window), so no top bar here can carry it; every other host's top bar
-   * does.
+   * Draws the Bot conversation strip for the primary chat group.
    */
-  activityToggleInTabStrip?: boolean;
-  /**
-   * Puts this scope's archived chats control at the end of the chat group's
-   * tab strip, for the same host: it restores in the renderer that owns the
-   * chats (CAN-9797).
-   */
-  archivedChatsInTabStrip?: boolean;
+  renderChatGroupTabBar?: (props: PanelTabBarProps) => ReactNode;
   /**
    * Names what loads in the card shown until the grid mounts. A host that
    * shows the same card for its own wait first (the chat page, for an
@@ -223,6 +225,13 @@ function canDesktopPanelPopOut(kind: string): boolean {
   return isPanelKind(kind) && getPanelDefinition(kind).canPopOut;
 }
 
+// On the docked Bot page a chat stays on the page: in another window it
+// would close by the grid's rules there, which archive, and the strip's
+// group would leave the page.
+function canBotPagePanelPopOut(kind: string): boolean {
+  return kind !== 'chat' && canDesktopPanelPopOut(kind);
+}
+
 // Module-level so `services` identity churn (share-modal open/close) never
 // invalidates the shared surface's intent-callbacks memo — the grid host is
 // a renderer hot path.
@@ -263,10 +272,10 @@ function minimalChromeForGroup(
   group: PanelGroupModel,
 ): { hideLabel: string } | undefined {
   if (group.groupId === DEFAULT_EXTRAS_GROUP_ID) {
-    return { hideLabel: 'Collapse side panel' };
+    return { hideLabel: 'Close side panel' };
   }
   if (group.groupId === DEFAULT_TERMINAL_GROUP_ID) {
-    return { hideLabel: 'Collapse bottom drawer' };
+    return { hideLabel: 'Close bottom drawer' };
   }
   return undefined;
 }
@@ -291,8 +300,7 @@ export function PanelGridSurface({
   includeAuxWindowContent = true,
   addMenuExcludeKinds,
   onNewChatTab,
-  activityToggleInTabStrip = false,
-  archivedChatsInTabStrip = false,
+  renderChatGroupTabBar,
   loadingLabel,
 }: PanelGridSurfaceProps): JSX.Element {
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
@@ -525,48 +533,15 @@ export function PanelGridSurface({
   // The Side Panel is never tabless. Closing its last tab hides
   // it, and it holds a New tab for when it is shown again, so its starting
   // point reads as a tab like any other. Added without activating, so the
-  // hidden Side Panel stays hidden. Each chat has its own Side Panel tabs,
-  // so it counts the tabs shown for the selected chat; a chat without any
-  // gets its New tab without hiding the panel the user had open.
-  const { sidePanelEmpty, sidePanelChatTabId } = usePanelLayoutStore(
-    useShallow((state) => {
-      const layout = state.layouts[worktreeKey];
-      const group = layout?.viewModel.groups.find(
-        (candidate) => candidate.groupId === DEFAULT_EXTRAS_GROUP_ID,
-      );
-      return {
-        sidePanelEmpty: group?.tabs.length === 0,
-        sidePanelChatTabId: layout?.chatScope?.activeChatTabId ?? null,
-      };
-    }),
+  // hidden Side Panel stays hidden.
+  const sidePanelEmpty = usePanelLayoutStore(
+    (state) =>
+      state.layouts[worktreeKey]?.groups[DEFAULT_EXTRAS_GROUP_ID]?.tabs
+        .length === 0,
   );
-  const sidePanelChatRef = useRef<{
-    readonly worktreeKey: string;
-    readonly chatTabId: string | null;
-  } | null>(null);
   useEffect(() => {
-    const previous = sidePanelChatRef.current;
-    sidePanelChatRef.current = { worktreeKey, chatTabId: sidePanelChatTabId };
     if (!sidePanelEmpty) return;
     const store = usePanelLayoutStore.getState();
-    const switchedChat =
-      previous !== null &&
-      previous.worktreeKey === worktreeKey &&
-      previous.chatTabId !== sidePanelChatTabId;
-    const seedNewTab = (): void => {
-      const panelId = usePanelLayoutStore
-        .getState()
-        .addTab(worktreeKey, DEFAULT_EXTRAS_GROUP_ID, 'new-tab', {
-          instance: { newTabId: crypto.randomUUID() },
-          title: 'New tab',
-          activate: false,
-        });
-      if (panelId !== null) seededSidePanelNewTabIds.add(panelId);
-    };
-    if (switchedChat) {
-      seedNewTab();
-      return;
-    }
     // A maximized group refuses to collapse; restore it first, as the Side
     // Panel toggle does.
     const maximizedGroupId = store.layouts[worktreeKey]?.maximizedGroupId;
@@ -580,17 +555,27 @@ export function PanelGridSurface({
     ) {
       store.collapseGroup(worktreeKey, DEFAULT_EXTRAS_GROUP_ID);
     }
-    seedNewTab();
-  }, [sidePanelChatTabId, sidePanelEmpty, worktreeKey]);
-  // Something real opened in the Side Panel (a link from the chat, a file):
-  // the New tabs it added on its own close, so it shows only what was opened.
+    const panelId = usePanelLayoutStore
+      .getState()
+      .addTab(worktreeKey, DEFAULT_EXTRAS_GROUP_ID, 'new-tab', {
+        instance: { newTabId: crypto.randomUUID() },
+        title: 'New tab',
+        activate: false,
+      });
+    if (panelId !== null) seededSidePanelNewTabIds.add(panelId);
+  }, [sidePanelEmpty, worktreeKey]);
+  // Keep the selected starter while background work adds a tab. Once a
+  // different tab is selected, remove the starter the Side Panel supplied.
   const seededNewTabsToClose = usePanelLayoutStore(
     useShallow((state): string[] => {
-      const tabs = state.layouts[worktreeKey]?.viewModel.groups.find(
-        (candidate) => candidate.groupId === DEFAULT_EXTRAS_GROUP_ID,
-      )?.tabs;
-      if (!tabs?.some((tab) => tab.kind !== 'new-tab')) return [];
-      return tabs.flatMap((tab) =>
+      const group = state.layouts[worktreeKey]?.groups[DEFAULT_EXTRAS_GROUP_ID];
+      if (
+        !group ||
+        !group.activePanelId ||
+        seededSidePanelNewTabIds.has(group.activePanelId)
+      )
+        return [];
+      return group.tabs.flatMap((tab) =>
         tab.kind === 'new-tab' && seededSidePanelNewTabIds.has(tab.panelId)
           ? [tab.panelId]
           : [],
@@ -729,18 +714,29 @@ export function PanelGridSurface({
 
   const chatReadState = useChatReadStateServices({ projectId, worktreeId });
 
-  const renderTabStripAccessory = useCallback(
-    (group: PanelGroupModel): ReactNode => (
-      <>
-        {archivedChatsInTabStrip && group.groupId === DEFAULT_CHAT_GROUP_ID && (
-          <ArchivedChatsControl scope={{ projectId, worktreeId }} />
-        )}
-        {activityToggleInTabStrip && (
-          <ActivityCardToggle projectId={projectId} worktreeId={worktreeId} />
-        )}
-      </>
-    ),
-    [activityToggleInTabStrip, archivedChatsInTabStrip, projectId, worktreeId],
+  const renderTabBarForGroup = useMemo(
+    () =>
+      renderChatGroupTabBar === undefined
+        ? undefined
+        : (
+            group: PanelGroupModel,
+          ): ((props: PanelTabBarProps) => ReactNode) | undefined =>
+            group.groupId === DEFAULT_CHAT_GROUP_ID
+              ? renderChatGroupTabBar
+              : undefined,
+    [renderChatGroupTabBar],
+  );
+
+  // On the docked Bot page the add menu's New chat starts its chat as the
+  // strip's own new chat does; every other host adds it to the group.
+  const renderChatAddTabMenu = useMemo(
+    () =>
+      renderChatGroupTabBar === undefined || onNewChatTab === undefined
+        ? renderAddTabMenu
+        : (props: PanelAddTabMenuRenderProps): ReactNode => (
+            <PanelAddTabMenu {...props} onNewChat={onNewChatTab} />
+          ),
+    [renderChatGroupTabBar, onNewChatTab],
   );
 
   const handleAddChatTab = useCallback(
@@ -790,6 +786,103 @@ export function PanelGridSurface({
       minimal,
       withBotPrimaryTabKept,
       withRootChatTabKept,
+    ],
+  );
+  // On the docked Bot page the strip's group closes its other tabs and takes
+  // its conversations off the strip: closing its chats through the layout
+  // would archive the ones with history.
+  const handleCloseGroup = useCallback(
+    (layoutKey: string, groupId: string): void => {
+      if (
+        renderChatGroupTabBar === undefined ||
+        groupId !== DEFAULT_CHAT_GROUP_ID
+      ) {
+        closePanelGroup(layoutKey, groupId);
+        return;
+      }
+      const others = (
+        usePanelLayoutStore.getState().layouts[layoutKey]?.groups[groupId]
+          ?.tabs ?? []
+      )
+        .filter((tab) => tab.kind !== 'chat')
+        .map((tab) => tab.panelId);
+      if (others.length > 0) closePanelTabs(layoutKey, groupId, others);
+      void closeAllBotConversationTabs(projectId);
+    },
+    [projectId, renderChatGroupTabBar],
+  );
+  // The chat tabs the docked Bot page's strip draws: those of the chat
+  // group. A chat placed in another group keeps the grid's own rules there.
+  const chatGroupPanelIdsJoined = usePanelLayoutStore((state) =>
+    renderChatGroupTabBar === undefined
+      ? ''
+      : (state.layouts[worktreeKey]?.viewModel.groups
+          .find((group) => group.groupId === DEFAULT_CHAT_GROUP_ID)
+          ?.tabs.filter((tab) => tab.kind === 'chat')
+          .map((tab) => tab.panelId)
+          .join('\u0001') ?? ''),
+  );
+  const isStripChatTab = useMemo(() => {
+    const ids = new Set(
+      chatGroupPanelIdsJoined === ''
+        ? []
+        : chatGroupPanelIdsJoined.split('\u0001'),
+    );
+    return (tab: PanelTabModel): boolean =>
+      tab.kind === 'chat' && ids.has(tab.panelId);
+  }, [chatGroupPanelIdsJoined]);
+  // On the docked Bot page a strip's chat tab never closes through the
+  // layout, which archives a chat with history: its tab's close only takes
+  // it off the strip, so the menu's close items (this tab, others, all)
+  // never archive the chats the strip doesn't draw. Archive below keeps
+  // reading the rule above.
+  const layoutCanCloseTab = useMemo(
+    () =>
+      renderChatGroupTabBar === undefined
+        ? canCloseTab
+        : (tab: PanelTabModel): boolean =>
+            !isStripChatTab(tab) && (canCloseTab?.(tab) ?? true),
+    [canCloseTab, isStripChatTab, renderChatGroupTabBar],
+  );
+  // ...its menu has none of the layout's close rows for a chat...
+  const hideChatTabCloseItems = useMemo(
+    () => (renderChatGroupTabBar === undefined ? undefined : isStripChatTab),
+    [isStripChatTab, renderChatGroupTabBar],
+  );
+  // ...and a chat tab's menu starts with Close tab, which does what its
+  // close button does there. The Primary chat has none.
+  const chatTabLeadingActions = useMemo(
+    () =>
+      renderChatGroupTabBar === undefined
+        ? undefined
+        : (tab: PanelTabModel): readonly TabContextMenuItem[] => {
+            const chatTabId =
+              tab.kind === 'chat' ? tab.instance?.chatTabId : undefined;
+            if (
+              chatTabId === undefined ||
+              !isStripChatTab(tab) ||
+              isBotPrimaryChatPanel(tab) ||
+              busyChatIds.has(chatTabId)
+            )
+              return [];
+            return [
+              {
+                key: 'bot-close-tab',
+                label: BOT_CONVERSATIONS_COPY.closeTab,
+                icon: <PanelCloseIcon />,
+                testId: 'panel-tab-context-close-tab',
+                onSelect: (): void => {
+                  void closeBotConversationTab(projectId, chatTabId);
+                },
+              },
+            ];
+          },
+    [
+      busyChatIds,
+      isBotPrimaryChatPanel,
+      isStripChatTab,
+      projectId,
+      renderChatGroupTabBar,
     ],
   );
   // In a Bot's Primary scope, a chat that Close would archive (one with
@@ -846,6 +939,7 @@ export function PanelGridSurface({
     worktreeKey,
   ]);
 
+  const canBatchClosePanelTab = useCanBatchClosePanelTab();
   const services = useMemo<PanelGridSurfaceServices>(
     () => ({
       renderPanelContent,
@@ -922,8 +1016,12 @@ export function PanelGridSurface({
       canDragTab: keepsBotPrimaryTab
         ? (tab: PanelTabModel): boolean => !isBotPrimaryChatPanel(tab)
         : undefined,
-      canCloseTab,
-      canPopOutPanel: minimal ? undefined : canDesktopPanelPopOut,
+      canCloseTab: layoutCanCloseTab,
+      canPopOutPanel: minimal
+        ? undefined
+        : renderChatGroupTabBar === undefined
+          ? canDesktopPanelPopOut
+          : canBotPagePanelPopOut,
       ensureLayout: ensureWorktreePanelLayout,
       onSurfaceInit: initializeSurface,
       activateBoundBrowserPanel,
@@ -967,8 +1065,9 @@ export function PanelGridSurface({
       onPopOutGroup: popOutGroupService,
       onPopOutPanel: popOutPanelService,
       onCloseTab: closePanelTab,
-      onCloseGroup: closePanelGroup,
+      onCloseGroup: handleCloseGroup,
       onCloseTabs: closePanelTabs,
+      canBatchCloseTab: canBatchClosePanelTab,
       onCopyFilePath: copyFilePath,
       onCopyRelativeFilePath: copyRelativeFilePath,
       onOpenFileInFileManager: canRevealFile
@@ -996,13 +1095,12 @@ export function PanelGridSurface({
           ? openTerminalRename
           : undefined,
       getTabArchiveAction: tabArchiveAction,
+      getTabLeadingActions: chatTabLeadingActions,
+      hideTabCloseItems: hideChatTabCloseItems,
       getChatReadState: chatReadState?.getChatReadState,
       onSetChatUnread: chatReadState?.onSetChatUnread,
-      renderAddTabMenu,
+      renderAddTabMenu: renderChatAddTabMenu,
       onAddTabClick: canCreateChatTab ? handleAddChatTab : undefined,
-      // With fill tabs, `+` opens the add menu (New Chat first, then Browser,
-      // Terminal, and the rest); Cmd/Ctrl+T still creates a chat directly.
-      addTabOpensMenu: true,
       tabStyle: 'fill',
       // `+` in the Side Panel and Bottom Drawer opens an empty
       // new tab that lists what can be opened, instead of the add menu.
@@ -1025,10 +1123,7 @@ export function PanelGridSurface({
         }
       },
       addTabLabel: `New ${CHAT_UNIT_LABEL}`,
-      tabStripAccessoryForGroup:
-        archivedChatsInTabStrip || activityToggleInTabStrip
-          ? renderTabStripAccessory
-          : undefined,
+      renderTabBarForGroup,
       // An empty Side Panel lists what can be opened there.
       emptyContentForGroup: (group, actions): ReactNode =>
         group.groupId === DEFAULT_EXTRAS_GROUP_ID ? (
@@ -1043,7 +1138,11 @@ export function PanelGridSurface({
         ) : undefined,
     }),
     [
-      canCloseTab,
+      layoutCanCloseTab,
+      chatTabLeadingActions,
+      hideChatTabCloseItems,
+      handleCloseGroup,
+      renderChatGroupTabBar,
       tabArchiveAction,
       canCreateChatTab,
       canManageChatTabs,
@@ -1067,15 +1166,15 @@ export function PanelGridSurface({
       canRevealFile,
       projectId,
       resolvedStartPage,
-      activityToggleInTabStrip,
-      archivedChatsInTabStrip,
-      renderTabStripAccessory,
+      renderTabBarForGroup,
+      renderChatAddTabMenu,
       resolveFileTabPath,
       isBotPrimaryChatPanel,
       keepsBotPrimaryTab,
       startPageForTab,
       worktreeId,
       worktreeKey,
+      canBatchClosePanelTab,
     ],
   );
 
@@ -1094,21 +1193,27 @@ export function PanelGridSurface({
   return (
     <>
       {loadingCard}
-      <SharedPanelGridSurface
+      <ActivityCardRoot
         projectId={projectId}
         worktreeId={worktreeId}
         hostState={hostState}
-        includeAuxWindowContent={includeAuxWindowContent}
-        addMenuExcludeKinds={effectiveAddMenuExcludeKinds}
-        auxLayoutKeys={auxLayoutKeys}
-        services={services}
-        fixedTopology={minimal}
-        fixedTopologyChromeForGroup={
-          minimal ? minimalChromeForGroup : undefined
-        }
-        // The card above covers this wait too, as one element.
-        loadingFallback={null}
-      />
+      >
+        <SharedPanelGridSurface
+          projectId={projectId}
+          worktreeId={worktreeId}
+          hostState={hostState}
+          includeAuxWindowContent={includeAuxWindowContent}
+          addMenuExcludeKinds={effectiveAddMenuExcludeKinds}
+          auxLayoutKeys={auxLayoutKeys}
+          services={services}
+          fixedTopology={minimal}
+          fixedTopologyChromeForGroup={
+            minimal ? minimalChromeForGroup : undefined
+          }
+          // The card above covers this wait too, as one element.
+          loadingFallback={null}
+        />
+      </ActivityCardRoot>
       {share.target && (
         <ShareRunModal
           chatId={share.target.chatId}

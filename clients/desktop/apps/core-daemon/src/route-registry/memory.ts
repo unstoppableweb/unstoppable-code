@@ -13,6 +13,7 @@ export const MEMORY_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     'core.memory.orgFeedback.get',
     'core.memory.search',
     'core.memory.entry.get',
+    'core.memory.entry.recordBotUsage',
     'core.memory.entry.append',
     'core.memory.scopes.list',
     'core.memory.scope.events',

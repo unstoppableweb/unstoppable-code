@@ -180,7 +180,8 @@ function QuietParticipationLabel({
         <ControlButton
           data-settings-control="disclosure"
           data-testid={`memory-participation-quiet-${userId}`}
-          presentation="participation-tooltip-trigger"
+          presentation="agent-block-output"
+          appearance={{ touch: 'contained' }}
         >
           No recent chat contributions
         </ControlButton>

@@ -11,9 +11,10 @@ import {
   type LocalWorkerBindingClient,
 } from './local-worker-binding-client';
 import { serveLocalWorkerBinding } from './local-worker-binding-server';
-import type {
-  WorkerBindingDefinitions,
-  WorkerBindingPair,
+import {
+  bindOperations,
+  type WorkerBindingDefinitions,
+  type WorkerBindingPair,
 } from './local-worker-binding-wire';
 
 export type {
@@ -61,15 +62,21 @@ export function createInProcessWorkerBinding({
   pair,
   receipts,
 }: CreateInProcessWorkerBindingOptions): InProcessWorkerBinding {
+  let operations: ReturnType<typeof bindOperations> | undefined;
+  // The server binds eagerly after validating its graph and caller.
+  const boundOperations = (): ReturnType<typeof bindOperations> =>
+    (operations ??= bindOperations(definitions));
   const server = serveLocalWorkerBinding({
     dispatcher,
     definitions,
+    boundOperations,
     caller,
     connection: pair.server,
     ...(receipts && { receipts }),
   });
   const client = connectLocalWorkerBinding({
     definitions,
+    boundOperations,
     caller,
     connection: pair.client,
     queriesSettled: () => server.queriesSettled(),

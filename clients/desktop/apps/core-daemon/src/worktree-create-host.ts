@@ -75,9 +75,12 @@ export function daemonWorktreeNamePrefix(mode: CanopyRuntimeMode): string {
  * The reservation probe's Git runner: only the registered-worktree listing,
  * as the daemon's typed read. The wire create reserves no branch names (as
  * the desktop's wire create), so any other command refuses: fail closed.
+ * CAN-10537: it runs with the request's environment, as the admission and
+ * the add do, so a repository the request's Git trusts is listed, not refused.
  */
 function probeGitRunner(
   git: GitRepositoryReader,
+  context: CanopyHandlerContext,
 ): (args: string[], cwd: string) => Promise<string> {
   return (args, cwd) => {
     if (args.join(' ') !== 'worktree list --porcelain')
@@ -87,7 +90,7 @@ function probeGitRunner(
     // The read is bounded by its own Git timeout; nothing cancels a probe.
     return git.read({ kind: 'worktree-list' }, cwd, {
       signal: new AbortController().signal,
-      environment: undefined,
+      environment: context.execution?.childEnvironment,
     });
   };
 }
@@ -224,13 +227,17 @@ export function createDaemonWorktreeCreateReach(
     workerInstruction: async (operation, params, context, grant) => {
       if (!CREATE_WORKER_INSTRUCTIONS.has(operation))
         throw new Error(`Worktree create dispatches no ${operation}.`);
-      // The cancel's safe delete is `git branch -d` only: never the
-      // force forms (`force`, or `tip`, which ignores the merge state).
+      // The cancel's delete is `branch -D` only while the branch still
+      // points at the commit its add made it at (`forceAtTip`, CAN-10710):
+      // never a plain `force`, and not `merged`, which would also take a
+      // branch replaced since the add.
       if (
         operation === 'worker.git.branch.delete' &&
-        deletionKind(params) !== 'merged'
+        deletionKind(params) !== 'forceAtTip'
       )
-        throw new Error('Worktree create deletes merged branches only.');
+        throw new Error(
+          "Worktree create deletes a branch only at its add's commit.",
+        );
       const { traceparent, tracestate } = context.metadata;
       return inputs.dispatch(operation, params, {
         caller: {
@@ -265,7 +272,7 @@ export function createDaemonWorktreeCreateReach(
     naming: {
       generateName: (taken) => generateUniqueWorktreeName(taken, prefix),
       isClaimableName: (name) => isClaimableWorktreeName(name, prefix),
-      collectReservedNames: async (workspaceId, rows, probe) =>
+      collectReservedNames: async (workspaceId, rows, probe, context) =>
         collectReservedWorktreeNames(
           workspaceId,
           await checkoutsRoot(inputs.dataRoot, workspaceId),
@@ -275,7 +282,10 @@ export function createDaemonWorktreeCreateReach(
             // The module's probe (the desktop's repositories and branch
             // reservation), run over the daemon's Git reads.
             ...(probe !== undefined && {
-              git: { ...probe, runGit: probeGitRunner(inputs.gitReads) },
+              git: {
+                ...probe,
+                runGit: probeGitRunner(inputs.gitReads, context),
+              },
             }),
           },
         ),

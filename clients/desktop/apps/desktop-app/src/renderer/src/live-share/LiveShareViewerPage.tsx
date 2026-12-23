@@ -22,6 +22,7 @@ import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { z } from 'zod';
 import { LiveShareFilesPanel } from './LiveShareFilesPanel';
+import { forgetLiveShareRoots } from './live-share-roots';
 import {
   LIVE_SHARE_COMMENTS_SUBSCRIPTION,
   LIVE_SHARE_TRANSCRIPT_SUBSCRIPTION,
@@ -211,6 +212,7 @@ export function LiveShareViewerPage({
   useEffect(() => {
     void window.api.liveShare.viewer({ type: 'open', grantId });
     return (): void => {
+      forgetLiveShareRoots(grantId);
       void window.api.liveShare.viewer({ type: 'close', grantId });
     };
   }, [grantId]);
@@ -352,6 +354,11 @@ export function LiveShareViewerPage({
   const following = useLiveShareFollowStore(
     (state) => state.following[grantId] ?? true,
   );
+  // The owner's sidebar context row, from their latest layout (CAN-10739).
+  // An owner on an earlier version sends none, and the bar shows none.
+  const context = useLiveShareFollowStore(
+    (state) => state.latest[grantId]?.context ?? null,
+  );
   const hereByChat = useLiveShareViewerStore(
     (state) => state.hereByChat[grantId],
   );
@@ -441,6 +448,12 @@ export function LiveShareViewerPage({
             ownerName={ownerName}
             ownerImage={row?.ownerImage ?? null}
             entryName={row?.entryName ?? null}
+            // Only a worktree has a branch and pull request (CAN-10742): a
+            // Cowork share shows no context row, even from an owner whose
+            // layout carries one. Every listed row names its kind, and a
+            // share opens from its row (Join waits for it to be listed), so
+            // a worktree's row shows once the list has it.
+            context={row?.kind === 'worktree' ? context : null}
             connected={status === 'connected'}
             reconnecting={reconnecting}
             notUpdating={!reconnecting && updatesEnded}

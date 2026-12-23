@@ -1,4 +1,5 @@
 import {
+  ListRow,
   ControlButton,
   InlineShareActionSpace,
   SHARE_ACTION_LABEL,
@@ -249,7 +250,12 @@ function SingleDiffFile({
         disabled={disabled}
         aria-label={`${SINGLE_FILE_VERBS[file.status] ?? 'Edited'} ${filename}`}
         data-turn-files-title=""
-        presentation="turn-file-title"
+        presentation="mcp-card-title"
+        appearance={{
+          text: 'inherit',
+          overflow: 'truncate',
+          whenDisabled: 'plain',
+        }}
         onClick={onOpen}
       >
         {filename}
@@ -294,37 +300,31 @@ const FileCard = memo(function FileCard({
     onMove(event.currentTarget, event.clientX);
   // Clean chat look: one row per file in the changes card, the folder in a
   // lighter ink (cut first when the row is short) before the file name, and
-  // the line counts at the far edge. The hover sits inside the list's 4px
-  // inset, with corners nested in the card's 16px ones; 8px of padding
-  // keeps the text on the header's 12px edge.
+  // the line counts at the far edge.
 
   const folder = file.path.slice(0, file.path.length - baseName.length);
   return (
-    <ControlButton
-      type="button"
+    <ListRow
       onClick={onClick}
       onMouseEnter={onMouseEnter}
       onMouseMove={onMouseMove}
       onMouseLeave={onMouseLeave}
-      presentation="turn-file-row"
       aria-label={file.path}
+      icon={<FileTypeIcon filename={baseName} />}
+      trailing={
+        <LineCounts insertions={file.insertions} deletions={file.deletions} />
+      }
     >
-      <span className="flex min-w-0 flex-1 items-center gap-2">
-        <FileTypeIcon filename={baseName} />
-        <span className="flex min-w-0 flex-1 items-baseline">
-          {(folder !== '' || file.repoName) && (
-            <span className="min-w-0 truncate fg-tertiary">
-              {file.repoName ? `${file.repoName}: ` : ''}
-              {folder}
-            </span>
-          )}
-          <span className="max-w-full shrink-0 truncate fg-primary">
-            {baseName}
+      <span className="flex min-w-0 items-baseline">
+        {(folder !== '' || file.repoName) && (
+          <span className="min-w-0 truncate fg-tertiary">
+            {file.repoName ? `${file.repoName}: ` : ''}
+            {folder}
           </span>
-        </span>
+        )}
+        <span className="max-w-full shrink-0 truncate">{baseName}</span>
       </span>
-      <LineCounts insertions={file.insertions} deletions={file.deletions} />
-    </ControlButton>
+    </ListRow>
   );
 });
 

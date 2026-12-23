@@ -9,10 +9,7 @@ import {
   CanopyClientError,
   type CanopyClientQueryOptions,
 } from '@canopy/core-client';
-import {
-  CanopyOperationError,
-  DAEMON_LEASE_REQUIRED_MESSAGE,
-} from '@canopy/core-runtime/runtime/errors';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import {
   createFilesystemScopeResolver,
@@ -74,6 +71,7 @@ import { translateFilesServiceError } from './worker-filesystem-adapter';
 import { daemonUnreachableReason } from './electron-daemon-connection';
 import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import { carryDaemonError, legacyOperationError } from './daemon-error-carrier';
+import { isReadLeaseLost } from './daemon-read-lease';
 import type {
   CallerLifetimeSender,
   ElectronDaemonCallerLifetime,
@@ -848,19 +846,14 @@ export function createDaemonFilesRoute(
           return outcome;
         } catch (error) {
           throwIfInvalidated();
+          // Only a code-free lease refusal is an outage. A missing file
+          // keeps its operation-specific not_found response.
+          if (isReadLeaseLost(error)) throw new FilesReadUnavailable(error);
           const payload =
             error instanceof CanopyClientError ||
             error instanceof CanopyOperationError
               ? error.payload
               : undefined;
-          // Only the code-free lease refusal is an outage. A missing file
-          // keeps its operation-specific not_found response.
-          if (
-            payload?.kind === 'not_found' &&
-            payload.code === undefined &&
-            payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
-          )
-            throw new FilesReadUnavailable(error);
           if (payload?.kind !== 'conflict' || !refreshOnConflict) throw error;
           // One bounded catalog refresh, never a retry for an outage.
           if (conflicts >= 1)

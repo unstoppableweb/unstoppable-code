@@ -616,12 +616,9 @@ export interface BotRegistryStore {
    */
   createdUnder(scope: string): Promise<BotId | null>;
   /**
-   * Main-internal (no protocol operation): name a Bot's current Primary
-   * chat, the default Bot's included (BOTS-20). Increments `primaryRevision`
-   * and `revision`. Refused unless the stored `primaryRevision` equals
-   * `expectedPrimaryRevision`, so a handoff and a repair can never both win.
-   * Used by Primary provisioning to repair a Bot that has no Primary, and
-   * later by handoff (BOTS slice 12).
+   * Name a Bot's Primary at the expected revision. Replaying the last
+   * assignment returns the current record without a commit so the chat
+   * owner can finish an interrupted tab write.
    */
   setPrimary(
     botId: string,
@@ -2093,6 +2090,13 @@ export function createBotRegistryStore(
           const chatId = parsePrimaryChatId(primaryChatId);
           const record = requireBot(botId);
           requireRevision(expectedPrimaryRevision);
+          if (
+            record.primaryRevision === expectedPrimaryRevision + 1 &&
+            record.primaryChatId === chatId
+          ) {
+            assertCanCommit?.();
+            return cloneRecord(record);
+          }
           if (record.primaryRevision !== expectedPrimaryRevision) {
             throw new BotRegistryError('revision_conflict');
           }

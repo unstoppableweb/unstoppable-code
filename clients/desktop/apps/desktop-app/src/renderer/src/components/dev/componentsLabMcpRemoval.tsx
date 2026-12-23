@@ -29,6 +29,7 @@ const scenarios = [
   'Removal pending',
   'Removal unknown',
   'Removal refused',
+  'Removal held by an older version',
   'Removal complete',
   'Uninstall pending',
   'Uninstall complete',
@@ -126,6 +127,15 @@ function fixture(
       force: async (request) => {
         if (scenario === 'Removal error') return fail();
         if (scenario === 'Removal busy') await pending();
+        if (scenario === 'Removal held by an older version')
+          return {
+            serverId: request.serverId,
+            status: 'refused',
+            custody: false,
+            credentials: false,
+            index: 'pending',
+            savesHeld: 'olderApp',
+          };
         const complete =
           scenario === 'Removal complete' ||
           scenario === 'Uninstall pending' ||

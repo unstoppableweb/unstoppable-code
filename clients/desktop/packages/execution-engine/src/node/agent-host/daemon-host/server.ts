@@ -33,6 +33,7 @@ import {
 import { appServerReapIdentityOps } from './process-identity';
 import {
   canServeLegacyDaemonTurn,
+  fixedSteerRefusalReason,
   isDaemonAgentHostRequest,
   isDaemonAgentHostServeRequest,
   isPluginFreeClaudeTurn,
@@ -64,8 +65,14 @@ import {
   type WorkerAgentTurnQuestion,
   type WorkerAgentTurnOutcome,
   type WorkerAgentTurnRunParams,
+  type WorkerAgentTurnLaunch,
   type WorkerAgentTurnSteerResult,
 } from '@canopy/protocol/canopy-core';
+import type { WorkerAgentSubagentOutput } from '@canopy/protocol/canopy-core/worker/agent-subagent-dispatch';
+import {
+  DaemonParentToolRequests,
+  type DaemonTurnDelegationPort,
+} from './parent-tools';
 import {
   CHAT_INPUT_DELIVERY_FAILURES,
   CHAT_INPUT_REFUSALS,
@@ -172,6 +179,10 @@ export type DaemonAgentTurnFrame =
 
 /** How a harness steers its live turn; only fixed text crosses (CAN-9909 S1). */
 export interface DaemonAgentTurnSteering {
+  /** Applies a mode to this provider session alone. */
+  setApprovalMode?(
+    mode: WorkerAgentTurnLaunch['approval']['mode'],
+  ): Promise<void>;
   steer(steer: {
     readonly text: string;
     readonly attemptId: string;
@@ -278,12 +289,13 @@ const refused = (
   attemptId: string,
   code: ChatInputRefusalCode,
   fallback?: 'ordinary',
+  reason?: string,
 ): TurnSteerReply => {
   const refusal = chatInputRefusal(code);
   const result = {
     kind: 'rejected',
     attemptId,
-    reason: refusal.summary,
+    reason: fixedSteerRefusalReason(refusal, reason, fallback),
   } as const;
   return { result: { ...result, refusal, ...(fallback && { fallback }) } };
 };
@@ -323,7 +335,7 @@ function steerReply(
     typeof refusal.code === 'string' &&
     Object.prototype.hasOwnProperty.call(CHAT_INPUT_REFUSALS, refusal.code)
   )
-    return refused(attemptId, refusal.code, result.fallback);
+    return refused(attemptId, refusal.code, result.fallback, result.reason);
   // No known refusal: the provider may still have taken it.
   const known =
     failure &&
@@ -363,6 +375,11 @@ export interface DaemonAgentTurnHarness {
     readonly waits?: DaemonAgentTurnWaits;
     /** Binds the live turn's steering (CAN-9909 S1); the host supplies it. */
     readonly bindSteering?: (steering: DaemonAgentTurnSteering) => void;
+    /**
+     * CAN-9909 B5a: the run's delegation parent in the daemon; the host
+     * always supplies it, and the daemon decides whether it offers tools.
+     */
+    readonly delegation?: DaemonTurnDelegationPort;
   }): Promise<Exclude<WorkerAgentTurnOutcome, 'cancelled'>>;
 }
 
@@ -377,8 +394,17 @@ export interface DaemonAgentSubagentHarness {
   run(input: {
     readonly params: WorkerAgentSubagentRunParams;
     readonly signal: AbortSignal;
-  }): Promise<'completed' | 'failed'>;
+  }): Promise<DaemonAgentSubagentOutcome>;
 }
+
+/** A child's outcome, with what it answered when the harness collected it (CAN-9909). */
+export type DaemonAgentSubagentOutcome =
+  | 'completed'
+  | 'failed'
+  | {
+      readonly status: 'completed' | 'failed';
+      readonly output: WorkerAgentSubagentOutput;
+    };
 
 /**
  * What runs a structured helper inside a serving host (CAN-9909 B2). It
@@ -459,6 +485,7 @@ function serveSubagent(
   const finish = (
     status: 'completed' | 'failed' | 'cancelled',
     message?: string,
+    output?: WorkerAgentSubagentOutput,
   ): void => {
     if (!open) return;
     open = false;
@@ -475,8 +502,11 @@ function serveSubagent(
                 code: WORKER_AGENT_SUBAGENT_FAILED_CODE,
                 message: message ?? 'The subagent run ended with an error.',
               },
+              ...(output && { output }),
             }
-          : { subagentRunId, status },
+          : status === 'completed'
+            ? { subagentRunId, status, ...(output && { output }) }
+            : { subagentRunId, status },
     });
   };
   if (!harness) {
@@ -487,7 +517,10 @@ function serveSubagent(
     once: true,
   });
   harness.run({ params, signal: controller.signal }).then(
-    (outcome) => finish(outcome),
+    (outcome) =>
+      typeof outcome === 'string'
+        ? finish(outcome)
+        : finish(outcome.status, undefined, outcome.output),
     () => finish('failed'),
   );
 }
@@ -673,6 +706,8 @@ function serveTurns(
   >();
   const post = (reply: DaemonAgentHostServingReply): void =>
     channel.postMessage(reply);
+  // CAN-9909 B5a: the parent turns' delegation tool requests to the daemon.
+  const parentTools = new DaemonParentToolRequests(post);
   options.signal?.addEventListener(
     'abort',
     () => {
@@ -698,6 +733,10 @@ function serveTurns(
     }
     // The daemon's refusal of a post starts nothing.
     if (message.kind === 'refused') return;
+    if (message.kind === 'turn.tools' || message.kind === 'turn.tool.result') {
+      parentTools.settle(message);
+      return;
+    }
     if (message.kind === 'turn.cancel') {
       running.get(message.turnRunId)?.abort();
       return;
@@ -1069,7 +1108,26 @@ function serveTurns(
             () => unconfirmed(attemptId, 'transport-error'),
           );
       });
+      // Serialize at the actual provider, even if an earlier RPC timed out.
+      let modeTail = Promise.resolve();
       controls.set(turnRunId, (control) => {
+        if (control.kind === 'approvalMode') {
+          const apply = modeTail
+            .then(async (): Promise<TurnControlReply> => {
+              if (
+                !open ||
+                !accepted ||
+                controller.signal.aborted ||
+                !steering?.setApprovalMode
+              )
+                return { error: 'unavailable' };
+              await steering.setApprovalMode(control.mode);
+              return { result: { kind: 'approvalMode', mode: control.mode } };
+            })
+            .catch((): TurnControlReply => ({ error: 'unavailable' }));
+          modeTail = apply.then(() => undefined);
+          return apply;
+        }
         if (control.kind === 'withdraw') return withdraw(control.attemptId);
         if (control.kind !== 'answerWait') return { error: 'unavailable' };
         const wait = waits.get(control.waitId);
@@ -1111,6 +1169,7 @@ function serveTurns(
             claudeRouting: createClaudeTurnRouting(params.launch.routing),
           }),
           signal: controller.signal,
+          delegation: parentTools.port(turnRunId, controller.signal),
           ...(effects && { sessionEvents: effects }),
           waits: { openQuestion, openApproval },
           bindSteering: (bound) => {
@@ -1128,13 +1187,14 @@ function serveTurns(
             if (open && frame.kind === 'transcript')
               effects?.observe(frame.payload);
             if (frame.kind !== 'steering') return event(frame);
-            // The daemon serves no interrupt control, so none is offered.
+            // Advertise cancellation for turns bound to a durable attempt.
+            // Legacy unbound calls have no desktop session to target.
             const next: ChatSteeringCapabilities = {
               provider: frame.provider,
               generation: frame.generation,
               steer: frame.steer,
               withdraw: frame.withdraw && steering?.withdraw !== undefined,
-              interrupt: false,
+              interrupt: attempt !== undefined,
               ...(frame.steerBlockedReason && {
                 steerBlockedReason: frame.steerBlockedReason,
               }),

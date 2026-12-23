@@ -87,9 +87,7 @@ export type SurfaceLegacy =
   | 'pairing-code'
   | 'pairing-code-nested'
   | 'workflow-icon'
-  | 'worktree-panel-group'
-  | 'workflow-nav-current'
-  | 'workflow-nav-job';
+  | 'worktree-panel-group';
 
 export type SurfaceVariant = SurfaceLevel | SurfaceRegion | SurfaceLegacy;
 
@@ -218,7 +216,6 @@ export type SurfacePadding =
   | 'compact-toolbar'
   | 'diagram-toolbar'
   | 'board-header'
-  | 'workflow-nav-leading'
   | 'navigation-inset'
   | 'nested-tight'
   | 'nested-compact'
@@ -292,10 +289,6 @@ const SURFACE_LEGACY_CLASS: Readonly<Record<SurfaceLegacy, string>> = {
   'workflow-icon':
     'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-m',
   'worktree-panel-group': 'canopy-panel-group',
-  'workflow-nav-current':
-    'flex items-center bg-fg-primary/[0.04] font-semibold transition-colors',
-  'workflow-nav-job':
-    'flex items-center transition-colors hover:bg-fg-primary/[0.04]',
 };
 
 /** Fill, edge and shadow per variant. Corners are {@link SURFACE_CORNER_CLASS}. */
@@ -361,7 +354,6 @@ export const SURFACE_PADDING_CLASS: Readonly<Record<SurfacePadding, string>> = {
   'compact-toolbar': 'px-3 py-1.5',
   'diagram-toolbar': 'px-2.5 py-1.5',
   'board-header': 'px-2.5 py-2',
-  'workflow-nav-leading': 'pl-1.5',
   'navigation-inset': 'pl-1',
   'nested-tight': 'pl-2',
   'nested-compact': 'pl-3',

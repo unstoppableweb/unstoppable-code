@@ -49,7 +49,7 @@ const storedCredentialSchema = z.object({
   validated: z.boolean().optional(),
   lastError: z.string().optional(),
 });
-type StoredCredential = z.output<typeof storedCredentialSchema>;
+export type StoredCredential = z.output<typeof storedCredentialSchema>;
 
 const storedFileSchema = z.object({
   version: z.literal(1),
@@ -154,6 +154,58 @@ function salvageOrganizationId(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * CAN-10598: the device file as main's own read keeps it, for the daemon
+ * seed; read-only, so a corrupt file is never set aside here. `config` is
+ * the file's own value, present only when main reads one, and each
+ * credential keeps its endpoint as written: the daemon normalizes both once,
+ * as main's read does.
+ */
+export function readLocalModelGatewaySeedFields(raw: string):
+  | {
+      readonly kind: 'file';
+      readonly organizationId: string;
+      readonly config?: unknown;
+      readonly credentials: readonly (readonly [string, StoredCredential])[];
+      readonly conflictNotices: Readonly<Record<string, string>>;
+      readonly keptAccountGateway: Readonly<Record<string, string>>;
+    }
+  | { readonly kind: 'corrupt'; readonly organizationId: string } {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    value = undefined;
+  }
+  const file = storedFileSchema.safeParse(value);
+  const organizationId = file.success
+    ? normalizeUuid(file.data.organizationId)
+    : null;
+  if (!file.success || !organizationId)
+    return {
+      kind: 'corrupt',
+      organizationId: salvageOrganizationId(raw) ?? provisionalLocalGatewayId(),
+    };
+  const credentials: (readonly [string, StoredCredential])[] = [];
+  for (const [endpoint, record] of Object.entries(
+    file.data.credentials ?? {},
+  )) {
+    const parsed = storedCredentialSchema.safeParse(record);
+    if (parsed.success && normalizeModelGatewayBaseUrl(endpoint))
+      credentials.push([endpoint, parsed.data]);
+  }
+  return {
+    kind: 'file',
+    organizationId,
+    ...(storedConfigSchema.safeParse(file.data.config).success
+      ? { config: file.data.config }
+      : {}),
+    credentials,
+    conflictNotices: file.data.conflictNotices ?? {},
+    keptAccountGateway: file.data.keptAccountGateway ?? {},
+  };
 }
 
 async function loadStore(): Promise<LocalGatewayFile> {

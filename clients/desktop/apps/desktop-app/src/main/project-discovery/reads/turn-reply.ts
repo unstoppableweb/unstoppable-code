@@ -31,6 +31,7 @@ import {
   type ReadPage,
   type ReadTurn,
 } from './transcript';
+import { noteContentShared } from '../../agent-secrets/content-lineage';
 
 export interface TurnReply {
   messageId: string;
@@ -96,6 +97,14 @@ export async function readTurnReplyInScope(
   context: Pick<ChatReadContext, 'scope'>,
   turnId: string,
 ): Promise<TurnReplyRead> {
+  // The reply goes on to a pipeline step, a watcher's chat or a Bot's
+  // channel, so a loss in this chat's scope must reach every chat
+  // (CAN-10777). Recorded before it is read.
+  await noteContentShared({
+    projectId: context.scope.workspaceId,
+    worktreeId: context.scope.worktreeId,
+    chatId: context.scope.chatId,
+  });
   const reader = new TranscriptReader(context);
   const found = await findTurn(reader, turnId);
   const complete = found?.turn.complete === true;

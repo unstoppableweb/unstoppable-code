@@ -5,17 +5,12 @@ import {
   buildChatSessionKey,
   getLiveBackgroundTasksForChat,
 } from '@canopy/core-runtime/node/agent/session';
-import {
-  servedTurnRun,
-  servedTurnRunIdForChat,
-} from '../agent-runs/turn-worker-host';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import type { PersistedChatTab } from '@canopy/desktop-shared/types';
 import type { WorkerAgentSessionEvent } from '@canopy/protocol/canopy-core';
 import { TELEMETRY_ATTENTION_REASONS_BY_STATE } from '@canopy/protocol/telemetry';
 import { resolveWorkspaceRecordingSnapshot } from '../lib/resolve-workspace-display-name';
 import { emitSessionEndedBackgroundTaskNotification } from '../lib/session-ended-background-tasks';
-import { noteChatSessionEvent } from '../lib/transient-error-retry-service';
 import { recordUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getAttentionTracker } from '../services/attention-tracker';
@@ -106,64 +101,11 @@ export async function writeDaemonSessionEvent(
           logMainProcessWarn('[agent-owner] Session telemetry flush failed'),
         );
       return;
-    case 'transientRetry': {
-      const { turnRunId } = event.scope;
-      if (!event.turnId) return;
-      // A newer input may already be accepted while the old run is still
-      // staged. Check durable ownership as well as the live run after I/O.
-      const tab = await readTab();
-      if (tab?.lastAcceptedUserMessageId !== event.turnId) return;
-      let latestInput: string | undefined;
-      for (let i = tab.messages.length - 1; i >= 0; i--) {
-        const message = tab.messages[i];
-        if (message.role === 'user') {
-          latestInput = message.id;
-          break;
-        }
-      }
-      if (latestInput !== event.turnId) return;
-      const current = servedTurnRunIdForChat(event.scope);
-      if (
-        current &&
-        (current !== turnRunId ||
-          servedTurnRun(current)?.turnId !== event.turnId)
-      )
-        return;
-      noteChatSessionEvent(chat, 'claude', {
-        canopy_turn_user_message_id: event.turnId,
-        ...retrySignal(event),
-      });
-    }
-  }
-}
-
-// The existing scheduler reads Claude event shapes. Project closed signals
-// locally, without reconstructing provider text or forwarding raw payloads.
-function retrySignal(
-  event: Extract<WorkerAgentSessionEvent, { kind: 'transientRetry' }>,
-): Record<string, unknown> {
-  switch (event.errorClass) {
-    case 'activity':
-      return {
-        type: 'assistant',
-        message: { content: [{ type: 'tool_use' }] },
-      };
-    case 'completed':
-      return { type: 'result' };
-    case 'cancelled':
-      return { type: 'result', result: 'turn cancelled' };
-    case 'interrupted':
-      return { type: 'result', terminal_reason: 'aborted_streaming' };
-    case 'provider_temporarily_unavailable':
-      return event.verdict === 'retryable'
-        ? { type: 'error', status: 529 }
-        : { type: 'error' };
-    case 'provider_usage_limit':
-      return { type: 'error', status: 429 };
-    case 'provider_authentication_required':
-      return { type: 'error', status: 401 };
-    case 'unknown':
-      return { type: 'error' };
+    case 'transientRetry':
+      // CAN-9908: the daemon's own retry scheduler ingests its turns'
+      // transient-retry signals (chat-host-transient-retry.ts); feeding them
+      // to main's scheduler too would schedule a second retry.
+      return;
   }
 }
 

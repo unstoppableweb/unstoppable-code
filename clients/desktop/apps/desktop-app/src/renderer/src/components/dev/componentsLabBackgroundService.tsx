@@ -85,6 +85,14 @@ const trackingLost: BackgroundServiceStatus = {
   sequence: 6,
 };
 
+// Claimed, and answering with the computer's own Claude login (CAN-10760).
+const ownLogin: BackgroundServiceStatus = {
+  state: 'ok',
+  ownLogin: true,
+  retry: 'idle',
+  sequence: 7,
+};
+
 const degradedHandoff: BackgroundServiceStatus = {
   state: 'unavailable',
   reason: 'start_failed',
@@ -232,6 +240,10 @@ const desktopCases: readonly Case[] = [
     props: {
       service: { ...local, status: { ...degradedHandoff, settingsHeld: true } },
     },
+  },
+  {
+    label: "Chats use this computer's Claude login: service started on its own",
+    props: { service: { ...local, status: ownLogin } },
   },
   {
     label: 'Startup backup warning alone: service available, saves enabled',
@@ -446,6 +458,10 @@ const desktopCases: readonly Case[] = [
 const remote = { repairCommand: REPAIR_COMMAND };
 
 const remoteControlCases: readonly Case[] = [
+  {
+    label: "Chats use the paired computer's Claude login",
+    props: { service: { ...remote, status: ownLogin } },
+  },
   {
     label: 'Settings changes waiting on the paired computer (after 3 s)',
     props: { service: { ...remote, status: settingsHeld } },

@@ -6,23 +6,31 @@
 //
 // Precondition (V2/V6 qualification, not a V0 test): key-slot protection
 // assumes an injection-closed, team-signed daemon. Any code that runs inside
-// the daemon can read every slot it can.
+// the daemon can read every slot it can. The `server_file` backend drops
+// this: any process of the service user can read its key file (CAN-10781).
 // Linux qualification: one daemon per brand+build; only the default user
 // session bus (L-D4), never another session's bus or a selected address.
 // q-26(a): abort drains submitted mutations. Losing their transport returns
 // uncertain and latches unavailable until restart; a remote effect may still
 // land before that restart. Only the next daemon's read is authoritative then.
 // Duplicate Linux matches read as corrupt and are never automatically repaired.
+// `server_file`: after an uncertain write, its key file may be readable but
+// not on disk, so that port reads the slot `blocked` until a write succeeds;
+// the next daemon's read is authoritative.
 
 /**
- * Native backends. There is deliberately no plaintext, passphrase or file
- * backend: a host without one of these reports `unavailable` instead.
+ * Native backends, plus `server_file`: a key file readable only by the
+ * service user, which a headless Linux server selects at service install
+ * (CAN-10781). It is an explicit install-time Linux opt-in, never a
+ * fallback: a host without a native backend that made no such choice
+ * reports `unavailable`. There is no passphrase backend.
  */
 export type PlatformSecretProtectionBackend =
   | 'macos_keychain'
   | 'windows_credential_manager'
   | 'windows_dpapi'
-  | 'linux_secret_service';
+  | 'linux_secret_service'
+  | 'server_file';
 
 /**
  * `authority_unavailable`: no local authority identity to bind slots to (for
@@ -122,7 +130,7 @@ export type PlatformKeySlotWriteResult =
   | { readonly kind: 'written' }
   /** The slot state did not match `mode`; nothing changed. */
   | { readonly kind: 'conflict' }
-  /** May have landed; read now is authoritative except after Linux transport loss (above). */
+  /** May have landed; read now is authoritative except after Linux transport loss or a `server_file` write (above). */
   | { readonly kind: 'uncertain' }
   /** The backend refused the write; nothing changed. */
   | { readonly kind: 'failed' }

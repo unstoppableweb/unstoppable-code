@@ -3,7 +3,7 @@ import { COMPOSER_DENSITY_CLASS_NAMES } from '@canopy/ui-rich/editor';
 import {
   ChatComposerShell,
   ComposerDrawer,
-  ComposerIconButton,
+  ControlButton,
   ComposerSendButton,
   ComposerHeroFrame,
   Heading,
@@ -90,16 +90,16 @@ export function HomeLoading(): JSX.Element | null {
                     </p>
                   </div>
                   <div className="flex items-center justify-between gap-2 p-2">
-                    {/* Active gives the + a fill, so it draws as a circle
-                        like send; the skeleton leaves out an unfilled icon. */}
-                    <ComposerIconButton
-                      capsule
-                      active
+                    {/* The +'s own fill draws as a circle like send; the
+                        skeleton leaves out an unfilled icon. */}
+                    <ControlButton
+                      presentation="composer-plus"
+                      appearance={{ tapTarget: 'desktop', active: false }}
                       disabled
                       aria-label="Add"
                     >
                       <PlusIcon size="sm" />
-                    </ComposerIconButton>
+                    </ControlButton>
                     <span className="min-w-0 flex-1 px-2 text-xs">Model</span>
                     <ComposerSendButton
                       kind="send"

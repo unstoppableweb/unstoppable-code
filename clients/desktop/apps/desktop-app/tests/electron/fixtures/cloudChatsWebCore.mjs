@@ -57,7 +57,7 @@ export async function startCloudChatsWebCore({
   extraTasks = 0,
   latencyMs = {},
 } = {}) {
-  const world = createCloudChatsWorld({
+  const world = await createCloudChatsWorld({
     accountId: CLOUD_ACCOUNT.id,
     extraTasks,
   });

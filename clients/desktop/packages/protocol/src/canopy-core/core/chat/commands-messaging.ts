@@ -4,6 +4,8 @@ import {
 } from '../../chat-plan-review';
 import { z } from 'zod';
 import { SEND_WHILE_RUNNING_CHOICES } from '../../../remote-control/shell/input-delivery';
+import { managedDelegateSenderSchema } from '../../../remote-control/shell/external-agent-sender';
+import type { AutoResumeReason } from '../../../remote-control/shell/transcript-metadata';
 import {
   CORE_CHAT_MESSAGE_SEND_ACCOUNT_BOUND_REVISION,
   CORE_CHAT_MESSAGE_SEND_SCHEMA_REVISION,
@@ -137,6 +139,87 @@ export const CoreChatAgentSendAcceptanceSchema = z.strictObject({
   acceptedAt: z.iso.datetime({ offset: true }),
 });
 
+/** Every auto-resume reason, so a new one fails the typecheck until listed. */
+const AUTO_RESUME_REASONS = [
+  'app_shutdown',
+  'usage_limit',
+  'authentication',
+  'provider_sign_in',
+  'auth_recovery',
+] as const satisfies readonly AutoResumeReason[];
+
+const HOST_SEND_TEXT_MAX = 200_000;
+
+/**
+ * CAN-9908: the Electron main features that send a chat message on their own
+ * (a usage-limit Resume, a Bot resume, a watcher delivery, a delegate's
+ * request), as `desktop-main:<feature>` callers name them.
+ */
+export const CORE_CHAT_HOST_SEND_FEATURES = [
+  'usage-resume',
+  'bot-resume',
+  'watcher-delivery',
+  'delegation',
+  'managed-delegation',
+] as const;
+
+/**
+ * CAN-9908: the facts of a send Electron main makes on its own behalf. Only
+ * the launching desktop's proven peer (`core.chat.agentSend`) may send them;
+ * any other caller is refused typed, never stripped. Each fact is what main's
+ * in-process send stores or hands the turn for the same send.
+ */
+export const CoreChatMessageSendHostSendSchema = z.strictObject({
+  feature: z.enum(CORE_CHAT_HOST_SEND_FEATURES),
+  /** Usage attribution: the send is an automation's, not a person's. */
+  initiationSource: z.literal('automation').optional(),
+  /** Durable resume provenance, stored on the user message. */
+  autoResume: z
+    .strictObject({
+      reason: z.enum(AUTO_RESUME_REASONS),
+      providerName: z.string().min(1).max(256).optional(),
+      resumesUserMessageId: IdentifierSchema.optional(),
+      resendsUserMessage: z.boolean(),
+    })
+    .optional(),
+  /** Main's marker that the send resumes a turn an app restart interrupted. */
+  resumesInterruptedTurn: z.literal(true).optional(),
+  /** Provider-only watcher payload details; never shown in the transcript. */
+  hiddenContext: z
+    .strictObject({
+      kind: z.literal('canopy-watcher-event'),
+      text: z.string().min(1).max(HOST_SEND_TEXT_MAX),
+    })
+    .optional(),
+  /** The fired watcher the message renders as. */
+  watcherFired: z
+    .strictObject({
+      kind: z.string().min(1).max(256),
+      combinedWatchers: z
+        .array(
+          z.strictObject({
+            kind: z.string().min(1).max(256),
+            text: z.string().max(HOST_SEND_TEXT_MAX),
+          }),
+        )
+        .max(64)
+        .optional(),
+    })
+    .optional(),
+  /** A queue row no surface renders (a delegate's request to its parent). */
+  internalRow: z
+    .strictObject({
+      kind: z.literal('delegation-request'),
+      delegationId: IdentifierSchema,
+      displayLine: z.string().min(1).max(512),
+    })
+    .optional(),
+  /** The managed delegate that sent the message, from main's broker record. */
+  agentSent: managedDelegateSenderSchema.optional(),
+  /** Main's delegation delivery id; main's broker keeps its live-root check. */
+  managedDelegationDeliveryId: IdentifierSchema.optional(),
+});
+
 export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
   trackedPlanImplementation: TrackedPlanImplementationInputSchema.optional(),
   planReviewApproval: ChatPlanReviewApprovalSchema.optional(),
@@ -217,6 +300,8 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
    * Only on a standard send without `origin` or `agentSend`.
    */
   initiationSource: z.literal('hook').optional(),
+  /** CAN-9908: main's own send's facts. See {@link CoreChatMessageSendHostSendSchema}. */
+  hostSend: CoreChatMessageSendHostSendSchema.optional(),
   /** Revision 2, 3 or 4, sent only when the runtime advertises it. */
   revision: z
     .union([
@@ -256,6 +341,17 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
     {
       message:
         'A hook initiation applies only to a standard user-triggered send.',
+    },
+  )
+  .refine(
+    (params) =>
+      params.hostSend === undefined ||
+      (params.origin === undefined &&
+        params.agentSend === undefined &&
+        params.initiationSource === undefined),
+    {
+      message:
+        "A host send is a standard send of main's own, apart from hook and agent sends.",
     },
   )
   .refine(

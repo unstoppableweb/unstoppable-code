@@ -234,7 +234,6 @@ async function chatTabIds(window) {
 async function createChatTab(window) {
   const before = new Set(await chatTabIds(window));
   await window.getByTestId('panel-add-tab-group-chat').click();
-  await window.getByTestId('panel-add-menu-item-new-chat').click();
   let created = null;
   await expect
     .poll(async () => {

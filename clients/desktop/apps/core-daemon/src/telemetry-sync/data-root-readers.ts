@@ -64,6 +64,25 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+/** These say what is at a path, not that it could not be read just now. */
+const PATH_SHAPE_CODES = new Set([
+  'ENOENT',
+  'ENOTDIR',
+  'ELOOP',
+  'ENAMETOOLONG',
+]);
+
+/** Whether the system failed to read something that may well be there. */
+export function isReadFailure(error: unknown): boolean {
+  const code = errorCode(error);
+  // `ERR_...` codes are Node's own refusals of an argument.
+  return (
+    code !== undefined &&
+    /^E[A-Z0-9]+$/.test(code) &&
+    !PATH_SHAPE_CODES.has(code)
+  );
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -393,6 +412,7 @@ export interface SpaceNotificationScope {
 async function findWorkspaceDir(
   dataRoot: string,
   projectId: string,
+  onReadFailure?: () => void,
 ): Promise<string | null> {
   if (!isSafeId(projectId)) return null;
   for (const container of ['workspaces', 'app-workspaces'] as const) {
@@ -401,7 +421,8 @@ async function findWorkspaceDir(
       const confined = await assertConfinedNoSymlinkPath(dataRoot, candidate);
       const info = await lstat(confined);
       if (!info.isSymbolicLink() && info.isDirectory()) return confined;
-    } catch {
+    } catch (error) {
+      if (isReadFailure(error)) onReadFailure?.();
       // Try next container.
     }
   }
@@ -455,9 +476,11 @@ export async function readWorkspaceIndexEntryFromDataRoot(
   return null;
 }
 
+/** `onReadFailure` is told of a system error the answer does not show. */
 export async function readWorkspaceConfigDetailedFromDataRoot(
   dataRoot: string,
   projectId: string,
+  onReadFailure?: () => void,
 ): Promise<WorkspaceConfigDetails> {
   if (!isSafeId(projectId)) {
     return {
@@ -467,7 +490,7 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
       memoryMalformed: false,
     };
   }
-  const dir = await findWorkspaceDir(dataRoot, projectId);
+  const dir = await findWorkspaceDir(dataRoot, projectId, onReadFailure);
   if (!dir) {
     return {
       authority: 'missing',
@@ -529,6 +552,7 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
         memoryMalformed: false,
       };
     }
+    if (isReadFailure(error)) onReadFailure?.();
     return {
       authority: 'unreadable',
       ownerMalformed: true,
@@ -744,6 +768,7 @@ export type PersonalOrgLinkResolution = 'linked' | 'unlinked' | 'unknown';
 export type PersonalOrgLinkResolver = (
   projectId: string,
   organizationId: string,
+  onReadFailure?: () => void,
 ) => Promise<PersonalOrgLinkResolution>;
 
 async function readAuxRegistryTarget(
@@ -1019,13 +1044,18 @@ export async function resolveWorkOwnerOrganizationFromDataRoot(
  * - Personal `single-repo` workspaces consult `selectedOrganizationId` only
  *   when `resolvePersonalOrgLink` confirms the workspace is linked to that org;
  *   if link resolution is unavailable or unknown, fail closed (`unknown`).
+ * - `onReadFailure` is told when a system error kept the manifest or link from being
+ *   read, which the answer (`unknown`) does not show.
  */
 export async function resolveShareRunWorkOwnerFromDataRoot(
   dataRoot: string,
   target: { readonly projectId: string; readonly worktreeId: string },
   options: {
+    /** Only a Personal single repository depends on the selection. */
+    readonly onSelectionUsed?: () => void;
     readonly selectedOrganizationId?: string | null;
     readonly resolvePersonalOrgLink?: PersonalOrgLinkResolver;
+    readonly onReadFailure?: () => void;
   } = {},
 ): Promise<WorkOwnerOrganization> {
   try {
@@ -1049,6 +1079,7 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
     const detail = await readWorkspaceConfigDetailedFromDataRoot(
       dataRoot,
       resolvedTarget.projectId,
+      options.onReadFailure,
     );
     if (detail.authority !== 'ok' || detail.ownerMalformed) {
       return { kind: 'unknown' };
@@ -1062,6 +1093,7 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
     if (detail.type === 'cowork' || detail.type !== 'single-repo') {
       return { kind: 'none' };
     }
+    options.onSelectionUsed?.();
     const selectedOrg = options.selectedOrganizationId ?? null;
     if (!selectedOrg) {
       return { kind: 'none' };
@@ -1072,6 +1104,7 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
     const link = await options.resolvePersonalOrgLink(
       resolvedTarget.projectId,
       selectedOrg,
+      options.onReadFailure,
     );
     if (link === 'linked') {
       return { kind: 'organization', organizationId: selectedOrg };
@@ -1080,7 +1113,8 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
       return { kind: 'none' };
     }
     return { kind: 'unknown' };
-  } catch {
+  } catch (error) {
+    if (isReadFailure(error)) options.onReadFailure?.();
     return { kind: 'unknown' };
   }
 }

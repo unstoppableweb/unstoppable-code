@@ -4,7 +4,10 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import type { CoreChatTurnRuns } from '@canopy/core-runtime/node/agent/turns';
+import type {
+  ChatTurnRunRef,
+  CoreChatTurnRuns,
+} from '@canopy/core-runtime/node/agent/turns';
 import { validateChatScopeIds } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { validateId } from '@canopy/core-runtime/node/identifiers';
@@ -30,12 +33,19 @@ import {
   listState,
   translateChatReadError,
 } from './chat-host-reads';
+import type { DaemonChatTransientRetryHost } from './chat-host-transient-retry';
 import type { DaemonChatSearchEngine } from './chat-host-search';
+import {
+  stopDaemonTurnAttempt,
+  stopDaemonTurnRun,
+  stopUnconfirmed,
+} from './chat-host-turn-cancel-stop';
 import {
   attemptStopPeerRequired,
   readChatTurnLaunchReceipt,
   type DaemonChatTurnAttempts,
 } from './chat-turn-launch';
+import { repairStoredTurnEnd } from './chat-turn-stored-end';
 
 /**
  * `core.chat.turn.cancel` on the daemon chat host (CAN-9199 S32a): the
@@ -48,15 +58,35 @@ import {
  *   owns the chat storage. While they keep Electron main the writer, the
  *   call refuses `capability_unavailable` with `details.reason: 'ownership'`
  *   before any I/O.
+ * - Daemon Stop (CAN-10760 R8), before the live fence: a live daemon run of
+ *   the named turn that the host's turn runs began is stopped here, by a
+ *   keyed `worker.agent.turn.control{stop}` child of the run, when the turn
+ *   runs expose `control` and the run's scope is one the daemon serves; the
+ *   reply is the chat's summary read after the Stop, which may come before
+ *   the provider ended. Once the open chat is found and no begun run holds the
+ *   turn, a chat host that composes turn attempts stops the newest launch
+ *   attempt of the turn's message exactly as a queue cancel stops it
+ *   (`chat-host-turn-cancel-stop.ts`). A queued message its drain is
+ *   starting refuses `unavailable`, retryable: it is stoppable once claimed.
+ *   So does a run already ending here whose end is not stored yet. Once
+ *   nothing of it is under way here, a turn whose attempt ended but whose
+ *   chat still says running is ended in the chat by the Stop itself.
+ *   It also ends the automatic retries of that message (CAN-9908).
+ *   A message with no stoppable attempt, or an accepted run this process
+ *   does not hold, keeps the answers below.
  * - Live fence, before every answer: a live daemon run of the named turn, or
  *   a begin of it still awaiting ledger admission, in ANY scope of the chat
- *   refuses `provider_stop` (`details.liveRun: 'daemon'`). So does the
- *   durable runtime's active turn of the open chat (`liveRun: 'durable'`).
+ *   refuses `provider_stop` (`details.liveRun: 'daemon'`) when the Stop
+ *   above did not take it (no `control`, a begin still admitting, a run that
+ *   began during the reads). So does the durable runtime's active turn of
+ *   the open chat (`liveRun: 'durable'`) with no daemon attempt to stop.
  *   The fence runs again after every await, including a failed lookup or
  *   read, before any hand-back or failure is classified: a run that began
  *   meanwhile is never handed back to the in-process Stop.
  * - Scope lookup, as desktop's `scopesForChat` + `getState`: the scopes with
- *   a live or admitting daemon turn run of the chat, then the scopes the chat
+ *   a live or admitting daemon turn run of the chat, those where the turn is
+ *   being launched, a launched run of it has not ended or its automatic
+ *   retry waits, then the scopes the chat
  *   search index lists for it (live and archived rows, at most 20). A
  *   shared-container recipient scope is classified first and never read. A
  *   workflow scope is classified after the scope id checks and never read.
@@ -71,9 +101,8 @@ import {
  *   fresh summary read after the check).
  * - Refused, `capability_unavailable` with `details.reason: 'action_unserved'`
  *   and `details.requires`:
- *   - `provider_stop`: the named turn runs (see the live fence). Stopping a
- *     provider turn needs the agent host's provider stop port (CAN-9909),
- *     which the daemon does not compose yet; the daemon never pretends to
+ *   - `provider_stop`: the named turn runs and the daemon Stop above did
+ *     not take it (see the live fence); the daemon never pretends to
  *     cancel. The desktop route answers in process only when Electron main
  *     runs the turn itself, and otherwise refuses typed.
  *   - `read_only_scope`: a candidate is a shared-container recipient scope,
@@ -140,11 +169,16 @@ type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 type ArchiveEntry = ChatState['archivesFile']['archived'][number];
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
 
-/** The turn runs this module asks; the chat host's `CoreChatTurnRuns`. */
+/**
+ * The turn runs this module asks; the chat host's `CoreChatTurnRuns`. With
+ * `control`, a live begun run of the named turn is stopped (CAN-10760 R8);
+ * without it, it refuses `provider_stop` as before.
+ */
 export type DaemonChatTurnCancelRuns = Pick<
   CoreChatTurnRuns,
   'findLive' | 'isAdmitting' | 'liveScopesForChat'
->;
+> &
+  Partial<Pick<CoreChatTurnRuns, 'control'>>;
 
 export interface DaemonChatTurnCancelModuleOptions {
   /** The composed chat repository once the chat host starts. */
@@ -155,6 +189,14 @@ export interface DaemonChatTurnCancelModuleOptions {
     | undefined;
   /** The composed turn runs once the chat host starts. */
   readonly getTurns: () => DaemonChatTurnCancelRuns | undefined;
+  /**
+   * The scopes where the turn's message is being launched, or a launched run
+   * of it is live, now.
+   */
+  readonly launchedScopes?: (
+    chatId: string,
+    turnId: string,
+  ) => readonly ScopeKey[];
   /** Canonical daemon data root. */
   readonly dataRoot: string;
   /** The compiled ownership rows the chat host was composed with. */
@@ -178,6 +220,10 @@ export interface DaemonChatTurnCancelModuleOptions {
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
   /** CAN-9909 8-C D4-Stop: the chat host's turn attempts, when composed. */
   readonly turnAttempts?: DaemonChatTurnAttempts;
+  readonly retries?: Pick<
+    DaemonChatTransientRetryHost,
+    'stop' | 'owns' | 'scopesOf' | 'stoppedLaunchOf'
+  >;
 }
 
 function unserved(field: string, reason: string): CanopyOperationError {
@@ -320,6 +366,21 @@ function handbackFor(error: unknown): 'chat_scope' | 'loaded_state' | null {
   return isUnservedScopeError(error) ? 'chat_scope' : null;
 }
 
+/** The attempts' refusal for an accepted run this process does not hold. */
+function isProviderStopRefusal(error: unknown): boolean {
+  if (
+    !(error instanceof CanopyOperationError) ||
+    error.payload.kind !== 'capability_unavailable'
+  )
+    return false;
+  const details: unknown = error.payload.details;
+  return (
+    typeof details === 'object' &&
+    details !== null &&
+    Reflect.get(details, 'requires') === 'provider_stop'
+  );
+}
+
 function isUnavailableError(error: unknown): error is CanopyOperationError {
   return (
     error instanceof CanopyOperationError &&
@@ -441,7 +502,11 @@ export function createDaemonChatTurnCancelModule(
         throw actionUnserved('provider_stop', 'daemon');
   };
 
-  /** Live daemon runs first, then the search index, as the desktop's. */
+  /**
+   * Live daemon runs first, the launched runs of the turn among them (they
+   * are only attached to the turn runs, and a cold index lists none), then
+   * the search index, as the desktop's.
+   */
   const candidateScopes = async (
     chatId: string,
     turnId: string,
@@ -453,6 +518,15 @@ export function createDaemonChatTurnCancelModule(
         projectId: scope.workspaceId,
         worktreeId: scope.worktreeId,
       });
+    const addLaunched = (): void => {
+      for (const scope of [
+        ...(options.launchedScopes?.(chatId, turnId) ?? []),
+        // A turn whose automatic retry waits, too: the Stop ends the retry.
+        ...(options.retries?.scopesOf(chatId, turnId) ?? []),
+      ])
+        scopes.set(`${scope.projectId}/${scope.worktreeId}`, scope);
+    };
+    addLaunched();
     try {
       const search = options.getSearch();
       if (!search) throw notReady();
@@ -465,6 +539,8 @@ export function createDaemonChatTurnCancelModule(
       // A run that began or reserved admission while the lookup was pending
       // wins over any hand-back: the in-process Stop would not stop it.
       assertNoDaemonRun(turns, chatId, turnId);
+      // So does a launch that began meanwhile: it is stopped below.
+      addLaunched();
       // A cold index is not loaded yet: the desktop's own index answers.
       if (scopes.size === 0 && isColdIndexError(error))
         throw actionUnserved('loaded_state');
@@ -517,6 +593,189 @@ export function createDaemonChatTurnCancelModule(
     return summary;
   };
 
+  /** A live begun daemon run of this exact turn in any scope, else null. */
+  const liveDaemonRun = (
+    turns: DaemonChatTurnCancelRuns | undefined,
+    chatId: string,
+    turnId: string,
+  ): ChatTurnRunRef | null => {
+    for (const scope of turns?.liveScopesForChat(chatId) ?? []) {
+      const run = turns?.findLive(scope, turnId);
+      if (run) return run;
+    }
+    return null;
+  };
+
+  /**
+   * CAN-10760 R8: stops a live begun run of the named turn, then answers the
+   * chat's summary in the run's scope. Undefined when it cannot: no
+   * `control`, or a scope this module never serves (it keeps the refusal).
+   */
+  const stopBegunRun = async (
+    repository: ChatStateV2Repository,
+    turns: DaemonChatTurnCancelRuns | undefined,
+    chatId: string,
+    turnId: string,
+  ): Promise<TurnCancelResult | undefined> => {
+    if (!turns?.control) return undefined;
+    const runs = turns;
+    const run = liveDaemonRun(runs, chatId, turnId);
+    if (!run) return undefined;
+    const scope: ScopeKey = {
+      projectId: run.scope.workspaceId,
+      worktreeId: run.scope.worktreeId,
+    };
+    if (
+      scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
+      isWorkflowScope(scope)
+    )
+      return undefined;
+    const stop = async (): Promise<TurnCancelResult> => {
+      await stopDaemonTurnRun(
+        {
+          control: (turnRunId, control, idempotencyKey) =>
+            runs.control?.(turnRunId, control, idempotencyKey) ?? null,
+        },
+        run,
+        turnId,
+        () => runs.findLive(run.scope, turnId)?.turnRunId === run.turnRunId,
+      );
+      return summaryIn(repository, scope, chatId);
+    };
+    return options.admitScope ? options.admitScope(scope, stop) : stop();
+  };
+
+  /**
+   * Ends the automatic retries of one turn's message (CAN-9908). A retry whose
+   * launch is under way may be past its last check, so its own attempt is
+   * stopped too. One that already ran is a turn of its own and goes on, but
+   * nothing retries it again.
+   */
+  const endRetries = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    chatId: string,
+    messageId: string,
+    turnRunId?: string,
+  ): Promise<void> => {
+    const { retries, turnAttempts } = options;
+    if (!retries) return;
+    const target = { ...scope, chatId };
+    retries.stop(target, messageId, turnRunId);
+    const launched = retries.stoppedLaunchOf(target, messageId);
+    if (launched !== undefined && turnAttempts)
+      await stopDaemonTurnAttempt(
+        turnAttempts,
+        repository,
+        scope,
+        chatId,
+        launched,
+      ).catch((error: unknown) => {
+        // Not held here any more: it ended by itself.
+        if (!isProviderStopRefusal(error)) throw error;
+      });
+  };
+
+  /**
+   * CAN-10760 R8: stops the newest launch attempt of the turn's message,
+   * then answers the chat's summary. Undefined when no attempts are
+   * composed, the message has no stoppable attempt, or its accepted run is
+   * one this process does not hold: each keeps the answer below. So does a
+   * run an earlier process left `accepted`: its provider was started in its
+   * own process group and its PID is not recorded, so nothing proves that it
+   * ended. A turn whose attempt is already `ended` is settled in its chat
+   * even then, say when a Stop was saved just before a crash: that provider
+   * may still be running, and this doesn't stop it.
+   */
+  const stopLaunchedTurn = async (
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    chatId: string,
+    turnId: string,
+  ): Promise<TurnCancelResult | undefined> => {
+    const attempts = options.turnAttempts;
+    if (!attempts) return undefined;
+    // Its launch, or the end of its run, is still under way here.
+    const underWay = (): boolean =>
+      options
+        .launchedScopes?.(chatId, turnId)
+        .some(
+          (at) =>
+            at.projectId === scope.projectId &&
+            at.worktreeId === scope.worktreeId,
+        ) === true;
+    const stopNamed = async (): Promise<TurnCancelResult | undefined> => {
+      // Electron main runs this turn and writes its chat, so its own Stop ends
+      // it: main reads this refusal, looks again and stops it in process.
+      if (
+        attempts
+          .desktopScopes(chatId, turnId)
+          .some(
+            (at) =>
+              at.projectId === scope.projectId &&
+              at.worktreeId === scope.worktreeId,
+          )
+      )
+        throw actionUnserved('provider_stop', 'daemon');
+      let outcome: Awaited<ReturnType<typeof stopDaemonTurnAttempt>>;
+      try {
+        outcome = await stopDaemonTurnAttempt(
+          attempts,
+          repository,
+          scope,
+          chatId,
+          turnId,
+        );
+      } catch (error) {
+        if (!isProviderStopRefusal(error)) throw error;
+        outcome = 'not_found';
+      }
+      if (outcome === 'queued') {
+        // Its drain is starting it: stoppable once claimed, so a retry works.
+        // One that only waits in the queue keeps the answer below.
+        if (
+          underWay() ||
+          durableTurnRuns(
+            await readCandidate(repository, scope, true),
+            chatId,
+            turnId,
+          )
+        )
+          throw stopUnconfirmed();
+        return undefined;
+      }
+      // Its run is still ending here: until then nothing is over.
+      if (outcome === 'not_found' && underWay()) throw stopUnconfirmed();
+      if (!underWay()) {
+        // Its attempt ended, but the write that ends its chat did not land,
+        // or its run was gone before this Stop could reach it.
+        const repaired = await repairStoredTurnEnd(
+          repository,
+          scope,
+          chatId,
+          turnId,
+          now(),
+          underWay,
+        ).catch((error: unknown) => {
+          throw stopUnconfirmed(error);
+        });
+        if (outcome === 'not_found' && !repaired) return undefined;
+      }
+      return summaryIn(repository, scope, chatId);
+    };
+    const stop = async (): Promise<TurnCancelResult | undefined> => {
+      // First, so no retry starts while the turn itself is being stopped.
+      await endRetries(repository, scope, chatId, turnId);
+      try {
+        return await stopNamed();
+      } finally {
+        // And one that the turn's failure armed meanwhile.
+        options.retries?.stop({ ...scope, chatId }, turnId);
+      }
+    };
+    return options.admitScope ? options.admitScope(scope, stop) : stop();
+  };
+
   /** D4-Stop: before any scope lookup or live fence (step0-d2d5 §4). */
   const stopAttempt = async (
     chatId: string,
@@ -551,6 +810,14 @@ export function createDaemonChatTurnCancelModule(
         receipt?.attemptRef === attempt.attemptRef
           ? await attempts.stop(attempt, context)
           : 'not_found';
+      if (attemptStop !== 'not_found')
+        await endRetries(
+          repository,
+          scope,
+          chatId,
+          attempt.messageId,
+          attempt.turnRunId,
+        );
       // Read again after the Stop, so the reply carries its end.
       return { ...(await summaryIn(repository, scope, chatId)), attemptStop };
     };
@@ -578,9 +845,9 @@ export function createDaemonChatTurnCancelModule(
           // As the desktop core: only the user's Stop of one named turn.
           if (params.reason !== 'user')
             throw unserved('reason', `cancel_${params.reason}_unsupported`);
+          if (!context.caller.grants.includes('core.chat.write'))
+            throw attemptStopPeerRequired();
           if (params.attempt !== undefined) {
-            if (!context.caller.grants.includes('core.chat.write'))
-              throw attemptStopPeerRequired();
             try {
               validateId(params.chatId, 'chatId');
             } catch {
@@ -609,6 +876,14 @@ export function createDaemonChatTurnCancelModule(
           const repository = options.getRepository();
           if (!repository) throw notReady();
           const turns = options.getTurns();
+          // CAN-10760 R8: a live begun daemon run of the turn is stopped here.
+          const stoppedRun = await stopBegunRun(
+            repository,
+            turns,
+            chatId,
+            turnId,
+          );
+          if (stoppedRun) return stoppedRun;
           // A live or admitting daemon run of the turn wins over any answer.
           assertNoDaemonRun(turns, chatId, turnId);
 
@@ -650,7 +925,15 @@ export function createDaemonChatTurnCancelModule(
               state = read;
               if (
                 read.runtimeByChatId[chatId]?.activeTurn?.userMessageId ===
-                turnId
+                  turnId ||
+                options
+                  .launchedScopes?.(chatId, turnId)
+                  .some(
+                    (running) =>
+                      running.projectId === candidate.projectId &&
+                      running.worktreeId === candidate.worktreeId,
+                  ) ||
+                options.retries?.owns({ ...candidate, chatId }, turnId)
               )
                 break;
             } else {
@@ -694,6 +977,21 @@ export function createDaemonChatTurnCancelModule(
               );
             throw notFound();
           }
+          // CAN-10760 R8: a daemon launch attempt of the named turn's
+          // message is stopped here, before the `durable` fence below: a chat
+          // that says the turn runs would refuse the Stop there.
+          if (
+            options.turnAttempts &&
+            !daemonRunsIn(turns, scope, chatId, turnId)
+          ) {
+            const stoppedLaunch = await stopLaunchedTurn(
+              repository,
+              scope,
+              chatId,
+              turnId,
+            );
+            if (stoppedLaunch) return stoppedLaunch;
+          }
           assertTurnNotRunning(turns, state, scope, chatId, turnId);
           const found = scope;
           const answer = async (): Promise<TurnCancelResult> => {
@@ -717,6 +1015,7 @@ export function createDaemonChatTurnCancelModule(
             assertTurnNotRunning(turns, fresh, found, chatId, turnId);
             const summary = daemonTurnCancelSummary(fresh, found, chatId);
             if (!summary) throw notFound();
+            options.retries?.stop({ ...found, chatId }, turnId);
             return summary;
           };
           return options.admitScope

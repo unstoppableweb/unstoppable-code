@@ -1,5 +1,6 @@
 import {
   parseDesktopBillingDeepLink,
+  parseDesktopLiveCollaborationDeepLink,
   parseDesktopRemoteControlDeepLink,
   parseDesktopOrgProjectDeepLink,
   parseDesktopSettingsDeepLink,
@@ -179,6 +180,7 @@ export function handleDeepLinkUrl(
     (parsed, scheme) =>
       parsed ??
       parseDesktopOrgProjectDeepLink(rawUrl, scheme) ??
+      parseDesktopLiveCollaborationDeepLink(rawUrl, scheme) ??
       parseDesktopRemoteControlDeepLink(rawUrl, scheme) ??
       parseDesktopSettingsDeepLink(rawUrl, scheme) ??
       parseDesktopShareDeepLink(rawUrl, scheme) ??

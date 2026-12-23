@@ -410,6 +410,40 @@ const OLDER_CLOUD_MESSAGE =
   'The cloud can’t take this change yet, so nothing was changed. Try again later.';
 const PENDING_CREATE_UNCONFIRMED_MESSAGE =
   'Couldn’t confirm the earlier share. Try again.';
+/**
+ * CAN-10088, rule R-B′: the most the Share dialog's state read waits for a
+ * pending create's fence, counted from the read's start, the Bot's queue
+ * included. The same deadline as the dialog's cloud reads in both hosts
+ * (CAN-9628, `DIALOG_READ_DEADLINE_MS`).
+ */
+const DIALOG_WAIT_MS = 8_000;
+const DIALOG_WAIT_ENDED = Symbol('dialog wait ended');
+
+/**
+ * Rule R-B′: `task`, or `DIALOG_WAIT_ENDED` once the dialog's wait ends.
+ * `task` keeps running and saves its own outcome; the race observes a
+ * rejection that comes after the wait ended.
+ */
+async function withinDialogWait<T>(
+  task: Promise<T>,
+  startedAt: number,
+): Promise<T | typeof DIALOG_WAIT_ENDED> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const ended = new Promise<typeof DIALOG_WAIT_ENDED>((resolve) => {
+    timer = setTimeout(
+      () => {
+        resolve(DIALOG_WAIT_ENDED);
+      },
+      Math.max(0, startedAt + DIALOG_WAIT_MS - Date.now()),
+    );
+  });
+  try {
+    return await Promise.race([task, ended]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const PENDING_CREATE_SIGNED_OUT_MESSAGE =
   'Log in to confirm this Bot’s earlier share.';
 const CREATE_UNCONFIRMED_MESSAGE =
@@ -1213,6 +1247,7 @@ export function createBotShareHandlers<
     event,
     request,
   ) => {
+    const startedAt = Date.now();
     admit(event);
     const parsed = stateRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid Bot share request.');
@@ -1228,6 +1263,8 @@ export function createBotShareHandlers<
     // other share write, so the Bot then reads as not shared.
     let notice: BotShareState['notice'];
     let earlierShareFailure: BotShareState['earlierShareFailure'];
+    // Rule R-B′ (CAN-10088): the dialog stopped waiting for the fence.
+    let waitEnded = false;
     if (share !== null && share.pendingCreate !== null) {
       // The read fences only the pending create it observed: a record
       // replaced while it waited (Stop, then another Share whose reply was
@@ -1236,7 +1273,12 @@ export function createBotShareHandlers<
         sharedBotId: share.sharedBotId,
         key: share.pendingCreate.key,
       };
-      const fenced = await serialized(botId, async () => {
+      // Rule R-B′: a fence the cloud doesn't answer (a write, with its own
+      // 15 s) or a write ahead of it in the queue holds the dialog no
+      // longer than its cloud reads. The fence isn't abandoned: it saves its
+      // own outcome, and until it clears the pending create, every read
+      // fences again (the keyed DELETE is idempotent).
+      const fencing = serialized(botId, async () => {
         const now = await storedShare(botId);
         const pending = now?.pendingCreate ?? null;
         if (
@@ -1253,14 +1295,27 @@ export function createBotShareHandlers<
           ),
         );
       });
+      const fenced = await withinDialogWait(fencing, startedAt);
+      waitEnded = fenced === DIALOG_WAIT_ENDED;
       if (fenced === 'fenced') notice = 'earlier_share_cancelled';
-      else if (fenced !== null && typeof fenced !== 'string')
+      else if (
+        fenced !== null &&
+        fenced !== DIALOG_WAIT_ENDED &&
+        typeof fenced !== 'string'
+      )
         earlierShareFailure = {
           reason: fenced.reason,
           message: fenced.message,
         };
       share = await storedShare(botId);
       if (share === undefined) throw new Error(SHARE_RECORD_UNREADABLE_MESSAGE);
+      // An unknown outcome, as a lost fence reply is, while the record
+      // still holds the create this read observed.
+      if (waitEnded && share?.pendingCreate?.key === observed.key)
+        earlierShareFailure = {
+          reason: 'failed',
+          message: PENDING_CREATE_UNCONFIRMED_MESSAGE,
+        };
     }
     // Built before the cloud is asked: a Bot that can't be shared as it is
     // now fails here, with no cloud read.
@@ -1287,7 +1342,9 @@ export function createBotShareHandlers<
       share !== null &&
       (account === null ||
         // Rule Q″: the create couldn't be fenced, so nothing is known yet.
-        share.pendingCreate !== null)
+        share.pendingCreate !== null ||
+        // Rule R-B′: the dialog's wait is over, so no cloud read follows.
+        waitEnded)
     ) {
       remote = { status: 'unavailable' };
     } else if (share !== null && account !== null) {

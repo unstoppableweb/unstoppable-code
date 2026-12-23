@@ -23,12 +23,7 @@ import {
   type ApprovalContentModalContent,
   type ComposerIconButtonTone,
 } from '@canopy/ui-shared/components';
-import {
-  AttachmentIcon,
-  MicIcon,
-  PlusIcon,
-  StopIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
+import { MicIcon, PlusIcon, StopIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SpecimenCell,
   SpecimenGrid,
@@ -546,38 +541,26 @@ export function ComposerIconButtonSheet(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel title="Geometry">
         <SpecimenGrid min={200}>
-          <SpecimenCell label="Square, 28px">
-            <ComposerIconButton aria-label="Attach file">
-              <AttachmentIcon />
+          <SpecimenCell label="Icon, 32px">
+            <ComposerIconButton aria-label="Dictate">
+              <MicIcon />
             </ComposerIconButton>
           </SpecimenCell>
-          <SpecimenCell label="Square, wide (icon and disclosure)">
+          <SpecimenCell label="Chip, wide (icon and disclosure)">
             <ComposerIconButton aria-label="Add" wide>
               <PlusIcon />
               <PlusIcon />
             </ComposerIconButton>
           </SpecimenCell>
-          <SpecimenCell label="Capsule, 32px">
-            <ComposerIconButton aria-label="Dictate" capsule>
-              <MicIcon />
-            </ComposerIconButton>
-          </SpecimenCell>
-          <SpecimenCell label="Capsule, wide">
-            <ComposerIconButton aria-label="Add" capsule wide>
-              <PlusIcon />
-              <PlusIcon />
-            </ComposerIconButton>
-          </SpecimenCell>
-          <SpecimenCell label="Capsule with a label (auto width)">
-            <ComposerIconButton aria-label="Stop dictation" capsule autoWidth>
+          <SpecimenCell label="Chip with a label (auto width)">
+            <ComposerIconButton aria-label="Stop dictation" autoWidth>
               <StopIcon />
               <span>Stop</span>
             </ComposerIconButton>
           </SpecimenCell>
-          <SpecimenCell label="Capsule with a long label">
+          <SpecimenCell label="Chip with a long label">
             <ComposerIconButton
               aria-label="Long label"
-              capsule
               autoWidth
               tone="warning"
               active

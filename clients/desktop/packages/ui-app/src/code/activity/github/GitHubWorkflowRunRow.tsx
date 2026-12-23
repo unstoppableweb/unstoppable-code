@@ -385,7 +385,7 @@ export const GitHubWorkflowRunRow = memo(function GitHubWorkflowRunRow({
           type="button"
           data-testid={`github-workflow-run-open-${run.runId}`}
           presentation="capability-trigger"
-          appearance={{ row: true }}
+          appearance={{ layout: 'row' }}
           onClick={onOpen}
           aria-label={`Open ${title} in ${run.repository} on GitHub, ${status.label}`}
           aria-describedby={description === '' ? undefined : descriptionId}

@@ -2,6 +2,7 @@ import {
   CanopyOperationError,
   defineRuntimeModule,
   isDesktopPeerCaller,
+  projectClaudeTerminalState,
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import type { CanopyLeaseEnd } from '@canopy/core-runtime/node';
@@ -49,82 +50,6 @@ function stale(): never {
   });
 }
 
-function transition(
-  state: CoreClaudeTerminalState,
-  event: CoreClaudeTerminalEvent,
-): CoreClaudeTerminalState {
-  switch (event.kind) {
-    case 'open':
-      return stale();
-    case 'exit':
-      return { ...state, turnState: 'exited' };
-    case 'cleanup':
-      return { ...state, turnState: 'cleaning_up' };
-    case 'failed':
-      return { ...state, turnState: 'error' };
-  }
-  if (state.turnState === 'cleaning_up' || state.turnState === 'error')
-    return stale();
-  switch (event.kind) {
-    case 'spawn':
-      if (state.terminalId || state.turnState === 'exited') return stale();
-      // A hook can arrive before the daemon terminal host answers create.
-      return {
-        ...state,
-        terminalId: event.terminalId,
-        ...(state.turnState === 'starting'
-          ? { turnState: 'idle' as const, lastHookAt: event.at }
-          : {}),
-      };
-    case 'firstOutput':
-      return { ...state, firstOutputAt: state.firstOutputAt ?? event.at };
-    case 'interrupt':
-      return state.turnState === 'running' &&
-        state.startedAt === event.startedAt
-        ? { ...state, turnState: 'idle', lastHookAt: event.at }
-        : state;
-    case 'sync':
-      return {
-        ...state,
-        lastSyncAt: event.at,
-        turnState: event.name === 'Stop' ? 'idle' : state.turnState,
-      };
-    case 'hook': {
-      let turnState = state.turnState;
-      switch (event.name) {
-        case 'SessionStart':
-        case 'StopFailure':
-          turnState = 'idle';
-          break;
-        case 'UserPromptSubmit':
-        case 'PreToolUse':
-        case 'PostToolUse':
-          turnState = 'running';
-          break;
-        case 'SessionEnd':
-          turnState = 'exited';
-          break;
-        // Stop stays running until its final transcript import settles.
-        case 'Stop':
-        case 'SubagentStart':
-        case 'SubagentStop':
-        case 'Notification':
-        case 'PostCompact':
-          break;
-      }
-      return {
-        ...state,
-        turnState,
-        lastHookAt: event.at,
-        readyForInput: true,
-        ...(turnState === 'running' && state.turnState !== 'running'
-          ? { startedAt: event.at }
-          : {}),
-      };
-    }
-  }
-}
-
 export function createClaudeTerminalModule(): {
   readonly module: RuntimeModule;
   leaseEnded(leaseId: string, reason: CanopyLeaseEnd): void;
@@ -136,7 +61,10 @@ export function createClaudeTerminalModule(): {
       leaseId: string | null;
       sequence: number;
       state: CoreClaudeTerminalState;
-      event: CoreClaudeTerminalEvent;
+      // Recovery installs a snapshot, not a replayable lifecycle event.
+      event?: CoreClaudeTerminalEvent;
+      // The transcript sync requests this generation already admitted.
+      syncRequests?: Set<string>;
       // A spent release admission.
       released?: true;
     }
@@ -239,18 +167,91 @@ export function createClaudeTerminalModule(): {
               event.kind !== 'cleanup')
           )
             return stale();
-          const state = transition(current.state, event);
+          const state =
+            projectClaudeTerminalState(current.state, event) ?? stale();
           if (event.kind === 'exit') records.delete(key);
           else
             records.set(key, {
-              // Spent admissions stay spent for this generation.
+              // Release lasts for the generation, sync IDs for one observation.
               ...current,
+              syncRequests: undefined,
               leaseId: current.leaseId ?? leaseId,
               sequence,
               state,
               event,
             });
           return { state };
+        },
+        'core.agent.claudeTerminal.syncTranscript': (params, context) => {
+          const key = keyFor(context.caller, params);
+          const leaseId = context.lease?.leaseId;
+          if (!leaseId || context.signal.aborted) return stale();
+          const current = records.get(key);
+          const { sessionKey, sequence, requestId, recovery } = params;
+          if (!current) {
+            if (!recovery) return stale();
+            makeRoom();
+            // An unanswered request leaves either no record or the whole
+            // hosted turn, including the PTY and interrupt timestamp.
+            const state = { ...recovery, sessionKey };
+            records.set(key, {
+              leaseId,
+              sequence,
+              state,
+              syncRequests: new Set([requestId]),
+            });
+            return { state };
+          }
+          if (
+            current.state.sessionKey !== sessionKey ||
+            current.released ||
+            current.state.turnState === 'cleaning_up' ||
+            sequence < current.sequence ||
+            (sequence === current.sequence &&
+              current.syncRequests?.has(requestId))
+          )
+            return stale();
+
+          if (recovery) {
+            const { sdkSessionId, terminalId, turnState } = current.state;
+            if (
+              sdkSessionId !== recovery.sdkSessionId ||
+              (terminalId &&
+                recovery.terminalId &&
+                terminalId !== recovery.terminalId)
+            )
+              return stale();
+            // Adopt missed observations with their sequence, or repair a
+            // partial open. An equal sequence otherwise keeps daemon state.
+            if (
+              (sequence > current.sequence ||
+                (!terminalId && recovery.terminalId)) &&
+              turnState !== 'exited' &&
+              turnState !== 'error'
+            ) {
+              current.state = {
+                ...recovery,
+                sessionKey,
+                terminalId: terminalId ?? recovery.terminalId,
+              };
+              current.event = undefined;
+            }
+          }
+          if (sequence > current.sequence) {
+            current.sequence = sequence;
+            current.event = undefined;
+            current.syncRequests = undefined;
+          }
+          current.leaseId ??= leaseId;
+          // Keep the 64 most recent admissions at this observation.
+          const admitted = current.syncRequests ?? new Set<string>();
+          if (admitted.size >= 64) {
+            const oldest = admitted.values().next();
+            if (!oldest.done) admitted.delete(oldest.value);
+          }
+          admitted.add(requestId);
+          current.syncRequests = admitted;
+          return { state: current.state };
         },
         'core.agent.claudeTerminal.cleanup': (params, context) => {
           const key = admissionKey(

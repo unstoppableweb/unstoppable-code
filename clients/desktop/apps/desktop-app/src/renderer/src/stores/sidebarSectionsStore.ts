@@ -1,4 +1,5 @@
 import {
+  applySidebarSectionsPatch,
   createSidebarSectionsStore,
   sidebarCollapseKeyProject,
   sidebarSectionCollapseKey,
@@ -10,6 +11,7 @@ import {
 import {
   DEFAULT_SIDEBAR_SECTION_LAYOUT,
   normalizeSidebarBotOrder,
+  normalizeSidebarPinnedChatOrder,
   normalizeSidebarSectionLayout,
 } from '@canopy/protocol/sidebar';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
@@ -32,6 +34,9 @@ import { useProjectsStore } from './projectsStore';
  * - Hidden projects are `worktreeFilterHiddenWorkspaceIds`.
  * - The section order and hidden sections are `sidebarSectionLayout`, a
  *   client-local preference added for Customize sidebar (absent: default).
+ * - Cross-folder manual ordering for hoisted pinned chats is
+ *   `sidebarPinnedChatOrder`, a client-local preference keyed by scoping
+ *   context (`'personal'` or `'org:<organizationId>'`).
  * - The Bots the person dragged into place are `sidebarBotOrder`, a
  *   client-local preference (absent: the section's usual order).
  * - A project's collapse stays where it was: the project's own record, the
@@ -94,6 +99,19 @@ async function save(patch: SidebarSectionsPatch): Promise<void> {
         .setWorkspaceItemSortMode(chatsWorkspaceId, patch.value);
     case 'layout':
       return savePreferences({ sidebarSectionLayout: patch.value });
+    case 'pinned-chat-order': {
+      const previous = pinnedChatOrderSaves;
+      const run = (async (): Promise<void> => {
+        await Promise.allSettled([previous]);
+        const current = desktopSidebarSectionsStore.getState().confirmed;
+        const updated = applySidebarSectionsPatch(current, patch);
+        await savePreferences({
+          sidebarPinnedChatOrder: updated.pinnedChatOrder,
+        });
+      })();
+      pinnedChatOrderSaves = run;
+      return run;
+    }
     case 'bot-order':
       return savePreferences({ sidebarBotOrder: [...patch.value] });
     case 'project-visibility': {
@@ -114,6 +132,7 @@ async function save(patch: SidebarSectionsPatch): Promise<void> {
 }
 
 let visibilitySaves: Promise<void> = Promise.resolve();
+let pinnedChatOrderSaves: Promise<void> = Promise.resolve();
 
 async function saveProjectVisibility(
   projectLocalId: string,
@@ -226,6 +245,10 @@ function rehydrate(): void {
         ? current.layout
         : (normalizeSidebarSectionLayout(prefs.sidebarSectionLayout) ??
           DEFAULT_SIDEBAR_SECTION_LAYOUT),
+    pinnedChatOrder:
+      prefs === null
+        ? current.pinnedChatOrder
+        : (normalizeSidebarPinnedChatOrder(prefs.sidebarPinnedChatOrder) ?? {}),
     botOrder:
       prefs === null
         ? current.botOrder

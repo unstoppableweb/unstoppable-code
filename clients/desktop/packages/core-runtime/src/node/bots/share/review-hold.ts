@@ -15,6 +15,9 @@
  *   the record changed since, so a prompt an Update rewrote after the
  *   person looked never runs unreviewed.
  *
+ * - CAN-10697: a schedule of a workflow also names the checksum of the
+ *   workflow text the screen showed, compared with the text stored now.
+ *
  * CAN-9550: a held workflow routine, and the person's own schedule of a
  * workflow an Update rewrote, hold the workflow itself:
  * `reviewHeldWorkflowRefusal` (`workflow-schedules.ts`) decides it.
@@ -43,7 +46,18 @@ export interface ReviewHoldUpdateRequest {
   readonly enabled?: boolean;
   /** CAN-10514: the `updatedAt` of the record the person reviewed. */
   readonly reviewedRevision?: string;
+  /**
+   * CAN-10697: the checksum (`pipelineDefinitionChecksum`) of the workflow
+   * text the screen showed, for a schedule of a workflow.
+   */
+  readonly reviewedWorkflowText?: string;
 }
+
+/**
+ * CAN-10697: the checksum of the workflow text stored now for `pipelineId`,
+ * or null when none is stored. Read inside the same queued write.
+ */
+export type StoredWorkflowTextReader = (pipelineId: string) => string | null;
 
 export const SHARED_BOT_REVIEW_HOLD = 'shared-bot';
 
@@ -173,6 +187,7 @@ export function reviewHoldUpdateRefusal(
   activity: ReviewHoldActivity,
   request: ReviewHoldUpdateRequest,
   personEditor: boolean,
+  storedWorkflowText: StoredWorkflowTextReader,
 ): string | null {
   if (!isReviewHeld(activity)) return null;
   const { action: stored } = activity;
@@ -196,7 +211,8 @@ export function reviewHoldUpdateRefusal(
           value !== undefined &&
           key !== 'id' &&
           key !== 'enabled' &&
-          key !== 'reviewedRevision',
+          key !== 'reviewedRevision' &&
+          key !== 'reviewedWorkflowText',
       )
     )
       return REVIEW_HOLD_SAVE_MESSAGE;
@@ -221,6 +237,18 @@ export function reviewHoldUpdateRefusal(
       return REVIEW_HOLD_REVIEW_FIRST_MESSAGE;
     if (request.reviewedRevision !== activity.updatedAt)
       return REVIEW_HOLD_CHANGED_MESSAGE;
+    // CAN-10697: an Update that rewrites only the workflow leaves an
+    // already-off schedule's record as it was, so the workflow text is
+    // compared too. A workflow no longer stored never matches.
+    if (stored.type === 'worktree_pipeline') {
+      if (request.reviewedWorkflowText === undefined)
+        return REVIEW_HOLD_REVIEW_FIRST_MESSAGE;
+      if (
+        stored.pipelineId === undefined ||
+        request.reviewedWorkflowText !== storedWorkflowText(stored.pipelineId)
+      )
+        return REVIEW_HOLD_CHANGED_MESSAGE;
+    }
   }
   return null;
 }

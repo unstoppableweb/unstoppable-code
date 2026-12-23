@@ -20,6 +20,7 @@ export function createAgentSessionRuntime(): AgentSessionRuntimePort {
     hasActiveChatTurns: sessionManager.hasActiveChatTurns,
     hasActiveChatWork: sessionManager.hasActiveChatWork,
     hasActiveChatWorkForWorktree: sessionManager.hasActiveChatWorkForWorktree,
+    getChatSessionLiveness: sessionManager.getChatSessionLiveness,
     getChatTurnConcurrencySnapshot:
       sessionManager.getChatTurnConcurrencySnapshot,
     hasActiveChatTurnsForProject: sessionManager.hasActiveChatTurnsForProject,

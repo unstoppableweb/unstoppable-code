@@ -20,6 +20,7 @@ import {
   StructuredHelperQueryError,
 } from '@canopy/desktop-shared/lib/structured-helper-query';
 import { claudeNativeMemoryOptions } from '@canopy/execution-engine/node/lib/native-memory';
+import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '@canopy/execution-engine/node/claude-session-title';
 import { READ_ONLY_TOOLS } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
@@ -673,6 +674,7 @@ async function runClaudeSummaryQuery(
                 },
               }),
               ...(invocation.envOverride ?? {}),
+              ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
             },
             sandbox: {
               ripgrep: {

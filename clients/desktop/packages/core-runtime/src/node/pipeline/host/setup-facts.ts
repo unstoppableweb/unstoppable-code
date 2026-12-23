@@ -155,9 +155,9 @@ export function claudeNativeConfigurationFacts(
   if (operatingSystem !== 'darwin' && operatingSystem !== 'linux') return [];
   const facts: Omit<WorkerPipelineSetupFact, 'id' | 'version'>[] = [
     {
-      // Pinned Claude Code 2.1.325 (aYr/z_; SDK 0.3.325 core-0bmnpbz2.mjs:16,
-      // Wf) reads CLAUDE_CONFIG_DIR || homedir(), never both, unless the
-      // legacy .config.json below exists. Requalify when the pin moves.
+      // SDK 0.3.354 (core-nq7qyrq6.mjs, kt/D_) reads CLAUDE_CONFIG_DIR ||
+      // homedir() unless the legacy .config.json below takes precedence.
+      // Requalify when the pin moves.
       root: environment.CLAUDE_CONFIG_DIR ? 'claude-config' : 'home',
       relativePath: '.claude.json',
       projection: 'claude-connections',

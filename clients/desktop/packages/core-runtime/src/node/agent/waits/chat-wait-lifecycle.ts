@@ -38,6 +38,12 @@ export interface ChatWaitOpenRequest {
   readonly scope?: ChatWaitScope;
   /** Provider session that owns the wait; cancelSession settles by it. */
   readonly sessionKey: string;
+  /**
+   * This wait's own no-client rule; the lifecycle's by default. `wait` holds
+   * it for a client that attaches later. Its timeout runs from the open and
+   * never restarts, so a caller that holds must set one.
+   */
+  readonly noClientMode?: ChatWaitNoClientMode;
   /** The provider's own timeout. Undefined or <= 0: none. */
   readonly timeoutMs?: number;
   /** Runs synchronously when the timeout elapses, before the wait settles. */
@@ -135,7 +141,10 @@ export class ChatWaitLifecycle {
       observer.opened({ waitId, kind, scope, clientAttached }),
     );
 
-    if (this.noClientMode === 'fail' && !clientAttached) {
+    if (
+      (request.noClientMode ?? this.noClientMode) === 'fail' &&
+      !clientAttached
+    ) {
       this.finish(waitId, kind, scope, sink, {
         status: 'failed',
         reason: CHAT_WAIT_NO_CLIENT_REASON,

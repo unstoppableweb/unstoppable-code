@@ -3,6 +3,11 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import type { AppErrorCode } from '@canopy/protocol/app-errors';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { IdentifierValidationError } from '../identifiers';
+import {
+  includedMemberCheckouts,
+  sameRepositoryPath,
+  type MemberCheckoutRepo,
+} from '../workspace/member-checkouts';
 import type { W5KeyedAttempt } from '../w5/keyed-operation';
 import type {
   ReservedWorktreeTarget,
@@ -369,11 +374,16 @@ export interface WorktreeCreateBranchFacts {
     targets: readonly WorktreeCreateTarget[],
     branch: string,
   ): Promise<void>;
-  /** Multi-repo (L5-2c): a restored branch's presence after a fetch. */
+  /**
+   * Multi-repo (L5-2c): a branch's presence after a fetch of origin, and
+   * whether that fetch refreshed origin (CAN-10906, which repair reads). A
+   * repository with no origin has nothing to refresh, so it counts as
+   * refreshed.
+   */
   existsAfterFetch(
     target: WorktreeCreateTarget,
     branch: string,
-  ): Promise<{ local: boolean; remote: boolean }>;
+  ): Promise<BranchFactsAfterFetch>;
   /** Multi-repo (L5-2c): a branch name free in every target, or null. */
   sharedAvailableName(
     targets: readonly WorktreeCreateTarget[],
@@ -548,6 +558,197 @@ export interface MultiRepoWorktreeCreatePorts<
 }
 
 // ---------------------------------------------------------------------------
+// Multi-repo scope (CAN-10719, CAN-10699)
+// ---------------------------------------------------------------------------
+
+/**
+ * What a multi-repository create admitted, checked again before its
+ * reservation and before promotion: the project's organization owner, and
+ * the checkout each selected member maps to. Both hosts decide drift here;
+ * each supplies only its reads.
+ */
+export interface MultiRepoCreateScope {
+  /** The owning organization project's key; null for a personal project. */
+  readonly owner: string | null;
+  /** The request selected every repository, so one added since counts too. */
+  readonly allRepositories: boolean;
+  /** Each selected member's checkout group, by member id. */
+  readonly checkouts: ReadonlyMap<
+    string,
+    { readonly dirName: string; readonly repoPath: string }
+  >;
+}
+
+/** A host's read of the scope's facts, as they are now. */
+export interface MultiRepoCreateScopeRead {
+  readonly owner: string | null;
+  readonly repos: readonly MemberCheckoutRepo[];
+}
+
+/** The admitted scope, and the host read a check compares it with. */
+export interface MultiRepoCreateScopeCheck {
+  readonly admitted: MultiRepoCreateScope;
+  read(): Promise<MultiRepoCreateScopeRead>;
+}
+
+/** `selectedIds` absent: the request selected every repository. */
+export function multiRepoCreateScope(
+  owner: string | null,
+  repos: readonly MemberCheckoutRepo[],
+  selectedIds?: Iterable<string>,
+): MultiRepoCreateScope {
+  const selected = new Set(selectedIds ?? repos.map((repo) => repo.id));
+  const checkouts = new Map<string, { dirName: string; repoPath: string }>();
+  for (const group of includedMemberCheckouts(repos, selected))
+    for (const id of group.memberIds)
+      if (selected.has(id))
+        checkouts.set(id, { dirName: group.dirName, repoPath: group.repoPath });
+  return { owner, allRepositories: selectedIds === undefined, checkouts };
+}
+
+/** What changed since admission: the owner, a selected member's checkout, or nothing. */
+export function multiRepoCreateScopeDrift(
+  admitted: MultiRepoCreateScope,
+  current: MultiRepoCreateScope,
+): 'ownership' | 'selection' | null {
+  if (admitted.owner !== current.owner) return 'ownership';
+  for (const [id, checkout] of admitted.checkouts) {
+    const now = current.checkouts.get(id);
+    if (
+      !now ||
+      now.dirName !== checkout.dirName ||
+      !sameRepositoryPath(now.repoPath, checkout.repoPath)
+    )
+      return 'selection';
+  }
+  return null;
+}
+
+async function readScopeDrift(
+  check: MultiRepoCreateScopeCheck,
+): Promise<'ownership' | 'selection' | null> {
+  const { owner, repos } = await check.read();
+  const { admitted } = check;
+  const drift = multiRepoCreateScopeDrift(
+    admitted,
+    multiRepoCreateScope(owner, repos, admitted.checkouts.keys()),
+  );
+  if (drift) return drift;
+  // #15432 review F1: an all-repositories row would claim one added since.
+  return admitted.allRepositories &&
+    repos.some((repo) => !admitted.checkouts.has(repo.id))
+    ? 'selection'
+    : null;
+}
+
+const SCOPE_CHANGED: Readonly<Record<'ownership' | 'selection', string>> = {
+  ownership:
+    "This project's owner changed while the worktree was being created.",
+  selection:
+    "This project's repositories changed while the worktree was being created.",
+};
+
+/**
+ * Before the reservation, a changed scope is refused before any effect, so a
+ * keyed create's key is freed and a refreshed retry admits the new scope.
+ */
+async function assertScopeBeforeReservation(
+  check: MultiRepoCreateScopeCheck,
+): Promise<void> {
+  let drift: 'ownership' | 'selection' | null;
+  try {
+    drift = await readScopeDrift(check);
+  } catch (error) {
+    throw new WorktreeCreationRefusedError(
+      'configuration-unavailable',
+      "Couldn't create this worktree because this project's settings couldn't be read.",
+      { cause: error },
+    );
+  }
+  if (drift)
+    refuseWorktreeCreation(
+      'configuration-unavailable',
+      `${SCOPE_CHANGED[drift]} Try again.`,
+    );
+}
+
+/** CAN-10709: what one repository's reads say about a requested existing branch. */
+export interface ExistingBranchFact {
+  readonly local: boolean;
+  readonly remote: boolean;
+  /** False when the fetch failed and the refs read are the ones it had. */
+  readonly originRefreshed: boolean;
+  /** The checkout that has the branch checked out, if any. */
+  readonly checkedOutAt?: string;
+}
+
+/** CAN-10906: what a fetch of origin left a checkout knowing of a branch. */
+export type BranchFactsAfterFetch = Pick<
+  ExistingBranchFact,
+  'local' | 'remote' | 'originRefreshed'
+>;
+
+/**
+ * CAN-10906: the refusal for an existing branch a checkout lacks when its
+ * origin couldn't be checked. One string, so both hosts say the same.
+ */
+export function originUncheckedRefusal(
+  branch: string,
+  repository: string,
+): string {
+  // UX writing: what happened, then what to do; the repository's name, not
+  // its path, as the CAN-10709 messages name no path.
+  return `Couldn't check origin for branch "${branch}" in "${repository}". Try again when origin is reachable.`;
+}
+
+/**
+ * CAN-10906: whether a repaired checkout reuses its existing branch, from
+ * the facts its fetch left. Every checkout a create made had the branch
+ * locally, so one it lacks was deleted since. It is made new only when origin
+ * is known to lack it too: the fetch refreshed origin, or there is no origin.
+ * Otherwise origin may have it, and the checkout is refused rather than
+ * started from HEAD.
+ */
+export function reusesExistingBranch(
+  fact: BranchFactsAfterFetch,
+  branch: string,
+  repository: string,
+): boolean {
+  if (fact.local || fact.remote) return true;
+  if (!fact.originRefreshed)
+    throw new Error(originUncheckedRefusal(branch, repository));
+  return false;
+}
+
+/**
+ * CAN-10709: both hosts' pre-key decision for a multi-repository
+ * `existingBranch` create, over every selected checkout's facts. Missing
+ * first, as the single-repository check; then checked out. The messages
+ * name no path. Answers, per checkout, whether it has the branch.
+ */
+export function assertExistingBranchUsable<K>(
+  facts: ReadonlyMap<K, ExistingBranchFact>,
+  branch: string,
+): ReadonlyMap<K, boolean> {
+  const all = [...facts.values()];
+  if (!all.some((fact) => fact.local || fact.remote))
+    refuseWorktreeCreation(
+      'branch-not-found',
+      all.every((fact) => fact.originRefreshed)
+        ? `Branch "${branch}" was not found`
+        : `Branch "${branch}" was not found, and origin could not be refreshed`,
+    );
+  if (all.some((fact) => fact.checkedOutAt !== undefined))
+    refuseWorktreeCreation(
+      'branch-checked-out',
+      `Branch "${branch}" is already checked out in another worktree`,
+    );
+  return new Map(
+    [...facts].map(([key, fact]) => [key, fact.local || fact.remote]),
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Claim and reserve
 // ---------------------------------------------------------------------------
 
@@ -573,6 +774,8 @@ export interface WorktreeReservationPlan {
   keyed?: W5KeyedAttempt;
   /** A containing boundary's attempt. */
   boundaryAttempt?: W5KeyedAttempt;
+  /** Multi-repo (CAN-10719): checked before the first claim. */
+  scope?: MultiRepoCreateScopeCheck;
 }
 
 export interface WorktreeReservation<
@@ -596,6 +799,7 @@ export async function reserveWorktreeCreation<
   ports: WorktreeCreateReservationPorts<T, C>,
   plan: WorktreeReservationPlan,
 ): Promise<WorktreeReservation<T, C>> {
+  if (plan.scope) await assertScopeBeforeReservation(plan.scope);
   const taken = await ports.claim.readTaken();
   const candidateNames = new Set(taken.listedNames);
   for (const id of plan.existingWorktreeIds ?? []) {
@@ -1069,6 +1273,8 @@ export interface MultiRepoCheckout {
   readonly defaultStartPoint?: string;
   /** Restore validation: whether the restored branch was found here. */
   readonly restoredBranchExpected?: boolean;
+  /** Admission's read (CAN-10719): whether the existing branch was found here. */
+  readonly existingBranchFound?: boolean;
 }
 
 /** A checkout group: its owner's checkout, shared by every member. */
@@ -1324,6 +1530,13 @@ async function addMultiRepoMemberCheckouts<
             `Cannot safely restore branch "${existingBranch}" because its availability changed in repository "${member.repoPathText}" after restore validation.`,
           );
         }
+        // CAN-10719: a branch found here at admission and gone now is never
+        // created again from the default.
+        if (member.existingBranchFound === true && !(local || remote)) {
+          throw new Error(
+            `Branch "${existingBranch}" was in repository "${member.repoPathText}" when the worktree was requested, and is gone now.`,
+          );
+        }
         branchToReuse = local || remote ? existingBranch : null;
       }
       const record = (created: string): void => {
@@ -1406,6 +1619,8 @@ export interface MultiRepoCreatePlan
   readonly trackedRepoBaseBranches?: Readonly<Record<string, string>>;
   /** Run setup in the project's queue and return the pending response. */
   readonly deferred: boolean;
+  /** CAN-10719: checked again after the checkouts, before promotion. */
+  readonly scope?: MultiRepoCreateScopeCheck;
 }
 
 /**
@@ -1476,6 +1691,17 @@ export async function runMultiRepoCreation<
           shouldContinue: () => lifecycle.shouldContinue(),
         });
         if (members === 'cancelled') return await cancel();
+        // CAN-10719: a scope changed since admission leaves the row
+        // recovery-required instead of promoting it. After the checkouts a
+        // failed read is untyped too: a typed refusal would claim no effect.
+        const drift = plan.scope
+          ? await readScopeDrift(plan.scope).catch((): never => {
+              throw new Error(
+                "This project's settings couldn't be read while the worktree was being created.",
+              );
+            })
+          : null;
+        if (drift) throw new Error(SCOPE_CHANGED[drift]);
         return {
           kind: 'worktree.create.promote',
           workspaceKind: 'multi-repo',

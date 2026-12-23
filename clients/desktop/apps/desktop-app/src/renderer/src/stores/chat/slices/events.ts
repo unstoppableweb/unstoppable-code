@@ -1,4 +1,7 @@
-import { readBotSilentTurnStamp } from '@canopy/agent-transcript/lib/bot-silence';
+import {
+  readBotQuietTurnStamp,
+  readBotSilentTurnStamp,
+} from '@canopy/agent-transcript/lib/bot-silence';
 import { activeChatSelection } from '../active-chat-selection';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -162,7 +165,15 @@ import { isVisiblePlanExploreChat } from '../plan-explore-registry';
 import { attachmentMetasFromPaths } from '../attachments';
 import { isVisibleCodeReviewChat } from '../code-review-registry';
 import { useGitHubStore } from '../../githubStore';
-import { shouldDetectStaleSessionResume } from '../stale-session-detection';
+import {
+  isRefusedBeforeStartErrorData,
+  shouldDetectStaleSessionResume,
+  staleSessionTabPatch,
+} from '../stale-session-detection';
+import {
+  composerRecoveryKey,
+  composerRecoveryStore,
+} from '../../composerRecoveryStore';
 import {
   applyQueuedHookPlaceholderTabSettings,
   fromPersistedTab,
@@ -623,10 +634,13 @@ export const createEventsSlice: StateCreator<
       (isTerminalResult &&
         !isCancellationResult &&
         !suppressDuplicateCodexResult);
-    // A Bot's silent turn (BOTS-05) completes without marking the chat
-    // unread or pinging: main stamps its root terminal event.
+    // A Bot's silent turn (BOTS-05), and a check-in turn that reported
+    // nothing (the quiet rule), complete without marking the chat unread or
+    // pinging: main stamps its root terminal event.
     const isUnreadBoundary =
-      isCompletedPresentationBoundary && readBotSilentTurnStamp(data) === null;
+      isCompletedPresentationBoundary &&
+      readBotSilentTurnStamp(data) === null &&
+      readBotQuietTurnStamp(data) === null;
     const memoryUsed = parseOrgMemoryUsedEvent(data);
     if (memoryUsed) {
       if (!get().worktreeChats[key]) {
@@ -1722,6 +1736,7 @@ export const createEventsSlice: StateCreator<
         hasExplicitExpirySignal,
         lastTurnDurationMs: () =>
           getLastCompletedTurnDuration(updatedTabMessages),
+        refusedBeforeStart: isRefusedBeforeStartErrorData(data),
       });
 
     if (shouldDetectStaleSession && updatedTab) {
@@ -1734,16 +1749,7 @@ export const createEventsSlice: StateCreator<
 
           const tabs = currentWc.tabs.map((tab) =>
             tab.id === chatId
-              ? {
-                  ...tab,
-                  sdkSessionId: undefined,
-                  claudeForkSessionOnNextSend: undefined,
-                  staleSessionDetected: staleSessionInfo,
-                  staleSessionResumeId: tab.sdkSessionId,
-                  lastTurnWasResumeAttempt: undefined,
-                  cancelRequestedByUser: undefined,
-                  readOnly: true,
-                }
+              ? { ...tab, ...staleSessionTabPatch(tab, staleSessionInfo) }
               : tab,
           );
           const updated = { ...currentWc, tabs };
@@ -1757,6 +1763,33 @@ export const createEventsSlice: StateCreator<
 
         updatedWc = get().worktreeChats[key];
         updatedTab = updatedWc?.tabs.find((t) => t.id === chatId);
+        if (updatedTab?.role === 'primary') {
+          // A Primary chat recovers in place (CAN-10866). Main forgets the
+          // expired session too, so the Bot's own sends start fresh, and the
+          // person's prompt goes back to the composer.
+          const scope = {
+            projectId: event.projectId,
+            worktreeId: event.worktreeId,
+          };
+          if (isScopeRevisionedLive(get(), scope.projectId, scope.worktreeId))
+            void get().dispatchChatCommand(
+              scope,
+              {
+                type: 'chat.patch_tab_settings',
+                tabId: chatId,
+                patch: { sdkSessionId: null },
+              },
+              { quietIfUnavailable: true },
+            );
+          if (typeof data.canopy_turn_user_message_id === 'string')
+            composerRecoveryStore.recordAbort(
+              composerRecoveryKey({ ...scope, chatId }),
+              {
+                lastUserMessageId: data.canopy_turn_user_message_id,
+                userMessageCount: 0,
+              },
+            );
+        }
       }
     } else if (
       isTerminal &&

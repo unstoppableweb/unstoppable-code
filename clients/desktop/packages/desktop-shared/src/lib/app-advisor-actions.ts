@@ -832,7 +832,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'entry',
       ],
       notes: [
-        'Pinned, hidden and branch-stack child items cannot be independently grouped. groupId:null preserves other members; the empty group is removed when its last member leaves.',
+        'Hidden and branch-stack child items cannot be independently grouped. groupId:null preserves other members; the empty group is removed when its last member leaves.',
       ],
     },
     {
@@ -918,7 +918,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'itemId',
           'string',
           true,
-          'Eligible unpinned root or Work Entry id.',
+          'Eligible root worktree or Work Entry id.',
         ),
         field(
           'name',

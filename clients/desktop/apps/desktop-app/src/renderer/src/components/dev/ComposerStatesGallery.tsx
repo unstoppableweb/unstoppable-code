@@ -422,7 +422,6 @@ function GalleryComposer({
         onStart={(): void => {}}
         onStop={(): void => {}}
         disabled={terminal}
-        capsule
         shortcut={DICTATION_SHORTCUT_LABEL}
         preparing={spec.voicePreparing === true}
       />

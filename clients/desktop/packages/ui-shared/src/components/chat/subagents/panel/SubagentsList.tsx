@@ -246,7 +246,7 @@ export const SubagentsListRow = memo(function SubagentsListRow({
             event.stopPropagation();
             onSelect(node);
           }}
-          presentation="subagent-chat-row"
+          presentation="table-row-press"
         >
           <span id={titleId} className={REPLAY_MASK_CLASS}>
             {node.title}
@@ -440,9 +440,9 @@ function SubagentWorkflowRunListRow({
             event.stopPropagation();
             onSelect(node);
           }}
-          presentation="subagent-workflow-row"
+          presentation="table-row-press"
         >
-          <span id={titleId} className={REPLAY_MASK_CLASS}>
+          <span id={titleId} className={`font-medium ${REPLAY_MASK_CLASS}`}>
             {node.title}
           </span>
           {columns === 'minimal' ? (

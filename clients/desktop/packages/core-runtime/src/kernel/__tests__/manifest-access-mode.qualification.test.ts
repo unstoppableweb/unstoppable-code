@@ -1,4 +1,7 @@
 import {
+  BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+  BOT_APPROVAL_QUERY_DEFINITIONS,
+  BOT_GRANTS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
@@ -57,5 +60,35 @@ describe('turn steer and turn control fence (CAN-9115)', () => {
         ]),
       );
     }
+  });
+});
+
+describe('Bot mode approvals reach the desktop owner only (CAN-10921)', () => {
+  const approvals = (
+    principal: EffectiveRuntimeOperationsInput['principal'],
+  ): string[] =>
+    effectiveRuntimeOperations({
+      profile: 'core+worker',
+      principal,
+      grants: [BOT_GRANTS.read, BOT_GRANTS.write],
+      definitions: {
+        queries: BOT_APPROVAL_QUERY_DEFINITIONS,
+        instructions: BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+    }).map(({ name }) => name);
+
+  it('serves core.bots.approvals.* to the owning core, where the Bot tool check has no other route', () => {
+    expect(approvals('owning-core')).toEqual([
+      'core.bots.approvals.answer',
+      'core.bots.approvals.checkTool',
+      'core.bots.approvals.claim',
+      'core.bots.approvals.list',
+      'core.bots.approvals.resolve',
+    ]);
+  });
+
+  it('keeps them from interface connections (D0 R10)', () => {
+    expect(approvals('interface')).toEqual([]);
   });
 });

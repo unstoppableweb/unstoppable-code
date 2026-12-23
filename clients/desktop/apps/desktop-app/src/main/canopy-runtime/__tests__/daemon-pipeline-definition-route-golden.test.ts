@@ -113,6 +113,9 @@ import {
   createDaemonOperationReadRoute,
   type DaemonOperationReadClient,
 } from '../../lib/daemon-operation-read-route';
+import type * as OperationCancelRouteModule from '../../lib/daemon-operation-cancel-route';
+import type * as DaemonPipelineOwnerModule from '../../pipelines/daemon-pipeline-owner';
+import type * as RelayAllowlistModule from '../renderer-relay/interface-allowlist.generated';
 import { ELECTRON_DAEMON_OWNER_DEFINITIONS } from '../electron-daemon-owner';
 import { markUnreachable } from '../electron-daemon-connection';
 import type * as DaemonAccessModule from '../electron-daemon-access';
@@ -3940,7 +3943,6 @@ describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
       'apps/desktop-app/src/main/canopy-runtime/core-workspace-note-items-host.ts | CODE_STORE[kind]',
       'apps/desktop-app/src/main/lib/code-review-namespace-reconciliation.ts | namespace',
       'apps/desktop-app/src/main/lib/code-review-storage-admission.ts | namespace',
-      'apps/desktop-app/src/main/mcp/config-writer-admission.ts | namespace',
       'apps/desktop-app/src/main/plugins/plugin-catalog-store.ts | namespace',
       'packages/core-runtime/src/node/agent/hosting.ts | namespace',
       // CAN-4735: the file annotations owner flip names only file_annotations,
@@ -8898,6 +8900,506 @@ describe('operation get and events on the daemon route (CAN-3166)', () => {
         reconnectRoute.close();
       }
     }, 30_000);
+  });
+});
+
+describe('operation cancel on the daemon route, with main answering one owner request (CAN-9907)', () => {
+  /*
+   * CAN-9907 (Option A ruling): core-daemon owns cancel admission. Electron
+   * main's desktop dispatcher, which the renderer, Remote Control and App
+   * Advisor reach, sends `core.operation.cancel` to the daemon on main's own
+   * peer session on macOS, Linux and Windows, recording the requester first
+   * over the owner session for a kind main cancelled itself. It fails closed:
+   * a latched, unreachable or unadvertising daemon, or a lapsed lease, is a
+   * typed refusal, and the adapter's handler never runs. Main answers the
+   * daemon's `owner.operation.cancel` with its domain's rules alone, and the
+   * renderer relay offers no way to raise or answer one.
+   */
+  const { DAEMON_OPERATION_LEDGER_PLATFORMS, OperationCancelRefusedError } =
+    jest.requireActual<typeof OperationsNodeModule>(
+      '@canopy/core-runtime/node/operations',
+    );
+  const {
+    createDaemonOperationCancelRoute,
+    createOperationCancelOwnerHandler,
+    daemonOperationCancel,
+  } = jest.requireActual<typeof OperationCancelRouteModule>(
+    '../../lib/daemon-operation-cancel-route',
+  );
+  const { INTERFACE_RELAY_ALLOWLIST } = jest.requireActual<
+    typeof RelayAllowlistModule
+  >('../renderer-relay/interface-allowlist.generated');
+  type WorkerPipelineHostRequest = Parameters<
+    ReturnType<typeof createOperationCancelOwnerHandler>
+  >[0];
+  type OperationServicePort = Parameters<typeof daemonOperationCancel>[0];
+
+  const RC_CALLER: CanopyCallerDescriptor = {
+    principalId: 'remote-device:phone-9907',
+    clientInstanceId: 'remote-control:phone-9907',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: [OPERATION_GRANTS.read, OPERATION_GRANTS.cancel],
+  };
+  const context = (): CanopyHandlerContext => ({
+    requestId: 'req-op-cancel',
+    caller: RC_CALLER,
+    metadata: {},
+    signal: new AbortController().signal,
+  });
+  const CANCELLED = {
+    operation: { operationId: 'op-9907', status: 'cancelled' },
+    outcome: 'cancelled',
+  } as unknown as Awaited<
+    ReturnType<
+      OperationCancelRouteModule.DaemonOperationCancelClient['instruction']
+    >
+  >;
+
+  function harness(
+    overrides: {
+      offered?: boolean;
+      recorded?: boolean;
+      instruction?: jest.Mock;
+      session?: jest.Mock;
+      reachable?: boolean;
+      platform?: 'darwin' | 'linux' | 'win32';
+      localFirst?: jest.Mock;
+      fresh?: boolean;
+      owner?: boolean;
+      ensureOwner?: jest.Mock;
+      /** Called inside the daemon call: the owner handler got the request. */
+      deliveredInCall?: boolean;
+      /** The daemon connection dropped during the call. */
+      clientAborted?: boolean;
+    } = {},
+  ): {
+    route: ReturnType<typeof createDaemonOperationCancelRoute>;
+    instruction: jest.Mock;
+    session: jest.Mock;
+    recordCancelRequest: jest.Mock;
+    withdrawCancelRequest: jest.Mock;
+    ensureOwner: jest.Mock;
+    onFallback: jest.Mock;
+    inProcess: jest.Mock;
+  } {
+    // The owner handler's deliveries, as the route watches them.
+    const watchers = new Map<string, { delivered: boolean }>();
+    const deliveries = {
+      note: (operationId: string): void => {
+        const watcher = watchers.get(operationId);
+        if (watcher) watcher.delivered = true;
+      },
+      watch: (operationId: string): { delivered(): boolean; stop(): void } => {
+        const watcher = { delivered: false };
+        watchers.set(operationId, watcher);
+        return {
+          delivered: (): boolean => watcher.delivered,
+          stop: (): void => {
+            watchers.delete(operationId);
+          },
+        };
+      },
+    };
+    const base: (...args: unknown[]) => Promise<typeof CANCELLED> =
+      overrides.instruction ??
+      ((): Promise<typeof CANCELLED> => Promise.resolve(CANCELLED));
+    const instruction = jest.fn(
+      (...args: unknown[]): Promise<typeof CANCELLED> => {
+        if (overrides.deliveredInCall) deliveries.note('op-9907');
+        return base(...args);
+      },
+    );
+    const clientController = new AbortController();
+    if (overrides.clientAborted) clientController.abort();
+    const client: OperationCancelRouteModule.DaemonOperationCancelClient = {
+      instruction,
+      manifest: {
+        has: (section, name) =>
+          (overrides.offered ?? true) &&
+          section === 'operations' &&
+          name === 'core.operation.cancel',
+      },
+      signal: clientController.signal,
+    };
+    const session = overrides.session ?? jest.fn(() => Promise.resolve(client));
+    const recordCancelRequest = jest.fn(() =>
+      Promise.resolve(
+        overrides.recorded === false
+          ? null
+          : {
+              operation: CANCELLED.operation,
+              outcome: 'recorded' as const,
+              fresh: overrides.fresh ?? true,
+              owner: overrides.owner ?? true,
+            },
+      ),
+    );
+    const withdrawCancelRequest = jest.fn(() => Promise.resolve());
+    const ensureOwner =
+      overrides.ensureOwner ?? jest.fn(() => Promise.resolve());
+    const onFallback = jest.fn();
+    const inProcess = jest.fn(() => Promise.resolve(CANCELLED));
+    const route = createDaemonOperationCancelRoute({
+      platform: overrides.platform ?? 'darwin',
+      platforms: DAEMON_OPERATION_LEDGER_PLATFORMS,
+      reachable: () => overrides.reachable ?? true,
+      session,
+      unreachableReason: (error) =>
+        error instanceof Error && error.message === 'down'
+          ? 'start_failed'
+          : null,
+      onFallback,
+      service: { recordCancelRequest, withdrawCancelRequest },
+      deliveries,
+      ensureOwner,
+      ...(overrides.localFirst && { localFirst: overrides.localFirst }),
+    });
+    return {
+      route,
+      instruction,
+      session,
+      recordCancelRequest,
+      withdrawCancelRequest,
+      ensureOwner,
+      onFallback,
+      inProcess,
+    };
+  }
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    "sends the desktop cancel to the daemon on %s, recording the caller as requester first, and never through main's handler",
+    async (platform) => {
+      expect(DAEMON_OPERATION_LEDGER_PLATFORMS[platform]).toBe(true);
+      const h = harness({ platform });
+      await expect(
+        h.route.cancel(
+          { operationId: 'op-9907', reason: 'Stop.', expectedRevision: 3 },
+          context(),
+          h.inProcess,
+        ),
+      ).resolves.toBe(CANCELLED);
+      expect(h.recordCancelRequest).toHaveBeenCalledWith('op-9907', {
+        reason: 'Stop.',
+        requestedBy: 'remote-device:phone-9907',
+        expectedRevision: 3,
+      });
+      expect(h.ensureOwner).toHaveBeenCalledTimes(1);
+      // The recorded intent checked the revision; it is not sent again.
+      expect(h.instruction).toHaveBeenCalledTimes(1);
+      const [name, sent] = h.instruction.mock.calls[0] as [string, unknown];
+      expect(name).toBe('core.operation.cancel');
+      expect(sent).toEqual({ operationId: 'op-9907', reason: 'Stop.' });
+      expect(h.inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it('sends the cancel as asked when nothing was recorded here, and the daemon decides', async () => {
+    const h = harness({ recorded: false });
+    const params = {
+      operationId: 'op-9907',
+      reason: 'Stop.',
+      expectedRevision: 3,
+    };
+    await h.route.cancel(params, context(), h.inProcess);
+    expect(h.instruction).toHaveBeenCalledWith(
+      'core.operation.cancel',
+      params,
+      expect.anything(),
+    );
+    expect(h.inProcess).not.toHaveBeenCalled();
+  });
+
+  it('fails closed, recording and cancelling nothing in process, when the daemon is latched, unreachable, does not serve cancel, or the lease lapsed', async () => {
+    const params = { operationId: 'op-9907', reason: 'Stop.' };
+    const latched = harness({ reachable: false });
+    await expect(
+      latched.route.cancel(params, context(), latched.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(latched.session).not.toHaveBeenCalled();
+
+    const down = harness({
+      session: jest.fn(() => Promise.reject(new Error('down'))),
+    });
+    await expect(
+      down.route.cancel(params, context(), down.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(down.onFallback).toHaveBeenCalledWith('start_failed');
+
+    const unadvertised = harness({ offered: false });
+    await expect(
+      unadvertised.route.cancel(params, context(), unadvertised.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+    const lapsed = harness({
+      instruction: jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            message:
+              'This operation requires a live client lease on this connection.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      ),
+    });
+    await expect(
+      lapsed.route.cancel(params, context(), lapsed.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+
+    // The owner subscription could not be opened: refused before recording.
+    const ownerless = harness({
+      ensureOwner: jest.fn(() => Promise.reject(new Error('no owner'))),
+    });
+    await expect(
+      ownerless.route.cancel(params, context(), ownerless.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(ownerless.instruction).not.toHaveBeenCalled();
+
+    // Nothing stays recorded: never recorded, or this call's intent withdrawn.
+    for (const h of [latched, down, unadvertised, ownerless])
+      expect(h.recordCancelRequest).not.toHaveBeenCalled();
+    expect(lapsed.recordCancelRequest).toHaveBeenCalledTimes(1);
+    expect(lapsed.withdrawCancelRequest).toHaveBeenCalledWith('op-9907');
+    for (const h of [latched, down, unadvertised, lapsed, ownerless])
+      expect(h.inProcess).not.toHaveBeenCalled();
+  });
+
+  it("withdraws this call's intent when the daemon refuses main's kind before asking main, and keeps it once main was asked", async () => {
+    const params = { operationId: 'op-9907', reason: 'Stop.' };
+    const refuse = (kind: 'unavailable' | 'failed_precondition'): jest.Mock =>
+      jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind,
+            ...(kind === 'failed_precondition'
+              ? { code: 'core.operation.invalidState' }
+              : {}),
+            message: 'Refused.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+    // Recorded, then the owner was not ready (or the daemon has no owner
+    // port, as under --split-worker): the daemon never asked main.
+    for (const kind of ['unavailable', 'failed_precondition'] as const) {
+      const notReady = harness({ instruction: refuse(kind) });
+      await expect(
+        notReady.route.cancel(params, context(), notReady.inProcess),
+      ).rejects.toMatchObject({ payload: { kind } });
+      expect(notReady.withdrawCancelRequest).toHaveBeenCalledWith('op-9907');
+    }
+    // Asked, and no answer in time or a non-answer: the intent stays.
+    const asked = harness({
+      instruction: refuse('unavailable'),
+      deliveredInCall: true,
+    });
+    await expect(
+      asked.route.cancel(params, context(), asked.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(asked.withdrawCancelRequest).not.toHaveBeenCalled();
+    // An aborted call or a dropped connection is no refusal: the daemon may
+    // have acted, so the intent stays.
+    const dropped = harness({
+      instruction: refuse('unavailable'),
+      clientAborted: true,
+    });
+    await expect(
+      dropped.route.cancel(params, context(), dropped.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    const abortedCall = new AbortController();
+    abortedCall.abort();
+    const aborted = harness({ instruction: refuse('unavailable') });
+    await expect(
+      aborted.route.cancel(
+        params,
+        { ...context(), signal: abortedCall.signal },
+        aborted.inProcess,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    // An untyped failure is not a refusal before asking either.
+    const untyped = harness({
+      instruction: jest.fn(() => Promise.reject(new Error('socket reset'))),
+    });
+    await expect(
+      untyped.route.cancel(params, context(), untyped.inProcess),
+    ).rejects.toThrow('socket reset');
+    // A lapsed lease after main's handler already got the request is no
+    // refusal before asking: the intent stays.
+    const lapsedAfterAsk = harness({
+      deliveredInCall: true,
+      instruction: jest.fn(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            message:
+              'This operation requires a live client lease on this connection.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      ),
+    });
+    await expect(
+      lapsedAfterAsk.route.cancel(params, context(), lapsedAfterAsk.inProcess),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    for (const h of [dropped, aborted, untyped, lapsedAfterAsk])
+      expect(h.withdrawCancelRequest).not.toHaveBeenCalled();
+    // An intent recorded before this call, or a daemon-run kind's, is not
+    // this call's to withdraw.
+    for (const h of [
+      harness({ instruction: refuse('unavailable'), fresh: false }),
+      harness({ instruction: refuse('unavailable'), owner: false }),
+    ]) {
+      await expect(
+        h.route.cancel(params, context(), h.inProcess),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(h.withdrawCancelRequest).not.toHaveBeenCalled();
+    }
+  });
+
+  it("cancels a summary run main's local fallback schedule owns where it runs (CAN-9910 residual)", async () => {
+    const localFirst = jest.fn(() => Promise.resolve(CANCELLED));
+    const h = harness({ localFirst, reachable: false });
+    await expect(
+      h.route.cancel(
+        { operationId: 'op-9907', reason: 'Stop.' },
+        context(),
+        h.inProcess,
+      ),
+    ).resolves.toBe(CANCELLED);
+    expect(h.session).not.toHaveBeenCalled();
+    expect(h.recordCancelRequest).not.toHaveBeenCalled();
+  });
+
+  it("answers the daemon's owner request with main's domain alone, and anything else as a failure", async () => {
+    const answerOwnerCancel = jest.fn((request: { operationId: string }) =>
+      request.operationId === 'refused'
+        ? Promise.resolve({ outcome: 'refused' as const, message: 'No.' })
+        : request.operationId === 'broken'
+          ? Promise.reject(new Error('domain broke'))
+          : Promise.resolve({ outcome: 'cancelled' as const }),
+    );
+    const handler = createOperationCancelOwnerHandler({ answerOwnerCancel });
+    const envelope = (
+      request: WorkerPipelineHostRequest['request'],
+    ): WorkerPipelineHostRequest => ({
+      requestId: crypto.randomUUID(),
+      executionId: 'core:operation-ledger',
+      jobId: '_operation',
+      stepId: '_operation_cancel',
+      childExecutionId: null,
+      attempt: 0,
+      iteration: 0,
+      owner: null,
+      deadlineAt: new Date(Date.now() + 15_000).toISOString(),
+      request,
+    });
+    const cancel = (
+      operationId: string,
+    ): WorkerPipelineHostRequest['request'] => ({
+      action: 'owner.operation.cancel',
+      operationId,
+      kind: 'core.helper.run',
+      reason: 'Stop.',
+      requestedBy: 'remote-device:phone-9907',
+    });
+    const live = new AbortController().signal;
+    await expect(handler(envelope(cancel('op-9907')), live)).resolves.toEqual({
+      result: {
+        status: 'owner',
+        value: { kind: 'operation.cancel', outcome: 'cancelled' },
+      },
+    });
+    expect(answerOwnerCancel).toHaveBeenCalledWith({
+      operationId: 'op-9907',
+      kind: 'core.helper.run',
+      reason: 'Stop.',
+      requestedBy: 'remote-device:phone-9907',
+    });
+    await expect(handler(envelope(cancel('refused')), live)).resolves.toEqual({
+      result: {
+        status: 'owner',
+        value: { kind: 'operation.cancel', outcome: 'refused', message: 'No.' },
+      },
+    });
+    for (const [request, signal] of [
+      [cancel('broken'), live],
+      [cancel('op-9907'), AbortSignal.abort()],
+      [
+        {
+          action: 'owner.summary.hasActiveTurns',
+          workspaceId: 'w',
+          worktreeId: 't',
+        } as WorkerPipelineHostRequest['request'],
+        live,
+      ],
+    ] as const)
+      await expect(handler(envelope(request), signal)).resolves.toMatchObject({
+        result: { status: 'failure' },
+      });
+    // A request past its deadline was already refused by the daemon: the
+    // domain is not asked.
+    answerOwnerCancel.mockClear();
+    const late = envelope(cancel('op-9907'));
+    await expect(
+      handler(
+        { ...late, deadlineAt: new Date(Date.now() - 1_000).toISOString() },
+        live,
+      ),
+    ).resolves.toMatchObject({ result: { status: 'failure' } });
+    expect(answerOwnerCancel).not.toHaveBeenCalled();
+    // The domain's rules decide; a refused cancel is never a thrown one.
+    expect(OperationCancelRefusedError).toBeDefined();
+  });
+
+  it('routes only where the daemon holds the ledger through the owner session', () => {
+    const inProcess = { cancel: jest.fn() } as unknown as OperationServicePort;
+    expect(daemonOperationCancel(inProcess, jest.fn())).toBeNull();
+  });
+
+  it("leaves a newer runtime's owner handler in place when an older runtime's route closes", () => {
+    const { RemoteOperationService: Remote } = jest.requireActual<
+      typeof OperationsNodeModule
+    >('@canopy/core-runtime/node/operations');
+    const { setDaemonPipelineOwnerScopeHandler } = jest.requireActual<
+      typeof DaemonPipelineOwnerModule
+    >('../../pipelines/daemon-pipeline-owner');
+    const transport = (): Promise<never> =>
+      Promise.reject(new Error('No owner connection in this test.'));
+    const older = new Remote({ transport });
+    const newer = new Remote({ transport });
+    const stranger = (): Promise<never> => Promise.reject(new Error('unused'));
+    try {
+      const first = daemonOperationCancel(older, jest.fn());
+      const second = daemonOperationCancel(newer, jest.fn());
+      if (!first || !second) throw new Error('Expected both routes.');
+      first.close();
+      // The newer handler is still set, so another one is refused.
+      expect(() =>
+        setDaemonPipelineOwnerScopeHandler('core:operation-ledger', stranger),
+      ).toThrow();
+      second.close();
+      expect(() =>
+        setDaemonPipelineOwnerScopeHandler('core:operation-ledger', stranger),
+      ).not.toThrow();
+    } finally {
+      setDaemonPipelineOwnerScopeHandler('core:operation-ledger', null);
+      older.close();
+      newer.close();
+    }
+  });
+
+  it('gives the renderer relay no way to raise, receive or answer an owner request, or to write the ledger', () => {
+    const offered = new Set<string>();
+    for (const mode of Object.values(INTERFACE_RELAY_ALLOWLIST))
+      for (const names of Object.values(mode))
+        for (const name of names) offered.add(name);
+    expect(offered.has('core.operation.cancel')).toBe(true);
+    expect(offered.has('worker.pipeline.hostRequests')).toBe(false);
+    expect(offered.has('worker.pipeline.hostRequest.respond')).toBe(false);
+    expect(
+      [...offered].filter((name) => name.startsWith('core.operationLedger.')),
+    ).toEqual([]);
   });
 });
 
@@ -14746,6 +15248,245 @@ describe('catalog snapshot and selection route and main facts (CAN-9911 T05)', (
         readChatTabs: () => Promise.reject(new Error('tabs unreadable')),
       }),
     ).rejects.toThrow('tabs unreadable');
+  });
+
+  // CAN-6995: under the agent-host flip main builds no chat state, so the
+  // daemon sends the chat's own tab row; main validates it and never reads.
+  it("takes the chat's composer fields core-daemon sends, validated, and reads no chat storage of its own", async () => {
+    const host = await import('../core-catalog-host');
+    const readChatTabs = jest.fn(() =>
+      Promise.reject(new Error('main read its own chats')),
+    );
+    const request = (
+      tab: AgentDefsProtocol.WorkerPipelineCatalogComposerChat,
+    ): Parameters<typeof host.readDesktopCatalogMainFacts>[0] => ({
+      action: 'owner.catalog.mainFacts' as const,
+      snapshot: false,
+      accountConnections: false,
+      organization: null,
+      invocableChat: { workspaceId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1', tab }, // prettier-ignore
+    });
+    // A file tab under that id is no chat: no facts, and no read.
+    await expect(
+      host.readDesktopCatalogMainFacts(
+        request({ id: 'chat-1', kind: 'file', started: false }),
+        { readChatTabs },
+      ),
+    ).resolves.toEqual({ kind: 'catalog.mainFacts', invocableChat: null });
+    // sec S5: no transcript crosses, so `started` picks the provider through
+    // main's own facts: a started legacy antigravity chat stays on its
+    // harness; an unstarted one takes main's unstarted rule (a non-Claude
+    // provider type runs on codex).
+    for (const [started, provider] of [
+      [true, 'antigravity'],
+      [false, 'codex'],
+    ] as const)
+      await expect(
+        host.readDesktopCatalogMainFacts(
+          request({
+            id: 'chat-1',
+            model: 'claude-opus-4-6',
+            providerType: 'antigravity',
+            started,
+          }),
+          { readChatTabs },
+        ),
+      ).resolves.toMatchObject({ invocableChat: { provider } });
+    // A row that names another chat refuses.
+    await expect(
+      host.readDesktopCatalogMainFacts(
+        request({ id: 'chat-2', started: false }),
+        { readChatTabs },
+      ),
+    ).rejects.toThrow('The chat tab is not valid.');
+    expect(readChatTabs).not.toHaveBeenCalled();
+  });
+
+  // CAN-9911 editor:list-invocables: the composer facts are a read. An
+  // imported Agent with no install receipt is authorized as a turn's check
+  // would, and nothing is written in Electron main; a check that may write
+  // still records the receipt.
+  it('checks an imported Agent for the composer facts without writing its install receipt in main', async () => {
+    const lanes = await import('../../agents/resource-lanes');
+    const receipts = await import('../../lib/resource-install-receipts');
+    const account = await import('../../lib/canopy-cloud-account-store');
+    const server = await import('../../agents/canopy-server-client');
+    const definitions = await import('../daemon-agent-definitions-route');
+    const store = await import('../../agents/agent-model-store');
+    const editor = await import('../../services/editor-service');
+    const record = jest.fn(() => Promise.resolve());
+    const agent = {
+      id: 'agent_model_shared',
+      importedFromRemoteId: 'remote-1',
+      pluginSelections: {
+        collectionIds: [],
+        skillRefs: [],
+        pluginRefs: [{ marketplaceId: 'acme', pluginName: 'agent-tools' }],
+      },
+    };
+    const sharedAgent = jest.fn(() =>
+      Promise.resolve({
+        id: 'remote-1',
+        owner: { type: 'user', id: 'u-1', name: 'Owner' },
+        agent: {},
+      } as never),
+    );
+    const authorize = jest.fn(() => Promise.resolve());
+    const spies = [
+      jest.spyOn(lanes, 'agentResourceContextEnabled').mockReturnValue(true),
+      jest.spyOn(lanes, 'agentContextSnapshot').mockResolvedValue('snap'),
+      jest
+        .spyOn(lanes, 'assertAgentContextSnapshot')
+        .mockResolvedValue(undefined),
+      jest.spyOn(lanes, 'assertAgentContext').mockImplementation(authorize),
+      jest
+        .spyOn(receipts, 'createResourceInstallReceiptsStore')
+        .mockReturnValue({
+          findLocal: () => Promise.resolve(null),
+          record,
+        } as never),
+      jest
+        .spyOn(account, 'readCanopyCloudAccountWithStatus')
+        .mockResolvedValue({
+          status: 'ok',
+          entry: { account: { id: 'acct-1' } },
+        } as never),
+      jest.spyOn(server, 'getSharedAgent').mockImplementation(sharedAgent),
+      jest
+        .spyOn(definitions, 'getDaemonAgentDefinitionsRoute')
+        .mockReturnValue({
+          get: () => Promise.resolve({ agent }),
+        } as never),
+    ];
+    try {
+      await expect(
+        store.getAgentModel(agent.id, 'ws-1', { recordMissingReceipt: false }),
+      ).resolves.toBe(agent);
+      // The composer facts merge the Agent's selections after the same
+      // authorization: the remote Agent is read and its context checked.
+      const facts = await editor.readInvocableChatFacts(
+        { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+        { id: 'chat-1', model: agent.id, messages: [] } as never,
+        undefined,
+        false,
+      );
+      expect(facts.localSelections?.pluginRefs).toEqual(
+        agent.pluginSelections.pluginRefs,
+      );
+      expect(sharedAgent).toHaveBeenCalledTimes(2);
+      expect(authorize).toHaveBeenCalledTimes(2);
+      expect(record).not.toHaveBeenCalled();
+      // A check that may write still records the missing receipt.
+      await expect(store.getAgentModel(agent.id, 'ws-1')).resolves.toBe(agent);
+      expect(record).toHaveBeenCalledTimes(1);
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          family: 'agents',
+          remoteId: 'remote-1',
+          localResourceIds: [agent.id],
+        }),
+      );
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  // CAN-9911 editor:list-invocables / editor:resolve-invocable: main reads
+  // no chat state for the menu (under the agent-host rows it builds none);
+  // core-daemon reads the chat and refuses a missing one. The caller still
+  // needs the chat read grant main's own read asked of it.
+  it('reads no chat in main for the composer menu, checks the caller chat read grant, and maps the daemon chat refusal', async () => {
+    const registerMod = await import('../../ipc/register');
+    const route = await import('../../lib/daemon-invocable-inventory-route');
+    const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const handlers = new Map<
+      string,
+      (event: unknown, payload: unknown) => Promise<unknown>
+    >();
+    const list = jest.fn(() =>
+      Promise.resolve({ entries: [], provider: 'claude' } as never),
+    );
+    const resolve = jest.fn(() =>
+      Promise.resolve({ insertText: '/x ', invocationKey: '/x' } as never),
+    );
+    const spies = [
+      jest
+        .spyOn(registerMod, 'registerIpcHandler')
+        .mockImplementation((channel, handler) => {
+          handlers.set(channel, handler as never);
+        }),
+      jest.spyOn(route, 'listChatInvocablesInDaemon').mockImplementation(list),
+      jest
+        .spyOn(route, 'resolveChatInvocableInDaemon')
+        .mockImplementation(resolve),
+    ];
+    try {
+      let grants: AgentDefsProtocol.CanopyGrantName[] = [
+        'core.chat.read',
+        'core.worktree.read',
+      ];
+      const caller = (): AgentDefsProtocol.CanopyCallerDescriptor => ({
+        principalId: 'remote',
+        clientInstanceId: 'browser-1',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: [...grants],
+      });
+      const { registerEditorMenuHandlers } =
+        await import('../../ipc/editor-menus');
+      // No chat-state dispatcher: a main chat read would throw here.
+      registerEditorMenuHandlers({ resolveCaller: caller });
+      const listHandler = handlers.get(IPC_CHANNELS.editorListInvocables);
+      const resolveHandler = handlers.get(IPC_CHANNELS.editorResolveInvocable);
+      if (!listHandler || !resolveHandler) throw new Error('not registered');
+      const target = { kind: 'worktree', projectId: 'p-1', worktreeId: 'w-1', chatId: 'chat-1' }; // prettier-ignore
+      await expect(listHandler({}, { target })).resolves.toEqual({
+        entries: [],
+        provider: 'claude',
+      });
+      expect(list).toHaveBeenCalledWith({
+        scope: { workspaceId: 'p-1', worktreeId: 'w-1' },
+        chatId: 'chat-1',
+        readWorktreeDiscovery: true,
+      });
+      await expect(
+        resolveHandler({}, { target, entryId: 'e-1' }),
+      ).resolves.toEqual({ insertText: '/x ', invocationKey: '/x' });
+      expect(resolve).toHaveBeenCalledWith({
+        scope: { workspaceId: 'p-1', worktreeId: 'w-1' },
+        chatId: 'chat-1',
+        entryId: 'e-1',
+      });
+      // The daemon's refusal of a missing chat is the caller's not_found.
+      list.mockImplementationOnce(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'not_found',
+            code: 'core.catalog.invocableInventory.chatNotFound',
+            message: 'The chat was not found.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      await expect(listHandler({}, { target })).rejects.toMatchObject({
+        code: 'not_found',
+      });
+      // A caller without the chat read grant is refused before any read.
+      grants = ['core.worktree.read'];
+      list.mockClear();
+      resolve.mockClear();
+      await expect(listHandler({}, { target })).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      await expect(
+        resolveHandler({}, { target, entryId: 'e-1' }),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      expect(list).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 
   it("sends main's Collection allow-list and Codex-disabled plugins with the snapshot facts, and throws when either can't be read", async () => {

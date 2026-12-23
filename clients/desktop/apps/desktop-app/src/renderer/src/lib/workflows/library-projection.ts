@@ -10,6 +10,7 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
 import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
+import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
@@ -703,7 +704,8 @@ function projectAutomationRow(
   const sharer = installed ? input.sharerForInstalled?.(activity) : undefined;
   const attention = automationAttention(activity, chain, input);
   const next = input.nextRun(activity, new Date(input.now));
-  const waitingLabel = usageWaitLabel(activity);
+  const creditsLabel = creditsHoldLabel(activity);
+  const waitingLabel = creditsLabel ?? usageWaitLabel(activity);
   const projectId = activityProjectId(activity);
   const projectName = projectId ? input.projectName(projectId) : undefined;
   const runsIn = automationRunsIn(activity, input);
@@ -743,6 +745,7 @@ function projectAutomationRow(
     ...(lastRun ? { lastRun } : {}),
     ...(next ? { nextRunAt: next.getTime() } : {}),
     ...(waitingLabel ? { waitingLabel } : {}),
+    ...(creditsLabel ? { waitingTone: 'attention' as const } : {}),
     changedAt: parseTime(activity.updatedAt),
     enabled: activity.enabled,
     ...(projectId ? { projectId } : {}),
@@ -890,15 +893,26 @@ function projectWorkflowPageRow(
     scheduleRows.find((entry) => entry.attention !== undefined)?.attention;
   const on = schedules.filter((activity) => activity.enabled);
   const now = new Date(input.now);
+  // CAN-5727: a schedule held for credits skips its times, so it gives the
+  // workflow no next run.
   const nextRuns = on.flatMap((activity) => {
+    if (creditsHoldLabel(activity) !== undefined) return [];
     const next = input.nextRun(activity, now);
     return next ? [next.getTime()] : [];
   });
   const nextRunAt = nextRuns.length > 0 ? Math.min(...nextRuns) : undefined;
   // CAN-9815: any schedule that waits for a usage reset, not just the first.
-  const waitingLabel = scheduleRows.find(
-    (entry) => entry.waitingLabel !== undefined,
-  )?.waitingLabel;
+  const usageWait = schedules
+    .map((activity) => usageWaitLabel(activity))
+    .find((label) => label !== undefined);
+  // A held schedule says so only when no other one still runs.
+  const creditsWait =
+    nextRunAt === undefined
+      ? schedules
+          .map((activity) => creditsHoldLabel(activity))
+          .find((label) => label !== undefined)
+      : undefined;
+  const waitingLabel = creditsWait ?? usageWait;
   const running = schedules.some((activity) =>
     runningActivityIds.has(activity.id),
   );
@@ -920,12 +934,14 @@ function projectWorkflowPageRow(
     lastRun: _lastRun,
     runsIn: _runsIn,
     waitingLabel: _waitingLabel,
+    waitingTone: _waitingTone,
     ...rest
   } = row;
   void _nextRunAt;
   void _lastRun;
   void _runsIn;
   void _waitingLabel;
+  void _waitingTone;
   return {
     ...rest,
     ...(runsIn ? { runsIn } : {}),
@@ -946,6 +962,7 @@ function projectWorkflowPageRow(
         : {}),
     ...(nextRunAt !== undefined ? { nextRunAt } : {}),
     ...(waitingLabel ? { waitingLabel } : {}),
+    ...(creditsWait !== undefined ? { waitingTone: 'attention' as const } : {}),
     actions: row.actions.filter((action) => action !== 'toggle'),
   };
 }

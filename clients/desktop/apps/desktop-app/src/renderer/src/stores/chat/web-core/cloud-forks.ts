@@ -65,6 +65,11 @@ export function cloudForkOpensItsTask(
  */
 export async function forkCloudChat(
   target: CloudForkTarget,
+  /**
+   * CAN-10546: `open: false` forks without opening the new task, for a Bot
+   * turn the person didn't start. Absent: the fork opens, as before.
+   */
+  options?: { readonly open?: false },
 ): Promise<CloudForkOutcome | { readonly kind: 'busy' }> {
   const key = cloudForkKey(target);
   const current = useCloudForkStore.getState().forks[key];
@@ -81,10 +86,11 @@ export async function forkCloudChat(
   switch (outcome.kind) {
     case 'forked':
       setFork(key, undefined);
-      openCoworkWorkEntryFromSidebar(
-        target.projectId,
-        webCoreScopeId(outcome.taskId),
-      );
+      if (options?.open !== false)
+        openCoworkWorkEntryFromSidebar(
+          target.projectId,
+          webCoreScopeId(outcome.taskId),
+        );
       break;
     case 'refused':
       setFork(key, { status: 'refused', reason: outcome.reason });

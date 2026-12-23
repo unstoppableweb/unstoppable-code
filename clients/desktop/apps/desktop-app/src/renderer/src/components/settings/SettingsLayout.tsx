@@ -1,5 +1,4 @@
 import {
-  ControlButton,
   SETTINGS_CONTROL_WIDTH_CLASS,
   type SettingsControlWidth,
 } from '@canopy/ui-shared/components';
@@ -475,61 +474,6 @@ export function SettingsRadioGroup<T extends string>({
         />
       ))}
     </ChoiceList>
-  );
-}
-
-interface SettingsOptionCardProps {
-  readonly selected: boolean;
-  readonly label: ReactNode;
-  readonly description?: ReactNode;
-  readonly onSelect: () => void;
-  readonly disabled?: boolean;
-  /** Stretch across every column of the option grid. */
-  readonly fullWidth?: boolean;
-  /** A picture of the option, drawn above its label. */
-  readonly preview?: ReactNode;
-  readonly dataTestId?: string;
-}
-
-/**
- * One choice in a small set of mutually exclusive options that each need a
- * sentence of explanation or a preview. Selection is the accent outline on
- * the accent-subtle surface, the same for every option grid in Settings.
- */
-export function SettingsOptionCard({
-  selected,
-  label,
-  description,
-  onSelect,
-  disabled,
-  fullWidth,
-  preview,
-  dataTestId,
-}: SettingsOptionCardProps): JSX.Element {
-  return (
-    <ControlButton
-      type="button"
-      aria-pressed={selected}
-      disabled={disabled}
-      onClick={onSelect}
-      data-testid={dataTestId}
-      presentation="settings-option-card"
-      appearance={{
-        preview: Boolean(preview),
-        fullWidth: fullWidth === true,
-        selected,
-      }}
-    >
-      {preview}
-      <span className="flex flex-col gap-1">
-        <span className="block text-s font-medium fg-primary">{label}</span>
-        {description ? (
-          <span className="block text-xs text-pretty fg-secondary">
-            {description}
-          </span>
-        ) : null}
-      </span>
-    </ControlButton>
   );
 }
 

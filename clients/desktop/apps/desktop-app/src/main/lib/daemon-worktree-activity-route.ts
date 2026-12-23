@@ -34,6 +34,7 @@ import {
   daemonUnreachableReason,
   markUnreachable,
 } from '../canopy-runtime/electron-daemon-connection';
+import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { isAppManagedChatWorkspace } from './paths';
@@ -75,9 +76,6 @@ const WORKFLOW_RUN_OPERATION = 'core.worktree.activityWorkflowRun.read';
 const WORKFLOW_AGENT_TRANSCRIPT_OPERATION =
   'core.worktree.activityWorkflowAgentTranscript.read';
 const FULL_OUTPUT_OPERATION = 'core.worktree.activityFullOutput.read';
-const LEASE_REQUIRED_MESSAGE =
-  'This operation requires a live client lease on this connection.';
-
 let owner = new AbortController();
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -155,16 +153,6 @@ function isFallbackRefusal(error: unknown): boolean {
   return kind === 'capability_unavailable' || kind === 'permission_denied';
 }
 
-/** A lapsed lease, which no activity read answers on its own. */
-function isLeaseRefusal(error: unknown): boolean {
-  const payload = errorPayload(error);
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
-    payload.message === LEASE_REQUIRED_MESSAGE
-  );
-}
-
 async function acquireSession(): Promise<ElectronDaemonClient> {
   getElectronDaemonHealth().setConsumerEnabled('worktree_activity', true);
   let authorityId: string;
@@ -219,7 +207,7 @@ async function runActivityQuery<T>(
       getElectronDaemonHealth().noteFallback('worktree_activity', reason);
       throw unavailableActivityError(operation);
     }
-    if (isLeaseRefusal(error)) throw unavailableActivityError(operation);
+    if (isReadLeaseLost(error)) throw unavailableActivityError(operation);
     if (isFallbackRefusal(error)) return inProcess();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)

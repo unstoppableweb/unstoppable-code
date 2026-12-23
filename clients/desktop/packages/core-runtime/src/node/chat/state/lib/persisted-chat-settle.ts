@@ -30,6 +30,9 @@ import {
 import { withTurnEnd } from './chat-turn-ends';
 import { withInterruptedTurn } from './chat-turn-succession';
 
+/** When a turn whose end was found late really ended: its last activity. */
+export { persistedInterruptedSettlementTime };
+
 /** Whether persisted reducer state still records a live turn, irrespective of
  * the legacy runtime status. Host reconciliation owns the liveness decision.
  */
@@ -506,6 +509,54 @@ export async function buildPersistedTurnSettlement(
     ...(userMessageId !== undefined ? { userMessageId } : {}),
     mutations,
   };
+}
+
+/**
+ * The rows a turn left open when it ended without a final frame (its worker
+ * was stopped or lost): its timer, and each tool that never got a result.
+ * Nothing when its timer is closed, since the final frame then closed its
+ * rows and a background task may still run, or when its prompt is not among
+ * `messages`. Only a cancelled turn's tools read as stopped by the user.
+ */
+export function closeEndedTurnRows(
+  chatId: string,
+  messages: PersistedChatMessage[],
+  userMessageId: string,
+  endedAt: number,
+  outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted',
+): ChatCoreMutation[] {
+  const reason = outcome === 'cancelled' ? 'stopped' : 'unknown';
+  const range = persistedInterruptedTurnRange(messages, userMessageId);
+  const turn = messages.slice(range.start, range.end);
+  if (
+    !turn.some((message) =>
+      message.blocks.some(
+        (block) => block.type === 'turn_timer' && block.completedAt === null,
+      ),
+    )
+  )
+    return [];
+  const closed = closeOpenPersistedToolUsesInTurn(
+    closeOpenPersistedTurnTimers(turn, endedAt),
+    endedAt,
+    TOOL_SETTLEMENT_OUTPUT[reason],
+    reason,
+    collectChildToolResultIds(messages),
+  );
+  return closed.flatMap((message, index) =>
+    message === turn[index]
+      ? []
+      : [
+          {
+            type: 'message.upserted' as const,
+            chatId,
+            message,
+            ...(index >= turn.length
+              ? { afterMessageId: closed[index - 1].id }
+              : {}),
+          },
+        ],
+  );
 }
 
 /** Archive/restore settlement uses original activity rather than the archive action time. */

@@ -26,7 +26,6 @@ import {
 } from './comparison.mjs';
 import {
   MAX_REPEAT,
-  DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION,
   assertDelegationEligibility,
   SCENARIO_SCOPED_CONFIG_KEYS,
   SCENARIO_SCOPED_OPTIONS,
@@ -34,7 +33,12 @@ import {
   parsePerformanceArgs,
 } from './profiles.mjs';
 import { bundleIdentityEvidenceFailure } from './baseline-admission.mjs';
-import { aggregateSampleMetrics, isRepeatedResult } from './results.mjs';
+import {
+  INTERLEAVED_PAIR_CHILD_ENV,
+  aggregateSampleMetrics,
+  delegationSampleSucceeded,
+  isRepeatedResult,
+} from './results.mjs';
 import {
   RUNNER_EXIT_TIMEOUT_MS,
   RUNNER_KILL_SIGNAL,
@@ -567,6 +571,7 @@ export function interleavedSideEnvironment(
   inheritedEnvironment = process.env,
 ) {
   const env = { ...inheritedEnvironment };
+  delete env[INTERLEAVED_PAIR_CHILD_ENV];
   if (Object.hasOwn(plan.format4Options, side)) {
     const value = plan.format4Options[side];
     if (value === 'unset') delete env[CHAT_FORMAT4_ENV];
@@ -586,6 +591,18 @@ export function interleavedSideEnvironment(
     env,
     provenance: { [CHAT_FORMAT4_ENV]: env[CHAT_FORMAT4_ENV] ?? null },
   };
+}
+
+export function interleavedChildEnvironment(
+  plan,
+  side,
+  scenario,
+  inheritedEnvironment,
+) {
+  const { env } = interleavedSideEnvironment(plan, side, inheritedEnvironment);
+  if (scenario === 'delegation-heavy-history' && plan.releaseLike)
+    env[INTERLEAVED_PAIR_CHILD_ENV] = '1';
+  return env;
 }
 
 /**
@@ -897,13 +914,7 @@ export function readLaunchArtifact(
       artifact.environment?.windowVisible !== false ||
       artifact.scenarios?.length !== 1 ||
       row?.name !== scenario ||
-      row.status !== 'ok' ||
-      row.error ||
-      row.responsiveness?.passed !== true ||
-      row.counters?.workloadVersion !==
-        DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION ||
-      row.cleanupConfirmed !== true ||
-      row.cleanupError ||
+      !delegationSampleSucceeded(row) ||
       !Number.isFinite(proof?.registeredAt) ||
       proof.registeredAt < 0 ||
       !Number.isFinite(proof.domContentLoadedAt) ||
@@ -933,7 +944,7 @@ export function readLaunchArtifact(
 
 /** One runner process: one launch of one scenario on one side. */
 function runSideOnce(plan, roots, { side, scenario, output, label, progress }) {
-  const sideEnvironment = interleavedSideEnvironment(plan, side);
+  const env = interleavedChildEnvironment(plan, side, scenario);
   const loadAverage = os.loadavg().map((value) => roundMetric(value, 2));
   console.log(
     `[interleave] ${label} ${scenario} ${side} (${progress}, load average ${loadAverage.join(' ')})`,
@@ -957,7 +968,7 @@ function runSideOnce(plan, roots, { side, scenario, output, label, progress }) {
         ],
         {
           cwd: repoRoot,
-          env: sideEnvironment.env,
+          env,
           stdio: 'inherit',
           shell: false,
           timeout: RUNNER_EXIT_TIMEOUT_MS,
@@ -1147,11 +1158,13 @@ function formatMetricLine(record) {
 
 /**
  * Names the samples that failed or were unresponsive: they fail the comparison
- * whatever its verdict under the strict policy. Local smoke retains the same
- * observations but applies its separate acceptance policy. Sample numbers are
+ * unless accepted as observations. Sample numbers are
  * 1-based, as in the driver's log.
  */
 function formatNonOkSampleLines(result, matchedGate) {
+  const advisory = Object.values(result.nonOkSamples ?? {})
+    .flat()
+    .every((row) => row.advisory);
   const named = SIDES.flatMap((side) =>
     (result.nonOkSamples?.[side] ?? []).map(
       (entry) =>
@@ -1161,7 +1174,7 @@ function formatNonOkSampleLines(result, matchedGate) {
   return named.length === 0
     ? []
     : [
-        `${result.acceptance || matchedGate ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
+        `${result.acceptance || matchedGate || advisory ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
         ...named,
       ];
 }

@@ -26,6 +26,11 @@ import {
   getCachedLocalModelGatewayHosts,
   readLocalModelGateway,
 } from '../lib/local-model-gateway-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import {
+  getCachedModelGatewayDeviceHosts,
+  primeModelGatewayDeviceHosts,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import {
   type EgressAllowedOrigin,
   egressOriginFromUrl,
@@ -79,7 +84,9 @@ export function registerLocalOnlyEgressHostSources(): void {
   }
   registerEgressAllowedHostSource(
     'ai-gateway',
-    getCachedLocalModelGatewayHosts,
+    MODEL_GATEWAY_OWNED_CUSTODY
+      ? getCachedModelGatewayDeviceHosts
+      : getCachedLocalModelGatewayHosts,
   );
   registerEgressAllowedHostSource('mcp', getNotedMcpEgressHosts);
   registerEgressAllowedHostSource('providers', connectedProviderHosts);
@@ -101,7 +108,9 @@ export function registerLocalOnlyEgressHostSources(): void {
 export async function primeLocalOnlyEgressHostCaches(): Promise<void> {
   if (!registered) return;
   await Promise.allSettled([
-    readLocalModelGateway(),
+    MODEL_GATEWAY_OWNED_CUSTODY
+      ? primeModelGatewayDeviceHosts()
+      : readLocalModelGateway(),
     describeGitHubCredential(),
   ]);
 }

@@ -1,3 +1,10 @@
+import {
+  host as daemonHost,
+  replaceLease,
+} from '../../__tests__/helpers/secret-request-daemon';
+jest.mock('../../canopy-runtime/daemon-agent-secret-route', () =>
+  jest.requireActual<object>('../../__tests__/helpers/secret-request-daemon'),
+);
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -8,6 +15,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -487,6 +495,58 @@ describePosix('Claude Full-access env file', () => {
 });
 
 describe('Codex Full-access spawn env and Restart to apply', () => {
+  it('does not restart a launch after losing the daemon', async () => {
+    const restart = jest.fn(() => true);
+    const launch = await openCodexAmbientSecretEnv({
+      scope,
+      getApprovalMode: () => mode,
+      restart,
+    });
+    try {
+      daemonHost.online = false;
+      expect((await restartChatForSecrets(scope)).ok).toBe(false);
+      expect(restart).not.toHaveBeenCalled();
+    } finally {
+      daemonHost.online = true;
+      launch.dispose();
+    }
+  });
+  // CAN-9909 I3: a click that restarted nothing, or a daemon restart or
+  // lease change, must not leave Restart to apply broken for the launch, or a
+  // revoked value stays in the running process.
+  it('keeps Restart to apply working after a click restarted nothing and after a lease change', async () => {
+    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+    let installed = false;
+    const restart = jest.fn(() => installed);
+    const launch = await openCodexAmbientSecretEnv({
+      scope,
+      getApprovalMode: () => mode,
+      restart,
+    });
+    try {
+      await store.put(scope, { SENTRY_DSN: 'canary-dsn-value' });
+      expect((await restartChatForSecrets(scope)).ok).toBe(false);
+      installed = true;
+      expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
+      expect(restart).toHaveBeenCalledTimes(2);
+    } finally {
+      launch.dispose();
+    }
+
+    const second = jest.fn(() => true);
+    const next = await openCodexAmbientSecretEnv({
+      scope,
+      getApprovalMode: () => mode,
+      restart: second,
+    });
+    try {
+      replaceLease();
+      expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
+      expect(second).toHaveBeenCalledTimes(1);
+    } finally {
+      next.dispose();
+    }
+  });
   it('puts held secrets in the spawn env and offers a restart for later ones', async () => {
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
     const restart = jest.fn(() => true);
@@ -504,7 +564,7 @@ describe('Codex Full-access spawn env and Restart to apply', () => {
     expect((await listChatSecrets(scope)).ambient).toBe('restart');
     expect(restart).not.toHaveBeenCalled();
 
-    expect(restartChatForSecrets(scope)).toEqual({ ok: true });
+    expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
     expect(restart).toHaveBeenCalledTimes(1);
     expect(await ambientSecretEnvStatus(scope)).toBe('restart-pending');
 
@@ -650,8 +710,8 @@ describe('Codex Full-access spawn env and Restart to apply', () => {
     expect(launch.env).toEqual({});
     expect(await ambientSecretEnvStatus(scope)).toBe('off');
     launch.dispose();
-    expect(restartForAmbientSecrets(scope)).toBe(false);
-    expect(restartChatForSecrets(scope).ok).toBe(false);
+    expect(await restartForAmbientSecrets(scope)).toBe(false);
+    expect((await restartChatForSecrets(scope)).ok).toBe(false);
   });
 });
 
@@ -765,8 +825,65 @@ function toml(value: unknown): string {
   throw new Error('unsupported TOML value');
 }
 
+function bundledCodexBinary(): string {
+  const previous = process.env.CANOPY_ENV;
+  process.env.CANOPY_ENV = 'development';
+  try {
+    return getBundledCodexBinaryPath();
+  } finally {
+    if (previous === undefined) delete process.env.CANOPY_ENV;
+    else process.env.CANOPY_ENV = previous;
+  }
+}
+
+/** `cat path` in the bundled Codex's sandbox, with the profiles as a thread's config defines them. */
+function codexSandboxCat(options: {
+  readonly codex: string;
+  readonly codexHome: string;
+  readonly cwd: string;
+  readonly profiles: object;
+  readonly profileName: string;
+  readonly path: string;
+}): { status: number; output: string } {
+  const definitions = Object.entries(options.profiles).flatMap(
+    ([name, profile]) => ['-c', `permissions.${name}=${toml(profile)}`],
+  );
+  try {
+    const output = execFileSync(
+      options.codex,
+      [
+        'sandbox',
+        '-P',
+        options.profileName,
+        ...definitions,
+        '--',
+        'cat',
+        options.path,
+      ],
+      {
+        cwd: options.cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: process.env.HOME ?? options.cwd,
+          CODEX_HOME: options.codexHome,
+        },
+        timeout: 60_000,
+      },
+    );
+    return { status: 0, output };
+  } catch (error) {
+    const failed = error as { status?: number; stdout?: string };
+    return { status: failed.status ?? -1, output: failed.stdout ?? '' };
+  }
+}
+
 describePosix("other chats can't read a chat's ambient secrets", () => {
   it("a second chat's sandboxed Codex can't read chat A's values file", async () => {
+    // Brackets: a Codex glob character, which the deny must still treat as
+    // a literal path.
+    ambientDir = join(dir, 'ambient [1]');
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
     const ambient = await openClaudeAmbientSecretEnv({
       scope,
@@ -840,49 +957,22 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
     const otherChat = mkdtempSync(join(dir, 'chat-b-'));
     const readable = join(otherChat, 'notes.txt');
     execFileSync('/bin/sh', ['-c', 'printf ok > "$1"', 'sh', readable]);
-    const previous = process.env.CANOPY_ENV;
-    process.env.CANOPY_ENV = 'development';
-    let codex: string;
-    try {
-      codex = getBundledCodexBinaryPath();
-    } finally {
-      if (previous === undefined) delete process.env.CANOPY_ENV;
-      else process.env.CANOPY_ENV = previous;
-    }
+    const codex = bundledCodexBinary();
     const codexHome = mkdtempSync(join(dir, 'codex-home-'));
-    // The profiles exactly as a thread's config defines them.
     const profiles = codexCanopyPermissionProfiles('linux');
     if (!profiles) throw new Error('no profiles');
-    const definitions = Object.entries(profiles).flatMap(([name, profile]) => [
-      '-c',
-      `permissions.${name}=${toml(profile)}`,
-    ]);
     const run = (
       path: string,
       profileName: string = CODEX_CANOPY_READ_ONLY_PROFILE,
-    ): { status: number; output: string } => {
-      try {
-        const output = execFileSync(
-          codex,
-          ['sandbox', '-P', profileName, ...definitions, '--', 'cat', path],
-          {
-            cwd: otherChat,
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
-            env: {
-              PATH: process.env.PATH ?? '/usr/bin:/bin',
-              HOME: process.env.HOME ?? otherChat,
-              CODEX_HOME: codexHome,
-            },
-            timeout: 60_000,
-          },
-        );
-        return { status: 0, output };
-      } catch (error) {
-        const failed = error as { status?: number; stdout?: string };
-        return { status: failed.status ?? -1, output: failed.stdout ?? '' };
-      }
-    };
+    ): { status: number; output: string } =>
+      codexSandboxCat({
+        codex,
+        codexHome,
+        cwd: otherChat,
+        profiles,
+        profileName,
+        path,
+      });
     // Control: the same sandbox reads an ordinary file.
     expect(run(readable)).toEqual({ status: 0, output: 'ok' });
     // The bundled Codex resolves the built-in profile a Full-access thread
@@ -951,6 +1041,8 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
         mcpLauncher: { command: process.execPath, args: [] },
         onProcess: () => undefined,
       });
+      // CAN-10781: a host sent no secure root (a cloud runner) has no
+      // daemon vault, so it denies no key folder and resolves none.
       const denied = codexSandboxDeniedReadPaths();
       expect(denied).toEqual(
         process.platform === 'win32'
@@ -968,6 +1060,86 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
       configureCodexRuntimeHostHooks(before);
     }
   });
+
+  // CAN-10781: only Linux hosts deny the key folder (server_file is Linux
+  // only), so elsewhere this reports as skipped, never as a silent pass.
+  (process.platform === 'linux' ? it : it.skip)(
+    "a daemon host's pipeline step can't read the vault key folder in the bundled Codex's sandbox",
+    async () => {
+      const dataRoot = mkdtempSync(join(dir, 'daemon-root-'));
+      // Used as the daemon sent it, trailing space included; the brackets
+      // are a Codex glob character the deny must still treat literally.
+      const secureDataRoot = join(`${dataRoot}/data [1] `, 'secure-storage');
+      const key = join(secureDataRoot, 'vault-key', 'synthetic.key');
+      const readable = join(secureDataRoot, 'readable.txt');
+      const ambientValues = join(
+        agentSecretAmbientEnvDirUnder(dataRoot),
+        'launch',
+        'values',
+      );
+      mkdirSync(dirname(key), { recursive: true, mode: 0o700 });
+      writeFileSync(key, CANARY, { mode: 0o600 });
+      writeFileSync(readable, 'ok');
+      mkdirSync(dirname(ambientValues), { recursive: true, mode: 0o700 });
+      writeFileSync(ambientValues, CANARY, { mode: 0o600 });
+      expect(readFileSync(key, 'utf8')).toBe(CANARY);
+      const before = getCodexRuntimeHostHooks();
+      try {
+        acquireDaemonPipelineCodexRuntime({
+          dataRoot,
+          secureDataRoot,
+          mcpLauncher: { command: process.execPath, args: [] },
+          onProcess: () => undefined,
+        });
+        // A read-only step's params, confined as the runtime sends them.
+        const step: Parameters<typeof confineCodexThreadSandbox>[0] = {
+          sandbox: 'read-only',
+        };
+        const confined = confineCodexThreadSandbox(step);
+        const profileName = confined.permissions;
+        const profiles = confined.config?.permissions;
+        if (
+          !profileName ||
+          !profiles ||
+          typeof profiles !== 'object' ||
+          Array.isArray(profiles)
+        )
+          throw new Error('no confined profile');
+        const codex = bundledCodexBinary();
+        const run = (
+          path: string,
+          name: string = profileName,
+        ): { status: number; output: string } =>
+          codexSandboxCat({
+            codex,
+            codexHome: mkdtempSync(join(dir, 'codex-home-')),
+            cwd: dir,
+            profiles,
+            profileName: name,
+            path,
+          });
+        // Controls: the confined sandbox reads the secure root beside the
+        // folder, and the same sandbox without the deny reads the key.
+        expect(run(readable)).toEqual({ status: 0, output: 'ok' });
+        expect(run(key, ':read-only')).toEqual({ status: 0, output: CANARY });
+        const denied = run(key);
+        expect(denied.status).not.toBe(0);
+        expect(denied.output).not.toContain(CANARY);
+        // A host with a secure root still denies the ambient secrets.
+        expect(run(ambientValues, ':read-only')).toEqual({
+          status: 0,
+          output: CANARY,
+        });
+        const deniedAmbient = run(ambientValues);
+        expect(deniedAmbient.status).not.toBe(0);
+        expect(deniedAmbient.output).not.toContain(CANARY);
+      } finally {
+        await shutdownDaemonPipelineCodexRuntime();
+        configureCodexRuntimeHostHooks(before);
+      }
+    },
+    120_000,
+  );
 
   it("denies the directory to delegated Codex and to every Claude chat's file tools", () => {
     const delegated = buildCodexDelegationPermissionProfiles({ cwd: dir });

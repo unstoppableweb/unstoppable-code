@@ -13,8 +13,8 @@ import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
  * (`services/model-gateway-probe.ts`), for `core.integration.modelGatewayCredential.save`.
  * One discovery GET to the user's own gateway, the key in its headers, no
  * redirects, a 10 s timeout and the same size cap. The caller checks the
- * account policy before it sends the key, and the local-only egress check
- * before any socket.
+ * account policy, or the device gateway, before it sends the key, and the
+ * local-only egress check before any socket.
  */
 export interface ModelGatewayProbeInput {
   readonly baseUrl: string;
@@ -22,6 +22,11 @@ export interface ModelGatewayProbeInput {
   /** The preset chosen in setup; a custom Bob URL needs it. */
   readonly kind?: AiGatewayKind;
   readonly signal?: AbortSignal;
+  /**
+   * `baseUrl` is a stored endpoint (CAN-10670): probed as stored, never
+   * normalized again, so its request is the one the URL typed for it sent.
+   */
+  readonly asStored?: boolean;
 }
 
 export type ModelGatewayProbe = (
@@ -35,8 +40,9 @@ export function createModelGatewayProbe(options: {
 }): ModelGatewayProbe {
   const send = options.send ?? globalThis.fetch;
   return async (input) => {
-    const baseUrl = normalizeModelGatewayBaseUrl(input.baseUrl);
-    if (!baseUrl) return { status: 'invalid_url' };
+    const normalized = normalizeModelGatewayBaseUrl(input.baseUrl);
+    if (!normalized) return { status: 'invalid_url' };
+    const baseUrl = input.asStored ? input.baseUrl : normalized;
     const apiKey = input.apiKey.trim();
     if (!apiKey) return { status: 'key_required' };
     const signal = input.signal

@@ -531,6 +531,15 @@ export function markdownOptions(
       ? { kept: options.keepLinkTarget }
       : {}),
   };
+  // `file:` URLs and kept targets are for the custom anchor, which hands them
+  // to its host on a click. Anywhere else, such as an image source, the
+  // browser would fetch them as soon as the text renders (CAN-10318).
+  // Windows drive paths stay allowed everywhere, as before: they are not
+  // URLs a browser fetches, and hosts resolve drive-path images themselves.
+  const nonAnchorAllowance: LocalLinkAllowance = {
+    windowsPaths: allowance.windowsPaths,
+    fileUrls: false,
+  };
   const mergedOverrides: MarkdownOverrides = {
     ...DEFAULT_MARKDOWN_OVERRIDES,
     ...options?.overrides,
@@ -542,8 +551,13 @@ export function markdownOptions(
     ...options,
     ...(allowance.windowsPaths || allowance.fileUrls || allowance.kept
       ? {
-          sanitizer: (value: string) =>
-            isAllowedLocalLink(value, allowance)
+          sanitizer: (value: string, tag: string, attribute: string) =>
+            isAllowedLocalLink(
+              value,
+              tag === 'a' && attribute === 'href'
+                ? allowance
+                : nonAnchorAllowance,
+            )
               ? value
               : sanitizeMarkdownUrl(value),
         }

@@ -44,10 +44,13 @@ export const usageLimitDaemon: {
   },
 };
 
-function callerFor(kind: UsageLimitDaemonCaller): CanopyCallerDescriptor {
+function callerFor(
+  kind: UsageLimitDaemonCaller,
+  clientInstanceId = 'electron-main:usage-limited-chats',
+): CanopyCallerDescriptor {
   const base = {
     principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-main:usage-limited-chats',
+    clientInstanceId,
     authorityId: 'test-usage-limited-chats',
   };
   switch (kind) {
@@ -122,7 +125,7 @@ export function sendToResumeQueueDaemon(
   call: ResumeQueueCall,
 ): Promise<unknown> {
   return dispatcherForCurrentRoot().instruction(call.operation, call.params, {
-    caller: callerFor(usageLimitDaemon.caller),
+    caller: callerFor(usageLimitDaemon.caller, 'electron-main:resume-queue'),
     metadata: {},
   });
 }

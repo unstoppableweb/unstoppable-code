@@ -104,7 +104,6 @@ import {
   readMcpServerIndexStrict,
   readMcpServerToolsFromDaemon,
   readMcpServerViewFromDaemon,
-  type McpServerCallOptions,
 } from '../lib/daemon-mcp-server-route';
 import {
   lookupMcpAccountIndexEntry,
@@ -113,10 +112,7 @@ import {
 } from '../mcp/account-routing';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
-import {
-  isStoredSecretValue,
-  type SecretValueInput,
-} from '@canopy/execution-engine/types/stored-secrets';
+import { hasSecretValue } from '@canopy/execution-engine/types/stored-secrets';
 import {
   offeredPluginHarnesses,
   pluginInfoHarnessRows,
@@ -1696,7 +1692,7 @@ async function cachedRemoteControlMcpToolNames(
 
 /**
  * An account-handled server's cached tools, matched against a fingerprint
- * of its plaintext definition. That needs the raw server file, which stays
+ * of its stored definition. That needs the raw server file, which stays
  * in main as GET_TOOLS reads it (CAN-10371 debt, until the fingerprint moves
  * with the account route).
  */
@@ -1724,14 +1720,6 @@ async function readAccountHandlerToolsCacheEntry(
       { lookup },
     ),
     { strict: true },
-  );
-}
-
-/** Whether a secret field holds a value: a stored-secret ref or non-empty text. */
-function hasSecretValue(value: SecretValueInput | undefined): boolean {
-  return (
-    isStoredSecretValue(value) ||
-    (typeof value === 'string' && value.length > 0)
   );
 }
 
@@ -2113,7 +2101,7 @@ async function withCatalogAccountMcpServers(
 // docs/planning/2026-08-27-portal-plugins-section/design.md, phase B).
 //
 // Unlike everything above, these entry points DO mutate local state — but
-// only through the SAME `plugin-service` / `saveMcpServer` functions the
+// only through the SAME `plugin-service` / device MCP functions the
 // renderer IPC handlers call, wrapped in the shared `refreshAfterSuccess`
 // helper so the invocable inventory refreshes identically. Results are
 // projected through the same reduced row builders as the read commands, so
@@ -2440,15 +2428,13 @@ export async function addRemoteControlMarketplace(
  * `setInstalledMcpConfigEnabled`, which saves through the renderer's
  * validation/save path (including the trailing portal MCP projection
  * refresh), because the browser's copy of the server is redacted and must
- * never round-trip back. `options` carries the IPC caller kind to the
- * background service's route.
+ * never round-trip back. The toggle runs only on the background service.
  */
 export async function setRemoteControlMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
-  options?: McpServerCallOptions,
 ): Promise<void> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
@@ -2474,7 +2460,6 @@ export async function setRemoteControlMcpConfigEnabled(
       configId,
       enabled,
       validateCurrent,
-      options,
     );
   } catch (error) {
     if (error instanceof McpConfigNotFoundError) {

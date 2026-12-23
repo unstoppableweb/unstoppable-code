@@ -1,18 +1,24 @@
 'use client';
 
-import { Fragment, type JSX, type ReactNode } from 'react';
+import type { PullRequestActivityRow } from '@canopy/protocol/pull-requests';
+import { Fragment, useState, type JSX, type ReactNode } from 'react';
 import {
   ActivityCardGroup,
+  GroupedDiffStats,
+  ActivityCardIconAction,
   ActivityCardItem,
   ActivityCardNote,
   ActivityCardState,
   StatusGlyph,
 } from '@canopy/ui-shared/components';
 import {
-  GitPullRequestIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   MessageIcon,
   WarningIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { PR_STATUS_LINES } from '@canopy/ui-shared/components';
+import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib';
 import { PR_PHASE_LABELS, type StatusGlyphState } from '@canopy/ui-shared/lib';
 import type {
   PullRequestSectionCheckDetail,
@@ -102,27 +108,62 @@ function CheckRows({
 function PullRequestRows({
   status,
 }: {
-  readonly status: PullRequestSectionPrStatus;
+  readonly status: PullRequestSectionPrStatus | PullRequestActivityRow;
 }): JSX.Element {
-  const merged = status.state === 'merged';
-  const review = REVIEW_ROWS[status.reviewStatus];
+  const [expanded, setExpanded] = useState(false);
+  const review =
+    'reviewStatus' in status ? REVIEW_ROWS[status.reviewStatus] : undefined;
   const label = `#${String(status.prNumber)} ${status.title}`;
+  const description = `${label} · ${PR_STATE_LABELS[status.state]}`;
   const openPr =
     status.prUrl === '' ? undefined : (): void => openExternal(status.prUrl);
+  const { Icon, ink } = PR_STATUS_LINES[status.state];
+  const { additions, deletions } = status;
+  const known = additions !== undefined && deletions !== undefined;
+  const hasDetails =
+    'checkDetails' in status &&
+    status.state !== 'merged' &&
+    (status.checkDetails.length > 0 ||
+      status.reviewStatus !== 'none' ||
+      status.hasConflicts ||
+      status.commentCount > 0);
   return (
     <>
       <ActivityCardItem
-        icon={merged ? <StatusGlyph state="merged" /> : <GitPullRequestIcon />}
+        icon={
+          <Icon
+            className={
+              status.state === 'open'
+                ? OPERATIONAL_STATUS_COLORS.success.foreground
+                : ink
+            }
+          />
+        }
         label={label}
-        title={label}
+        title={description}
+        ariaLabel={
+          known
+            ? `${description}, ${additions} additions, ${deletions} deletions`
+            : description
+        }
         onClick={openPr}
         testId="pr-status-badge"
+        actions={
+          hasDetails ? (
+            <ActivityCardIconAction
+              label={`${expanded ? 'Hide' : 'Show'} checks and reviews for #${status.prNumber}`}
+              onClick={() => setExpanded(!expanded)}
+            >
+              {expanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
+            </ActivityCardIconAction>
+          ) : undefined
+        }
       >
-        {merged ? null : (
-          <ActivityCardState>{PR_STATE_LABELS[status.state]}</ActivityCardState>
-        )}
+        {known ? (
+          <GroupedDiffStats insertions={additions} deletions={deletions} />
+        ) : null}
       </ActivityCardItem>
-      {merged ? null : (
+      {!hasDetails || !expanded || !review ? null : (
         <>
           <CheckRows checks={status.checkDetails} />
           <ActivityCardItem
@@ -274,8 +315,13 @@ export function PullRequestCardBody({
       {shownRepos.map((repo, index) =>
         repo.status === null ? null : (
           <div key={repo.repoId} className="flex flex-col">
-            <ActivityCardGroup>{repo.repoName}</ActivityCardGroup>
-            <PullRequestRows status={repo.status} />
+            {shownRepos.length > 1 ? (
+              <ActivityCardGroup>{repo.repoName}</ActivityCardGroup>
+            ) : null}
+            <PullRequestRows key={repo.status.prNumber} status={repo.status} />
+            {repo.status.relatedPullRequests?.map((row) => (
+              <PullRequestRows key={row.prNumber} status={row} />
+            ))}
             {index === 0 ? children : null}
           </div>
         ),

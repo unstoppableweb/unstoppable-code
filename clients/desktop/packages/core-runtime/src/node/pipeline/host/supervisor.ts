@@ -247,6 +247,8 @@ export interface PipelineHostSupervisorOptions {
   /** Sent as each new host's first request. */
   readonly configure: {
     readonly dataRoot: string;
+    /** The daemon's resolved secure data root, sent verbatim (CAN-10781). */
+    readonly secureDataRoot?: string;
     /** The daemon's own command, for the host's Codex runtime (CAN-5095 D18). */
     readonly codexMcpLauncher?: PipelineHostLauncherCommand;
     /** A cloud runner's sandbox memory (CAN-6325); the daemon sets none. */
@@ -399,6 +401,21 @@ const AI_CREDITS_UNCONSENTED: SurvivalBlocker = {
   explanation:
     'AI Credits are off, or could not be confirmed, for this workflow.',
 };
+const GATEWAY_ROUTE_REFUSED: SurvivalBlocker = {
+  code: 'gateway',
+  explanation:
+    'The AI gateway, its key or its policy could not be confirmed for this workflow.',
+};
+
+/** The pause a daemon decline names, when its answer says why. */
+function declinedBlocker(
+  checkpoint: PipelineOwnerSettlement['checkpoint'],
+  fallback: SurvivalBlocker,
+): SurvivalBlocker {
+  if (checkpoint === 'ai-credits') return AI_CREDITS_UNCONSENTED;
+  if (checkpoint === 'gateway') return GATEWAY_ROUTE_REFUSED;
+  return fallback;
+}
 const APP_CLOSED_UNCONFIRMED: SurvivalBlocker = {
   code: 'unknown',
   explanation:
@@ -2284,6 +2301,9 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
         {
           op: 'configure',
           dataRoot: this.options.configure.dataRoot,
+          ...(this.options.configure.secureDataRoot !== undefined && {
+            secureDataRoot: this.options.configure.secureDataRoot,
+          }),
           ...(!this.options.remoteOwner && {
             ledgerOwnerAvailable,
           }),
@@ -2717,8 +2737,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     let declined = BACKGROUND_ROUTE_DECLINED;
     try {
       const answer = await authority.answer(request, signal);
-      if (answer?.checkpoint === 'ai-credits')
-        declined = AI_CREDITS_UNCONSENTED;
+      declined = declinedBlocker(answer?.checkpoint, declined);
       if (signal.aborted) {
         if (answer?.values) authority.discardAnswer?.(request);
         return null;
@@ -2851,8 +2870,7 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     let checkpointFor = blocker;
     try {
       const answer = await authority?.answer(request, signal);
-      if (answer?.checkpoint === 'ai-credits')
-        checkpointFor = AI_CREDITS_UNCONSENTED;
+      checkpointFor = declinedBlocker(answer?.checkpoint, checkpointFor);
       if (signal.aborted) {
         if (answer?.values) authority?.discardAnswer?.(request);
         return null;

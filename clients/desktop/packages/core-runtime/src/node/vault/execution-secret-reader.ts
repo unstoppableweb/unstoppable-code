@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
 import type {
   ExecutionSecretRead,
   ExecutionSecretReader,
@@ -35,16 +36,20 @@ export interface VaultFamilyExecutionSource {
   readonly authority: VaultFamilyAuthority;
 }
 
-/** The daemon's MCP server files; only the strict read is used. */
+/**
+ * The daemon's MCP server files, read strictly and merged with the
+ * `mcp-server` vault document (CAN-10581 M-1c-1), every server of one read
+ * in one disk turn.
+ */
 export type McpServerExecutionSecretFiles = Pick<
   McpServerDiskRepository,
-  'readServerForMutation'
+  'readServersWithSecrets'
 >;
 
 export interface DaemonExecutionSecretReaderOptions {
   /** `integration-token` sources, read from vault family copies. */
   readonly families?: readonly VaultFamilyExecutionSource[];
-  /** `stored-secret` `mcp.server` sources, read from the plaintext server files. */
+  /** `stored-secret` `mcp.server` sources: the server files merged with their vault document. */
   readonly mcpServers?: McpServerExecutionSecretFiles;
   /** `stored-secret` `environment` sources, read from the family's vault copy. */
   readonly environment?: UserEnvironmentExecutionSource;
@@ -68,21 +73,38 @@ async function readFamily(
 }
 
 /**
- * One server's values by reference, as main's `desktopExecutionSecretReader`
- * maps them (CAN-4125 D9): absent reads as no values, a damaged file throws,
- * and the OAuth client secret is never mapped.
+ * Each listed server's values by reference, as main's
+ * `desktopExecutionSecretReader` maps them (CAN-4125 D9): absent reads as no
+ * values, a damaged file throws, and the OAuth client secret is never mapped.
  */
-async function readMcpServer(
+async function readMcpServers(
   files: McpServerExecutionSecretFiles,
-  record: string,
-): Promise<ReadonlyMap<string, string>> {
-  const values = new Map<string, string>();
-  const document = await files.readServerForMutation(record);
-  if (document === undefined) return values;
-  for (const { slot, value } of mcpServerStoredSecretSlots(document.server))
-    if (slot !== MCP_OAUTH_CLIENT_SECRET_SLOT)
-      values.set(storedSecretRef('mcp.server', record, slot), value);
-  return values;
+  records: ReadonlySet<string>,
+  signal: AbortSignal,
+): Promise<ReadonlyMap<string, ReadonlyMap<string, string>>> {
+  const servers = new Map<string, ReadonlyMap<string, string>>();
+  for (const [record, document] of await files.readServersWithSecrets(
+    records,
+    signal,
+  )) {
+    const values = new Map<string, string>();
+    servers.set(record, values);
+    if (document === undefined) continue;
+    for (const { slot, value } of mcpServerStoredSecretSlots(document.server))
+      if (slot !== MCP_OAUTH_CLIENT_SECRET_SLOT)
+        values.set(storedSecretRef('mcp.server', record, slot), value);
+  }
+  return servers;
+}
+
+function mcpServerRecords(
+  bindings: readonly ExecutionSecretBinding[],
+): ReadonlySet<string> {
+  const records = new Set<string>();
+  for (const { source } of bindings)
+    if (source.kind === 'stored-secret' && source.family === 'mcp.server')
+      records.add(source.record);
+  return records;
 }
 
 /**
@@ -97,7 +119,8 @@ async function readMcpServer(
  *   {@link VAULT_FAMILY_EXECUTION_PURPOSE}.
  * - `stored-secret` `mcp.server` (CAN-10294): the server's file, read
  *   strictly under the repository's disk lock, with references computed as
- *   main computes them. No vault family holds these.
+ *   main computes them, merged with the `mcp-server` family's document
+ *   (CAN-10581); an empty value is served empty.
  * - `stored-secret` `environment` (CAN-10295): the `user-environment-secrets`
  *   family's copy, admitted as `families` are. A record other than
  *   `config` is `missing` with no read, as in main; with no file every
@@ -133,7 +156,11 @@ export function createDaemonExecutionSecretReader(
         VaultCredentialKind,
         Promise<ExecutionSecretRead>
       >();
-      const servers = new Map<string, Promise<ReadonlyMap<string, string>>>();
+      // Every server of the call is read at its first binding, so the vault
+      // document is read once per call, not once per server.
+      let serverValues:
+        | Promise<ReadonlyMap<string, ReadonlyMap<string, string>>>
+        | undefined;
       let environmentValues: Promise<ReadonlyMap<string, string>> | undefined;
       const results: ExecutionSecretRead[] = [];
       for (const { source } of bindings) {
@@ -179,12 +206,12 @@ export function createDaemonExecutionSecretReader(
           results.push({ status: 'unsupported' });
           continue;
         }
-        let values = servers.get(source.record);
-        if (!values) {
-          values = readMcpServer(mcpServers, source.record);
-          servers.set(source.record, values);
-        }
-        const value = (await values).get(source.ref);
+        serverValues ??= readMcpServers(
+          mcpServers,
+          mcpServerRecords(bindings),
+          signal,
+        );
+        const value = (await serverValues).get(source.record)?.get(source.ref);
         results.push(
           value === undefined ? { status: 'missing' } : { status: 'ok', value },
         );

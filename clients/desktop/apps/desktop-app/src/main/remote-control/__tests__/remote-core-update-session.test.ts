@@ -1015,6 +1015,61 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
     ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
   });
 
+  // CAN-10811: the daemon's own Cloud account is for callers running as this
+  // computer's user; a paired computer may neither read it nor log it in or out.
+  it('refuses the Cloud account key login, status and sign-out to a paired computer or browser (CAN-10811)', async () => {
+    const dispatched: string[] = [];
+    for (const kind of ['desktop', 'browser'] as const) {
+      current = await harness(undefined, kind, () =>
+        createRemoteCoreAccess(
+          () => {
+            dispatched.push(kind);
+            throw new Error('A refused call reached the dispatcher.');
+          },
+          () => null,
+        ),
+      );
+      const { controller } = current;
+      const clock = await hello(controller, COMPATIBLE);
+      const expiry = {
+        at: clock.reading + 60_000,
+        generation: clock.generation,
+      };
+      for (const [operation, params] of [
+        [
+          'core.integration.cloudAccount.connectWithKey',
+          {
+            apiKey: 'csk-paired-0123456789',
+            replace: true,
+            ...keyed('login'),
+          },
+        ],
+        ['core.integration.cloudAccount.status.get', {}],
+        [
+          'core.integration.cloudAccount.disconnect',
+          { expectedCredentialGeneration: 0, ...keyed('logout') },
+        ],
+      ] as const) {
+        expect(
+          await stamped(controller, REMOTE_METHODS.coreCall, {
+            operation,
+            params,
+            expiry,
+          }),
+        ).toMatchObject({
+          ok: false,
+          error: {
+            kind: 'capability_unavailable',
+            message: `This computer does not serve ${operation} version 1.`,
+          },
+        });
+      }
+      await current.close();
+      current = null;
+    }
+    expect(dispatched).toEqual([]);
+  });
+
   // The params check runs before the gate: a half-built stamp is a client bug,
   // refused as an RPC error and never dispatched; the session keeps serving.
   it('refuses an expiry missing a field before the gate', async () => {

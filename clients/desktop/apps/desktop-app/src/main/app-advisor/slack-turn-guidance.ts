@@ -3,10 +3,7 @@ import { getFeatureFlagService } from '../feature-flags';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isSlackConversationsChat } from '../remote-control/host/hosted-orchestrator-desktop';
 import { slackThreadUpdatesSupported } from './slack-thread-updates';
-import {
-  SLACK_TRACKING_TURN_GUIDANCE,
-  SLACK_TURN_GUIDANCE,
-} from './system-prompt';
+import { orchestratorPrompts } from './system-prompt-lazy';
 
 export interface SlackTurnGuidanceDeps {
   flagEnabled(): boolean;
@@ -52,8 +49,8 @@ export async function slackTurnGuidanceFor(
     if (!deps.flagEnabled()) return null;
     if (!(await deps.isSlackChat(projectId, worktreeId, chatId))) return null;
     return deps.threadUpdatesSupported()
-      ? SLACK_TRACKING_TURN_GUIDANCE
-      : SLACK_TURN_GUIDANCE;
+      ? orchestratorPrompts().SLACK_TRACKING_TURN_GUIDANCE
+      : orchestratorPrompts().SLACK_TURN_GUIDANCE;
   } catch (error) {
     logMainProcessWarn('Slack turn guidance check failed', {
       error: error instanceof Error ? error.name : 'unknown',

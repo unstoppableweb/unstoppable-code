@@ -57,6 +57,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   addGitWorktree,
+  type GitWorktreeAdded,
   classifyWorktreeAddFailure,
   readGitHeadState,
   appendBranchSuffix,
@@ -486,6 +487,19 @@ function withoutAskpass(
 }
 
 /**
+ * `env` with `SSH_ASKPASS_REQUIRE=never` set last when `never` is set
+ * (CAN-10863), as core-daemon's admission fetch sets it: with `SSH_ASKPASS`
+ * unset, OpenSSH would otherwise fall back to its built-in askpass helper
+ * when it has a display but no terminal.
+ */
+function withSshAskpassNever(
+  never: boolean | undefined,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return never ? { ...env, SSH_ASKPASS_REQUIRE: 'never' } : env;
+}
+
+/**
  * `env` with `GIT_ALLOW_PROTOCOL` set last to `allowed`, over any inherited
  * value, when `allowed` is given (CAN-8939).
  */
@@ -517,6 +531,8 @@ async function runGit(
     untranslated?: boolean;
     /** Drops every `*ASKPASS*` variable, so no inherited askpass helper runs. */
     dropAskpass?: boolean;
+    /** Then sets `SSH_ASKPASS_REQUIRE=never` (`fetchOrigin`'s askpass-off fetches, CAN-10863). */
+    sshAskpassNever?: boolean;
     /** Replaces any inherited `GIT_ALLOW_PROTOCOL`, so only these transports run. */
     allowProtocol?: string;
   },
@@ -534,7 +550,10 @@ async function runGit(
   const launchEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
     withAllowedProtocols(
       options?.allowProtocol,
-      withoutAskpass(options?.dropAskpass, scoped.env(env)),
+      withSshAskpassNever(
+        options?.sshAskpassNever,
+        withoutAskpass(options?.dropAskpass, scoped.env(env)),
+      ),
     );
   const launch = prepareBackgroundProcessLaunch(
     await getResolvedGitExecutableForSpawn(),
@@ -840,6 +859,12 @@ async function resolveFetchOriginUrl(
   }
 }
 
+/**
+ * Marks an askpass-off fetch's key (CAN-10863). NUL can't appear in a path,
+ * so no common dir's own text can match it.
+ */
+const NO_ASKPASS_FETCH_KEY_SUFFIX = '\0no-askpass';
+
 function fetchOriginStateKey(
   fetchKey: string,
   originUrl: string | null,
@@ -854,7 +879,10 @@ async function invalidateFetchOriginFreshness(
   commonDir: string,
   originUrl: string | null,
 ): Promise<void> {
-  for (const fetchKey of [commonDir, `${commonDir}#prune`]) {
+  for (const fetchKey of [commonDir, `${commonDir}#prune`].flatMap((key) => [
+    key,
+    `${key}${NO_ASKPASS_FETCH_KEY_SUFFIX}`,
+  ])) {
     const stateKey = fetchOriginStateKey(fetchKey, originUrl);
     fetchOriginCompletedAtMs.delete(stateKey);
     fetchOriginRetryAfterAtMs.delete(stateKey);
@@ -2356,15 +2384,30 @@ async function fetchAvailableOrigin(
     backgroundPriority?: boolean;
     nonInteractive?: boolean;
     timeoutMs?: number;
+    /**
+     * CAN-10906: without a signal, still reject when the fetch this call
+     * starts or joins fails, instead of awaiting the failure away. The
+     * fetch stays shared, so concurrent callers run one.
+     */
+    reportFailure?: boolean;
+    /**
+     * CAN-10863: no askpass helper runs, configured or inherited, as
+     * core-daemon's bounded fetch and the review reads run.
+     */
+    dropAskpass?: boolean;
   } = {},
 ): Promise<void> {
   const prune = options.prune === true;
+  const dropAskpass = options.dropAskpass === true;
   // Deduplicate concurrent fetches per git common dir, but keep pruned and
   // non-pruned fetches on separate keys: a caller that needs stale
   // `origin/<b>` refs pruned must not be satisfied by an in-flight
-  // non-pruning fetch that leaves them behind.
+  // non-pruning fetch that leaves them behind. An askpass-off fetch has its
+  // own key too, so it never waits on one that may prompt.
   const commonDir = await getGitCommonDir(repoPath).catch(() => repoPath);
-  const fetchKey = prune ? `${commonDir}#prune` : commonDir;
+  const fetchKey = `${prune ? `${commonDir}#prune` : commonDir}${
+    dropAskpass ? NO_ASKPASS_FETCH_KEY_SUFFIX : ''
+  }`;
   const originUrl = await resolveFetchOriginUrl(commonDir, repoPath);
   const stateKey = fetchOriginStateKey(fetchKey, originUrl);
   const fetchIdentity: GitFetchFreshnessIdentity | null = originUrl
@@ -2423,15 +2466,26 @@ async function fetchAvailableOrigin(
       await waitForPromiseWithSignal(activeFetch, options.signal);
     } catch (error) {
       if (options.signal === undefined) {
+        if (options.reportFailure === true) throw error;
         return;
       }
-      await invalidateFetchOriginFreshness(commonDir, originUrl);
+      // An askpass-off fetch fails where an ordinary one may succeed through
+      // the helper, so its failure says nothing of the ordinary fetch's
+      // freshness, and keeps it (CAN-10863).
+      if (!dropAskpass)
+        await invalidateFetchOriginFreshness(commonDir, originUrl);
       throw error;
     }
     return;
   }
 
-  const args = prune ? ['fetch', '--prune', 'origin'] : ['fetch', 'origin'];
+  // The empty `core.askPass` also stops Git's fallback to `SSH_ASKPASS`.
+  const args = [
+    ...(dropAskpass ? ['-c', 'core.askPass='] : []),
+    'fetch',
+    ...(prune ? ['--prune'] : []),
+    'origin',
+  ];
   if (options.signal !== undefined) {
     try {
       await runGit(args, repoPath, {
@@ -2439,9 +2493,13 @@ async function fetchAvailableOrigin(
         backgroundPriority: options.backgroundPriority,
         nonInteractive: options.nonInteractive,
         timeoutMs: options.timeoutMs,
+        dropAskpass,
+        sshAskpassNever: dropAskpass,
       });
     } catch (error) {
-      await invalidateFetchOriginFreshness(commonDir, originUrl);
+      // As above: an askpass-off failure keeps the ordinary freshness.
+      if (!dropAskpass)
+        await invalidateFetchOriginFreshness(commonDir, originUrl);
       throw error;
     }
     const succeededAt = Date.now();
@@ -2459,6 +2517,8 @@ async function fetchAvailableOrigin(
     backgroundPriority: options.backgroundPriority,
     nonInteractive: options.nonInteractive,
     timeoutMs: options.timeoutMs,
+    dropAskpass,
+    sshAskpassNever: dropAskpass,
   })
     .then(async () => {
       const succeededAt = Date.now();
@@ -2493,7 +2553,8 @@ async function fetchAvailableOrigin(
       fetchOriginPromises.delete(stateKey);
     });
   fetchOriginPromises.set(stateKey, fetchPromise);
-  await fetchPromise.catch(() => undefined);
+  if (options.reportFailure === true) await fetchPromise;
+  else await fetchPromise.catch(() => undefined);
 }
 
 export async function getAheadBehindCounts(
@@ -2991,6 +3052,24 @@ export function gitBranchDeletePort(
         options,
       );
     },
+    // CAN-10710: a `forceAtTip` delete's read; any failure reads as no tip,
+    // so the delete is refused and the branch kept.
+    branchTip: (branch) =>
+      resolveExactRefSha(repoPath, `refs/heads/${branch}`).then(
+        (tip): string | undefined => tip.trim(),
+        (): undefined => undefined,
+      ),
+    // CAN-10710: `untranslated` runs it with LC_ALL=C, under which gettext
+    // ignores LANGUAGE, so the output names the deleted commit in full.
+    forceDeleteBranchReporting: (branch, hashLength) =>
+      runGit(
+        ['-c', `core.abbrev=${hashLength}`, 'branch', '-D', '--', branch],
+        repoPath,
+        { untranslated: true, preserveWhitespace: true },
+      ),
+    createBranchAt: async (branch, commit) => {
+      await runGit(['branch', '--no-track', '--', branch, commit], repoPath);
+    },
   };
 }
 
@@ -3034,13 +3113,39 @@ export async function resolveLocalDefaultStartPoint(
     : 'HEAD';
 }
 
+/**
+ * The commit a `-b` add starts its branch at, read just before the add
+ * (CAN-10710): `startPoint`'s commit, or HEAD's for none. Undefined when Git
+ * can't resolve it, so a cancel keeps the branch.
+ */
+async function readWorktreeStartCommit(
+  repoPath: string,
+  startPoint: string | null,
+): Promise<string | undefined> {
+  const revision = (startPoint ?? 'HEAD').replace(/\^\{commit\}$/, '');
+  try {
+    const commit = await resolveRefSha(repoPath, `${revision}^{commit}`);
+    return GIT_OBJECT_ID_RE.test(commit) ? commit : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function createWorktree(
   repoPath: string,
   worktreePath: string,
   branchName: string,
-  options: { backgroundPriority?: boolean } = {},
+  options: {
+    backgroundPriority?: boolean;
+    /**
+     * Told the branch and whether this add made it: false when it checked out
+     * a local branch of that name (CAN-10536). A made branch carries the
+     * commit the add made it at, when read (CAN-10710).
+     */
+    onAdded?: (added: GitWorktreeAdded) => void;
+  } = {},
 ): Promise<string> {
-  return addGitWorktree(
+  const added = await addGitWorktree(
     {
       fetch: () =>
         fetchOrigin(repoPath, {
@@ -3050,6 +3155,8 @@ export async function createWorktree(
         getRemoteDefaultBranch(repoPath, { preferRemote: true }),
       localBranchExists: (branch) => doesLocalBranchExist(repoPath, branch),
       availableBranchName: (branch) => safeBranchName(repoPath, branch),
+      startCommit: (startPoint) =>
+        readWorktreeStartCommit(repoPath, startPoint),
       add: async (branch, startPoint, create) => {
         await runWorktreeAdd(
           disableGitHooks([
@@ -3069,6 +3176,8 @@ export async function createWorktree(
     },
     branchName,
   );
+  options.onAdded?.(added);
+  return added.branch;
 }
 
 /**
@@ -3175,12 +3284,22 @@ export async function createWorktreeFromStartPoint(
     exactBranchName?: boolean;
     /** Pass `--track` so the upstream does not depend on `branch.autoSetupMerge`. */
     forceTracking?: boolean;
+    /** Told the branch made and the commit it was made at (CAN-10710). */
+    onAdded?: (added: GitWorktreeAdded) => void;
   } = {},
 ): Promise<string> {
   const resolvedName = options.exactBranchName
     ? branchName
     : await safeBranchName(repoPath, branchName);
   const trackingRef = options.trackingRef;
+  const made = (commit: string | undefined): string => {
+    options.onAdded?.({
+      branch: resolvedName,
+      created: true,
+      ...(commit !== undefined && { commit }),
+    });
+    return resolvedName;
+  };
   const add = (): Promise<void> =>
     runWorktreeAdd(
       disableGitHooks([
@@ -3201,8 +3320,9 @@ export async function createWorktreeFromStartPoint(
       options,
     );
   if (!trackingRef) {
+    const commit = await readWorktreeStartCommit(repoPath, startPoint);
     await add();
-    return resolvedName;
+    return made(commit);
   }
 
   const expectedTip = startPoint.replace(/\^\{commit\}$/, '');
@@ -3241,7 +3361,8 @@ export async function createWorktreeFromStartPoint(
       create: add,
     },
   );
-  return resolvedName;
+  // The checkout verified the branch at the pinned commit.
+  return made(expectedTip);
 }
 
 /** Preserve successful creation cost; diagnose only the failed add itself. */
@@ -3307,9 +3428,23 @@ export async function createWorktreeForExistingBranch(
     backgroundPriority?: boolean;
     /** Use only this exact namespace. Omitted keeps the local-then-origin lookup. */
     namespace?: 'local' | 'origin';
+    /**
+     * Told the branch and whether this add made it: a local tracking branch
+     * created from origin is made, a local branch checked out is not
+     * (CAN-10536).
+     */
+    onAdded?: (added: GitWorktreeAdded) => void;
   } = {},
 ): Promise<string> {
-  const { namespace } = options;
+  const { namespace, onAdded, ...gitOptions } = options;
+  const report = (
+    branch: string,
+    created: boolean,
+    commit?: string,
+  ): string => {
+    onAdded?.({ branch, created, ...(commit !== undefined && { commit }) });
+    return branch;
+  };
   await fetchOrigin(repoPath, {
     backgroundPriority: options.backgroundPriority,
   });
@@ -3321,17 +3456,22 @@ export async function createWorktreeForExistingBranch(
     // A local branch of the same name is a different identity; never attach it.
     if (await doesLocalBranchExist(repoPath, branchName))
       throw new Error(`Branch "${branchName}" exists locally`);
-    return createWorktreeFromStartPoint(
-      repoPath,
-      worktreePath,
-      branchName,
-      `${commit}^{commit}`,
-      {
-        ...options,
-        trackingRef: ref,
-        exactBranchName: true,
-        forceTracking: true,
-      },
+    return report(
+      await createWorktreeFromStartPoint(
+        repoPath,
+        worktreePath,
+        branchName,
+        `${commit}^{commit}`,
+        {
+          ...gitOptions,
+          trackingRef: ref,
+          exactBranchName: true,
+          forceTracking: true,
+        },
+      ),
+      true,
+      // The checkout verified the branch at origin's pinned commit.
+      commit,
     );
   }
   if (await doesLocalBranchExist(repoPath, branchName)) {
@@ -3359,12 +3499,16 @@ export async function createWorktreeForExistingBranch(
       );
       throw new Error(`Branch "${branchName}" could not be checked out`);
     }
-    return branchName;
+    return report(branchName, false);
   }
   if (
     namespace !== 'local' &&
     (await doesRemoteBranchExist(repoPath, branchName))
   ) {
+    const startCommit = await readWorktreeStartCommit(
+      repoPath,
+      `refs/remotes/origin/${branchName}`,
+    );
     await runGit(
       disableGitHooks([
         ...GIT_EXACT_CATALOGUE_REF_ARGS,
@@ -3380,7 +3524,7 @@ export async function createWorktreeForExistingBranch(
       repoPath,
       { backgroundPriority: options.backgroundPriority },
     );
-    return branchName;
+    return report(branchName, true, startCommit);
   }
   throw new Error(`Branch "${branchName}" was not found`);
 }
@@ -4318,6 +4462,14 @@ export async function getRemoteUrl(
     }
   };
   return signal || environment ? read() : observeGitOriginUrl(repoPath, read);
+}
+
+/**
+ * CAN-10906: whether `repoPath` has no origin remote, so a failed fetch had
+ * nothing to refresh. A failure to tell answers false.
+ */
+export async function isOriginAbsent(repoPath: string): Promise<boolean> {
+  return (await getRemoteUrlStrict(repoPath).catch(() => '')) === null;
 }
 
 /**
@@ -5497,17 +5649,6 @@ export async function mergeBranch(
     ['merge', '--no-ff', '-m', message, '--end-of-options', branch],
     worktreePath,
   );
-}
-
-/**
- * Delete a local branch. `force` maps to `-D` instead of `-d`.
- */
-export async function deleteLocalBranch(
-  repoPath: string,
-  branch: string,
-  force: boolean,
-): Promise<void> {
-  await runGit(['branch', force ? '-D' : '-d', '--', branch], repoPath);
 }
 
 /**

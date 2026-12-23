@@ -2,6 +2,7 @@ import {
   validateAutomationCreateRequest,
   validateAutomationTrigger,
 } from '@canopy/desktop-shared/lib/automations';
+import { agentVisibleActivity } from '../automations/credits-hold';
 import { isDeepStrictEqual } from 'node:util';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
@@ -2459,7 +2460,8 @@ async function automationAction(
         run.activityId === responseActivity.id && run.status === 'running',
     );
     const success = ok({
-      activity: responseActivity,
+      // CAN-5727: every schedule an agent reads, a mutation's included.
+      activity: agentVisibleActivity(responseActivity),
       ...(response.run ? { run: response.run } : {}),
       // CAN-9953: what the chat's line shows and its button takes back.
       ...(appliedWithoutAsking ? { appliedWithoutAsking } : {}),
@@ -2516,7 +2518,9 @@ async function automationAction(
       if (removedStandIns) {
         if (listContext !== undefined)
           await assertResourceContextSnapshot(listContext);
-        return ok({ activities: state.activities });
+        return ok({
+          activities: state.activities.map(agentVisibleActivity),
+        });
       }
       const projected = filterAutomationTargets(
         await service.withWorkflowTargets(
@@ -2536,8 +2540,11 @@ async function automationAction(
         service,
         provenanceChatReadDecider(callerOwner),
       );
+      const visible = made.activities.map(agentVisibleActivity);
       return ok(
-        action.includeRuns === false ? { activities: made.activities } : made,
+        action.includeRuns === false
+          ? { activities: visible }
+          : { ...made, activities: visible },
       );
     }
     case 'automation.get': {
@@ -2575,22 +2582,25 @@ async function automationAction(
         recentRuns.push(...page.runs);
         cursor = page.nextCursor ?? undefined;
       } while (cursor);
-      return withAgentArtifacts(ok({ activity, recentRuns }), [
-        buildCapabilityReferenceArtifactReceipt({
-          operation: action.type,
-          itemKind: 'automation',
-          source: 'local',
-          sourceId: activity.id,
-          name: activity.name,
-          sourceLabel: 'Local',
-          state: 'installed',
-          relation: 'found',
-          navigationTarget: {
-            kind: 'automation_editor',
-            activityId: activity.id,
-          },
-        }),
-      ]);
+      return withAgentArtifacts(
+        ok({ activity: agentVisibleActivity(activity), recentRuns }),
+        [
+          buildCapabilityReferenceArtifactReceipt({
+            operation: action.type,
+            itemKind: 'automation',
+            source: 'local',
+            sourceId: activity.id,
+            name: activity.name,
+            sourceLabel: 'Local',
+            state: 'installed',
+            relation: 'found',
+            navigationTarget: {
+              kind: 'automation_editor',
+              activityId: activity.id,
+            },
+          }),
+        ],
+      );
     }
     case 'automation.create': {
       const createInput = {
@@ -3092,11 +3102,43 @@ interface UndoRecord {
     | null;
 }
 
+/**
+ * Writes whose text other chats later read: a schedule's prompt, a skill's
+ * body, a workflow's steps, and their shared copies (CAN-10777).
+ */
+const CONTENT_SHARING_RESOURCE_ACTIONS: ReadonlySet<string> = new Set([
+  'automation.create',
+  'automation.update',
+  'skills.create_custom',
+  'skills.update_custom',
+  'skills.share_custom',
+  'skills.update_shared',
+  'pipeline.create',
+  'pipeline.update',
+  'pipeline.share',
+  'pipeline.update_shared',
+]);
+
 export async function dispatchAgentResourceAction(
   action: AgentResourceAction,
   runtime: AgentResourceActionRuntime,
 ): Promise<AppAdvisorActionResponse> {
   try {
+    // The writing chat's content reaches other chats, so a loss in its scope
+    // must reach every chat. Recorded before anything is written.
+    if (CONTENT_SHARING_RESOURCE_ACTIONS.has(action.type)) {
+      const { contentShareRefusal } =
+        await import('../agent-secrets/content-lineage');
+      const refused = await contentShareRefusal(authorChatForRuntime(runtime));
+      // Not a resource error, so not normalized: the same refusal sends
+      // give, before anything is written.
+      if (refused !== null)
+        return {
+          requestId: '',
+          ok: false,
+          error: { code: 'policy_blocked', message: refused, retryable: false },
+        };
+    }
     // Even a name-only agent update can change the automation's author and
     // regenerate its owned workflow. Run now advances the schedule cursor.
     const changesSchedule =

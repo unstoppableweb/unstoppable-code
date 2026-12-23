@@ -178,7 +178,8 @@ export async function writeFileAtomicallyDurably(
     readonly tempPrefix: string;
     readonly syncDirectory?: (directoryPath: string) => Promise<void>;
     readonly warn?: (message: string, error?: unknown) => void;
-    readonly beforeRename?: () => void;
+    /** Runs before each rename attempt, with the staged file's path. */
+    readonly beforeRename?: (stagedPath: string) => void | Promise<void>;
   },
 ): Promise<void> {
   const parent = dirname(targetPath);
@@ -200,7 +201,7 @@ export async function writeFileAtomicallyDurably(
     await renameReplacing(tempPath, targetPath, {
       platform: options.platform,
       rename: async (from, to) => {
-        options.beforeRename?.();
+        await options.beforeRename?.(from);
         await rename(from, to);
       },
     });

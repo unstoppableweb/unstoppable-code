@@ -101,7 +101,7 @@ export function ArchiveScheduleWarning<T extends AffectedSchedule>({
         {hasDestination ? ` ${CHANGE_WHERE_THEY_RUN}` : null}
       </p>
       <OverlayScrollArea viewportClassName="max-h-36">
-        <ul className="list-disc ps-5">
+        <ul className="focus-rings-inset list-disc ps-5">
           {schedules.map((schedule) => (
             <li key={schedule.scheduleId} className="break-words">
               <span className={REPLAY_MASK_CLASS}>

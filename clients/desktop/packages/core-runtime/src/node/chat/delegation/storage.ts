@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, type BigIntStats, type Dir, type Stats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { THINKING_LEVELS } from '@canopy/protocol/thinking';
 import {
@@ -51,6 +52,8 @@ import { DelegationReadMetadataError } from './record-read-metadata';
 import { isTerminalDelegationSummary } from './terminal-summary';
 
 export const DELEGATION_STORAGE_RECORD_MAX_BYTES = 32 * 1024 * 1024;
+const RECORD_RETRY_WINDOW_MS = 250;
+const RECORD_RETRY_DELAY_MS = 5;
 
 /** Record counts by format version, from the record prefixes. */
 export interface DelegationRecordVersionCounts {
@@ -1005,15 +1008,30 @@ export class FileDelegationStorage implements DelegationStorage {
   /** guardReplace: each record file's identity at its last full read or commit. */
   private readonly readIdentities = new Map<string, RecordFileIdentity>();
 
-  /** Observation only: never creates directories, repairs or skips corrupt identities. */
-  async loadReadOnly(): Promise<{
+  /**
+   * Observation only: never creates directories, repairs or skips corrupt
+   * identities. Pass `skipInvalid: true` for callers migrating from `load()`
+   * that skip individual malformed legacy records instead of aborting the scan.
+   */
+  async loadReadOnly({ skipInvalid = false } = {}): Promise<{
     readonly records: readonly StoredDelegation[];
     readonly missing: boolean;
   }> {
     const records: StoredDelegation[] = [];
     const present = await this.forEachRecordReadOnly(async (name) => {
-      records.push(await this.readRetained(name));
+      const record = skipInvalid
+        ? await this.read(name, storedDelegationRecord)
+        : await this.readRetained(name);
+      if (record) records.push(record);
     });
+    // Directory order differs by filesystem; recovery and readers need one order.
+    records.sort((left, right) =>
+      left.state.delegationId < right.state.delegationId
+        ? -1
+        : left.state.delegationId > right.state.delegationId
+          ? 1
+          : 0,
+    );
     return { records, missing: !present };
   }
 
@@ -1260,7 +1278,19 @@ export class FileDelegationStorage implements DelegationStorage {
       size: number,
     ) => Promise<T | undefined | typeof DELEGATION_RECORD_REREAD>,
   ): Promise<T | undefined> {
+    let retryDeadline: number | undefined;
     for (let attempt = 1; ; attempt += 1) {
+      // Keep the first three attempts immediate. Cancellation can commit
+      // several states in a row, so allow a bounded wait after those misses.
+      // The finally below closes each stale handle before we wait.
+      if (attempt > 3) {
+        const now = performance.now();
+        retryDeadline ??= now + RECORD_RETRY_WINDOW_MS;
+        if (now < retryDeadline)
+          await sleep(Math.min(RECORD_RETRY_DELAY_MS, retryDeadline - now));
+        if (performance.now() >= retryDeadline)
+          throw new Error('Delegation record changed while reading');
+      }
       let handle: fs.FileHandle;
       try {
         handle = await fs.open(
@@ -1274,10 +1304,7 @@ export class FileDelegationStorage implements DelegationStorage {
       try {
         const stat = await handle.stat();
         // A commit renamed a new file over the one just opened: reopen it.
-        if (stat.nlink === 0) {
-          if (attempt < 3) continue;
-          throw new Error('Delegation record changed while reading');
-        }
+        if (stat.nlink === 0) continue;
         if (!stat.isFile()) throw new DelegationRecordNotFileError();
         // The isFile term below is always false here (the line above throws);
         // it keeps this condition's text, and so its platform seam id.
@@ -1306,10 +1333,7 @@ export class FileDelegationStorage implements DelegationStorage {
             value = DELEGATION_RECORD_REREAD;
           // A commit renamed a new file over the one just read, or the file
           // changed in place during the read: reopen it.
-          if (value === DELEGATION_RECORD_REREAD) {
-            if (attempt < 3) continue;
-            throw new Error('Delegation record changed while reading');
-          }
+          if (value === DELEGATION_RECORD_REREAD) continue;
           return value;
         }
         const before = this.options.guardReplace
@@ -1327,10 +1351,8 @@ export class FileDelegationStorage implements DelegationStorage {
             before.nlink !== 1n ||
             after.nlink !== 1n ||
             !sameIdentity(identityOf(before), identityOf(after))
-          ) {
-            if (attempt < 3) continue;
-            throw new Error('Delegation record changed while reading');
-          }
+          )
+            continue;
           const value = parse(
             bytes.subarray(0, bytesRead).toString('utf8'),
             name,
@@ -1595,6 +1617,23 @@ export class FileManagedDelegationMessageStorage {
     const parsedId = z.uuid().safeParse(operationId);
     if (!parsedId.success) return undefined;
     await this.files.prepareDirectory();
+    return this.readReceipt(operationId);
+  }
+
+  /** No-create receipt lookup: never creates the receipts directory. */
+  async loadReadOnly(
+    operationId: string,
+  ): Promise<StoredManagedDelegationMessageReceipt | undefined> {
+    const parsedId = z.uuid().safeParse(operationId);
+    if (!parsedId.success) return undefined;
+    if (!(await this.files.prepareDirectory({ create: false })))
+      return undefined;
+    return this.readReceipt(operationId);
+  }
+
+  private async readReceipt(
+    operationId: string,
+  ): Promise<StoredManagedDelegationMessageReceipt | undefined> {
     try {
       return await this.files.read(
         managedMessageReceiptName(operationId),

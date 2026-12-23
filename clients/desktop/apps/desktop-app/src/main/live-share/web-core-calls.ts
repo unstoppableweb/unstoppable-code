@@ -68,6 +68,29 @@ async function withClient<T>(call: (client: Client) => Promise<T>): Promise<T> {
 const withIdentity = createLiveShareIdentityFallback();
 
 const IDENTITY = [LIVE_SHARE_READ_FEATURES.identity];
+/** A web that predates activity (CAN-10740) ignores the name it doesn't know. */
+const SHARED_WITH_ME_FEATURES = [
+  LIVE_SHARE_READ_FEATURES.identity,
+  LIVE_SHARE_READ_FEATURES.activity,
+];
+
+const DISMISS = 'core.liveShare.sharedWithMe.dismiss';
+
+/** A page of "Shared with you", and what the web serves beside it. */
+export interface LiveShareSharedWithMePage extends LiveShareSharedWithMeResult {
+  /**
+   * Whether this web serves removing a share from the list (CAN-10738), as
+   * its connection lists it: a web that predates it is never asked.
+   */
+  readonly dismissable: boolean;
+}
+
+function sharedWithMePage(
+  client: Client,
+  result: LiveShareSharedWithMeResult,
+): LiveShareSharedWithMePage {
+  return { ...result, dismissable: client.manifest.has('operations', DISMISS) };
+}
 
 export interface LiveShareWebCore {
   createShare(params: LiveShareCreateParams): Promise<LiveShare>;
@@ -75,9 +98,13 @@ export interface LiveShareWebCore {
   addViewer(shareId: string, email: string): Promise<LiveShareViewer>;
   removeViewer(shareId: string, viewerId: string): Promise<boolean>;
   listViewers(shareId: string): Promise<LiveShareViewerListResult>;
-  sharedWithMe(cursor?: string): Promise<LiveShareSharedWithMeResult>;
+  sharedWithMe(cursor?: string): Promise<LiveShareSharedWithMePage>;
   /** The person opened a share they were invited to (CAN-10562). */
   openSharedWithMe(grantId: string): Promise<boolean>;
+  /** The owner's entry had activity, for its viewers' unread dot (CAN-10740). */
+  touchShare(shareId: string): Promise<boolean>;
+  /** The person removed a share from their list (CAN-10738). */
+  dismissSharedWithMe(grantId: string): Promise<boolean>;
 }
 
 export const LIVE_SHARE_WEB_CORE: LiveShareWebCore = {
@@ -119,6 +146,12 @@ export const LIVE_SHARE_WEB_CORE: LiveShareWebCore = {
           client.query('core.liveShare.viewer.list', { shareId }),
         ),
     ),
+  touchShare: (shareId) =>
+    withClient(
+      async (client) =>
+        (await client.instruction('core.liveShare.share.touch', { shareId }))
+          .touched,
+    ),
   openSharedWithMe: (grantId) =>
     withClient(
       async (client) =>
@@ -128,20 +161,31 @@ export const LIVE_SHARE_WEB_CORE: LiveShareWebCore = {
           })
         ).accepted,
     ),
+  dismissSharedWithMe: (grantId) =>
+    withClient(
+      async (client) =>
+        (await client.instruction(DISMISS, { grantId })).dismissed,
+    ),
   sharedWithMe: (cursor) =>
     withIdentity(
       () =>
-        withClient((client) =>
-          client.query('core.liveShare.sharedWithMe.list', {
-            ...(cursor !== undefined && { cursor }),
-            features: IDENTITY,
-          }),
+        withClient(async (client) =>
+          sharedWithMePage(
+            client,
+            await client.query('core.liveShare.sharedWithMe.list', {
+              ...(cursor !== undefined && { cursor }),
+              features: SHARED_WITH_ME_FEATURES,
+            }),
+          ),
         ),
       () =>
-        withClient((client) =>
-          client.query(
-            'core.liveShare.sharedWithMe.list',
-            cursor === undefined ? {} : { cursor },
+        withClient(async (client) =>
+          sharedWithMePage(
+            client,
+            await client.query(
+              'core.liveShare.sharedWithMe.list',
+              cursor === undefined ? {} : { cursor },
+            ),
           ),
         ),
     ),

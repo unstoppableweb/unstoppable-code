@@ -30,6 +30,7 @@ import {
 import type { PersistedChatTurnState } from '@canopy/agent-transcript/turn';
 import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
 import { isPlanProposal } from '@canopy/protocol/canopy-core';
+import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { isRecord } from '../../../type-guards';
 import {
   SHOW_VISUAL_TOOL_KEY,
@@ -725,6 +726,51 @@ function hasVisibleTurnOutput(
   });
 }
 
+/**
+ * Whether the input that opened a turn may end it without a reply (CAN-10314):
+ * a notice another Canopy chat or Bot sent, or a fired watcher. No person
+ * waits on that turn in this chat, so an empty end is the agent having
+ * nothing to add. The host-recorded origin decides, never the message text,
+ * and the opening message decides for the whole turn, steers included.
+ *
+ * A person's own prompt, an external MCP agent's or a managed delegate's
+ * (both stored as the person's own), a resume, a hook's prompt (a task the
+ * person wrote ahead), and a workflow or automation send, whose
+ * wait-for-reply needs the answer, still count an empty end as a missing
+ * reply. A sender kind added later stays flagged until listed here.
+ *
+ * The trade-off: a provider that wrongly returns nothing for a background
+ * turn also reads as a quiet end, and the chat offers no retry for it. The
+ * input stays in the transcript, and a sending chat reads that no reply came.
+ */
+function turnInputAllowsNoReply(
+  messages: PersistedChatMessage[],
+  turnUserMessageId: string,
+): boolean {
+  const message = messages.find(
+    (candidate) =>
+      candidate.id === turnUserMessageId && candidate.role === 'user',
+  );
+  if (!message || message.autoResume !== undefined) return false;
+  // The trusted prompt event carries a watcher delivery's marker but no source.
+  if (message.watcherFired !== undefined) return true;
+  switch (message.userMessageSource) {
+    case 'watcher':
+      return true;
+    case 'agent':
+      switch (chatAgentSent(message.agentSent)?.sender.kind) {
+        case 'project':
+        case 'bot':
+        case 'cloud_chat':
+          return true;
+        default:
+          return false;
+      }
+    default:
+      return false;
+  }
+}
+
 function countTurns(tab: PersistedChatTab): number {
   if (tab.transcript?.userMessageCount !== undefined)
     return tab.transcript.userMessageCount;
@@ -758,6 +804,7 @@ export interface ProviderEventRuntime {
     turnUserMessageId?: string,
     codexRootThreadId?: string,
     turnHasVisibleOutput?: boolean,
+    turnAllowsNoReply?: boolean,
   ) => ChatRuntimeState;
   readonly canFollowSettledProviderTurn: (
     data: Record<string, unknown>,
@@ -792,6 +839,7 @@ export function createProviderEventRuntime({
     turnUserMessageId?: string,
     codexRootThreadId?: string,
     turnHasVisibleOutput?: boolean,
+    turnAllowsNoReply?: boolean,
   ): ChatRuntimeState {
     const next = reduceRuntimeForEvent(
       current,
@@ -800,6 +848,7 @@ export function createProviderEventRuntime({
       turnUserMessageId,
       codexRootThreadId,
       turnHasVisibleOutput,
+      turnAllowsNoReply,
     );
     const transientRetry = current?.transientRetry;
     return transientRetry && next.transientRetry === undefined
@@ -814,6 +863,7 @@ export function createProviderEventRuntime({
     turnUserMessageId?: string,
     codexRootThreadId?: string,
     turnHasVisibleOutput?: boolean,
+    turnAllowsNoReply?: boolean,
   ): ChatRuntimeState {
     const base: ChatRuntimeState = current ?? {
       status: 'idle',
@@ -852,6 +902,7 @@ export function createProviderEventRuntime({
       if (data.type === 'result' && typeof data.local_command === 'string') {
         return null;
       }
+      if (turnAllowsNoReply === true) return null;
       const sessionId =
         typeof data.session_id === 'string'
           ? data.session_id
@@ -1202,5 +1253,6 @@ export {
   retiresSupersededPlanExit,
   settleTurnEnds,
   terminalTranscriptTitle,
+  turnInputAllowsNoReply,
   UNFINISHED_RUNTIME_STATUSES,
 };

@@ -57,6 +57,48 @@ export type ChatTurnLaunchAttemptAgentSend = NonNullable<
   PersistedCommandReceipt['agentSend']
 >;
 
+/**
+ * CAN-9908: the provider-only hidden context of main's own send (a watcher
+ * delivery's event payload), stored on its attempt at mint so its turn, a
+ * queue drain included, adds it ahead of the prompt as main's turn does.
+ */
+export interface ChatTurnLaunchAttemptHiddenContext {
+  readonly kind: 'canopy-watcher-event';
+  readonly text: string;
+}
+
+const HIDDEN_CONTEXT_MAX = 200_000;
+
+function isHiddenContext(
+  value: unknown,
+): value is ChatTurnLaunchAttemptHiddenContext {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 2 &&
+    value.kind === 'canopy-watcher-event' &&
+    typeof value.text === 'string' &&
+    value.text.length > 0 &&
+    value.text.length <= HIDDEN_CONTEXT_MAX
+  );
+}
+
+/**
+ * CAN-10760: whose work a message was when it was sent, by the daemon's own
+ * records. A linked workspace's owner follows the selected organization, which
+ * an app that claimed the daemon can change before a queued message runs.
+ */
+export type ChatTurnLaunchAttemptOwner =
+  | { readonly kind: 'personal' }
+  | { readonly kind: 'organization'; readonly organizationId: string };
+
+function isSentOwner(value: unknown): value is ChatTurnLaunchAttemptOwner {
+  return (
+    isRecord(value) &&
+    (value.kind === 'personal' ||
+      (value.kind === 'organization' && isValidId(value.organizationId)))
+  );
+}
+
 export interface ChatTurnLaunchAttemptRecord {
   readonly attemptRef: string;
   readonly admissionGeneration: number;
@@ -71,6 +113,10 @@ export interface ChatTurnLaunchAttemptRecord {
   readonly queueEntryId?: string;
   /** CAN-9909 SO-1: an agent send's facts; see {@link ChatTurnLaunchAttemptAgentSend}. */
   readonly agentSend?: ChatTurnLaunchAttemptAgentSend;
+  /** CAN-9908: see {@link ChatTurnLaunchAttemptHiddenContext}. */
+  readonly hiddenContext?: ChatTurnLaunchAttemptHiddenContext;
+  /** `daemon` custody only; absent when its owner was not known. */
+  readonly sentOwner?: ChatTurnLaunchAttemptOwner;
   readonly claim?: {
     readonly launchRequestId: string;
     readonly intentDigest: string;
@@ -190,6 +236,11 @@ function isRecordEntry(value: unknown): value is ChatTurnLaunchAttemptRecord {
     // A garbled agent send's facts make the ledger unreadable: fail closed.
     (value.agentSend === undefined ||
       isChatTurnAgentSend(value.agentSend, value.messageId)) &&
+    // A garbled hidden context makes the ledger unreadable: fail closed.
+    (value.hiddenContext === undefined ||
+      isHiddenContext(value.hiddenContext)) &&
+    // A garbled owner makes the ledger unreadable: fail closed.
+    (value.sentOwner === undefined || isSentOwner(value.sentOwner)) &&
     (value.reason === undefined || text(value.reason)) &&
     (value.stopRequestId === undefined || text(value.stopRequestId)) &&
     (value.blockingTurnId === undefined || text(value.blockingTurnId)) &&

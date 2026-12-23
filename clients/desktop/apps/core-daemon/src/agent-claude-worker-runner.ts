@@ -16,6 +16,7 @@ import {
   type ClaudeWorkerModelPolicyPort,
 } from '@canopy/core-runtime/node/agent/claude-worker-launch';
 import {
+  ClaudeWorkerSignInRefusedError,
   createClaudeWorkerRunner,
   ensureClaudeWorkspaceTrust,
   removeClaudeWorkspaceTrust,
@@ -40,8 +41,15 @@ import {
   WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_CLAUDE_WORKER_QUERY_DEFINITIONS,
   WORKER_AGENT_GRANTS,
+  type CanopyAgentCustodyMode,
   type CoreAgentClaudeWorkerScope,
 } from '@canopy/protocol/canopy-core';
+import type { DaemonSelfCustody } from './agent-self-custody';
+import {
+  claudeLoginProblemOf,
+  claudeCustodyAdvice,
+  type DaemonClaudeLoginProblem,
+} from './agent-self-custody-claude';
 import type { DaemonCanopyToolServer } from './canopy-tool-server';
 
 /*
@@ -113,6 +121,7 @@ export interface DaemonClaudeWorkerRunnerOverrides {
 }
 
 export interface DaemonClaudeWorkerRunnerOptions {
+  readonly agentCustody: CanopyAgentCustodyMode;
   readonly os: PlatformOperatingSystem;
   readonly dataRoot: string;
   readonly brandId: string;
@@ -135,6 +144,11 @@ export interface DaemonClaudeWorkerRunnerOptions {
   ) => Promise<ClaudeLaunchBinaries>;
   readonly identifyDirectory?: (cwd: string) => Promise<string>;
   readonly policy?: Partial<ClaudeWorkerRunnerPolicyPort>;
+  /**
+   * `daemon` custody (CAN-10760): its live login check replaces the policy's
+   * `isSignedIn`. Absent is `desktop` custody, which keeps the policy's own.
+   */
+  readonly selfCustody?: Pick<DaemonSelfCustody, 'login'>;
   readonly modelPolicy?: ClaudeWorkerModelPolicyPort;
   readonly workspaceTrust?: (
     cwd: string,
@@ -325,6 +339,79 @@ function createOwnerModelPolicyAdapter(
         : { allowed: true, model: effectiveModel };
     },
   };
+}
+
+const REFUSED_FOR = {
+  signed_out: 'sign_in_required',
+  unsupported: 'sign_in_unsupported',
+  unchecked: 'sign_in_unchecked',
+} as const satisfies Record<
+  DaemonClaudeLoginProblem,
+  ClaudeWorkerSignInRefusedError['reason']
+>;
+
+/**
+ * The runner's policy in `daemon` custody: whether the worker's workspace may
+ * use Claude's own login, and the login itself, are read live when a worker is
+ * requested or retried and again when its launch starts; the route and the
+ * login file once more before the spawn. The policy's cached answer is never
+ * asked.
+ */
+function withLiveLogin(
+  options: Pick<DaemonClaudeWorkerRunnerOptions, 'policy' | 'claudeConfigDir'>,
+  login: DaemonSelfCustody['login'],
+): Partial<ClaudeWorkerRunnerPolicyPort> {
+  const passes = async (check: Promise<void>): Promise<boolean> => {
+    // The custody has reported why, in fixed text.
+    try {
+      await check;
+      return true;
+    } catch (error) {
+      throw new ClaudeWorkerSignInRefusedError(
+        REFUSED_FOR[claudeLoginProblemOf(error) ?? 'unchecked'],
+        claudeCustodyAdvice(error),
+      );
+    }
+  };
+  return {
+    ...options.policy,
+    requiresStagedWork: true,
+    ownerAtStage: (projectId, signal) => login.ownerAtStage(projectId, signal),
+    async recheckOwnerAfterSpawn(work, signal) {
+      await passes(login.recheckOwnerAfterSpawn(work, signal));
+    },
+    isSignedIn: (signal, work) =>
+      // The check reads the default Claude folder, not an overridden one.
+      options.claudeConfigDir === undefined
+        ? passes(login.requireWorker(work ?? {}, signal))
+        : Promise.reject(
+            new ClaudeWorkerSignInRefusedError('sign_in_unsupported'),
+          ),
+    isStillSignedIn: (signal, work) =>
+      passes(login.recheckWorker(work ?? {}, signal)),
+  };
+}
+
+/**
+ * The runner's policy: a live login check where the daemon has one, and
+ * workers off while the service holds the login, whatever that check allows.
+ */
+export function claudeWorkerPolicy(
+  options: Pick<
+    DaemonClaudeWorkerRunnerOptions,
+    'agentCustody' | 'selfCustody' | 'policy' | 'claudeConfigDir'
+  >,
+): Partial<ClaudeWorkerRunnerPolicyPort> {
+  const policy = options.selfCustody
+    ? withLiveLogin(options, options.selfCustody.login)
+    : (options.policy ?? {});
+  // Admission, dequeue and retries all consult this before sign-in.
+  return options.agentCustody === 'daemon'
+    ? {
+        ...policy,
+        isEnabled: (): Promise<boolean> => Promise.resolve(false),
+      }
+    : policy;
 }
 
 export function createDaemonClaudeWorkerRunner(
@@ -563,7 +650,7 @@ export function createDaemonClaudeWorkerRunner(
     ...(options.stopToolServerOnClose && {
       onAfterShutdown: stopLazyToolServer,
     }),
-    ...(options.policy && { policy: options.policy }),
+    policy: claudeWorkerPolicy(options),
     ...((options.allowedTranscriptRoots ||
       configDir.transcriptProjectsRoot !== undefined) && {
       allowedTranscriptRoots: [

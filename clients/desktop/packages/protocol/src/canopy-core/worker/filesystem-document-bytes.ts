@@ -125,3 +125,13 @@ export const WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS =
       requiredGrants: [WORKER_FILESYSTEM_GRANTS.read],
     }),
   });
+
+// This registry is not composed into CANOPY_QUERY_DEFINITIONS, so
+// CanopyQueryParams cannot name its operations; this type can.
+export type WorkerFilesystemDocumentBytesQueryName =
+  keyof typeof WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS;
+export type WorkerFilesystemDocumentBytesQueryParams<
+  K extends WorkerFilesystemDocumentBytesQueryName,
+> = z.output<
+  (typeof WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS)[K]['params']
+>;

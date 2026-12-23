@@ -34,9 +34,10 @@ export function ArchivedExecutionRow({
       type="button"
       data-testid={`archived-execution-row-${summary.id}`}
       onClick={() => onOpen(summary.id)}
-      presentation="archive-execution"
+      presentation="capability-trigger"
+      appearance={{ layout: 'stack' }}
     >
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex w-full min-w-0 items-center gap-2">
         <Badge {...pipelineStatusBadge(summary.status)} muted>
           {capitalizeFirstLetter(summary.status)}
         </Badge>

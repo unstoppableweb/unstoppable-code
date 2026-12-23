@@ -90,11 +90,11 @@ export const DEFAULT_CREDITS_CODEX_MODEL: CodexModel = 'gpt-6-luna';
 /** Preferred chat description model; see desktop-shared `defaultSummaryModel`. */
 export const DEFAULT_SUMMARY_MODEL: ChatModel = 'gpt-6-luna';
 export const DEFAULT_HANDOFF_SUMMARY_MODEL: ChatModel = 'haiku';
-/** Chat description default when the Codex model is not available (Sonnet 5.5). */
+/** Chat description default when the Codex model is not available (Sonnet 5.6). */
 export const DEFAULT_SUMMARY_FALLBACK_MODEL: ChatModel = 'sonnet';
 /** Preferred local memory model; see desktop-shared `defaultLocalMemoryModel`. */
 export const DEFAULT_LOCAL_MEMORY_MODEL: ChatModel = 'gpt-6.1-sol';
-/** Local memory default when the Codex model is not available (Opus 5.5). */
+/** Local memory default when the Codex model is not available (Opus 5.6). */
 export const DEFAULT_LOCAL_MEMORY_FALLBACK_MODEL: ChatModel =
   DEFAULT_CLAUDE_MODEL;
 export const DEFAULT_BRANCH_NAMING_MODEL: ChatModel = 'haiku';

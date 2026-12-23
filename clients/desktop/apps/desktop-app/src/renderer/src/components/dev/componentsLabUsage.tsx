@@ -90,18 +90,13 @@ export function UsageActionsSection(): JSX.Element {
             />
           </MenuSurface>
         </SpecimenCell>
-        <SpecimenCell label="UsageActionRow">
-          <MenuSurface role="presentation" padding="readout" className="w-64">
-            <UsageActionRow label="See detailed breakdown" onClick={noop} />
-          </MenuSurface>
-        </SpecimenCell>
-        <SpecimenCell label="UsageActionRow, footer band">
+        <SpecimenCell label="UsageActionRow, the popover's footer">
           <MenuSurface
             role="presentation"
             padding="none"
             className="w-64 overflow-hidden"
           >
-            <UsageActionRow label="Manage usage" onClick={noop} band />
+            <UsageActionRow label="See detailed breakdown" onClick={noop} />
           </MenuSurface>
         </SpecimenCell>
         <SpecimenCell label="UsageTextAction">

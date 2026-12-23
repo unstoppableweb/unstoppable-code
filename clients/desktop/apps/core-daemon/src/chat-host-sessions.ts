@@ -37,6 +37,7 @@ import {
   createDaemonChatResetHandler,
   type DaemonChatResetCheckoutsSeam,
 } from './chat-host-reset';
+import type { DaemonChatTurnRun } from './chat-turn-launch';
 
 /**
  * The daemon chat host's live session reads and controls (CAN-9199 B2-B):
@@ -100,11 +101,26 @@ export interface DaemonChatLiveSessions {
     readonly model: string | null;
     readonly providerType: string;
   }) => Promise<void>;
-  /** Applies an approval mode to a live session (`chat.set_approval_mode`). */
+  /**
+   * Applies an approval mode to a live session (`chat.set_approval_mode`).
+   * `lowering`: the chat's mode is about to be lowered, so a turn already
+   * stricter is left alone. `committed`: a lowered mode is saved, so the live
+   * turn is brought down to it, a turn already stricter is left alone, and a
+   * turn that cannot take it is stopped, never left looser.
+   */
   readonly setLiveApprovalMode?: (request: {
     readonly target: DaemonChatSessionTarget;
     readonly approvalMode: string;
+    readonly lowering?: true;
+    /** Includes the write and resync, even when the change fails. */
+    readonly changeSettled?: Promise<void>;
+    readonly committed?: true;
   }) => Promise<void>;
+  /**
+   * For a run just recorded accepted: applies a stricter mode the chat
+   * committed while the run was starting, as `committed` above.
+   */
+  readonly confirmLaunchedApproval?: (run: DaemonChatTurnRun) => Promise<void>;
   /** Applies committed settings fields to a live session. */
   readonly syncSettings?: (request: {
     readonly target: DaemonChatSessionTarget;
@@ -115,6 +131,12 @@ export interface DaemonChatLiveSessions {
 /** The transient-error retries of daemon-hosted turns. */
 export interface DaemonChatTransientRetries {
   readonly snapshot: () => readonly CoreChatTransientRetryEntry[];
+  /** An authorized Stop of a daemon-dispatched provider turn, never a dismissal. */
+  readonly stopDispatched?: (
+    target: DaemonChatSessionTarget,
+    expectedUserMessageId: string | undefined,
+    context: CanopyHandlerContext,
+  ) => Promise<boolean>;
   /** Cancels one chat's retry; true when one was scheduled. */
   readonly cancel?: (
     target: DaemonChatSessionTarget & { readonly reason: string },
@@ -161,7 +183,8 @@ function denied(message: string): CanopyOperationError {
   });
 }
 
-function isWorkflowScope(scope: ScopeKey): boolean {
+/** A workflow assistant or Pipeline Assistant chat scope: never retried. */
+export function isDaemonWorkflowChatScope(scope: ScopeKey): boolean {
   const worktree = scope.worktreeId.toLowerCase();
   return (
     scope.projectId.toLowerCase() === PIPELINE_EDITOR_PROJECT_ID ||
@@ -291,7 +314,7 @@ export function createDaemonChatSessionModule(
     } catch {
       throw canopyInvalidArgumentError('Invalid chat scope identifier.');
     }
-    if (isWorkflowScope(scope))
+    if (isDaemonWorkflowChatScope(scope))
       throw denied('Workflow assistant chats are not managed here.');
     return scope;
   };
@@ -452,7 +475,7 @@ export function createDaemonChatSessionModule(
             const scope = params.scope && scopeOf(params.scope);
             const entries = (options.transientRetry?.snapshot() ?? []).filter(
               (entry) =>
-                !isWorkflowScope(entry) &&
+                !isDaemonWorkflowChatScope(entry) &&
                 (!scope ||
                   (entry.projectId === scope.projectId &&
                     entry.worktreeId === scope.worktreeId)),
@@ -478,12 +501,24 @@ export function createDaemonChatSessionModule(
           options.getQueue()?.onTurnTerminal(target, 'cancelled');
           return { destroyed: destroyed === true };
         },
-        'core.chat.transientRetry.cancel': async (params, context) => ({
-          cancelled: await cancelRetry(
-            await admitWrite(params, context),
-            'banner-dismiss',
-          ),
-        }),
+        'core.chat.transientRetry.cancel': async (params, context) => {
+          const target = await admitWrite(params, context);
+          if (!params.stop)
+            return { cancelled: await cancelRetry(target, 'banner-dismiss') };
+          if (!context.caller.grants.includes('core.chat.write'))
+            throw denied('A chat write grant is required to stop a retry.');
+          const expected = params.stop.expectedUserMessageId;
+          if (expected !== undefined && !isValidId(expected))
+            throw canopyInvalidArgumentError(
+              'Invalid retry message identifier.',
+            );
+          const cancelled = await options.transientRetry?.stopDispatched?.(
+            target,
+            expected,
+            context,
+          );
+          return { cancelled: cancelled === true };
+        },
         'core.chat.resetToPoint': async (params, context) =>
           reset(params, await admitWrite(params, context), context),
       },

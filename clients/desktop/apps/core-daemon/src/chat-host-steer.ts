@@ -17,7 +17,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { ChatSteeringCapabilities } from '@canopy/protocol/remote-control/shell/input-delivery';
 import { parseLiveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
-import type { DaemonChatTurnAttempts } from './chat-turn-launch';
+import {
+  resolveLaunchPolicyOwners,
+  type DaemonChatTurnAttempts,
+} from './chat-turn-launch';
 
 type SteerQueued = NonNullable<ChatQueueServiceDependencies['steerQueued']>;
 type SteerTurns = Pick<CoreChatTurnRuns, 'steer' | 'steeringOf'>;
@@ -29,7 +32,10 @@ type SteerAnswer =
 export interface DaemonChatSteerOptions {
   readonly getRepository: () => ChatStateV2Repository | undefined;
   readonly getTurns: () => SteerTurns | undefined;
-  readonly attempts: Pick<DaemonChatTurnAttempts, 'running'>;
+  readonly attempts: Pick<
+    DaemonChatTurnAttempts,
+    'running' | 'ownerAtSend' | 'steerOwnerRevision'
+  >;
   readonly now?: () => number;
   readonly onError?: (error: unknown, context: string) => void;
 }
@@ -193,9 +199,28 @@ export function createDaemonChatSteer(
     const createdAt = now();
     const rowId = request.userMessageId;
     let epoch = 0;
+    const { ownerAtSend, steerOwnerRevision } = options.attempts;
+    // The full check can wait on Cloud and Git. Only local facts may be
+    // compared under the scope lease, which output and Stop also need.
+    const revision = async (): Promise<string | undefined> =>
+      steerOwnerRevision?.(scope.projectId);
+    const before = ownerAtSend && (await revision().catch(() => undefined));
+    if (
+      ownerAtSend &&
+      (await ownerAtSend(scope.projectId).catch(() => undefined))?.kind !==
+        'personal'
+    )
+      throw Object.assign(new Error(UNAVAILABLE), { fallback: 'ordinary' });
+    const requirePersonalWorkspace = async (): Promise<void> => {
+      if (
+        before === undefined ||
+        before !== (await revision().catch(() => undefined))
+      )
+        throw Object.assign(new Error(UNAVAILABLE), { fallback: 'ordinary' });
+    };
     const commit = await repository.transactWith(
       scope,
-      (current, _revision, transaction) => {
+      async (current, _revision, transaction) => {
         const tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === chatId && candidate.kind !== 'file',
         );
@@ -214,6 +239,22 @@ export function createDaemonChatSteer(
         );
         const bound =
           record?.queueEntryId === takenQueueId ? record : undefined;
+        if (ownerAtSend) {
+          if (
+            bound?.sentOwner?.kind !== 'personal' ||
+            resolveLaunchPolicyOwners(
+              scope.projectId,
+              tab,
+              true,
+              true,
+              bound.sentOwner,
+            ).some((owner) => owner === null || owner?.kind === 'organization')
+          )
+            throw Object.assign(new Error(UNAVAILABLE), {
+              fallback: 'ordinary',
+            });
+          await requirePersonalWorkspace();
+        }
         // Admitted or parked (never sent): stopped here, AQ-6 option (i).
         if (bound && bound.state !== 'admitted' && bound.state !== 'parked')
           throw new Error('This message already has a delivery attempt');
@@ -302,6 +343,9 @@ export function createDaemonChatSteer(
         mutationId: receipt.commandId,
         commandResult: receipt,
         chatIds: [chatId],
+        // The transaction holds the tab and attempt. Recheck the independent
+        // workspace selection after staging, immediately before publication.
+        ...(ownerAtSend && { preparePublish: requirePersonalWorkspace }),
         beforePublish: () => {
           // Unpaired, or the run moved on, before the claim: the row stays queued.
           assertChatPairingAuthorized(canCommit);
@@ -319,11 +363,17 @@ export function createDaemonChatSteer(
     if (!commit.applied) throw steeringUnavailable();
     claimed(); // The queue may restore the row only before this durable boundary.
     let answer: SteerAnswer = 'gone';
+    // A project link has no local revision to compare under the lease, so the
+    // owner is read in full once more, after the lease and before the handoff.
+    const personal =
+      !ownerAtSend ||
+      (await ownerAtSend(scope.projectId).catch(() => undefined))?.kind ===
+        'personal';
     try {
       // Never a handoff: the daemon worker refuses one.
       // CAN-9908 L2-B3a: authority lost since the claim: never handed off.
       const dispatched =
-        canCommit?.() === false
+        !personal || canCommit?.() === false
           ? null
           : await turns.steer(run.turnRunId, steer, attemptId);
       const parsed =

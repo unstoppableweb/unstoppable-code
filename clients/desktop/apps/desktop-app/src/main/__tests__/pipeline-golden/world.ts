@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { setRunStartRecoveryWaitForTests } from '@canopy/core-runtime/node/pipeline/store/install-journal';
+import { parseSharedItemSubscriptionBatch } from '@canopy/protocol/shared-item-subscriptions';
 import type {
   PipelinePackageManifestV1,
   PipelinePackageResource,
@@ -642,7 +643,19 @@ function installGoldenCloud(
       method === 'POST' &&
       url.pathname === '/api/v1/shared-item-subscriptions/batch'
     ) {
-      return Promise.resolve(routeCloudRequest(method, url, publicShares));
+      const batch =
+        typeof init?.body === 'string'
+          ? parseSharedItemSubscriptionBatch(JSON.parse(init.body))
+          : null;
+      if (!batch) return Promise.resolve(json(400, { error: 'Invalid batch' }));
+      const response = json(200, {
+        upserts: batch.upserts.map(() => ({ ok: true })),
+        removals: batch.removals.map(() => ({ ok: true })),
+      });
+      response.json = async function parseInJestRealm(): Promise<unknown> {
+        return JSON.parse(await response.text());
+      };
+      return Promise.resolve(response);
     }
     requests.push(`${method} ${url.pathname}${url.search}`);
     return Promise.resolve(routeCloudRequest(method, url, publicShares));

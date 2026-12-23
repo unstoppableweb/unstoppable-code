@@ -1,4 +1,7 @@
 import type { CodexSpeedCatalog } from '@canopy/execution-engine/types/codex-speed-capabilities';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 /**
  * One-window `chat.create_tab` (CAN-7907) driven end-to-end through the real
@@ -114,6 +117,35 @@ type RegisteredIpcHandler = (
 ) => unknown;
 
 const registeredHandlers = new Map<string, RegisteredIpcHandler>();
+// CAN-6995: this golden runs Electron main as the chat host: its chat
+// state, queue and command handlers behind a one-window session. The
+// compiled rows hand chats to core-daemon, where main builds none of them,
+// so the file runs on the in-process rows (the compiled rows less the two
+// chat writer rows), as chat-storage-newer-manifest does. Lazy: the hosting
+// module reads these rows while it loads.
+jest.mock('@canopy/core-runtime/storage', () => {
+  const actual = jest.requireActual<typeof StorageModule>(
+    '@canopy/core-runtime/storage',
+  );
+  let inProcess: readonly StorageOwnershipRow[] | undefined;
+  return {
+    __esModule: true,
+    ...actual,
+    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+      if (!inProcess) {
+        const chatWriters: ReadonlySet<string> = new Set(
+          jest.requireActual<typeof HostingModule>(
+            '@canopy/core-runtime/node/agent/hosting',
+          ).CHAT_STORAGE_WRITER_NAMESPACES,
+        );
+        inProcess = actual.STORAGE_OWNERSHIP.filter(
+          (row) => !chatWriters.has(row.id),
+        );
+      }
+      return inProcess;
+    },
+  };
+});
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (
     channel: string,

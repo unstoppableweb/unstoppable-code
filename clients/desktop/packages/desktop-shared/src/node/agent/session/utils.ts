@@ -30,6 +30,7 @@ import {
 import { readHelperUsage } from '@canopy/execution-engine/lib/helper-usage';
 import type { ThreadStartParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/ThreadStartParams';
 import { resolveCodexMockAppServerOverride } from '@canopy/execution-engine/node/e2e-mock-env';
+import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '@canopy/execution-engine/node/claude-session-title';
 import {
   claudeNativeMemoryOptions,
   codexNativeMemoryThreadConfig,
@@ -336,21 +337,22 @@ async function runBackgroundTextWorker(options: {
 
 /**
  * Merge an optional Claude-mock env override onto the base enhanced env for the
- * archive/handoff summary helpers. These helpers do not flow through
- * `resolveClaudeCompatibleInvocation`, so without this merge they would still
- * hit the real Anthropic endpoint under an E2E build. Pure (no gate, no
- * `process.env` read) so it is unit-testable directly — jest bakes
- * `__CANOPY_E2E__ === false`, so the gated call site that supplies `override`
- * can never run under jest.
+ * archive/handoff summary helpers, and turn off the CLI's session title request.
+ * These helpers do not flow through `resolveClaudeCompatibleInvocation`, so
+ * without this merge they would still hit the real Anthropic endpoint under an
+ * E2E build. Pure (no gate, no `process.env` read) so it is unit-testable
+ * directly — jest bakes `__CANOPY_E2E__ === false`, so the gated call site that
+ * supplies `override` can never run under jest.
  */
 export function buildSummaryHelperEnv(
   baseEnv: Record<string, string | undefined>,
   override: Record<string, string> | undefined,
 ): Record<string, string | undefined> {
-  if (!override) {
-    return baseEnv;
-  }
-  return { ...baseEnv, ...override };
+  return {
+    ...baseEnv,
+    ...override,
+    ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
+  };
 }
 
 function getObservabilityIngest(): DesktopExecutionObservabilityIngest {
@@ -697,7 +699,7 @@ async function generateChatSummaryWithClaude(
   userMessage: string,
   model: string,
   cwd: string,
-  thinkingLevel: ThinkingLevel,
+  requestedThinking: ThinkingLevel,
   workspaceId?: string,
   workOwner?: WorkOwner | null,
   observabilityTaskKey?: string,
@@ -713,6 +715,12 @@ async function generateChatSummaryWithClaude(
     ...(workOwner !== undefined ? { workOwner } : {}),
   });
   try {
+    const thinkingLevel = clampThinkingLevelForModel(
+      requestedThinking,
+      invocation.resolvedModel ?? model,
+      invocation.providerType,
+      invocation.aiCreditsRouted,
+    );
     if (observabilityTaskKey) {
       markObservedHelperTaskAiCreditsRouted(
         observabilityTaskKey,
@@ -803,6 +811,7 @@ async function generateChatSummaryWithClaude(
                   env: {
                     ...getEnhancedEnv({ environment }),
                     ...(invocation.envOverride ?? {}),
+                    ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
                   },
                   sandbox: {
                     ripgrep: {
@@ -1400,7 +1409,10 @@ ${conversationText}`;
                       pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
                       useOffMainSpawn: true,
                       env: displaced
-                        ? { ...displaced.env }
+                        ? {
+                            ...displaced.env,
+                            ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
+                          }
                         : buildSummaryHelperEnv(
                             getEnhancedEnv({
                               environment: resolveAgentEnvironment(

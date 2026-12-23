@@ -55,8 +55,6 @@ export function createRemoteControlApi(
       ipc.invoke(IPC_CHANNELS.remoteControlSetInventorySyncEnabled, enabled),
     openPairingWindow: () =>
       ipc.invoke(IPC_CHANNELS.remoteControlOpenPairingWindow),
-    closePairingWindow: () =>
-      ipc.invoke(IPC_CHANNELS.remoteControlClosePairingWindow),
     onPairingEvent: (listener) => {
       const handler = (
         _event: IpcRendererEvent,

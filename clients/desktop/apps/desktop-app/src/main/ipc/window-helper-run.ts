@@ -26,6 +26,7 @@ export interface WindowHelperRun {
 export type WindowHelperFailure =
   | 'cancelled'
   | 'timeout'
+  | 'policy_blocked'
   | 'no_access'
   | 'failed';
 
@@ -102,6 +103,9 @@ export async function runWindowHelper<R extends WindowHelperRun, T>(
   } catch (error) {
     if (run.cancelled) return 'cancelled';
     if (timedOut) return 'timeout';
+    // The daemon can see a newer policy than the window's initial check.
+    if (error instanceof Error && error.name === 'HelperPolicyBlockedError')
+      return 'policy_blocked';
     if (
       settleOnAbort &&
       !(error instanceof Error && error.name === 'HelperNoBillingSourceError')

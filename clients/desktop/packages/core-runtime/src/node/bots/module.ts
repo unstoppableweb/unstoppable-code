@@ -142,11 +142,16 @@ export interface CoreBotsModuleOptions {
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
   readonly platform?: NodeJS.Platform;
   readonly brandInternalName?: string;
+  /** Installed when the daemon owns chat storage. Also runs on exact replay. */
+  readonly writePrimaryTab?: (
+    botId: BotId,
+    primaryChatId: string,
+    assertCurrent: () => void,
+  ) => Promise<void>;
   /**
    * Optional post-create hook invoked after `core.bots.create` commits and
    * scaffolds the Bot home. In `core-daemon`, this calls back to Electron main
-   * via `hostRequests` (`owner.bots.provisionPrimary`) until chat moves to the
-   * daemon (Lane 2).
+   * via `owner.bots.provisionPrimary` for admission and the first Task.
    */
   readonly provisionPrimary?: (
     bot: BotRecord,
@@ -161,12 +166,30 @@ export interface CoreBotsModuleResult {
   readonly home: BotHomeService;
   readonly settings: BotSettingsStore;
   readonly emitEvent: (event: BotEventsItem) => void;
+  /**
+   * Hears each saved check-in setting (check-ins, active hours or
+   * suggestions per day), so the check-in timer re-arms. Returns an
+   * unsubscribe.
+   */
+  readonly onCheckInSettingsSaved: (
+    listener: (botId: BotId) => void,
+  ) => () => void;
 }
 
 export function createCoreBotsModule(
   options: CoreBotsModuleOptions,
 ): CoreBotsModuleResult {
   let stopped = false;
+  const checkInSettingsListeners = new Set<(botId: BotId) => void>();
+  const notifyCheckInSettingsSaved = (botId: BotId): void => {
+    for (const listener of checkInSettingsListeners) {
+      try {
+        listener(botId);
+      } catch {
+        // A listener never changes a save's outcome.
+      }
+    }
+  };
   const log =
     options.log ??
     ((message: string, error?: unknown): void => {
@@ -322,6 +345,9 @@ export function createCoreBotsModule(
               triggers: stored.triggers,
               answersTelegram: stored.answersTelegram,
               createdFromTemplate: stored.createdFromTemplate,
+              checkIns: stored.checkIns,
+              activeHours: stored.activeHours,
+              suggestionsPerDay: stored.suggestionsPerDay,
             };
           }),
         'core.bots.triggers.get': async (
@@ -446,23 +472,38 @@ export function createCoreBotsModule(
         ): Promise<BotResult> =>
           withBotErrors(async () => {
             await requireNotStopped();
+            const requireLiveBot = (): BotRecord => {
+              if (stopped || !options.isEnabled())
+                throw new BotRegistryError('experiment_off');
+              const current = store
+                .snapshot()
+                .find((bot) => bot.botId === params.botId);
+              if (
+                !current ||
+                current.deletedAt !== null ||
+                botArchiveLifecycle(current) === 'archived'
+              )
+                throw new BotRegistryError('unknown_bot');
+              return current;
+            };
             const record = await store.setPrimary(
               params.botId,
               params.expectedPrimaryRevision,
               params.primaryChatId,
+              requireLiveBot,
+            );
+            // The registry lock is released before chat I/O. Fence both the
+            // transaction build and publication against a later handoff.
+            await options.writePrimaryTab?.(
+              params.botId,
+              params.primaryChatId,
               (): void => {
-                // Checked under the registry lock, against the record the
-                // commit replaces: an archived custom Bot admits nothing
-                // (BOTS-56) and is not found, as Electron main's Bot effect
-                // admission answers.
-                const current = store
-                  .snapshot()
-                  .find((candidate) => candidate.botId === params.botId);
+                const current = requireLiveBot();
                 if (
-                  current !== undefined &&
-                  botArchiveLifecycle(current) === 'archived'
+                  current.primaryRevision !== record.primaryRevision ||
+                  current.primaryChatId !== params.primaryChatId
                 )
-                  throw new BotRegistryError('unknown_bot');
+                  throw new BotRegistryError('revision_conflict');
               },
             );
             return { bot: await visibility.projectVisible(record) };
@@ -634,6 +675,50 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
+              // Check-in settings. Nothing a Bot session reads changes, so
+              // no settings_changed; the check-in timer re-arms.
+              case 'checkIns':
+              case 'activeHours':
+              case 'suggestionsPerDay': {
+                try {
+                  const saved = await settings.update(
+                    params.botId,
+                    params.kind === 'checkIns'
+                      ? {
+                          checkInsChange: {
+                            ...(params.enabled === undefined
+                              ? {}
+                              : { enabled: params.enabled }),
+                            ...(params.dismissOffer === true
+                              ? { dismissOffer: true }
+                              : {}),
+                          },
+                        }
+                      : params.kind === 'activeHours'
+                        ? { activeHours: params.activeHours }
+                        : { suggestionsPerDay: params.suggestionsPerDay },
+                    { durable: true },
+                  );
+                  notifyCheckInSettingsSaved(params.botId);
+                  return params.kind === 'checkIns'
+                    ? { kind: 'checkIns', checkIns: saved.checkIns }
+                    : params.kind === 'activeHours'
+                      ? { kind: 'activeHours', activeHours: saved.activeHours }
+                      : {
+                          kind: 'suggestionsPerDay',
+                          suggestionsPerDay: saved.suggestionsPerDay,
+                        };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
               // CAN-10495: Answer Telegram messages. Nothing reads it yet.
               case 'answersTelegram': {
                 try {
@@ -732,5 +817,18 @@ export function createCoreBotsModule(
     },
   });
 
-  return { module, store, visibility, home, settings, emitEvent };
+  return {
+    module,
+    store,
+    visibility,
+    home,
+    settings,
+    emitEvent,
+    onCheckInSettingsSaved: (listener) => {
+      checkInSettingsListeners.add(listener);
+      return () => {
+        checkInSettingsListeners.delete(listener);
+      };
+    },
+  };
 }

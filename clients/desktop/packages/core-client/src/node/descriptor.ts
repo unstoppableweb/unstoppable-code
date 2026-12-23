@@ -60,6 +60,7 @@ export function parseCanopyRuntimeDescriptor(
     }),
     endpoint: { kind, path },
     protocolRange: { min, max },
+    ...(value.lifetime === 'service' && { lifetime: 'service' }),
   };
 }
 

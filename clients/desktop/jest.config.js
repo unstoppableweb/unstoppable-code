@@ -8,9 +8,9 @@ const { isCiEnvironment } = require('./scripts/lib/dev-script-safety.mjs');
 const config = {
   testEnvironment:
     '<rootDir>/apps/desktop-app/src/__tests__/jestFileScopedTimersEnvironment.ts',
-  // Local direct runs share the same cap as the checks scripts; CI keeps its default.
+  // Local direct runs share the same cap as the checks scripts; CI workflows set their own cap.
   ...(maxWorkers === undefined ? {} : { maxWorkers }),
-  // CI's Tests shards run up to six daemon-starting files at once on 8 vCPU,
+  // CI's Tests shards run up to four daemon-starting files at once on 8 vCPU,
   // where Jest's 5 s default is too short; local runs keep 5 s. A file's own
   // jest.setTimeout or a test's timeout argument still wins.
   ...(isCiEnvironment() ? { testTimeout: 15_000 } : {}),

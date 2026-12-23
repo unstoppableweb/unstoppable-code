@@ -6,6 +6,7 @@ import {
   CanopyOperationNameSchema,
   getCanopyNameDomain,
   getCanopyNamePlane,
+  isSinglyPlaneQualified,
   type CanopyGrantName,
   type CanopyPlane,
   type PlaneQualifiedName,
@@ -235,7 +236,7 @@ type RegistryDefinitionConstraint<
 };
 
 function assertDefinitionMatchesRegistry(
-  registryPlane: CanopyPlane,
+  plane: CanopyPlane | undefined,
   name: string,
   definition:
     | CanopyQueryDefinition
@@ -243,8 +244,11 @@ function assertDefinitionMatchesRegistry(
     | CanopyStreamDefinition,
   kind: 'query' | 'instruction' | 'stream',
 ): void {
-  const parsedName = CanopyOperationNameSchema.parse(name);
+  const parsedName = isSinglyPlaneQualified(name)
+    ? name
+    : CanopyOperationNameSchema.parse(name);
   const namePlane = getCanopyNamePlane(parsedName);
+  const registryPlane = plane ?? namePlane;
   if (namePlane !== registryPlane || definition.plane !== registryPlane) {
     throw new Error(
       `${kind} ${name} plane metadata must match its ${registryPlane} registry`,
@@ -290,7 +294,9 @@ function assertDefinitionMatchesRegistry(
     throw new Error(`${kind} ${name} placement disagrees with its plane`);
   }
   for (const grant of definition.requiredGrants) {
-    const parsedGrant = CanopyGrantNameSchema.parse(grant);
+    const parsedGrant = isSinglyPlaneQualified(grant)
+      ? grant
+      : CanopyGrantNameSchema.parse(grant);
     if (getCanopyNamePlane(parsedGrant) !== registryPlane) {
       throw new Error(
         `${kind} ${name} requires a grant owned by another plane`,
@@ -357,10 +363,7 @@ export function composeCanopyQueryRegistries(
       if (Object.prototype.hasOwnProperty.call(composed, name)) {
         throw new Error(`Duplicate Canopy query definition: ${name}`);
       }
-      const namePlane = getCanopyNamePlane(
-        CanopyOperationNameSchema.parse(name),
-      );
-      assertDefinitionMatchesRegistry(namePlane, name, definition, 'query');
+      assertDefinitionMatchesRegistry(undefined, name, definition, 'query');
       composed[name] = definition;
     }
   }
@@ -403,7 +406,7 @@ export function composeCanopyInstructionRegistries(
       if (Object.prototype.hasOwnProperty.call(composed, name))
         throw new Error(`Duplicate Canopy instruction definition: ${name}`);
       assertDefinitionMatchesRegistry(
-        getCanopyNamePlane(CanopyOperationNameSchema.parse(name)),
+        undefined,
         name,
         definition,
         'instruction',
@@ -424,12 +427,7 @@ export function composeCanopyStreamRegistries(
     for (const [name, definition] of Object.entries(registry)) {
       if (Object.prototype.hasOwnProperty.call(composed, name))
         throw new Error(`Duplicate Canopy stream definition: ${name}`);
-      assertDefinitionMatchesRegistry(
-        getCanopyNamePlane(CanopyOperationNameSchema.parse(name)),
-        name,
-        definition,
-        'stream',
-      );
+      assertDefinitionMatchesRegistry(undefined, name, definition, 'stream');
       composed[name] = definition;
     }
   return composed;

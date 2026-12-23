@@ -48,6 +48,8 @@ import {
   type PipelineNativeGrantSeed,
   type PipelineNewChatSeed,
 } from './send-orchestration';
+import { noteSenderContentShared } from './sender-lineage';
+import { ContentLineageUnavailableError } from '../agent-secrets/content-lineage';
 import type {
   AgentSenderRuntimeSource,
   PipelineSenderSource,
@@ -190,6 +192,8 @@ export async function dispatchAgentChatCreation(
   context: AgentChatSendContext,
 ): Promise<CreatedTaskChatReceipt> {
   try {
+    // Its title and first message carry the creator's content (CAN-10777).
+    await noteSenderContentShared(context.caller);
     let createdBy: TaskCreator | undefined;
     const ownTab = await routesOwnTaskToPrimaryScope(action, context);
     const receipt = await create(
@@ -241,6 +245,9 @@ export async function dispatchAgentChatCreation(
       throw new AgentChatSendError(error.code, error.message, error);
     if (error instanceof ChatSendCommitRefusedError) throw error;
     if (error instanceof AgentChatSendError) throw error;
+    // Refused before anything was created.
+    if (error instanceof ContentLineageUnavailableError)
+      throw new AgentChatSendError('policy_blocked', error.message, error);
     logMainProcessWarn('[agent-create] Creation failed unexpectedly:', error);
     // Entry, chat and send are separate durable commits. Do not suggest retrying
     // a send whose acknowledgement may have been lost.
@@ -278,6 +285,34 @@ async function agentPluginRefusal(
   return savable
     ? `${because}, as an agent wrote this workflow or started this run. To make it yours, edit the workflow's steps, save them and run it yourself.`
     : `${because}, as an agent started this run. To choose plugins, run the workflow yourself.`;
+}
+
+/** CAN-5727: the sign-in a creation seed's billing dead end names, if any. */
+function seedSignInProvider(
+  seed: object,
+): 'claude' | 'codex' | 'either' | undefined {
+  const provider: unknown = Reflect.get(seed, 'signInProvider');
+  return provider === 'claude' || provider === 'codex' || provider === 'either'
+    ? provider
+    : undefined;
+}
+
+/** CAN-5727: notes a confirmed credits dead end for a workflow's new chat. */
+async function noteDefaultLaneCreditsRefusal(
+  projectId: string,
+  userMessageId: string,
+  signInProvider: 'claude' | 'codex' | 'either' | undefined,
+): Promise<void> {
+  const [{ confirmDefaultLaneCreditsRefusal }, { noteSendCreditsRefusal }] =
+    await Promise.all([
+      import('../lib/default-model-lane-resolver'),
+      import('../lib/send-billing-refusal'),
+    ]);
+  const credits = await confirmDefaultLaneCreditsRefusal(
+    projectId,
+    signInProvider,
+  ).catch(() => undefined);
+  if (credits !== undefined) noteSendCreditsRefusal(userMessageId, credits);
 }
 
 /**
@@ -890,11 +925,25 @@ async function create(
               unattended,
               action.initialMessage !== undefined,
             );
-        if ('noDispatchableModel' in defaults)
+        if ('noDispatchableModel' in defaults) {
+          // CAN-5727: a workflow send's new chat refused because its AI
+          // Credits ran out is noted under the message it would have sent,
+          // as the send preflight notes it, so the step reads it back.
+          const userMessageId = context.fixedIds?.userMessageId;
+          if (
+            userMessageId !== undefined &&
+            defaults.noDispatchableModel === 'billing-lane'
+          )
+            await noteDefaultLaneCreditsRefusal(
+              projectId,
+              userMessageId,
+              seedSignInProvider(defaults),
+            );
           throw new AgentChatSendError(
             'target_not_ready',
             'No model is available for a new chat.',
           );
+        }
         // The provider follows the resolved model; a seed cannot split them.
         if (
           newChatSeed?.providerType !== undefined &&

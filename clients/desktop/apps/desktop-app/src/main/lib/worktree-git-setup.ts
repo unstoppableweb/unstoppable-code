@@ -77,6 +77,20 @@ export function settleWorktreeGitSetup(
 }
 
 /**
+ * Whether the worktree's Git setup is still undecided, such as a deferred
+ * create that stopped at needs-repair. A repair that settles it is the
+ * setup's readiness decision, even when the call that completed the create
+ * lost its answer (CAN-10720).
+ */
+export function isWorktreeGitSetupPending(
+  workspaceId: string,
+  worktreeId: string,
+): boolean {
+  const setup = setups.get(setupKey(workspaceId, worktreeId));
+  return setup !== undefined && setup.settled === undefined;
+}
+
+/**
  * The outcome of a worktree's Git setup that something must wait for
  * without ending it, such as a terminal launch that a send may follow.
  * Unlike {@link claimWorktreeGitSetup} it leaves a failed or cancelled

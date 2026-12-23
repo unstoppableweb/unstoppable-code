@@ -302,6 +302,15 @@ export interface ChatStateTransactionContext {
    */
   readonly turnLaunchAttempts?: ChatTurnLaunchAttemptsView;
   /**
+   * Runs `effect` once this transaction has marked the approval-state changes
+   * of its own mutations, still inside the transaction and before its commit
+   * (CAN-9909 m2). A launch attempt minted here records its admitted revision
+   * through it, so a send that changes approval state in its own commit is
+   * checked against the revision that commit leaves. Absent in repositories
+   * that mark no approval state.
+   */
+  afterApprovalStateMarks?(effect: () => void): void;
+  /**
    * Format 4 scopes only; absent otherwise and in older repositories. Lets
    * ingest publish a final body from chunks inside the transaction, under its
    * rollback, instead of building the whole body string.

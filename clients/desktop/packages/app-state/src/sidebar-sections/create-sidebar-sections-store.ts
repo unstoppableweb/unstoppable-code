@@ -66,6 +66,11 @@ export interface SidebarSectionsStore extends StoreApi<SidebarSectionsState> {
   setProjectVisible(projectLocalId: string, visible: boolean): Promise<boolean>;
   /** The sections' order and the ones hidden, as Customize sidebar saves it. */
   setLayout(layout: SidebarSectionLayout): Promise<boolean>;
+  /** Manual cross-folder order for hoisted pinned chats in a scoping context. */
+  setPinnedChatOrder(
+    contextKey: string,
+    order: readonly string[],
+  ): Promise<boolean>;
   /** The Bot ids in the order the person dragged them into (CAN-10632). */
   setBotOrder(order: readonly string[]): Promise<boolean>;
   setPage(key: string, limit: number): void;
@@ -162,6 +167,8 @@ export function createSidebarSectionsStore(
     setProjectVisible: (projectLocalId, visible) =>
       write({ kind: 'project-visibility', projectLocalId, value: visible }),
     setLayout: (layout) => write({ kind: 'layout', value: layout }),
+    setPinnedChatOrder: (contextKey, order) =>
+      write({ kind: 'pinned-chat-order', contextKey, value: order }),
     setBotOrder: (order) => write({ kind: 'bot-order', value: order }),
     setPage: (key, limit): void => {
       const pages = state.getState().pages;

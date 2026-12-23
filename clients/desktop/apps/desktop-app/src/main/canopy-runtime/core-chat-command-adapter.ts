@@ -135,6 +135,7 @@ export function capturedArchiveHost(params: {
   )
     return undefined;
   switch (request.command.type) {
+    case 'chat.archive_tab':
     case 'chat.restore_archive':
     case 'chat.mark_archive_read':
     case 'chat.mark_all_archives_read':
@@ -204,7 +205,7 @@ export function setChatLifecycleDaemonProbe(
 }
 
 /**
- * Whether this legacy command would go to core-daemon: a create or update
+ * Whether this legacy lifecycle command would go to core-daemon: a command
  * the installed route sends there, without trusted execution options, the
  * settings host or a host file path.
  */
@@ -228,6 +229,7 @@ function legacyCommandRoutesToDaemon(
     (route.instruction !== 'core.chat.create' &&
       route.instruction !== 'core.chat.update' &&
       route.instruction !== 'core.chat.archive' &&
+      route.instruction !== 'core.chat.delete' &&
       route.instruction !== 'core.chat.fork') ||
     options.throughSettingsHost === true ||
     hasMainOnlyExecutionOptions ||
@@ -803,7 +805,7 @@ export async function dispatchTrustedChatCommand(
   );
 }
 
-async function withChatCommandAdmission(
+export async function withChatCommandAdmission(
   projectId: string,
   worktreeId: string,
   run: (release: () => void) => Promise<ChatCommandResult>,

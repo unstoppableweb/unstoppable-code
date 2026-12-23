@@ -2264,6 +2264,11 @@ export interface SessionDiagnosticRecord {
   emptyCompletionTurnUserMessageId?: string;
   /** Provider-reported elapsed time, when available. */
   emptyCompletionDurationMs?: number;
+  /**
+   * `empty_turn_completion` only: the chat recorded the empty end as a normal
+   * completion because background input started the turn (CAN-10314).
+   */
+  emptyCompletionSuppressed?: 'background_input';
   chatStorageKind?:
     | 'journal_loaded'
     | 'journal_growth'

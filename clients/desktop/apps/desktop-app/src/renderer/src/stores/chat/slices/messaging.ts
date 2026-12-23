@@ -146,6 +146,7 @@ import { isCoworkChatTarget } from '@/lib/cowork';
 import { closeOpenToolUseBlocks, completeTurnTimer } from '../event-transforms';
 import { isCodexMissingRolloutResumeError } from '../turn-events';
 import { getRecoverableLastUserMessage } from '../messages';
+import { staleSessionTabPatch } from '../stale-session-detection';
 import { toPersistedTab } from '../persisted-tabs';
 import { isRetiredPlanChatScope } from '../plan-explore-registry';
 import { RETIRED_PLAN_CHAT_MESSAGE } from '@canopy/desktop-shared/lib/retired-chat-scopes';
@@ -3848,6 +3849,8 @@ export const createMessagingSlice: StateCreator<
       const errorMessage = extractIpcErrorMessage(err);
       const failedAt = Date.now();
       tagStatusWrite(chatId, 'send');
+      // A Primary chat whose thread is gone recovers in place (CAN-10866).
+      let forgetsPrimaryResume = false;
       set((state) => {
         const wc2 = state.worktreeChats[key];
         if (!wc2) return state;
@@ -3890,18 +3893,13 @@ export const createMessagingSlice: StateCreator<
               ? getRecoverableLastUserMessage(completedMessages)
               : null;
           if (staleSessionInfo) {
+            forgetsPrimaryResume = t.role === 'primary';
             const failedTab = {
               ...t,
               status: 'error' as const,
               error: errorMessage,
               messages: [...completedMessages, visibleErrorMessage],
-              sdkSessionId: undefined,
-              claudeForkSessionOnNextSend: undefined,
-              staleSessionDetected: staleSessionInfo,
-              staleSessionResumeId: t.sdkSessionId,
-              lastTurnWasResumeAttempt: undefined,
-              cancelRequestedByUser: undefined,
-              readOnly: true,
+              ...staleSessionTabPatch(t, staleSessionInfo),
             };
             if (startsNewTrackedChat) {
               delete failedTab.newChatStartedWatcherFiredAt;
@@ -3927,6 +3925,19 @@ export const createMessagingSlice: StateCreator<
           worktreeChats: { ...state.worktreeChats, [key]: updated },
         };
       });
+      if (
+        forgetsPrimaryResume &&
+        isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
+      )
+        void get().dispatchChatCommand(
+          sel,
+          {
+            type: 'chat.patch_tab_settings',
+            tabId: chatId,
+            patch: { sdkSessionId: null },
+          },
+          { quietIfUnavailable: true },
+        );
       // A refusal the composer could not take back has already told it.
       if (!cancelledSendNotified) options?.onDispatchRejected?.(refusedSend);
       if (options?.throwOnDispatchFailure === true) {

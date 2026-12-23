@@ -5,6 +5,11 @@ import type {
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotTriggersGetResult } from '@canopy/protocol/canopy-core';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import type {
+  BotActiveHours,
+  BotCheckInsSetting,
+  BotSuggestionsPerDay,
+} from '@canopy/protocol/canopy-core';
 import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
 import type {
   BotJobSuggestionRequest,
@@ -541,6 +546,12 @@ export interface BotSettingsView {
    * (its trigger suggestions show in the Triggers tab), or `null`.
    */
   createdFromTemplate: BotTemplateProvenance | null;
+  /** Whether the Bot checks in on due work, and when Not now was chosen. */
+  checkIns: BotCheckInsSetting;
+  /** When the Bot may check in or suggest; `null` is any time. */
+  activeHours: BotActiveHours | null;
+  /** Unprompted suggestions a check-in may offer per rolling 24 hours. */
+  suggestionsPerDay: BotSuggestionsPerDay;
 }
 
 /**
@@ -600,6 +611,24 @@ export type BotSettingsSaveRequest =
   /** CAN-10495: Answer Telegram messages. */
   | { botId: string; kind: 'answersTelegram'; answersTelegram: boolean }
   /**
+   * Check-ins on or off, or Not now on the chat's offer. These three kinds
+   * apply to the Orchestrator too.
+   */
+  | {
+      botId: string;
+      kind: 'checkIns';
+      enabled?: boolean;
+      dismissOffer?: true;
+      /** Where the person changed it, for telemetry only. */
+      surface?: 'chat_card' | 'item' | 'settings';
+    }
+  | { botId: string; kind: 'activeHours'; activeHours: BotActiveHours | null }
+  | {
+      botId: string;
+      kind: 'suggestionsPerDay';
+      suggestionsPerDay: BotSuggestionsPerDay;
+    }
+  /**
    * CAN-10682: pause (Hide and pause) or resume the Bot's routines and
    * triggers. Idempotent.
    */
@@ -624,6 +653,9 @@ export type BotSettingsSaveResponse =
   /** CAN-10216: every trigger as saved. */
   | { kind: 'triggers'; triggers: BotTriggerSettings }
   | { kind: 'answersTelegram'; answersTelegram: boolean }
+  | { kind: 'checkIns'; checkIns: BotCheckInsSetting }
+  | { kind: 'activeHours'; activeHours: BotActiveHours | null }
+  | { kind: 'suggestionsPerDay'; suggestionsPerDay: BotSuggestionsPerDay }
   /** CAN-10682: every paused Bot after a pause or resume. */
   | { kind: 'paused'; paused: PausedBotView[] }
   /**

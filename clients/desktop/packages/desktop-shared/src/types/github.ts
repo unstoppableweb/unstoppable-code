@@ -1,3 +1,4 @@
+import type { PullRequestActivity } from '@canopy/protocol/pull-requests';
 import type { RemoteControlPullRequestCheckExecutionState } from '@canopy/protocol/remote-control/shell';
 import type {
   PrMergeQueueCursor,
@@ -185,7 +186,7 @@ export interface GitHubMergeQueueResponse {
   queue: GitHubMergeQueueView | null;
 }
 
-export interface PrStatusData {
+export interface PrStatusData extends PullRequestActivity {
   prNumber: number;
   prUrl: string;
   /** Exact PR head commit SHA returned by GitHub when this status was verified. */
@@ -429,6 +430,12 @@ export interface GenerateCommitMessagesResponse extends GitActionOperationRespon
 }
 
 export interface CommitAndPushRequest extends GitActionOperationRequest {
+  /**
+   * CAN-10712: false when a Bot turn the person didn't start asked for this
+   * git action. A chat it starts (rebase resolution, merge queue) is created
+   * without coming forward. Absent = today's behaviour.
+   */
+  activateChat?: false;
   /** Reviewed commits made as preparation for a PR retain their parent flow. */
   telemetryFlow?: 'pull_request';
   /** Original distinct target count retained across scoped retries; analytics only. */
@@ -540,6 +547,12 @@ export interface PushOnlyResponse extends GitActionOperationResponse {
 export interface WorktreePullRequest extends GitActionOperationRequest {
   projectId: string;
   worktreeId: string;
+  /**
+   * CAN-10712: false when a Bot turn the person didn't start asked for this
+   * git action. A chat it starts (rebase resolution, merge queue) is created
+   * without coming forward. Absent = today's behaviour.
+   */
+  activateChat?: false;
 }
 
 export interface PullRepoResult {
@@ -808,6 +821,7 @@ export interface SplitPrPlanResponse {
  * of a duplicated union that can drift.
  */
 export type SplitPrPlanRefusalCode =
+  | 'service_login'
   | 'multi_repo_unsupported'
   | 'no_open_pr'
   | 'fork_pr_unsupported'
@@ -1266,6 +1280,12 @@ export interface UpdatePrBaseBranchResponse {
 export type PrMergeMethod = 'merge' | 'squash' | 'rebase';
 
 export interface MergePrRequest extends GitActionOperationRequest {
+  /**
+   * CAN-10712: false when a Bot turn the person didn't start asked for this
+   * git action. A chat it starts (rebase resolution, merge queue) is created
+   * without coming forward. Absent = today's behaviour.
+   */
+  activateChat?: false;
   /** Analytics attribution only; never grants permission. Main defaults to manual. */
   source?: 'manual' | 'chat';
   projectId: string;

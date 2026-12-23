@@ -9,6 +9,13 @@ import { dataRoot, previousDataDir } from './fixtures/work-entry-registry-root';
  */
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { AGENT_HOST_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
+import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { readRemoteBackgroundService } from '@canopy/protocol/remote-control/shell/background-service';
+import { BackgroundServiceNotice } from '@canopy/ui-shared/components';
+import type * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import type * as DaemonOwner from '../../canopy-runtime/electron-daemon-owner';
 import type * as CoreClient from '@canopy/core-client';
 import type * as Protocol from '@canopy/protocol/canopy-core';
@@ -25,7 +32,6 @@ import {
 import { getWorkspacesRootDir } from '../paths';
 import { registerWorkEntryLifecycleDaemonRouteSuite } from './work-entry-lifecycle-daemon-route-suite';
 import { registerPersonalUpgradeConversionDaemonRouteSuite } from './personal-upgrade-conversion-daemon-route-suite';
-import { registerArchiveDeleteDaemonRouteSuite } from './archive-delete-daemon-route-suite';
 import { registerWorkspaceBoundCreateRouteSuite } from './daemon-workspace-bound-create-route-suite';
 
 const mockOwnerConnection = jest.fn(
@@ -130,6 +136,7 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
   };
   let mockNow = 1_000_000;
   const mockSleeps: number[] = [];
+  let mockLeasedSession: { client: unknown } | undefined;
 
   let owner: typeof DaemonOwner;
   let CanopyClientError: typeof CoreClient.CanopyClientError;
@@ -174,13 +181,24 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
         ...jest.requireActual<object>(
           '../../canopy-runtime/electron-daemon-connection',
         ),
+        // As the real service, one leased session serves every read until
+        // it fails. CAN-6995: under the compiled rows the owner session also
+        // opens the agent helper channel, which reads the session again.
         createElectronDaemonConnectionService: (options: {
           attach: (signal: AbortSignal) => Promise<unknown>;
         }): unknown => ({
-          get: async (): Promise<unknown> => ({
-            client: await options.attach(new AbortController().signal),
-          }),
-          dispose: (): Promise<void> => Promise.resolve(),
+          get: async (): Promise<unknown> => {
+            if (mockLeasedSession) return mockLeasedSession;
+            const session = {
+              client: await options.attach(new AbortController().signal),
+            };
+            mockLeasedSession = session;
+            return session;
+          },
+          dispose: (): Promise<void> => {
+            mockLeasedSession = undefined;
+            return Promise.resolve();
+          },
         }),
       }));
       owner = jest.requireActual<typeof DaemonOwner>(
@@ -212,6 +230,7 @@ describe('Electron daemon owner takeover (CAN-6986)', () => {
 
   beforeEach(() => {
     mockSleeps.length = 0;
+    mockLeasedSession = undefined;
     dateNow = jest.spyOn(Date, 'now').mockImplementation(() => mockNow);
     mockIsSpawnedDaemon.mockReset();
     mockOwnerConnect.mockReset().mockResolvedValue(ownerClient);
@@ -393,6 +412,10 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
   let streamClosed = false;
   // The worker's advertised `worker.agent.hostRequests` revision (QR-4).
   let hostRequestsRevision: number | undefined = 2;
+  // Who answers the daemon's agent requests, by its handshake (CAN-10760).
+  let agentCustody: 'desktop' | 'daemon' | undefined;
+  let leaseAbort: AbortController;
+  let daemonEpoch: string;
   let openParams: unknown;
 
   const ISOLATED = [
@@ -449,12 +472,18 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
     onFrame = undefined;
     streamClosed = false;
     hostRequestsRevision = 2;
+    agentCustody = undefined;
+    daemonEpoch = 'first';
+    leaseAbort = new AbortController();
     openParams = undefined;
     mockAppIsPackaged = true;
     clientAbort = new AbortController();
 
     const fakeOwnerClient = {
       signal: clientAbort.signal,
+      get runtime(): { agentCustody?: string } {
+        return agentCustody === undefined ? {} : { agentCustody };
+      },
       get manifest(): { schemaRevisions: ReadonlyMap<string, number> } {
         return {
           schemaRevisions: new Map(
@@ -500,7 +529,12 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
       owner: {
         isSpawnedDaemon: (): Promise<boolean> => Promise.resolve(true),
         hasSpawned: (): boolean => true,
-        connect: (): Promise<unknown> => Promise.resolve(fakeOwnerClient),
+        connect: (): Promise<unknown> =>
+          Promise.resolve({
+            ...fakeOwnerClient,
+            signal: clientAbort.signal,
+            identity: { runtimeId: 'daemon', daemonEpoch },
+          }),
       },
     };
 
@@ -531,6 +565,7 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
           attach: (signal: AbortSignal) => Promise<unknown>;
         }): unknown => ({
           get: async (): Promise<unknown> => ({
+            signal: leaseAbort.signal,
             client: await options.attach(new AbortController().signal),
           }),
           dispose: (): Promise<void> => Promise.resolve(),
@@ -917,6 +952,214 @@ describe('Electron daemon agent owner settlement (CAN-9909 PR 7a)', () => {
     // No tool input crossed into a log line or an answer.
     expect(JSON.stringify(mockRespond.mock.calls)).not.toContain('rm -rf');
   });
+
+  it('opens no agent request channel on a daemon in daemon custody, says so, and refuses a helper with its reason (CAN-10760)', async () => {
+    const seen: boolean[] = [];
+    const stop = owner.onDaemonSelfCustodyChanged((self) => seen.push(self));
+    agentCustody = 'daemon';
+    // The daemon would refuse the subscription; it is never asked.
+    await expect(
+      owner.ensureDaemonAgentOwnerSettlement(() => true),
+    ).resolves.toBeUndefined();
+    expect(onFrame).toBeUndefined();
+    expect(openParams).toBeUndefined();
+    expect(seen).toEqual([false, true]);
+    await expect(
+      owner.ensureDaemonAgentOwnerSettlement(() => true, { forHelper: true }),
+    ).rejects.toMatchObject({
+      name: 'DaemonSelfCustodyHelperError',
+      message: expect.stringContaining(
+        'while the background service runs on its own',
+      ) as string,
+    });
+    // Every other owner call still works: the claim itself is unaffected.
+    await expect(owner.getDaemonPipelineOwnerClient()).resolves.toBeDefined();
+    stop();
+  });
+
+  it('clears only the current custody notice and resets dismissal on a different daemon', async () => {
+    const { createElectronDaemonHealth } = jest.requireActual<
+      typeof DaemonHealth
+    >('../../canopy-runtime/electron-daemon-health');
+    const health = createElectronDaemonHealth({
+      warn: () => undefined,
+      info: () => undefined,
+    });
+    const stop = owner.onDaemonSelfCustodyChanged((own, id) =>
+      health.noteOwnLogin(own, id, 'daemon', 'linux'),
+    );
+    const { JSDOM } = await import('jsdom');
+    const dom = new JSDOM('<div id="root"></div>');
+    const globals = {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+    };
+    const saved = Object.keys(globals).map(
+      (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+    );
+    for (const [key, value] of Object.entries(globals))
+      Object.defineProperty(globalThis, key, { configurable: true, value });
+    try {
+      const { createRoot } = await import('react-dom/client');
+      const { flushSync } = await import('react-dom');
+      const container = dom.window.document.getElementById('root');
+      if (!container) throw new Error('Missing container');
+      const root = createRoot(container);
+      const show = (): void => {
+        const status = readRemoteBackgroundService(health.getStatus());
+        flushSync(() =>
+          root.render(
+            createElement(BackgroundServiceNotice, status ? { status } : {}),
+          ),
+        );
+      };
+      const dismiss = (): HTMLButtonElement | null =>
+        container.querySelector(
+          'button[aria-label="Dismiss Claude login notice"]',
+        );
+      try {
+        agentCustody = 'daemon';
+        await owner.getDaemonOwnerSession();
+        const first = health.getStatus().chatNoticeId;
+        expect(first).toBeDefined();
+        show();
+        expect(dismiss()).not.toBeNull();
+        flushSync(() => dismiss()?.click());
+        expect(dismiss()).toBeNull();
+        const oldLease = leaseAbort;
+        clientAbort.abort();
+        expect(health.getStatus().ownLogin).toBeUndefined();
+        show();
+        clientAbort = new AbortController();
+        leaseAbort = new AbortController();
+        await owner.getDaemonOwnerSession();
+        expect(health.getStatus().chatNoticeId).toBe(first);
+        show();
+        expect(dismiss()).toBeNull();
+        clientAbort.abort();
+        // Remote snapshots can coalesce the loss and the next handshake.
+        clientAbort = new AbortController();
+        leaseAbort = new AbortController();
+        daemonEpoch = 'second';
+        await owner.getDaemonOwnerSession();
+        expect(health.getStatus().chatNoticeId).not.toBe(first);
+        oldLease.abort();
+        show();
+        expect(dismiss()).not.toBeNull();
+        leaseAbort.abort();
+        expect(health.getStatus().ownLogin).toBeUndefined();
+        leaseAbort = new AbortController();
+        await owner.getDaemonOwnerSession();
+        expect(health.getStatus().ownLogin).toBe(true);
+        agentCustody = 'desktop';
+        await owner.getDaemonOwnerSession();
+        show();
+        expect(dismiss()).toBeNull();
+      } finally {
+        flushSync(() => root.unmount());
+        // React queues its last work with setImmediate; let it run while
+        // `window` still exists.
+        for (let turn = 0; turn < 3; turn++)
+          await new Promise((resolve) => setImmediate(resolve));
+      }
+    } finally {
+      stop();
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+      dom.window.close();
+    }
+  });
+
+  it("tells the person whose login a claimed service's chats use, here and on a paired device (CAN-10760)", () => {
+    const { createElectronDaemonHealth } = jest.requireActual<
+      typeof DaemonHealth
+    >('../../canopy-runtime/electron-daemon-health');
+    const health = createElectronDaemonHealth({
+      warn: () => undefined,
+      info: () => undefined,
+    });
+    const statuses: unknown[] = [];
+    health.onStatusChanged((status) => statuses.push(status));
+    const shown = (onRetry?: () => Promise<void>): string =>
+      renderToStaticMarkup(
+        createElement(BackgroundServiceNotice, {
+          status: health.getStatus(),
+          ...(onRetry && { onRetry }),
+        }),
+      );
+    expect(shown()).not.toContain('own-login-notice');
+    const route = selectAgentHostRoute(
+      AGENT_HOST_NAMESPACES.map((id) => ({
+        id,
+        transitionOwner: 'daemon' as const,
+        currentWriters: ['daemon' as const],
+        schemaVersion: 1,
+        backupPolicy: 'none' as const,
+      })),
+    );
+    expect(route).toBe('daemon');
+    health.noteOwnLogin(true, undefined, route, 'linux');
+    health.noteOwnLogin(true, undefined, route, 'linux');
+    expect(statuses).toHaveLength(1);
+    // Advisory: the service is reached, and nothing is held back.
+    expect(health.getStatus()).toMatchObject({ state: 'ok', ownLogin: true });
+    expect(health.isLatched()).toBe(false);
+    expect(shown(() => Promise.resolve())).toContain(
+      'Claude login on this computer',
+    );
+    expect(shown()).toContain('Claude login on that computer');
+    // It travels to a paired device, which drops anything but `true`.
+    expect(readRemoteBackgroundService(health.getStatus())).toMatchObject({
+      ownLogin: true,
+    });
+    expect(
+      readRemoteBackgroundService({ ...health.getStatus(), ownLogin: 'yes' }),
+    ).toBeUndefined();
+    for (const platform of ['darwin', 'win32'] as const) {
+      health.noteOwnLogin(true, undefined, route, platform);
+      const paired = readRemoteBackgroundService(health.getStatus());
+      expect(paired).toMatchObject({ serviceChatsUnavailable: true });
+      if (!paired) throw new Error('Missing paired status');
+      const local = shown(() => Promise.resolve());
+      const remote = renderToStaticMarkup(
+        createElement(BackgroundServiceNotice, { status: paired }),
+      );
+      expect(local).toContain('on this computer');
+      expect(remote).toContain('on the paired computer');
+      for (const markup of [local, remote]) {
+        expect(markup).toContain('Claude chats are unavailable');
+        expect(markup).not.toContain('Claude login');
+      }
+    }
+    // A helpers-only service never speaks for the app's own chat route.
+    health.noteOwnLogin(true);
+    expect(shown(() => Promise.resolve())).not.toContain('own-login-notice');
+    expect(readRemoteBackgroundService(health.getStatus())).toBeUndefined();
+    health.noteOwnLogin(false);
+    expect(health.getStatus()).not.toHaveProperty('ownLogin');
+    expect(shown()).not.toContain('own-login-notice');
+  });
+
+  it.each([
+    ['none', undefined],
+    ['desktop', 'desktop'],
+  ] as const)(
+    'opens the channel for a daemon that asks the app (reported custody: %s)',
+    async (_name, reported) => {
+      agentCustody = reported;
+      await owner.ensureDaemonAgentOwnerSettlement(() => true, {
+        forHelper: true,
+      });
+      expect(onFrame).toBeDefined();
+      expect(openParams).toEqual({ proxyFreeHelperRoutes: true });
+      const seen: boolean[] = [];
+      owner.onDaemonSelfCustodyChanged((self) => seen.push(self))();
+      expect(seen).toEqual([false]);
+    },
+  );
 
   it('does not opt in to proxy-free helper routes with a worker that does not advertise revision 2', async () => {
     hostRequestsRevision = undefined;
@@ -1735,9 +1978,10 @@ describe('CAN-9909 8a-5 desktop owner writers', () => {
         recordSessionDiagnostic,
         flushWorktreeNow,
         ended,
-        retry,
       ])
         expect(sink).toHaveBeenCalledTimes(1);
+      // CAN-9908: the daemon's own scheduler reads its turns' retry signals.
+      expect(retry).not.toHaveBeenCalled();
       expect(usage).toHaveBeenCalledWith(
         expect.objectContaining({
           projectId: PERSONAL,
@@ -1862,45 +2106,18 @@ describe('CAN-9909 8a-5 writer failure isolation', () => {
 });
 
 describe('CAN-9909 8a-5 retry ownership', () => {
-  it('ignores a replayed transientRetry after a newer turn takes the chat', async () => {
+  it("never feeds main's scheduler a daemon turn's retry signal: the daemon schedules its own (CAN-9908)", async () => {
     const retry = jest.fn();
+    const readChatTabsFile = jest.fn();
     const scope = {
       workspaceId: PERSONAL,
       worktreeId: 'tree',
       chatId: 'chat',
       turnRunId: 'run-A',
     };
-    const event = {
-      kind: 'transientRetry',
-      scope,
-      turnId: 'message-A',
-      verdict: 'retryable',
-      attempt: 1,
-      retryAfterMs: null,
-      errorClass: 'provider_temporarily_unavailable',
-    } as const;
-    let active: string | undefined = 'run-A';
-    let accepted = 'message-A';
     const bindings: Record<string, object> = {
       '../transient-error-retry-service': { noteChatSessionEvent: retry },
-      '../../agent-runs/turn-worker-host': {
-        servedTurnRunIdForChat: () => active,
-        servedTurnRun: () => ({
-          turnId: active === 'run-A' ? 'message-A' : 'message-B',
-        }),
-      },
-      '../chat-tabs-reader': {
-        readChatTabsFile: () =>
-          Promise.resolve({
-            tabs: [
-              {
-                id: 'chat',
-                lastAcceptedUserMessageId: accepted,
-                messages: [{ role: 'user', id: accepted }],
-              },
-            ],
-          }),
-      },
+      '../chat-tabs-reader': { readChatTabsFile },
     };
     try {
       await jest.isolateModulesAsync(async () => {
@@ -1908,179 +2125,32 @@ describe('CAN-9909 8a-5 retry ownership', () => {
           jest.doMock(path, () => value);
         const { writeDaemonSessionEvent: write } =
           await import('../../canopy-runtime/daemon-agent-session-events');
-        await write(event);
-        expect(retry).toHaveBeenCalledWith(
-          { projectId: PERSONAL, worktreeId: 'tree', chatId: 'chat' },
-          'claude',
-          {
-            canopy_turn_user_message_id: 'message-A',
-            type: 'error',
-            status: 529,
-          },
-        );
-        accepted = 'message-B';
-        await write(event);
-        expect(retry).toHaveBeenCalledTimes(1);
-        accepted = 'message-A';
-        active = 'run-B';
-        await write(event);
-        await write({ ...event, scope: { ...scope, turnRunId: 'run-B' } });
-        active = undefined;
-        accepted = 'message-B';
-        await write(event);
-        expect(retry).toHaveBeenCalledTimes(1);
-        await write({
-          ...event,
-          turnId: 'message-B',
-          scope: { ...scope, turnRunId: 'run-B' },
-        });
-        expect(retry).toHaveBeenCalledTimes(2);
+        for (const errorClass of [
+          'provider_temporarily_unavailable',
+          'activity',
+          'completed',
+        ] as const)
+          await write({
+            kind: 'transientRetry',
+            scope,
+            turnId: 'message-A',
+            verdict: 'retryable',
+            attempt: 1,
+            retryAfterMs: null,
+            errorClass,
+          });
       });
+      expect(retry).not.toHaveBeenCalled();
+      // Nor does main read the daemon's chat for it.
+      expect(readChatTabsFile).not.toHaveBeenCalled();
     } finally {
       for (const path of Object.keys(bindings)) jest.dontMock(path);
     }
   });
 });
 
-import type * as TurnSessionEvents from '@canopy/execution-engine/node/agent-host/daemon-host/session-events';
-
-describe('CAN-9909 8a-5 preceding failure evidence', () => {
-  const scope = {
-    workspaceId: PERSONAL,
-    worktreeId: 'tree',
-    chatId: 'evidence',
-    turnRunId: 'run',
-  };
-  const serverError = {
-    type: 'assistant',
-    error: 'server_error',
-    message: { content: [] },
-    details: 'private payload',
-  };
-  const genericFailure = {
-    type: 'result',
-    is_error: true,
-    result: 'private payload',
-  };
-  // Drives frames through the daemon projection, the desktop writer and the
-  // real retry scheduler, and counts the retries it schedules.
-  async function scheduledRetries(frames: readonly object[]): Promise<{
-    retries: number;
-    kinds: string[];
-    posts: string;
-  }> {
-    const emitState = jest.fn<
-      void,
-      [unknown, { active?: boolean; nextRetryAt?: unknown }]
-    >();
-    const mark = jest.fn();
-    const kinds: string[] = [];
-    const posts: string[] = [];
-    const bindings: Record<string, object> = {
-      '../../services/chat-state-service': {
-        setTransientRetryLiveness: jest.fn(),
-      },
-      '../../services/attention-tracker': {
-        getAttentionTracker: () => ({ mark }),
-      },
-      '../../agent-runs/turn-worker-host': {
-        servedTurnRunIdForChat: () => 'run',
-        servedTurnRun: () => ({ turnId: 'message' }),
-      },
-      '../chat-tabs-reader': {
-        readChatTabsFile: () =>
-          Promise.resolve({
-            tabs: [
-              {
-                id: 'evidence',
-                lastAcceptedUserMessageId: 'message',
-                messages: [{ role: 'user', id: 'message' }],
-              },
-            ],
-          }),
-      },
-    };
-    try {
-      await jest.isolateModulesAsync(async () => {
-        for (const [path, value] of Object.entries(bindings))
-          jest.doMock(path, () => value);
-        const service = await import('../transient-error-retry-service');
-        const { writeDaemonSessionEvent: write } =
-          await import('../../canopy-runtime/daemon-agent-session-events');
-        const { createTurnSessionEvents } = jest.requireActual<
-          typeof TurnSessionEvents
-        >(
-          '@canopy/execution-engine/node/agent-host/daemon-host/session-events',
-        );
-        service.initTransientErrorRetryService(() => null, {
-          readPreferences: () =>
-            Promise.resolve({ autoRetryTransientErrorsChats: true }),
-          getActiveSessions: () => [],
-          dispatchRetry: jest.fn(() => Promise.resolve()),
-          emitState,
-        });
-        const pending: Promise<void>[] = [];
-        const harness = createTurnSessionEvents(scope, 'message', (post) => {
-          posts.push(JSON.stringify(post));
-          kinds.push(
-            post.event.kind === 'transientRetry'
-              ? `${post.event.errorClass}/${post.event.verdict}`
-              : post.event.kind,
-          );
-          pending.push(write(post.event));
-        });
-        for (const frame of frames) harness.observe(frame);
-        await Promise.all(pending);
-        await new Promise((resolve) => setImmediate(resolve));
-        service.resetTransientRetryServiceForTests();
-      });
-    } finally {
-      for (const path of Object.keys(bindings)) jest.dontMock(path);
-    }
-    const retries = emitState.mock.calls.filter(
-      ([, state]) =>
-        state.active === true && typeof state.nextRetryAt === 'number',
-    ).length;
-    return { retries, kinds, posts: posts.join('\n') };
-  }
-
-  it('schedules exactly one retry for a server error followed by a generic failed result', async () => {
-    const reduced = await scheduledRetries([serverError, genericFailure]);
-    expect(reduced.kinds).toEqual([
-      'provider_temporarily_unavailable/retryable',
-    ]);
-    expect(reduced.retries).toBe(1);
-    expect(reduced.posts).not.toMatch(/private payload|server_error/);
-  });
-
-  it('keeps terminal-first classification for the other terminal cases', async () => {
-    // A generic failure alone still ends the turn with error attention.
-    const generic = await scheduledRetries([genericFailure]);
-    expect(generic.kinds).toEqual(['unknown/terminal_error', 'attention']);
-    expect(generic.retries).toBe(0);
-    // A recovered server error never speaks for a successful result.
-    const recovered = await scheduledRetries([
-      serverError,
-      { type: 'result', result: 'done' },
-    ]);
-    expect(recovered.kinds).toEqual(['completed/blocked']);
-    expect(recovered.retries).toBe(0);
-    // A definitive terminal status wins over the preceding server error.
-    const definitive = await scheduledRetries([
-      serverError,
-      { type: 'error', status: 400 },
-    ]);
-    expect(definitive.kinds).toEqual(['unknown/terminal_error', 'attention']);
-    expect(definitive.retries).toBe(0);
-    // A terminal outage is retryable without preceding evidence.
-    const outage = await scheduledRetries([{ type: 'error', status: 529 }]);
-    expect(outage.kinds).toEqual([
-      'provider_temporarily_unavailable/retryable',
-    ]);
-    expect(outage.retries).toBe(1);
-    // Each case loads the writer and scheduler in a fresh module registry.
-  }, 30_000);
-});
+// CAN-9908: the 8a-5 preceding failure evidence cases drive the daemon's own
+// retry scheduler now (core-daemon chat-host-sessions-suite.ts).
 
 describe('cowork empty-entry reuse panel-layout verification (CAN-9905)', () => {
   it('skips reusing candidates whose panel-layout.json is oversized, corrupt, or a symlink, and reuses only confirmed absent or uncustomized layouts', async () => {
@@ -2192,5 +2262,4 @@ describe('cowork empty-entry reuse panel-layout verification (CAN-9905)', () => 
 
 registerWorkEntryLifecycleDaemonRouteSuite();
 registerPersonalUpgradeConversionDaemonRouteSuite();
-registerArchiveDeleteDaemonRouteSuite();
 registerWorkspaceBoundCreateRouteSuite();

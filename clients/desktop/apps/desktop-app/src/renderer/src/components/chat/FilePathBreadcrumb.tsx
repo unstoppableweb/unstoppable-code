@@ -164,7 +164,8 @@ function BreadcrumbDirectory({
                 data-entry-kind="directory"
                 data-relative-path={child.relativePath}
                 aria-expanded={expanded}
-                presentation="breadcrumb-folder"
+                presentation="diff-file"
+                appearance={{ width: 'fill' }}
                 style={{ paddingLeft: `${8 + depth * 14}px` }}
               >
                 {expanded ? (
@@ -206,8 +207,8 @@ function BreadcrumbDirectory({
             data-testid="file-breadcrumb-entry"
             data-entry-kind="file"
             data-relative-path={child.relativePath}
-            presentation="breadcrumb-file"
-            appearance={highlighted}
+            presentation="diff-file"
+            appearance={{ width: 'fill', selected: highlighted }}
             style={{ paddingLeft: `${8 + depth * 14 + 16}px` }}
           >
             <FileTypeIcon

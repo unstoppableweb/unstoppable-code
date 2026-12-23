@@ -44,10 +44,7 @@ export type ForcedRemovalCredentialClear = (
 export interface ForcedRemovalHost {
   readonly repository: Pick<
     McpConfigRepository,
-    | 'withServerMutation'
-    | 'withExternalDiskMutation'
-    | 'consumeInspection'
-    | 'inspectionOwner'
+    'withServerMutation' | 'consumeInspection' | 'inspectionOwner'
   >;
   readonly daemon: ForcedRemovalDaemon;
   readonly clearCredentials: ForcedRemovalCredentialClear;
@@ -125,14 +122,12 @@ function ownerAndScopeCheck(
  * can land even when force later fails.
  */
 async function forceInDaemon(
-  host: Pick<ForcedRemovalHost, 'repository' | 'daemon' | 'refreshPreferences'>,
+  host: Pick<ForcedRemovalHost, 'daemon' | 'refreshPreferences'>,
   request: ForceMcpRemovalRequest,
   admit?: () => Promise<boolean>,
 ): Promise<ForceMcpRemovalResult> {
   try {
-    return await host.repository.withExternalDiskMutation(() =>
-      host.daemon.force(request, admit),
-    );
+    return await host.daemon.force(request, admit);
   } finally {
     await host.refreshPreferences().catch((): void => undefined);
   }
@@ -156,8 +151,8 @@ function credentialsUnconfirmed(
 /**
  * Forced removal on core-daemon with Electron main as the credential owner:
  * daemon custody, then one token clear here, then the daemon's confirm step,
- * all under main's per-server lease so no main writer of this server
- * interleaves. Each daemon call joins main's disk queue. A token-clear
+ * all under main's per-server lease. The daemon takes the shared W5 lock for
+ * each of its steps; main holds no disk queue around them. A token-clear
  * failure is reported (`credentials_failed`, logged as `tokenClear`) and
  * never retried here; only a later force or uninstall resume clears again.
  */
@@ -223,8 +218,9 @@ export function runForcedRemoval(
     }
     let confirmed: ForceMcpRemovalResult;
     try {
-      confirmed = await repository.withExternalDiskMutation(() =>
-        host.daemon.confirmCredentials({ serverId, recoveryId }, admit),
+      confirmed = await host.daemon.confirmCredentials(
+        { serverId, recoveryId },
+        admit,
       );
     } catch {
       return credentialsUnconfirmed(custody);

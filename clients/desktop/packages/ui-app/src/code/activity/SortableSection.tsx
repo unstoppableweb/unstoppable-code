@@ -134,7 +134,7 @@ export function SortableSection({
         <>
           <ControlButton
             ref={setActivatorNodeRef}
-            presentation="section-keyboard-reorder"
+            presentation="panel-keyboard-drag"
             {...keyboardDragHandleProps}
           />
           {children}

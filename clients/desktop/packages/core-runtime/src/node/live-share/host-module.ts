@@ -3,7 +3,9 @@ import {
   CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
   CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
   LIVE_SHARE_HOST_ERROR_CODES,
+  LIVE_SHARE_HOST_MISSING_CONFIRM_MS,
   type LiveShareHostScope,
+  type LiveShareHostShare,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -44,6 +46,11 @@ export interface LiveShareHostModuleOptions {
   readonly readmitIntervalMs?: number;
   /** The shares' followed layouts (CAN-10565); built from `files` if absent. */
   readonly layouts?: LiveShareLayoutHub;
+  /**
+   * How long an entry must stay gone, across two sweeps, before
+   * `shares.endMissing` ends its share; a minute by default.
+   */
+  readonly missingConfirmMs?: number;
 }
 
 export const LIVE_SHARE_READMIT_INTERVAL_MS = 15_000;
@@ -227,6 +234,20 @@ export function createLiveShareHostModule(
     options.layouts ?? createLiveShareLayoutHub({ files, now: options.now });
   const readmitIntervalMs =
     options.readmitIntervalMs ?? LIVE_SHARE_READMIT_INTERVAL_MS;
+  const clock = options.now ?? Date.now;
+  const missingConfirmMs =
+    options.missingConfirmMs ?? LIVE_SHARE_HOST_MISSING_CONFIRM_MS;
+  /**
+   * When each share's entry first read as gone, and last did, until it
+   * reads present. In memory only: a daemon restart starts every wait over,
+   * which can only delay an end, never cause one.
+   */
+  const missing = new Map<string, { since: number; last: number }>();
+  /**
+   * A sighting this long after the last starts the wait over. The owner's
+   * confirming sweep lands a second after the interval, well inside it.
+   */
+  const missingStaleAfterMs = 2 * missingConfirmMs + 5_000;
 
   const limited = (viewer: LiveShareViewerIdentity): void => {
     if (!allowRead(`${viewer.grantId}\0${viewer.deviceId}`))
@@ -315,6 +336,62 @@ export function createLiveShareHostModule(
           for (const share of ended) layouts.forgetShare(share.shareId);
           return { ended };
         },
+        // A share whose entry is gone, left behind when the entry went
+        // without ending it (CAN-10738). It kept this computer advertising
+        // live share and its viewers' rows listed, while admission refused
+        // them. Only a definite absence counts: the entry missing from
+        // records that read in full (an absent workspace index, manifest or
+        // list reads as unknown). It must hold on two sweeps at least
+        // missingConfirmMs apart, and close together: a sighting long after
+        // the last starts the wait over.
+        'core.liveShareHost.shares.endMissing': async () => {
+          const at = clock();
+          const ended: LiveShareHostShare[] = [];
+          let recheckAfterMs: number | undefined;
+          const listed = await store.list();
+          for (const shareId of missing.keys())
+            if (!listed.some((share) => share.shareId === shareId))
+              missing.delete(shareId);
+          for (const share of listed) {
+            if (ended.some((done) => done.shareId === share.shareId)) continue;
+            const gone = await files
+              .entryGone({
+                shareId: share.shareId,
+                kind: share.kind,
+                projectId: share.projectId,
+                entryId: share.entryId,
+                title: share.title,
+              })
+              .catch(() => false);
+            if (!gone) {
+              missing.delete(share.shareId);
+              continue;
+            }
+            const seen = missing.get(share.shareId);
+            const since =
+              seen === undefined || at - seen.last > missingStaleAfterMs
+                ? at
+                : seen.since;
+            missing.set(share.shareId, { since, last: at });
+            if (at - since < missingConfirmMs || since === at) {
+              const wait = Math.max(0, missingConfirmMs - (at - since));
+              recheckAfterMs = Math.min(recheckAfterMs ?? wait, wait);
+              continue;
+            }
+            for (const done of await store.endShare({
+              projectId: share.projectId,
+              entryId: share.entryId,
+            })) {
+              missing.delete(done.shareId);
+              layouts.forgetShare(done.shareId);
+              ended.push(done);
+            }
+          }
+          return {
+            ended,
+            ...(recheckAfterMs !== undefined && { recheckAfterMs }),
+          };
+        },
         'core.liveShareHost.endedShares.settle': async ({ shareId }) => ({
           settled: await store.settleEndedShare(shareId),
         }),
@@ -328,22 +405,21 @@ export function createLiveShareHostModule(
           entryId,
           layout,
         }) => {
-          const { share } = await store.get(projectId, entryId);
-          if (!share) {
-            layouts.forget(projectId, entryId);
-            return { published: false };
-          }
-          await layouts.publish(
-            {
+          const published = await layouts.publish(async () => {
+            const { share } = await store.get(projectId, entryId);
+            if (!share) {
+              layouts.forget(projectId, entryId);
+              return null;
+            }
+            return {
               shareId: share.shareId,
               kind: share.kind,
               projectId: share.projectId,
               entryId: share.entryId,
               title: share.title,
-            },
-            layout,
-          );
-          return { published: true };
+            };
+          }, layout);
+          return { published };
         },
       },
       streams: {

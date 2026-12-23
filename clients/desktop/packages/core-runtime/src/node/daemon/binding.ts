@@ -267,6 +267,26 @@ export async function recoverStaleCanopyDaemonEndpoint({
   }
 }
 
+/**
+ * Refuses, before the caller starts anything, where the bind would: another
+ * daemon serves this data root (CAN-10762). The caller holds the claim until
+ * it binds, so no other daemon can publish between the two checks. A pipe has
+ * no path to recover, and only an absent name is free; its bind stays the
+ * authority.
+ */
+export async function assertCanopyDaemonEndpointFree(
+  options: CanopyDaemonEndpointOptions,
+): Promise<void> {
+  await recoverStaleCanopyDaemonEndpoint(options);
+  const { endpoints } = options.platform;
+  if (endpoints.semantics !== 'first-instance-pipe') return;
+  const { state } = await endpoints.probe(
+    endpoints.address({ dataRoot: options.dataRoot, endpointName: 'core' }),
+  );
+  options.signal?.throwIfAborted();
+  if (state !== 'absent') throw new Error('Endpoint is in use.');
+}
+
 /** Binds under an already-held claim; the caller owns claim release and discovery publication. */
 export async function bindCanopyDaemonEndpoint(
   options: CanopyDaemonEndpointOptions,

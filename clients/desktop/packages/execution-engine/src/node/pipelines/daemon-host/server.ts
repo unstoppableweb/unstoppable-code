@@ -444,6 +444,8 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
   const fenced = (): boolean =>
     leaseFence !== null && leaseFence.state() !== 'held';
   let dataRoot: string | null = null;
+  /** The daemon's secure data root, verbatim, for the key-folder deny (CAN-10781). */
+  let secureDataRoot: string | null = null;
   /** The provider CLIs the host's first model-step launch named (D21). */
   let providerBinaries: { claude: string; codex: string } | null = null;
   let bundledResourcesDir: string | null = null;
@@ -657,6 +659,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       | null = null;
     const launcher = codexMcpLauncher;
     const configuredRoot = dataRoot ?? path.dirname(dir);
+    const configuredSecureRoot = secureDataRoot;
     const runOwnerRequests = isOwnerBound ? new AbortController() : undefined;
     // A same-target child's own collections and aliases, resolved by the
     // run's core as the child starts (CAN-6868 follow-up 3).
@@ -812,7 +815,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             // A remote owner (a cloud runner's web core, CAN-6422) arrives
             // with a lease fence or an owner deadline: its Feed tools run
             // here, over owner.ledger.operation.
-            ...(remoteOwner && { remoteLedgerTools: true }),
+            remoteOwner,
             ...(!remoteOwner && { ledgerOwner }),
             ...(launch.codexEnvironment && {
               codexEnvironment: launch.codexEnvironment,
@@ -822,6 +825,9 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
             codexRuntime: (): CodexRuntimeService =>
               acquireDaemonPipelineCodexRuntime({
                 dataRoot: configuredRoot,
+                ...(configuredSecureRoot !== null && {
+                  secureDataRoot: configuredSecureRoot,
+                }),
                 mcpLauncher: launcher,
                 onProcess: (event) => post({ kind: 'process', ...event }),
               }),
@@ -1791,6 +1797,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         else fence.fenced.addEventListener('abort', report, { once: true });
       } else await configurePipelineOwnerFence(options.inspectProcess);
       dataRoot = request.dataRoot;
+      secureDataRoot = request.secureDataRoot ?? null;
       codexMcpLauncher = request.codexMcpLauncher ?? null;
       readMemory = isPipelineHostMemoryBudget(request.memory)
         ? createPipelineHostMemoryReader({ budget: request.memory })

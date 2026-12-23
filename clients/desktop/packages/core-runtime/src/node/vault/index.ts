@@ -32,6 +32,7 @@ export * from './execution-secret-reader';
 export * from './user-environment-document';
 export * from './user-environment-copy';
 export * from './mcp-server-secrets-document';
+export * from './mcp-server-secrets-store';
 export * from './model-gateway-document';
 export * from './local-model-gateway-document';
 export * from './model-gateway-custody';
@@ -48,6 +49,11 @@ export * from './copilot-sealed-import';
 export * from './copilot-sealed-import-module';
 export * from './copilot-handoff-bridge';
 export * from './copilot-handoff-core';
+export * from './copilot-selection-receipt';
+export type {
+  CopilotPilotInitialization,
+  CopilotPilotState,
+} from './repository/copilot-pilot-state';
 
 export {
   createCopilotMigrationUse,

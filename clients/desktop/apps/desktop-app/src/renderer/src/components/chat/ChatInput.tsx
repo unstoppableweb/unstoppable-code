@@ -9944,7 +9944,6 @@ function ChatInputContent({
         }}
         onStop={(): void => void voice.stop()}
         disabled={isTerminalMode || sandbox}
-        capsule
         shortcut={DICTATION_SHORTCUT_LABEL}
         preparing={speechModelPrompt.preparing}
       />

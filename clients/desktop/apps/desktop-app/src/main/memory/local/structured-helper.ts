@@ -64,6 +64,12 @@ export interface LocalMemoryStructuredHelperOptions<T> {
   isResult: (value: unknown) => value is T;
   /** Defaults to {@link LOCAL_MEMORY_HELPER_TIMEOUT_MS}. */
   timeoutMs?: number;
+  /**
+   * Turns the helper may take; defaults to 10. A Claude helper retries a
+   * rejected answer in the same session, so each turn re-sends the prompt.
+   * Consolidation budgets its input for its own cap (CAN-10328).
+   */
+  maxTurns?: number;
 }
 
 const HELPER_KIND_BY_MEMORY_KIND = {
@@ -135,7 +141,7 @@ export async function runLocalMemoryStructuredHelper<T>(
       ...(options.resultValidationSchema
         ? { resultValidationSchema: options.resultValidationSchema }
         : {}),
-      maxTurns: 10,
+      maxTurns: options.maxTurns ?? 10,
       timeoutMs,
       localMemoryEnabled: options.localMemoryEnabled ?? true,
       routing: {

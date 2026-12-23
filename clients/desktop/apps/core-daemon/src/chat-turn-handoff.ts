@@ -16,8 +16,12 @@ import {
 } from './agent-turn-approval-authority';
 import { daemonChatQueueWakeBlocker } from './chat-host-queue';
 import { buildDaemonTurnRunParams } from './chat-turn-launch-builder';
-import type { DaemonChatTurnHandoff } from './chat-turn-launch';
+import type {
+  DaemonChatTurnAttemptKey,
+  DaemonChatTurnHandoff,
+} from './chat-turn-launch';
 import type { DaemonChatTurnOwnership } from './chat-turn-ownership';
+import { endStoredTurn } from './chat-turn-stored-end';
 
 type TurnState = Parameters<DaemonChatTurnOwnership['publish']>[1];
 
@@ -28,6 +32,9 @@ const IDLE: TurnState = {
   endedTurnIds: [],
   background: { native: [], managed: { live: 0, queued: 0 } },
 };
+
+/** How long a stopped run's end waits to be stored before it frees the chat. */
+export const DAEMON_CHAT_STORED_END_TIMEOUT_MS = 10_000;
 
 /** A chat a foreground turn is owned in (its scope and chat id). */
 export type DaemonChatForegroundKey = Parameters<
@@ -65,6 +72,12 @@ export interface DaemonChatTurnHandoffsOptions extends Omit<
   DaemonChatTurnApprovalAuthorityOptions,
   'revisions'
 > {
+  /**
+   * Keeps the daemon from its idle exit until the returned release runs
+   * (CAN-10760 R7a). Taken for each run from its hand-off until its result
+   * settles: with no client attached nothing else keeps a running turn alive.
+   */
+  readonly keepAlive?: () => () => void;
   /** Absent: its own; `daemon.ts` shares them with `core.approval.*`. */
   readonly revisions?: ApprovalRuleRevisions;
   /** The agent worker, read per hand-off: it composes after the chat host. */
@@ -93,16 +106,32 @@ export interface DaemonChatTurnHandoffs {
   /** The approval leases held now: one per run from claim win to its end. */
   leases(): number;
   /**
-   * L2-1': whether an accepted run of this id is live here. A run that
-   * completed but whose end the I2 writer has not recorded yet is not, so
-   * its Stop still sees `accepted` and refuses `provider_stop` (fail closed).
+   * L2-1': whether a run of this id that spent its permission is live here:
+   * accepted, or never confirmed (`outcome_unknown`), which may still run
+   * (CAN-10760 R8). A run that completed but whose end the I2 writer has not
+   * recorded yet is not, so its Stop still sees `accepted` and refuses
+   * `provider_stop` (fail closed).
    */
   holdsRun(turnRunId: string): boolean;
   /**
-   * L2-1': cancels an accepted run's provider turn (its binding's revoke);
-   * false when no accepted run of this id is live here.
+   * CAN-10760 R8: whether a run of this id has not ended here yet, from its
+   * hand-off to its settled result. A stopped run is no longer held, but it
+   * still is under way.
+   */
+  underWay(turnRunId: string): boolean;
+  /**
+   * The approval revision this daemon admitted a held run's launch at; null
+   * for a run `holdsRun` denies. Its stored intent names the sender's own
+   * counter instead, which is not comparable with this daemon's.
+   */
+  admittedRevision(turnRunId: string): number | null;
+  /**
+   * L2-1': cancels a held run's provider turn (its binding's revoke);
+   * false when `holdsRun` is.
    */
   stopRun(turnRunId: string): boolean;
+  /** As `stopRun`, for the chat's accepted run when its id is not known. */
+  stopChat(key: DaemonChatForegroundKey): boolean;
   /** Z-AQ6: the foreground the hand-offs over this ownership serialize by. */
   foreground(ownership: DaemonChatTurnOwnership): DaemonChatForeground;
   handoff(host: {
@@ -113,6 +142,10 @@ export interface DaemonChatTurnHandoffs {
      * from bind to its end, so it is steered like a run the host began.
      */
     readonly getTurns?: () => Pick<CoreChatTurnRuns, 'attach'> | undefined;
+    /** Logs a stopped run's end that was not stored; never throws. */
+    readonly onError?: (error: unknown, context: string) => void;
+    /** Bounds that write (default 10 s); then the chat is freed without it. */
+    readonly storedEndTimeoutMs?: number;
   }): DaemonChatTurnHandoff;
 }
 
@@ -126,7 +159,10 @@ export function createDaemonChatTurnHandoffs(
   });
   const now = options.now ?? Date.now;
   /** turnRunId -> its lease: the bound root and the admission it holds. */
-  const leases = new Map<string, { cwdRootId: string; admissionId: string }>();
+  const leases = new Map<
+    string,
+    { cwdRootId: string; admissionId: string; policyRevision: number }
+  >();
   const references: TurnLaunchReferencePort = {
     readClaudeCapabilities: () => null,
     hasRoot: (cwdRootId) =>
@@ -136,8 +172,15 @@ export function createDaemonChatTurnHandoffs(
       authority.isAdmitted(admissionId, key, policyRevision),
     servesRoute: () => false,
   };
-  /** L2-1': the accepted runs' bindings, until each run's result settles. */
-  const live = new Map<string, { revoke(): unknown }>();
+  /** L2-1': the spent runs' bindings, until each run's result settles. */
+  const live = new Map<string, { readonly chat: string; revoke(): unknown }>();
+  const stopRun = (turnRunId: string): boolean => {
+    const binding = live.get(turnRunId);
+    if (!binding) return false;
+    live.delete(turnRunId);
+    binding.revoke();
+    return true;
+  };
   const release = (turnRunId: string): void => {
     const lease = leases.get(turnRunId);
     if (!lease) return;
@@ -216,20 +259,86 @@ export function createDaemonChatTurnHandoffs(
     references,
     leases: () => leases.size,
     holdsRun: (turnRunId) => live.has(turnRunId),
-    stopRun: (turnRunId) => {
-      const binding = live.get(turnRunId);
-      if (!binding) return false;
-      live.delete(turnRunId);
-      binding.revoke();
-      return true;
-    },
+    underWay: (turnRunId) => leases.has(turnRunId),
+    admittedRevision: (turnRunId) =>
+      live.has(turnRunId)
+        ? (leases.get(turnRunId)?.policyRevision ?? null)
+        : null,
+    stopRun,
+    stopChat: (key) =>
+      [...live]
+        .filter(([, { chat }]) => chat === chatOf(key))
+        .map(([turnRunId]) => stopRun(turnRunId))
+        .includes(true),
     handoff: ({
       getRepository,
       ownership,
       getTurns,
+      onError,
+      storedEndTimeoutMs = DAEMON_CHAT_STORED_END_TIMEOUT_MS,
     }): DaemonChatTurnHandoff => {
       const gate = foreground(ownership);
-      return async ({ key, attemptRef, turnRunId, intent, liveShareQuote }) => {
+      /**
+       * CAN-10760 R8: ends a stopped run's turn in its chat, which gets no
+       * final frame from it. The run still holds the chat, so no newer turn
+       * can be there; past the bound nothing is written. A failure is only
+       * reported: the next Stop of the turn writes the end.
+       */
+      const endInChat = async ({
+        scope,
+        chatId,
+        messageId,
+      }: DaemonChatTurnAttemptKey): Promise<void> => {
+        let expired = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            getRepository()?.transactWith(
+              scope,
+              (current) =>
+                expired
+                  ? []
+                  : endStoredTurn(
+                      current,
+                      chatId,
+                      messageId,
+                      'cancelled',
+                      now(),
+                    ),
+              // Its open rows can lie outside the active window.
+              { source: 'provider', chatIds: [chatId], fullTranscript: true },
+            ),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                expired = true;
+                reject(new Error('Storing the stopped turn timed out.'));
+              }, storedEndTimeoutMs);
+              timer.unref?.();
+            }),
+          ]);
+        } catch (error) {
+          onError?.(error, 'chat-turn-stop:stored-end');
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      const bind: DaemonChatTurnHandoff = async ({
+        key,
+        attemptRef,
+        turnRunId,
+        intent,
+        liveShareQuote,
+        desktop,
+        onAcceptedIntent,
+        admittedRevision,
+        hiddenContext,
+        retryReady,
+        trackSettings,
+        retrySettings,
+        manualResume,
+        onRetryEnd,
+        onRetryResult,
+      }) => {
         const worker = options.worker();
         const repository = getRepository();
         if (!worker || !repository) return 'harness_unavailable';
@@ -245,24 +354,67 @@ export function createDaemonChatTurnHandoffs(
         )
           return 'foreground_held';
         const built = await buildDaemonTurnRunParams(
-          { key, turnRunId, intent, liveShareQuote },
+          {
+            key,
+            turnRunId,
+            intent,
+            liveShareQuote,
+            hiddenContext,
+            ...(retrySettings && { retrySettings }),
+            ...(manualResume && { manualResume }),
+            ...(admittedRevision !== undefined && { admittedRevision }),
+          },
           repository,
           authority,
         );
+        // Never start from a caller's prompt or session handle. The committed
+        // message and the checked intent are the authority for this launch.
+        if (
+          desktop &&
+          built.ok &&
+          (built.params.providerId !== desktop.params.providerId ||
+            (desktop.params.model !== null &&
+              built.params.model !== desktop.params.model) ||
+            desktop.signal.aborted)
+        )
+          return 'harness_unavailable';
         if (!built.ok || !authority.admit(built.params))
           return 'harness_unavailable';
-        const admissionId = built.params.launch?.approval.admissionId ?? '';
-        leases.set(turnRunId, { cwdRootId: intent.cwdRootId, admissionId });
-        const signal = new AbortController().signal;
+        const approval = built.params.launch?.approval;
+        const admissionId = approval?.admissionId ?? '';
+        const policyRevision = approval?.policyRevision ?? Number.NaN;
+        leases.set(turnRunId, {
+          cwdRootId: intent.cwdRootId,
+          admissionId,
+          policyRevision,
+        });
+        const signal = desktop?.signal ?? new AbortController().signal;
         // Steerable from bind to its end, like a run the host began.
         const attached = getTurns?.()?.attach(turnRunId, (params) =>
           worker.turns?.steer
             ? worker.turns.steer(params, signal)
             : Promise.reject(steeringUnavailableError()),
         );
+        const letIdle = options.keepAlive?.();
+        // Session signals can arrive inside consume, before acceptance.
+        // Keep the worker settings only for the lifetime of this binding.
+        const launch = built.params.launch;
+        const forgetSettings =
+          launch && launch.mode.planMode !== null
+            ? trackSettings?.({
+                planMode: launch.mode.planMode,
+                deferredToolsAllowed:
+                  launch.capabilities.deferredToolsAllowed === true,
+              })
+            : undefined;
+        let released = false;
         const end = (): void => {
+          if (released) return;
+          released = true;
+          forgetSettings?.();
           attached?.detach();
           release(turnRunId);
+          letIdle?.();
         };
         let binding;
         try {
@@ -272,54 +424,112 @@ export function createDaemonChatTurnHandoffs(
             built.params,
             { attemptRef, generation: key.admissionGeneration },
             signal,
-            attached?.sink ?? ((): Promise<void> => Promise.resolve()),
+            async (event) => {
+              await attached?.sink(event);
+              await desktop?.sink({
+                ...event,
+                turnRunId: desktop.params.turnRunId,
+              });
+            },
           );
         } catch {
           end();
           return 'harness_unavailable';
         }
+        const run = {
+          scope: key.scope,
+          chatId: key.chatId,
+          attemptRef,
+          admissionGeneration: key.admissionGeneration,
+          turnRunId,
+        };
+        desktop?.bound(run, binding);
         let accepted = false;
         let ended = false;
+        let stopped = false;
         // D3 again on ready: a turn that woke meanwhile keeps the permission.
         // Z-AQ6: atomically, this run now holds the chat until it ends; only
         // the entry it took is ever dropped here.
-        const mine = gate.take(key, turnRunId);
+        // Binding can await worker startup. A superseded or cancelled retry
+        // must revoke that permission before consume, even on a read error.
+        const ready = !retryReady || (await retryReady().catch(() => false));
+        const mine = ready ? gate.take(key, turnRunId) : undefined;
+        const free = (): void => {
+          drop(key, mine);
+          end();
+          if (accepted)
+            ownership.publish(scope, {
+              ...IDLE,
+              endedTurnIds: [turnRunId],
+            });
+        };
         void binding.result
           .catch(() => undefined)
           .finally(() => {
             ended = true;
             live.delete(turnRunId);
-            drop(key, mine);
-            end();
-            if (accepted)
-              ownership.publish(scope, {
-                ...IDLE,
-                endedTurnIds: [turnRunId],
-              });
+            onRetryEnd?.();
+            // Electron main writes the end of a turn it runs itself.
+            if (stopped && !desktop) void endInChat(key).then(free);
+            else free();
           });
         if (!mine) {
           binding.revoke();
           end();
           return gate.blocker(key) ? 'foreground_held' : 'harness_unavailable';
         }
-        const consumed = await binding.consume();
-        // Refused or ended already: no run holds the chat any more.
+        // An approval change that landed while the host prepared the run saw
+        // no live run to sync. Nothing awaits between this check and the
+        // permission, so a run bound to an older approval never starts.
         if (
-          ended ||
-          (consumed !== 'accepted' && consumed !== 'outcome_unknown')
-        )
+          !authority.isAdmitted(
+            admissionId,
+            { turnRunId, scope: built.params.scope },
+            policyRevision,
+          )
+        ) {
+          binding.revoke();
           drop(key, mine);
+          end();
+          return 'harness_unavailable';
+        }
+        // Held before it is spent, so a Stop reaches the run whatever consume
+        // answers; its end, or a refusal below, drops it (CAN-10760 R8).
+        const held = binding;
+        live.set(turnRunId, {
+          chat: chatOf(key),
+          revoke: () => {
+            stopped = true;
+            // A stopped run takes no steer either.
+            attached?.detach();
+            return held.revoke();
+          },
+        });
+        const consumed = await binding.consume();
+        const spent = consumed === 'accepted' || consumed === 'outcome_unknown';
+        if (!spent) live.delete(turnRunId);
+        // Refused: no run holds the chat. One that ended lets go of it itself.
+        if (!spent) drop(key, mine);
         if (consumed === 'accepted') {
           accepted = true;
-          // A stopped run takes no steer either.
-          const held = binding;
-          if (!ended)
-            live.set(turnRunId, {
-              revoke: () => {
-                attached?.detach();
-                return held.revoke();
-              },
+          if (onRetryResult)
+            void binding.result.then(
+              ({ status }) => onRetryResult(run, status),
+              () => onRetryResult(run, 'failed'),
+            );
+          // Preserve the actual dispatch for a retry, never the completed
+          // desktop request's signal, event sink or public run identity.
+          if (launch) {
+            const harness = launch.executionHarness;
+            onAcceptedIntent?.({
+              ...intent,
+              approval: { ...intent.approval, mode: launch.approval.mode },
+              ...(desktop &&
+                harness && {
+                  harness: { providerType: harness, executionHarness: harness },
+                }),
             });
+          }
           // The wake producer: a later claim on this chat parks behind it.
           if (!ended)
             ownership.publish(scope, {
@@ -340,6 +550,25 @@ export function createDaemonChatTurnHandoffs(
         if (consumed === 'outcome_unknown') return 'outcome_unknown';
         release(turnRunId);
         return 'harness_unavailable';
+      };
+      return async (request) => {
+        if (!request.onRetryEnd) return bind(request);
+        // Only acceptance transfers cleanup to the worker result. A refusal
+        // or error can precede binding, or race a late result after revoke.
+        let finish: (() => void) | undefined = request.onRetryEnd;
+        const once = (): void => {
+          const notify = finish;
+          finish = undefined;
+          notify?.();
+        };
+        let accepted = false;
+        try {
+          const outcome = await bind({ ...request, onRetryEnd: once });
+          accepted = outcome === 'accepted';
+          return outcome;
+        } finally {
+          if (!accepted) once();
+        }
       };
     },
   };

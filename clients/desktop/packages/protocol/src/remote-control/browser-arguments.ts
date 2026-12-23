@@ -10,6 +10,7 @@ import {
 import { RemoteSuggestedBotsRequestSchema } from './suggested-bots';
 import { RemoteBotTriggersReadRequestSchema } from './bot-triggers-read';
 import { RemoteBotSchedulesReadRequestSchema } from './bot-schedules-read';
+import { RemoteBotWorkReadRequestSchema } from './bot-work-read';
 import {
   BROWSER_SIGN_IN_MAX_COLUMNS,
   BROWSER_SIGN_IN_MAX_ROWS,
@@ -520,6 +521,12 @@ export function browserInvocationAllowed(
       return (
         args.length === 1 &&
         RemoteBotSchedulesReadRequestSchema.safeParse(args[0]).success
+      );
+    case REMOTE_IPC_CHANNELS.botWorkRead:
+      // A Bot's work record (Bot work): the Bot's id only.
+      return (
+        args.length === 1 &&
+        RemoteBotWorkReadRequestSchema.safeParse(args[0]).success
       );
     case REMOTE_IPC_CHANNELS.slackInterestListTerms:
       // An agent's Slack interest terms (CAN-9847): the agent only.

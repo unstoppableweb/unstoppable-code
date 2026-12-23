@@ -5,7 +5,12 @@
  * report. `sendLayout(layout)` sends a layout frame; `follows` records what
  * the viewer said about following. `media` maps a relative path to base64
  * bytes the view's media URL serves in ranges, as the real media source
- * does over the owner's range reads.
+ * does over the owner's range reads. `row` adds fields to the share's
+ * "Shared with you" row, such as `unread` (CAN-10740), or `kind`, `title` and
+ * `entryName` for a Cowork entry's share (CAN-10742). `roots` replaces the
+ * share's one content root. `sendRow(fields)` pushes the row with `row` and
+ * then `fields` on top, so a push that clears a `row` field must say so, as
+ * in `sendRow({ unread: false })`.
  */
 export async function installFakeViewerHost(electronApp, options = {}) {
   await electronApp.evaluate(
@@ -90,6 +95,26 @@ export async function installFakeViewerHost(electronApp, options = {}) {
       }
       globalThis.__canopyLiveShareTest = {
         state,
+        // The share's row as main's viewer service pushes it, with `fields`.
+        sendRow: (fields) =>
+          send({
+            type: 'sharedWithMe',
+            shares: [
+              {
+                grantId,
+                shareId: '11111111-1111-4111-8111-111111111111',
+                kind: 'worktree',
+                title: 'Fix retry backoff',
+                ownerName: 'Aaron',
+                ownerImage: null,
+                entryName: 'tarsier',
+                sharedAt: now,
+                ownerOnline: true,
+                ...options.row,
+                ...fields,
+              },
+            ],
+          }),
         sendLayout: (layout) => {
           state.layouts.push(layout);
           send({
@@ -123,6 +148,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                   entryName: 'tarsier',
                   sharedAt: now,
                   ownerOnline: true,
+                  ...options.row,
                 },
               ],
             };
@@ -133,7 +159,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                   type: 'status',
                   grantId,
                   status: 'connected',
-                  title: 'Fix retry backoff',
+                  title: options.row?.title ?? 'Fix retry backoff',
                   viewing: 1,
                   serves: options.serves ?? ['layout'],
                 }),
@@ -218,7 +244,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
                 return {
                   ok: true,
                   value: {
-                    roots: [
+                    roots: options.roots ?? [
                       {
                         fileRootId: 'project',
                         name: 'tarsier',
@@ -288,6 +314,7 @@ export async function installFakeViewerHost(electronApp, options = {}) {
             entryName: 'tarsier',
             sharedAt: now,
             ownerOnline: true,
+            ...options.row,
           },
         ],
       });

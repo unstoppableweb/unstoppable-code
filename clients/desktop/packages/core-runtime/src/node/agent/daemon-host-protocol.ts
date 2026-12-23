@@ -46,6 +46,30 @@ import {
 
 export const DAEMON_AGENT_HOST_PROTOCOL = 'canopy.daemon-agent-host.v1';
 
+export const CLOUD_REVIEW_REFUSAL =
+  'The background service cannot start a cloud review with its own login.';
+export const LOCAL_INFORMATION_REFUSAL =
+  'The background service cannot run this command. It would send information from this computer, such as agent sessions, to the model using the service’s login.';
+export const SUBAGENT_REFUSAL =
+  'The background service cannot start subagents with its own login.';
+
+/** Only fixed custody explanations may supplement the validated refusal summary. */
+export function fixedSteerRefusalReason(
+  refusal: { readonly code: string; readonly summary: string },
+  reason?: string,
+  fallback?: 'ordinary',
+): string {
+  if (
+    refusal.code === 'steering-unavailable' &&
+    fallback === undefined &&
+    (reason === CLOUD_REVIEW_REFUSAL ||
+      reason === LOCAL_INFORMATION_REFUSAL ||
+      reason === SUBAGENT_REFUSAL)
+  )
+    return reason;
+  return refusal.summary;
+}
+
 /**
  * The daemon agent host's own previous records (CAN-9909): its slice of each
  * PID file, which the daemon reads and clears. The host never opens the PID
@@ -356,6 +380,68 @@ export type DaemonAgentHelperResult =
       readonly events?: readonly unknown[];
     };
 
+/*
+ * CAN-9909 B5a: a daemon-hosted Codex parent's delegation tools. The one
+ * kind of post a serving host makes that is not a reply: it asks the
+ * daemon for the tools of a run the daemon sent it (`turn.tools.open`),
+ * calls one (`turn.tool.call`), and acknowledges a delivered result
+ * (`turn.tool.ack`). The daemon answers only a run it bound, on the host it
+ * posted the run to, and takes the parent's identity from that run's
+ * accepted launch, never from these messages or the tool's arguments.
+ */
+export const DAEMON_AGENT_PARENT_TOOLS_MAX = 16;
+export const DAEMON_AGENT_PARENT_TOOL_SPEC_MAX_BYTES = 65_536;
+export const DAEMON_AGENT_PARENT_GUIDANCE_MAX = 16_384;
+export const DAEMON_AGENT_PARENT_TOOL_ARGUMENTS_MAX_BYTES = 262_144;
+export const DAEMON_AGENT_PARENT_TOOL_RESULT_MAX_BYTES = 1_048_576;
+
+/** A Codex dynamic tool the daemon advertises to a parent's thread. */
+export interface DaemonAgentParentTool {
+  readonly type: 'function';
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: unknown;
+  readonly deferLoading: false;
+}
+
+/** The native ids and input of one parent tool call, as the thread sent it. */
+export interface DaemonAgentParentToolCall {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly callId: string;
+  readonly namespace: string | null;
+  readonly tool: string;
+  readonly arguments: unknown;
+}
+
+/** A parent tool call's answer, in the Codex dynamic tool response shape. */
+export interface DaemonAgentParentToolResponse {
+  readonly contentItems: readonly {
+    readonly type: 'inputText';
+    readonly text: string;
+  }[];
+  readonly success: boolean;
+}
+
+/** The daemon's answer to `turn.tools.open`; null tools offers none. */
+export interface DaemonAgentHostTurnToolsReply {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.tools';
+  readonly turnRunId: string;
+  readonly requestId: string;
+  readonly tools: readonly DaemonAgentParentTool[] | null;
+  readonly guidance: string | null;
+}
+
+/** The daemon's answer to `turn.tool.call`. */
+export interface DaemonAgentHostTurnToolResult {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.tool.result';
+  readonly turnRunId: string;
+  readonly requestId: string;
+  readonly response: DaemonAgentParentToolResponse;
+}
+
 export const DAEMON_AGENT_HOST_REFUSAL_REASONS = [
   /** The host posted something that answers no turn the daemon sent. */
   'not_a_reply',
@@ -382,6 +468,8 @@ export type DaemonAgentHostServingMessage =
   | DaemonAgentHostSubagentCancelRequest
   | DaemonAgentHostHelperRunRequest
   | DaemonAgentHostHelperCancelRequest
+  | DaemonAgentHostTurnToolsReply
+  | DaemonAgentHostTurnToolResult
   | DaemonAgentHostRefusal;
 
 export const DAEMON_AGENT_HOST_FAILURE_REASONS = [
@@ -456,6 +544,25 @@ export type DaemonAgentHostServingReply =
       readonly kind: 'helper.result';
       readonly helperRunId: string;
       readonly result: DaemonAgentHelperResult;
+    }
+  | {
+      readonly kind: 'turn.tools.open';
+      readonly turnRunId: string;
+      readonly requestId: string;
+    }
+  | {
+      readonly kind: 'turn.tool.call';
+      readonly turnRunId: string;
+      readonly requestId: string;
+      readonly call: DaemonAgentParentToolCall;
+    }
+  | {
+      readonly kind: 'turn.tool.ack';
+      readonly turnRunId: string;
+      readonly call: Pick<
+        DaemonAgentParentToolCall,
+        'threadId' | 'turnId' | 'callId'
+      >;
     };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -493,6 +600,107 @@ function isId(value: unknown): value is string {
 
 function isBoundedText(value: unknown, max: number): value is string {
   return typeof value === 'string' && value.length <= max;
+}
+
+function fitsBytes(value: unknown, max: number): boolean {
+  try {
+    const text = JSON.stringify(value);
+    return text !== undefined && Buffer.byteLength(text) <= max;
+  } catch {
+    return false;
+  }
+}
+
+/** A parent tool call's ids and bounded JSON input, or null (CAN-9909 B5a). */
+function parseParentToolCall(value: unknown): DaemonAgentParentToolCall | null {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, [
+      'threadId',
+      'turnId',
+      'callId',
+      'namespace',
+      'tool',
+      'arguments',
+    ]) ||
+    !isId(value.threadId) ||
+    !isId(value.turnId) ||
+    !isId(value.callId) ||
+    !(value.namespace === null || isId(value.namespace)) ||
+    !isId(value.tool) ||
+    !('arguments' in value) ||
+    !fitsBytes(value.arguments, DAEMON_AGENT_PARENT_TOOL_ARGUMENTS_MAX_BYTES)
+  )
+    return null;
+  return {
+    threadId: value.threadId,
+    turnId: value.turnId,
+    callId: value.callId,
+    namespace: value.namespace,
+    tool: value.tool,
+    arguments: asJson(value.arguments) ?? null,
+  };
+}
+
+function parseParentTools(
+  value: unknown,
+): readonly DaemonAgentParentTool[] | null | undefined {
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length > DAEMON_AGENT_PARENT_TOOLS_MAX)
+    return undefined;
+  const tools: DaemonAgentParentTool[] = [];
+  for (const tool of value) {
+    if (
+      !isRecord(tool) ||
+      !hasOnlyKeys(tool, [
+        'type',
+        'name',
+        'description',
+        'inputSchema',
+        'deferLoading',
+      ]) ||
+      tool.type !== 'function' ||
+      !isId(tool.name) ||
+      typeof tool.description !== 'string' ||
+      !isRecord(tool.inputSchema) ||
+      tool.deferLoading !== false ||
+      !fitsBytes(tool, DAEMON_AGENT_PARENT_TOOL_SPEC_MAX_BYTES)
+    )
+      return undefined;
+    tools.push({
+      type: 'function',
+      name: tool.name,
+      description: tool.description,
+      inputSchema: asJson(tool.inputSchema),
+      deferLoading: false,
+    });
+  }
+  return tools;
+}
+
+function parseParentToolResponse(
+  value: unknown,
+): DaemonAgentParentToolResponse | null {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, ['contentItems', 'success']) ||
+    typeof value.success !== 'boolean' ||
+    !Array.isArray(value.contentItems) ||
+    !fitsBytes(value, DAEMON_AGENT_PARENT_TOOL_RESULT_MAX_BYTES)
+  )
+    return null;
+  const contentItems: { type: 'inputText'; text: string }[] = [];
+  for (const item of value.contentItems) {
+    if (
+      !isRecord(item) ||
+      !hasOnlyKeys(item, ['type', 'text']) ||
+      item.type !== 'inputText' ||
+      typeof item.text !== 'string'
+    )
+      return null;
+    contentItems.push({ type: 'inputText', text: item.text });
+  }
+  return { contentItems, success: value.success };
 }
 
 function parseEnvOverride(
@@ -900,6 +1108,61 @@ export function parseDaemonAgentHostServingMessage(
           helperRunId: value.helperRunId,
         }
       : null;
+  // CAN-9909 B5a: the daemon's answers to a parent's tool requests.
+  if (value.kind === 'turn.tools') {
+    if (
+      !hasOnlyKeys(value, [
+        'protocol',
+        'kind',
+        'turnRunId',
+        'requestId',
+        'tools',
+        'guidance',
+      ]) ||
+      !isId(value.turnRunId) ||
+      !isId(value.requestId) ||
+      !(
+        value.guidance === null ||
+        isBoundedText(value.guidance, DAEMON_AGENT_PARENT_GUIDANCE_MAX)
+      )
+    )
+      return null;
+    const tools = parseParentTools(value.tools);
+    return tools === undefined
+      ? null
+      : {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.tools',
+          turnRunId: value.turnRunId,
+          requestId: value.requestId,
+          tools,
+          guidance: tools === null ? null : value.guidance,
+        };
+  }
+  if (value.kind === 'turn.tool.result') {
+    if (
+      !hasOnlyKeys(value, [
+        'protocol',
+        'kind',
+        'turnRunId',
+        'requestId',
+        'response',
+      ]) ||
+      !isId(value.turnRunId) ||
+      !isId(value.requestId)
+    )
+      return null;
+    const response = parseParentToolResponse(value.response);
+    return response
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.tool.result',
+          turnRunId: value.turnRunId,
+          requestId: value.requestId,
+          response,
+        }
+      : null;
+  }
   if (value.kind === 'helper.run') {
     if (
       !hasOnlyKeys(value, ['protocol', 'kind', 'helperRunId', 'helper']) ||
@@ -1030,6 +1293,54 @@ export function parseDaemonAgentHostServingReply(
       ? { kind: 'helper.result', helperRunId: value.helperRunId, result }
       : null;
   }
+  // CAN-9909 B5a: a parent's tool requests; the daemon checks the run.
+  if (value.kind === 'turn.tools.open')
+    return hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId']) &&
+      isId(value.turnRunId) &&
+      isId(value.requestId)
+      ? {
+          kind: 'turn.tools.open',
+          turnRunId: value.turnRunId,
+          requestId: value.requestId,
+        }
+      : null;
+  if (value.kind === 'turn.tool.call') {
+    if (
+      !hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId', 'call']) ||
+      !isId(value.turnRunId) ||
+      !isId(value.requestId)
+    )
+      return null;
+    const call = parseParentToolCall(value.call);
+    return call
+      ? {
+          kind: 'turn.tool.call',
+          turnRunId: value.turnRunId,
+          requestId: value.requestId,
+          call,
+        }
+      : null;
+  }
+  if (value.kind === 'turn.tool.ack') {
+    const call: unknown = value.call;
+    return hasOnlyKeys(value, ['kind', 'turnRunId', 'call']) &&
+      isId(value.turnRunId) &&
+      isRecord(call) &&
+      hasOnlyKeys(call, ['threadId', 'turnId', 'callId']) &&
+      isId(call.threadId) &&
+      isId(call.turnId) &&
+      isId(call.callId)
+      ? {
+          kind: 'turn.tool.ack',
+          turnRunId: value.turnRunId,
+          call: {
+            threadId: call.threadId,
+            turnId: call.turnId,
+            callId: call.callId,
+          },
+        }
+      : null;
+  }
   if (
     (value.kind === 'turn.control.result' ||
       value.kind === 'turn.steer.result') &&
@@ -1096,7 +1407,9 @@ export function parseDaemonAgentHostServingReply(
 
 export { isPluginFreeClaudeTurn } from './claude-worker-turn';
 export {
+  codexParentDelegation,
   codexSessionShape,
   hostedCodexTurnRefusal,
+  type CodexParentDelegation,
   type HostedCodexRefusal,
 } from './codex-worker-turn';

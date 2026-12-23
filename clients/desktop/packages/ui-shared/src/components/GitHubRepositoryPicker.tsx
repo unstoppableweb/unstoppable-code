@@ -3,7 +3,7 @@
 import { Badge } from '../primitives/Badge';
 import { Stack } from '../primitives/Stack';
 import { useId, useRef, type JSX } from 'react';
-import { ControlButton } from '../primitives/Button';
+import { ListRow } from '../primitives/ListRow';
 import { TextInput } from '../primitives/Field';
 import { FormField } from '../primitives/FormField';
 import { Notice } from '../primitives/Notice';
@@ -104,51 +104,50 @@ function RepositoryRow({
   const unavailable = reason !== null;
   return (
     <li>
-      <ControlButton
+      <ListRow
         ref={buttonRef}
-        type="button"
+        shape="square"
+        size="lg"
+        selected={selected}
         aria-pressed={selected}
         aria-disabled={unavailable || undefined}
         aria-describedby={unavailable ? reasonId : undefined}
-        onClick={() => {
-          if (!unavailable) onSelect(repository.id);
-        }}
-        presentation="github-repository-option"
-        appearance={{ unavailable }}
-      >
-        <div className="flex w-full items-center gap-2">
+        onClick={() => onSelect(repository.id)}
+        icon={
           <ProjectBrowseAvatar
             github
             owner={repositoryOwner(repository.fullName)}
             name={repository.fullName}
             size="sm"
           />
-          <span className="truncate text-s font-medium">
-            {repository.fullName}
-          </span>
+        }
+        trailing={<PickerOptionCheck selected={selected} reserveSpace />}
+        description={
+          repository.description || unavailable ? (
+            <>
+              {repository.description && (
+                <span className="block truncate" title={repository.description}>
+                  {repository.description}
+                </span>
+              )}
+              {unavailable && (
+                <span
+                  id={reasonId}
+                  className="block whitespace-normal fg-secondary"
+                >
+                  {reason}
+                </span>
+              )}
+            </>
+          ) : undefined
+        }
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-medium">{repository.fullName}</span>
           {repository.private && <Badge>Private</Badge>}
           {repository.archived && <Badge>Archived</Badge>}
-          <PickerOptionCheck
-            selected={selected}
-            reserveSpace
-            className="ml-auto"
-          />
-        </div>
-        {repository.description && (
-          <span
-            className={`line-clamp-2 text-xs ${
-              unavailable ? 'fg-tertiary' : 'fg-secondary'
-            }`}
-          >
-            {repository.description}
-          </span>
-        )}
-        {unavailable && (
-          <span id={reasonId} className="text-xs fg-secondary">
-            {reason}
-          </span>
-        )}
-      </ControlButton>
+        </span>
+      </ListRow>
     </li>
   );
 }

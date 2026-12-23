@@ -1,8 +1,8 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
 import { useId, useMemo, useRef, useState, type JSX } from 'react';
 import {
+  ListRow,
   MenuDivider,
   MenuItem,
   MenuItemIcon,
@@ -169,8 +169,9 @@ export function SettingsScopePicker({
   return (
     <div className="pt-2">
       <div ref={anchorRef} className="relative">
-        <ControlButton
+        <ListRow
           ref={triggerRef}
+          size="lg"
           onClick={() => setOpen(!open)}
           aria-expanded={open}
           aria-haspopup="menu"
@@ -179,39 +180,43 @@ export function SettingsScopePicker({
           aria-label={title.trim() === '' ? 'Loading organization' : undefined}
           data-settings-control="picker"
           data-testid={`${testIdPrefix}scope-picker`}
-          presentation="settings-scope-picker"
+          // The avatar and the arrows centre on the two lines.
+          icon={
+            <span className="flex h-9.5 items-center">
+              {scope.kind === 'account' ? (
+                <MemberAvatar
+                  name={viewerName}
+                  image={model.viewer?.image ?? null}
+                  size="md"
+                />
+              ) : (
+                <OrganizationLogo
+                  name={scope.name}
+                  logoUrl={scope.logoUrl}
+                  size="md"
+                />
+              )}
+            </span>
+          }
+          trailing={
+            <span className="flex h-9.5 items-center self-start">
+              <ChevronsUpDown
+                size={14}
+                aria-hidden="true"
+                className="fg-tertiary"
+              />
+            </span>
+          }
+          description={subtitle}
         >
-          {scope.kind === 'account' ? (
-            <MemberAvatar
-              name={viewerName}
-              image={model.viewer?.image ?? null}
-              size="md"
-            />
-          ) : (
-            <OrganizationLogo
-              name={scope.name}
-              logoUrl={scope.logoUrl}
-              size="md"
-            />
-          )}
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span
-              className={`truncate text-s font-medium fg-primary ${titleClassName}`}
-              title={scope.kind === 'account' ? undefined : title}
-              data-testid={`${testIdPrefix}scope-title`}
-            >
-              {title}
-            </span>
-            <span className="truncate text-caption fg-tertiary">
-              {subtitle}
-            </span>
+          <span
+            className={`font-medium ${titleClassName}`}
+            title={scope.kind === 'account' ? undefined : title}
+            data-testid={`${testIdPrefix}scope-title`}
+          >
+            {title}
           </span>
-          <ChevronsUpDown
-            size={14}
-            aria-hidden="true"
-            className="shrink-0 fg-tertiary"
-          />
-        </ControlButton>
+        </ListRow>
         <Menu
           id={menuId}
           open={open}

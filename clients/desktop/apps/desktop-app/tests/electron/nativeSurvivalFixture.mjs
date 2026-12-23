@@ -1740,8 +1740,16 @@ export async function runNativeSurvivalBatch(
     for (const phase of evidence.daemonShutdown.phases)
       expect(phase.status, `shutdown phase ${phase.id}`).toBe('completed');
     evidence.phase = 'read mock requests before reopen';
-    const requestCountBeforeReopen = (await mockState('requests', key)).requests
-      .length;
+    const requestsBeforeReopen = (await mockState('requests', key)).requests;
+    const requestCountBeforeReopen = requestsBeforeReopen.length;
+    // Canopy never reads the SDK's session title, so no step may pay for one
+    // (CAN-9909). One sent after a fault could also pause the run itself.
+    expect(
+      requestsBeforeReopen
+        .filter(isSessionTitleRequest)
+        .map(({ index, tag }) => ({ index, tag })),
+      'session title requests',
+    ).toEqual([]);
     evidence.phase = 'reopen desktop';
     // A fault case left the desktop signed out, rejected or on the faulted
     // key; sign in to the healthy replacement to list the org's worktree.

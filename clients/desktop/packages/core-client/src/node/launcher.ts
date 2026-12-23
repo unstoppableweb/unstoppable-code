@@ -125,6 +125,10 @@ const RESERVED_SWITCHES = [
   '--migration-channel',
   // The W5 host: only the trusted `w5Host` option sets it.
   '--w5-host',
+  // Service lifetime: only a service manager's direct launch sets it.
+  '--lifetime',
+  // CAN-10760: a daemon an app starts always asks that app.
+  '--agent-custody',
 ];
 
 /** `claim` is not a refusal: readers that treat `details.refusal` specially stay unaffected. */

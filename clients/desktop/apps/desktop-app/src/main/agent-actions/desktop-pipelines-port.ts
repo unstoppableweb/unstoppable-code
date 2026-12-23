@@ -860,6 +860,22 @@ async function runDesktopPipeline(
  * chat's owner and records that chat as its initiator.
  */
 export const desktopPipelinesPort: AgentPipelinesPort<Host> = {
-  run: (action, call) => runDesktopPipeline(action, call.host, call),
+  run: async (action, call) => {
+    // Its inputs, written by the agent, go into the run's chats, which may
+    // be anywhere (CAN-10777). Recorded before the run starts.
+    const chat = call.scope ?? null;
+    if (chat && action.inputs && Object.keys(action.inputs).length > 0) {
+      const { contentShareRefusal } =
+        await import('../agent-secrets/content-lineage');
+      // Refused before anything started.
+      const refused = await contentShareRefusal({
+        projectId: chat.workspaceId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+      });
+      if (refused !== null) throw new AgentPortError('policy_blocked', refused);
+    }
+    return runDesktopPipeline(action, call.host, call);
+  },
   history: (action, call) => readDesktopPipelineHistory(action, call),
 };

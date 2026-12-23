@@ -20,7 +20,7 @@ import {
   buildAutomationSchedulingSteering,
   buildBrowserToolSteering,
   LIVE_INFORMATION_STEERING,
-} from '../canopy-tools/prompting';
+} from '../canopy-tools/steering';
 
 const appName = BRAND.displayName;
 const cloudName = `${appName} Cloud`;

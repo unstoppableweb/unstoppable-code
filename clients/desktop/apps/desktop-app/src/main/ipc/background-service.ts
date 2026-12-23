@@ -8,6 +8,7 @@ import type { BackgroundServiceStatus } from '@canopy/desktop-shared/lib/backgro
 import { projectRemoteBackgroundService } from '@canopy/protocol/remote-control/shell/background-service';
 import { onDaemonMutationFenceReady } from '../canopy-runtime/daemon-split-lock-fences';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
+import { onDaemonSelfCustodyChanged } from '../canopy-runtime/electron-daemon-owner';
 import { retryDesktopDaemonFilesConnection } from '../canopy-runtime/electron-daemon-files-access';
 import {
   securityPolicyItDetails,
@@ -74,6 +75,10 @@ export function registerBackgroundServiceHandlers(
       else invalidate();
     }
   });
+  // CAN-10760: the person learns whose login a claimed service's chats use.
+  const stopSelfCustody = onDaemonSelfCustodyChanged((own, id) =>
+    health.noteOwnLogin(own, id),
+  );
   // When a late panel-layout owner handover, late-settling offered session,
   // same-connection lease reacquisition, mutation-fence readiness, or queued
   // mode seed replay completes while background-service health is already
@@ -100,6 +105,7 @@ export function registerBackgroundServiceHandlers(
     stopPanelLayoutReplaySucceeded();
     stopMutationFenceReady();
     stopPanelLayoutOwnerAdopted();
+    stopSelfCustody();
     stopHealth();
     clearTimeout(pending);
   };

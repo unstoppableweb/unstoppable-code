@@ -1,10 +1,7 @@
 'use client';
 
 import { Tooltip } from '../primitives/Tooltip';
-import { ListRowFrame } from '../primitives/ListRow';
-import { archivedOverviewRowClassName } from '../primitives/control-button-shared';
-export { ARCHIVED_ROW_ACTIONS_RESERVE_WIDE } from '../primitives/control-button-shared';
-import { ControlButton } from '../primitives/Button';
+import { ListRow, ListRowStatic } from '../primitives/ListRow';
 import { useId, type JSX, type ReactNode } from 'react';
 import { ArchivedStateIcon } from '../icons/ArchivedStateIcon';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
@@ -70,11 +67,6 @@ export interface OverviewListRowProps {
   openTestId?: string;
   /** The row's action controls, in the absolutely positioned trailing slot. */
   actions: ReactNode;
-  /**
-   * `reveal` (default) reserves room for a hover-revealed ⋯ menu. `inline`
-   * always reserves room for a labeled button, which stays visible.
-   */
-  actionsReserve?: 'reveal' | 'inline';
   testId?: string;
   /** Mirrored to `data-state` on the row. */
   state?: string;
@@ -87,11 +79,9 @@ export interface OverviewListRowProps {
 }
 
 /**
- * Layout shell for one row of an overview list: leading glyph, truncated
- * title, optional indicators, a date, and an absolutely positioned action
- * slot. The body reserves room for that slot on hover, focus, wide
- * containers, and touch layouts (where the trigger is always visible and
- * grows to a 44px target).
+ * One row of an overview list: leading glyph, truncated title, optional
+ * indicators, a date, and the row's actions, which keep their own room so the
+ * date never moves.
  */
 export function OverviewListRow({
   leading,
@@ -103,7 +93,6 @@ export function OverviewListRow({
   onOpen,
   openTestId,
   actions,
-  actionsReserve = 'reveal',
   testId,
   state,
   busy = false,
@@ -115,25 +104,25 @@ export function OverviewListRow({
     description !== undefined &&
     description !== null &&
     description !== false;
-  const bodyClassName = archivedOverviewRowClassName(actionsReserve);
-  const body = (
-    <>
-      {leading}
-      <Tooltip
-        label={titleTooltip ?? title}
-        clamp
-        replayBlock
-        disabled={!(titleTooltip ?? title)}
-        className="min-w-0 max-w-full flex-1"
-        allowShrink
+  const label = (
+    <Tooltip
+      label={titleTooltip ?? title}
+      clamp
+      replayBlock
+      disabled={!(titleTooltip ?? title)}
+      className="min-w-0 max-w-full flex-1"
+      allowShrink
+    >
+      <span
+        tabIndex={onOpen ? undefined : 0}
+        className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-xs fg-primary/75`}
       >
-        <span
-          tabIndex={onOpen ? undefined : 0}
-          className={`${REPLAY_MASK_CLASS} min-w-0 flex-1 truncate text-xs leading-snug fg-primary/75`}
-        >
-          {title}
-        </span>
-      </Tooltip>
+        {title}
+      </span>
+    </Tooltip>
+  );
+  const facts = (
+    <span className="flex items-center gap-2">
       {trailing}
       <Tooltip
         replayBlock
@@ -149,38 +138,45 @@ export function OverviewListRow({
           {date}
         </span>
       </Tooltip>
-    </>
+    </span>
   );
+  const frame = {
+    'data-testid': testId,
+    'data-state': state,
+    'aria-busy': busy || undefined,
+  };
   return (
-    <ListRowFrame
-      layout="archive-overview"
-      data-testid={testId}
-      data-state={state}
-      aria-busy={busy ? 'true' : undefined}
-    >
+    <>
       {onOpen ? (
-        <ControlButton
-          type="button"
+        <ListRow
+          rowProps={frame}
           data-testid={openTestId}
           onClick={onOpen}
           aria-describedby={described ? descriptionId : undefined}
-          presentation="archived-overview-row"
-          appearance={{ actionsReserve }}
+          icon={leading}
+          trailing={facts}
+          actions={actions}
+          actionsReveal={false}
         >
-          {body}
-        </ControlButton>
+          {label}
+        </ListRow>
       ) : (
-        <div className={bodyClassName}>{body}</div>
+        <ListRowStatic
+          {...frame}
+          icon={leading}
+          trailing={facts}
+          actions={actions}
+          actionsReveal={false}
+        >
+          {label}
+        </ListRowStatic>
       )}
       {described ? (
         <span id={descriptionId} hidden>
           {description}
         </span>
       ) : null}
-      <span className="absolute inset-y-0 right-1 flex items-center">
-        {actions}
-      </span>
-    </ListRowFrame>
+    </>
   );
 }
 

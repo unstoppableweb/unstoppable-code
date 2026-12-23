@@ -343,12 +343,6 @@ export interface ClaudeSessionHostBillingPort {
     entry: GatewayModelEntry,
     owner: WorkOwner | undefined,
   ): Promise<CodexOrgGatewayCredentialResult>;
-  markOrgGatewayCredentialRejected(
-    organizationId: string,
-    status: 401 | 403,
-    credentialVersion?: string,
-    expectedAccountId?: string,
-  ): Promise<void>;
   checkModelGatewayRoute(
     modelId: string | undefined,
     owner: WorkOwner | undefined,

@@ -15,7 +15,10 @@ import { ControlButton } from '@canopy/ui-shared/components';
  *   header, for the active entry;
  * - pinned right: the archived-chats control for the active entry (where
  *   the worktree header keeps it; only where the scope reports
- *   `chatArchives`), the "Open in" dropdown (resolves the
+ *   `chatArchives`), the Collaborate live control and who is here
+ *   (CAN-10742; a local project only, as on the worktree header, and not
+ *   a Bot's yet), the
+ *   "Open in" dropdown (resolves the
  *   cowork root, honoring an attached external folder — cwd resolution is
  *   entry-agnostic, so passing the entry id as worktreeId is fine; only where
  *   the scope reports `nativeWorktreeOpen`, since a cloud project has no
@@ -40,6 +43,8 @@ import { ChatProjectSettingsModal } from '@/components/standalone-chat/ChatProje
 import { useTopBarLeadingInsetClassName } from '@/components/panels/useTopBarLeadingInsetClassName';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { useCoworkWorkspaceIdentity } from '@/lib/cowork-workspace-identity';
+import { DesktopLiveShareButton } from '@/live-share/DesktopLiveShareButton';
+import { liveShareProjectEligible } from '@/live-share/live-share-dialog-store';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
 export interface CoworkTopBarProps {
@@ -133,9 +138,9 @@ export const CoworkTopBar = memo(function CoworkTopBar({
       <div
         className={`electron-drag flex min-w-0 flex-1 items-center py-2.25 pr-4 ${leadingInsetClassName}`}
       >
-        {/* Clickable breadcrumb pill (worktree-header parity: same 28px
-            frame, typography, 9px icon→name gap, hover surface); opens the
-            cowork workspace settings modal. */}
+        {/* Clickable breadcrumb pill (worktree-header parity: the same bar
+            picker, 8px after the icon); opens the cowork workspace settings
+            modal. The offset keeps the icon 4px inside the content edge. */}
         <ControlButton
           type="button"
           data-testid="cowork-top-workspace-button"
@@ -144,7 +149,9 @@ export const CoworkTopBar = memo(function CoworkTopBar({
           // cloud project's are in its sidebar row's menu.
           disabled={workspace === undefined && chatProject === null}
           aria-label="Project settings"
-          presentation="project-settings-titlebar"
+          presentation="bar-picker"
+          appearance={{ gap: 'wide', whenDisabled: 'plain' }}
+          className="-ml-1"
         >
           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
             <ProjectIcon
@@ -170,6 +177,13 @@ export const CoworkTopBar = memo(function CoworkTopBar({
             scope={{ projectId: workspaceId, worktreeId: activeWorkEntryId }}
           />
         )}
+        {workspace?.type === 'cowork' &&
+          liveShareProjectEligible(workspaceId) && (
+            <DesktopLiveShareButton
+              projectId={workspaceId}
+              worktreeId={activeWorkEntryId}
+            />
+          )}
         {nativeWorktreeOpen === true && (
           <OpenDropdown
             projectId={workspaceId}

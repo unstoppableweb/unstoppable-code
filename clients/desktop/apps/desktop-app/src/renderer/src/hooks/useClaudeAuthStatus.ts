@@ -65,7 +65,10 @@ export function useClaudeAuthStatus(
      * account; a surface that gates on the status leaves this off.
      */
     keepLastKnownOnMount?: boolean;
-    /** Off: no status read is started (a fresh cached one still shows). */
+    /**
+     * Off: no status read is started. A fresh cached status still shows, and
+     * the reader follows every status another reader confirms.
+     */
     enabled?: boolean;
   } = {},
 ): AgentProviderAuthStatus | null {
@@ -84,6 +87,9 @@ export function useClaudeAuthStatus(
 
   useEffect(() => {
     const subscriber = (): void => {
+      // The sign-in changed: what this reader showed no longer holds. A
+      // reader that reads re-checks below; one that doesn't waits for a read.
+      setStatus(null);
       setObservedCacheEpoch(cacheEpoch);
     };
     subscribers.add(subscriber);

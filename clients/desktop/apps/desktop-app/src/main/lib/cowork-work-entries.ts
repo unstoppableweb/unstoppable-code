@@ -88,6 +88,8 @@ import {
 import { deriveWorktreeChatBadgesSummary } from './chat-badge-sync';
 import { readChatTabsFile, readChatTabsFileForIndex } from './chat-tabs-reader';
 import { readChatArchivesFile } from './chat-archives';
+import { desktopChatReader, readChatSnapshot } from './chat-snapshot-reader';
+import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
@@ -1919,6 +1921,80 @@ export async function appendWorkEntryRows(
   if (appended) notifyWorkEntryListChanged(workspaceId);
 }
 
+/**
+ * CAN-6995 (push 8, S4): appends the rows whose ids are new, deciding and
+ * writing in one registry transaction, and answers exactly the rows it
+ * wrote, so a caller can later roll back only its own insertions. Runs in
+ * the registry's existing queue and canonical writer
+ * ({@link updateWorkEntryRegistry}).
+ */
+export async function appendWorkEntryRowsReportingInserted(
+  projectId: string,
+  rows: readonly CoworkWorkEntryData[],
+): Promise<CoworkWorkEntryData[]> {
+  let inserted: CoworkWorkEntryData[] = [];
+  await updateWorkEntryRegistry(projectId, (entries) => {
+    const present = new Set(entries.map((entry) => entry.id));
+    const fresh: CoworkWorkEntryData[] = [];
+    for (const row of rows) {
+      if (present.has(row.id)) continue;
+      present.add(row.id);
+      fresh.push(row);
+    }
+    inserted = fresh;
+    return Promise.resolve(fresh.length > 0 ? [...entries, ...fresh] : entries);
+  });
+  return inserted;
+}
+
+/**
+ * CAN-6995 (push 8, S4): removes a row {@link appendWorkEntryRowsReportingInserted}
+ * wrote, only while it is still that row: the same incarnation (createdAt),
+ * creator and activity watermark (push 9: an empty-entry reuse keeps
+ * createdAt and only advances lastTouchedAt, so another window's claim shows
+ * there), and no user change since (customization, rename, pin or status).
+ * Decided in the registry's write queue ({@link updateWorkEntryRegistry});
+ * true when it removed the row.
+ */
+export async function removeInsertedWorkEntryRow(
+  projectId: string,
+  inserted: CoworkWorkEntryData,
+): Promise<boolean> {
+  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
+  let removed = false;
+  await updateWorkEntryRegistry(
+    projectId,
+    (entries) => {
+      removed = false;
+      const row = entries.find((entry) => entry.id === inserted.id);
+      if (
+        !row ||
+        row.createdAt !== inserted.createdAt ||
+        row.lastTouchedAt !== inserted.lastTouchedAt ||
+        JSON.stringify(row.createdBy) !== JSON.stringify(inserted.createdBy) ||
+        row.hasUserChanges === true ||
+        row.title !== inserted.title ||
+        row.pinned !== inserted.pinned ||
+        row.status !== inserted.status
+      )
+        return Promise.resolve(entries);
+      removed = true;
+      return Promise.resolve(
+        entries.filter((entry) => entry.id !== inserted.id),
+      );
+    },
+    {
+      // Before the list-changed signal, as the row's own transaction did.
+      afterWrite: () => {
+        if (removed)
+          liveSummaries.delete(summaryCacheKey(workspaceId, inserted.id));
+        return Promise.resolve();
+      },
+    },
+  );
+  return removed;
+}
+
 /** All registry entry ids (unsorted), for cleanup/export/retention loops. */
 export async function listWorkEntryIds(projectId: string): Promise<string[]> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
@@ -2013,6 +2089,37 @@ export async function workEntryHoldsChat(
   return archives.archived.some((archived) => archived.tab.id === chatId);
 }
 
+const UNSTARTED_ROLLBACK_CHAT_READER = desktopChatReader(
+  'work-entry-unstarted-rollback',
+);
+
+/**
+ * Whether the entry's chat scope holds no live or archived chat. Main's
+ * in-process chat state answers while it is admitted. Under the daemon route
+ * (CAN-9908) main builds no chat state, so the scope's committed snapshot is
+ * read through `core.chat.snapshot.get`; a failed read rejects, so the entry
+ * is kept.
+ */
+async function isWorkEntryChatScopeEmpty(
+  workspaceId: string,
+  entryId: string,
+): Promise<boolean> {
+  const { getAdmittedChatStateService } =
+    await import('../services/chat-state-service');
+  if (!getAdmittedChatStateService() && peekDesktopCanopyRuntime()) {
+    const snapshot = await readChatSnapshot(
+      { projectId: workspaceId, worktreeId: entryId },
+      UNSTARTED_ROLLBACK_CHAT_READER,
+    );
+    return !snapshot.tabs.items.length && !snapshot.archives.length;
+  }
+  const [tabs, archives] = await Promise.all([
+    readChatTabsFile(workspaceId, entryId),
+    readChatArchivesFile(workspaceId, entryId),
+  ]);
+  return !tabs.tabs.length && !archives.archived.length;
+}
+
 /** Rollback only this incarnation, and only while no concurrent chat survives. */
 export async function removeUnstartedWorkEntry(
   projectId: string,
@@ -2021,13 +2128,7 @@ export async function removeUnstartedWorkEntry(
 ): Promise<void> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   await workEntryRepository.removeIfUnstarted(workspaceId, entryId, createdAt, {
-    isEmpty: async () => {
-      const [tabs, archives] = await Promise.all([
-        readChatTabsFile(workspaceId, entryId),
-        readChatArchivesFile(workspaceId, entryId),
-      ]);
-      return !tabs.tabs.length && !archives.archived.length;
-    },
+    isEmpty: () => isWorkEntryChatScopeEmpty(workspaceId, entryId),
     // Inside the queue, as before: the signal precedes the next write.
     onRemoved: () => {
       liveSummaries.delete(summaryCacheKey(workspaceId, entryId));

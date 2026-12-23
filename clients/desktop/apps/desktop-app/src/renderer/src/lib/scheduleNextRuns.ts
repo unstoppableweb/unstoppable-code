@@ -78,3 +78,21 @@ export async function scheduleCronPreview(
       runs.length === 0 ? formatCronValidationError(CRON_NO_FUTURE_RUNS) : null,
   };
 }
+
+/**
+ * Why the scheduler would refuse a cron: it can't be read, or it has no run
+ * in the save's lookahead. Null when a save would take it.
+ */
+export async function scheduleCronSaveProblem(
+  expression: string,
+): Promise<string | null> {
+  const syntax = scheduleCronSyntaxProblem(expression);
+  if (syntax !== null) return syntax;
+  const preview = await scheduleCronPreview(
+    expression,
+    new Date(),
+    undefined,
+    1,
+  );
+  return preview?.problem ?? null;
+}

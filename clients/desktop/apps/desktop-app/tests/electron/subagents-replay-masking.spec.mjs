@@ -281,7 +281,10 @@ test('Subagents keeps chat, workflow, phase and agent titles out of session repl
       timeout: 30_000,
     });
 
-    await window.locator('[data-testid^="panel-add-tab-"]').first().click();
+    await window
+      .locator('[data-testid^="panel-add-tab-"]')
+      .first()
+      .click({ button: 'right' });
     await window.getByRole('menuitem', { name: /^Subagents$/ }).click();
     // On a loaded host a late restore can still take the tab back, so bring
     // Subagents forward until its Tree view shows.

@@ -213,6 +213,7 @@ export function registerDaemonClaudeWorkerRunnerRouteSuite(): void {
       );
 
       const fakeClient: DaemonClaudeWorkerRunnerClient = {
+        runtime: { agentCustody: 'desktop' },
         instruction:
           instruction as DaemonClaudeWorkerRunnerClient['instruction'],
         query: query as DaemonClaudeWorkerRunnerClient['query'],
@@ -1461,6 +1462,43 @@ export function registerDaemonClaudeWorkerRunnerRouteSuite(): void {
           { signal: aborted.signal },
         ),
       ).rejects.toThrow();
+    });
+
+    it('explains the background service refusal before staging, starting or retrying a worker', async () => {
+      const instruction = jest.fn();
+      const client: DaemonClaudeWorkerRunnerClient = {
+        runtime: { agentCustody: 'daemon' },
+        instruction,
+        query: jest.fn(),
+        openStream: jest.fn(),
+      };
+      const route = createDaemonClaudeWorkerRunnerRoute({
+        platform: 'linux',
+        ensureOwnerSettlement: () => Promise.resolve(),
+        getClient: () => Promise.resolve(client),
+      });
+      const refusal = {
+        payload: {
+          kind: 'capability_unavailable',
+          message:
+            'The background service cannot start workers with its own login.',
+        },
+      };
+      await expect(
+        route.stage({
+          kind: 'branch_naming',
+          label: 'Worker',
+          scope: {},
+          prompt: 'Go',
+        }),
+      ).rejects.toMatchObject(refusal);
+      await expect(
+        route.run({ kind: 'branch_naming', scope: {}, workerRunId: 'run-1' }),
+      ).rejects.toMatchObject(refusal);
+      await expect(route.retry({ workerId: 'worker-1' })).rejects.toMatchObject(
+        refusal,
+      );
+      expect(instruction).not.toHaveBeenCalled();
     });
 
     it('fails closed with typed CanopyOperationError when platform is unserved or owner connection fails', async () => {

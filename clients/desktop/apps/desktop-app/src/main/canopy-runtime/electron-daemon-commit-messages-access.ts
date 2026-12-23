@@ -42,7 +42,7 @@ export async function generateCommitMessagesInDaemon(
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     throw new Error('core-daemon serves another data root.');
   }
-  await ensureDaemonAgentOwnerSettlement(() => true);
+  await ensureDaemonAgentOwnerSettlement(() => true, { forHelper: true });
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: ELECTRON_DAEMON_COMMIT_MESSAGES_CLIENT_ID,

@@ -14,10 +14,15 @@ import { createConnection, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanopyStartupClaimPort } from '@canopy/core-transport/node';
-import { bindCanopyDaemonEndpoint } from '@canopy/core-runtime/node';
+import {
+  assertCanopyDaemonEndpointFree,
+  bindCanopyDaemonEndpoint,
+} from '@canopy/core-runtime/node';
 import type {
   PlatformEndpointListener,
   PlatformOperatingSystem,
+  PlatformPipeEndpointServices,
+  PlatformPipeProbeResult,
   PlatformProcessInspection,
   PlatformUnixSocketAddress,
 } from '@canopy/core-runtime';
@@ -480,5 +485,64 @@ posix(
       inode: BigInt(before.inode),
     });
     expect(await boundIdentity()).toEqual(before);
+  },
+);
+
+posix(
+  'the check before services start refuses a live endpoint as the bind does',
+  async () => {
+    const options = await host();
+    await socketOwner();
+    const before = await boundIdentity();
+    const refusal = {
+      message: 'Endpoint is live.',
+      recovery: 'endpoint_live',
+    };
+    await expect(assertCanopyDaemonEndpointFree(options)).rejects.toMatchObject(
+      refusal,
+    );
+    await expect(bindCanopyDaemonEndpoint(options)).rejects.toMatchObject(
+      refusal,
+    );
+    expect(await boundIdentity()).toEqual(before);
+  },
+);
+
+posix(
+  'the check before services start leaves a free endpoint free',
+  async () => {
+    const options = await host();
+    await assertCanopyDaemonEndpointFree(options);
+    await expect(lstat(address.path)).rejects.toMatchObject({ code: 'ENOENT' });
+    const { listener } = await bindCanopyDaemonEndpoint(options);
+    listeners.push(listener);
+  },
+);
+
+posix.each<PlatformPipeProbeResult>([
+  { state: 'absent' },
+  { state: 'live' },
+  { state: 'ambiguous', reason: 'EBUSY' },
+])(
+  'the check before services start admits only an absent pipe: $state',
+  async (observed) => {
+    const options = await host();
+    const bind = jest.fn<
+      ReturnType<PlatformPipeEndpointServices['bind']>,
+      Parameters<PlatformPipeEndpointServices['bind']>
+    >(() => Promise.resolve({ kind: 'in-use' }));
+    const endpoints: PlatformPipeEndpointServices = {
+      semantics: 'first-instance-pipe',
+      address: () => ({ kind: 'named-pipe', path: 'core-pipe' }),
+      bind,
+      probe: () => Promise.resolve(observed),
+    };
+    const attempt = assertCanopyDaemonEndpointFree({
+      ...options,
+      platform: { ...options.platform, endpoints },
+    });
+    if (observed.state === 'absent') await attempt;
+    else await expect(attempt).rejects.toThrow('Endpoint is in use.');
+    expect(bind).not.toHaveBeenCalled();
   },
 );

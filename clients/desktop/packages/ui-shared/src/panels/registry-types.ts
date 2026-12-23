@@ -156,12 +156,6 @@ export interface PanelGroupModel {
   readonly groupId: string;
   /** Tabs in display order. */
   readonly tabs: readonly PanelTabModel[];
-  /**
-   * Tabs that belong to a chat other than the selected one. The tab strip
-   * never shows them; their content stays mounted (hidden) so switching back
-   * to their chat keeps its state. Absent means none.
-   */
-  readonly hiddenTabs?: readonly PanelTabModel[];
   /** Selected tab of this group, or `null` for an empty group. */
   readonly activePanelId: string | null;
   /**
@@ -223,8 +217,28 @@ export interface PanelIntentCallbacks {
   onSelectTab(groupId: string, panelId: string): void;
   /** Close one tab; closing the last tab implies closing the group. */
   onCloseTab(groupId: string, panelId: string): void;
+  /**
+   * Close several tabs of one group as one action. Optional: hosts that guard
+   * a close (a schedule warning, busy chats) apply that guard once to the
+   * whole batch. Omitted, the chrome closes them one by one through
+   * {@link onCloseTab}.
+   */
+  onCloseTabs?(groupId: string, panelIds: readonly string[]): void;
+  /**
+   * Whether {@link onCloseTabs} would close `tab`, beyond what `canCloseTab`
+   * already refuses (a desktop batch leaves a file with unsaved edits open,
+   * while closing that tab alone asks to save it). Omitted, every tab
+   * `canCloseTab` allows is in the batch.
+   */
+  canBatchCloseTab?(tab: PanelTabModel): boolean;
   /** Close a whole group and all of its tabs. */
   onCloseGroup(groupId: string): void;
+  /** Dock or swap an intact group. A null target means the outer grid edge. */
+  onMoveGroup?(
+    source: string,
+    target: string | null,
+    edge: PanelDropEdge,
+  ): void;
   /** Split a group, creating a new group next to it. */
   onSplitGroup(groupId: string, direction: PanelSplitDirection): void;
   /** Maximize (`true`) or restore (`false`) a group. */

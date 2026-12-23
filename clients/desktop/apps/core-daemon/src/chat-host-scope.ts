@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -12,6 +13,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   CanopyOperationError,
   defineRuntimeModule,
@@ -22,6 +24,12 @@ import { expireAppAdvisorArchives } from '@canopy/core-runtime/node/app-advisor'
 import { PrimaryChatProtectedError } from '@canopy/core-runtime/node/chat/host/messaging/primary-chat-protected-error';
 import { validateChatScopeIds } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import { parseWorkEntryRegistry } from '@canopy/core-runtime/node/work-entries/codec';
+import {
+  isSavedWorktreeReference,
+  readEveryWorktreeRow,
+  worktreeIdForSavedReference,
+  worktreeIdOfRow,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { PinnedChatScopeKey } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import {
   ChatArchiveAppendPublishedError,
@@ -51,6 +59,7 @@ import {
   CoreChatScopeSplitParamsSchema,
   CoreChatScopeSplitResultSchema,
   CoreChatScopeSplitUndoParamsSchema,
+  CoreChatScopeWorkflowArchiveParamsSchema,
   CoreChatScopeSplitUndoResultSchema,
   type CanopyCallerDescriptor,
   type CanopyOperationCode,
@@ -67,10 +76,24 @@ import {
 import { stableStringify } from '@canopy/protocol/plans';
 import {
   CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  assertChatStagingWriter,
+  chatImportStaging,
+  confineDaemonChatStagingParent,
   guardDaemonChatBotStorage,
+  readChatScopeDeletionRecord,
+  readChatScopeDeletionRecords,
+  removeChatScopeDeletionRecord,
   resolveDaemonChatStorageDirectory,
   withArchiveCaptureWriter,
+  writeChatScopeDeletionRecord,
+  type ChatScopeDeletionRecord,
 } from './chat-host-ports';
+import {
+  runWorkflowArchive,
+  type WorkflowArchiveOptions,
+  type WorkflowArchiveParams,
+  type WorkflowArchiveResult,
+} from './chat-host-workflow-archive';
 import {
   assertNoSymlinkChain,
   assertDerivedChatStorageConfined,
@@ -137,7 +160,7 @@ import {
  * launching desktop's proven peer holds them (`daemon.ts`).
  */
 
-/** The ten scope instructions this module registers, sorted. */
+/** The eleven scope instructions this module registers, sorted. */
 export const DAEMON_CHAT_SCOPE_OPERATIONS = [
   'core.chat.scope.capture',
   'core.chat.scope.copy',
@@ -149,6 +172,7 @@ export const DAEMON_CHAT_SCOPE_OPERATIONS = [
   'core.chat.scope.importTabs',
   'core.chat.scope.split',
   'core.chat.scope.split.undo',
+  'core.chat.scope.workflowArchive',
 ] as const;
 
 export const DAEMON_CHAT_SCOPE_MODULE = 'core.daemon.chat-scope';
@@ -368,6 +392,33 @@ function fencesClosed(): CanopyOperationError {
   });
 }
 
+/** The replay's own fence lifetime and holder (CAN-9908). */
+const DELETION_REPLAY_TTL_MS = 60_000;
+const DELETION_REPLAY_HOLDER = 'core-daemon:chat-scope-deletion-replay';
+/**
+ * CAN-9908 fix round 3b (I2): a pending record's retry backoff, doubling
+ * from the base to the cap, and how many storage identities one pass
+ * replays at a time.
+ */
+export const DELETION_REPLAY_RETRY_BASE_MS = 1_000;
+export const DELETION_REPLAY_RETRY_MAX_MS = 60_000;
+const DELETION_REPLAY_CONCURRENCY = 4;
+
+/** A failure no caller sees, on the daemon's stderr log. */
+function logScopeError(message: string, error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`${message}: ${detail}\n`);
+}
+
+/** A live turn a teardown begin can stop (CAN-9908). */
+interface LiveTurn {
+  readonly settled: Promise<unknown>;
+  readonly stop: () => unknown;
+}
+
+/** How long a teardown begin waits for the turns it stopped (CAN-9908). */
+export const DAEMON_CHAT_SCOPE_TURN_TEARDOWN_MS = 30_000;
+
 interface Fence {
   readonly id: string;
   readonly scope: ScopeKey;
@@ -376,7 +427,9 @@ interface Fence {
   readonly holder: string;
   /** The client lease the begin was admitted under; its end aborts the fence. */
   readonly leaseId: string | undefined;
-  readonly expiresAtMs: number;
+  /** The lifetime asked at begin; a flush inside the fence renews it (CAN-9908). */
+  readonly ttlMs: number;
+  expiresAtMs: number;
   /** The scope's revision once the fence held, for fenced command answers. */
   readonly revision: number;
   timer?: ReturnType<typeof setTimeout>;
@@ -384,6 +437,13 @@ interface Fence {
   releaseStorage?: () => void;
   /** Settles once the storage fence's repository hold has ended. */
   storageEnded?: Promise<void>;
+  /**
+   * CAN-9908 fix round 2 (A): its holder renewed it by fence id, so it is the
+   * holder's authority for a removal's steps already under way: the end of
+   * its client lease no longer ends it, only its expiry, complete, abort or
+   * the host's stop.
+   */
+  renewed?: boolean;
   /** Keeps reads from initializing a scope this fence found without storage. */
   releaseMissing?: () => void;
 }
@@ -549,6 +609,11 @@ export class ChatScopeFenceRegistry {
   /** Live turns per scope, from the host's turn engine (`admitTurn`). */
   private readonly liveTurns = new Map<string, number>();
   /**
+   * CAN-9908: the scope's live turns that can be stopped, for a begin with
+   * `teardownLiveTurns` (a worktree removal's owner-side teardown).
+   */
+  private readonly liveRuns = new Map<string, Set<LiveTurn>>();
+  /**
    * Commands and live turns whose scope's storage did not resolve. With no
    * key they conflict with every scope: admitted only while no fence is held
    * or opening anywhere, and every new fence waits for them to drain (and
@@ -560,6 +625,23 @@ export class ChatScopeFenceRegistry {
   private disposed = false;
   /** Begins still waiting for their scope to drain, counted toward the cap. */
   private opening = 0;
+  /**
+   * CAN-9908 fix round 2 (C): storage identities a recorded wipe that has
+   * not finished keeps closed. Each counts as one hold on its key, so no
+   * chat command, turn or unfenced write is admitted to a scope that
+   * resolves to it, until the wipe's replay settles it (or a deletion's own
+   * wipe of it applies). A deletion fence may still open inside it.
+   */
+  private readonly replayClosed = new Set<string>();
+  /**
+   * CAN-9908 fix round 3b (sec m1): the deletion records could not be read
+   * as the host started, so which storage a pending wipe closes is unknown:
+   * every scope refuses chat writes as held until a read succeeds
+   * ({@link journalRead}). A deletion fence may still open.
+   */
+  private journalUnread = false;
+  /** Called once as the registry is disposed (the replay's retry timers). */
+  private readonly disposers = new Set<() => void>();
 
   constructor(options: ChatScopeFenceRegistryOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -597,6 +679,7 @@ export class ChatScopeFenceRegistry {
    * counts as held while any fence is held or opening (fail closed).
    */
   isFenced(scope: ScopeKey): boolean {
+    if (this.journalUnread) return true;
     const key = this.tryKey(scope);
     if (key === undefined) return this.held.size > 0;
     return (this.held.get(key) ?? 0) > 0;
@@ -630,10 +713,61 @@ export class ChatScopeFenceRegistry {
 
   /** Whether a fence that is not this holder's, or one still opening, holds the scope. */
   private heldByOther(key: string, holder: string): boolean {
-    let own = 0;
+    let own = this.replayClosed.has(key) ? 1 : 0;
     for (const fence of this.fences.values())
       if (fence.key === key && fence.holder === holder) own += 1;
     return (this.held.get(key) ?? 0) > own;
+  }
+
+  /**
+   * CAN-9908 fix round 2 (C): closes `key` for a recorded wipe that has not
+   * finished: every ordinary write to a scope that resolves to it refuses
+   * `core.chat.scope.deleting` until {@link reopenAfterReplay}. Idempotent.
+   */
+  closeForReplay(key: string): void {
+    if (this.disposed || this.replayClosed.has(key)) return;
+    this.replayClosed.add(key);
+    this.held.set(key, (this.held.get(key) ?? 0) + 1);
+  }
+
+  /** Reopens a key {@link closeForReplay} closed, once its wipe settled. */
+  reopenAfterReplay(key: string): void {
+    if (!this.replayClosed.delete(key)) return;
+    this.release(key);
+  }
+
+  /** Whether a recorded, unfinished wipe keeps `key` closed. */
+  isClosedForReplay(key: string): boolean {
+    return this.replayClosed.has(key);
+  }
+
+  /**
+   * CAN-9908 fix round 3b (sec m1): closes every scope to chat writes until
+   * {@link journalRead}, because the deletion records could not be read.
+   */
+  closeUntilJournalRead(): void {
+    if (!this.disposed) this.journalUnread = true;
+  }
+
+  /** The deletion records were read and their storage closed: reopens. */
+  journalRead(): void {
+    this.journalUnread = false;
+  }
+
+  /** Whether `key` admits no ordinary write: held, or the records unread. */
+  private closedTo(key: string): boolean {
+    return this.journalUnread || (this.held.get(key) ?? 0) > 0;
+  }
+
+  /** Whether any scope is closed (for a write whose storage did not resolve). */
+  private anyClosed(): boolean {
+    return this.journalUnread || this.held.size > 0;
+  }
+
+  /** Runs `dispose` once when the registry is disposed (now, if it was). */
+  onDispose(dispose: () => void): void {
+    if (this.disposed) dispose();
+    else this.disposers.add(dispose);
   }
 
   /**
@@ -644,17 +778,19 @@ export class ChatScopeFenceRegistry {
   async admitTurn<Run extends { readonly settled: Promise<unknown> }>(
     scope: ScopeKey,
     start: () => Promise<Run>,
+    /** CAN-9908: stops the run for a teardown begin; it settles after. */
+    stop?: (run: Run) => unknown,
   ): Promise<Run> {
     const key = this.tryKey(scope);
     let settle: () => void;
     if (key === undefined) {
-      if (this.held.size > 0) throw chatScopeStorageUnresolvedError();
+      if (this.anyClosed()) throw chatScopeStorageUnresolvedError();
       this.unresolvedTurns += 1;
       settle = (): void => {
         this.unresolvedTurns -= 1;
       };
     } else {
-      if ((this.held.get(key) ?? 0) > 0) throw chatScopeDeletingError();
+      if (this.closedTo(key)) throw chatScopeDeletingError();
       this.liveTurns.set(key, (this.liveTurns.get(key) ?? 0) + 1);
       settle = (): void => {
         const remaining = (this.liveTurns.get(key) ?? 1) - 1;
@@ -669,14 +805,82 @@ export class ChatScopeFenceRegistry {
       settle();
       throw error;
     }
+    if (key !== undefined && stop) {
+      const live: LiveTurn = { settled: run.settled, stop: () => stop(run) };
+      const runs = this.liveRuns.get(key) ?? new Set<LiveTurn>();
+      runs.add(live);
+      this.liveRuns.set(key, runs);
+      const forget = (): void => {
+        runs.delete(live);
+        if (runs.size === 0 && this.liveRuns.get(key) === runs)
+          this.liveRuns.delete(key);
+      };
+      void run.settled.then(forget, forget);
+    }
     void run.settled.then(settle, settle);
     return run;
   }
 
-  /** Aborts every unclaimed fence begun under a client lease that ended. */
+  /**
+   * CAN-9908: stops the scope's live turns and waits for them to settle,
+   * for at most `boundMs`. Called with admission closed, so no new turn
+   * starts meanwhile; a turn that outlives the bound still refuses the
+   * begin (`turnLive`).
+   */
+  private async teardownLiveTurns(key: string, boundMs: number): Promise<void> {
+    const live = [...(this.liveRuns.get(key) ?? [])];
+    if (live.length === 0) return;
+    // CAN-9908 fix round 2 (m2): one deadline, armed before any stop is
+    // dispatched, bounds both the dispatch and the settle, so a stop that
+    // never answers cannot hold the begin past it.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bound = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, boundMs);
+      timer.unref?.();
+    });
+    for (const turn of live)
+      void Promise.resolve()
+        .then(() => turn.stop())
+        .catch((error: unknown) => {
+          this.onError(error, 'chat-scope:turn-teardown');
+        });
+    try {
+      await Promise.race([
+        Promise.allSettled(live.map((turn) => turn.settled)),
+        bound,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Arms (or re-arms) `fence`'s expiry for its lifetime from now. */
+  private arm(fence: Fence): void {
+    if (fence.timer) clearTimeout(fence.timer);
+    fence.expiresAtMs = this.now() + fence.ttlMs;
+    const timer = setTimeout(() => {
+      void this.end(fence.id, 'expired').catch((error: unknown) => {
+        this.onError(error, 'chat-scope:expire');
+      });
+    }, fence.ttlMs);
+    timer.unref?.();
+    fence.timer = timer;
+  }
+
+  /**
+   * Aborts every unclaimed fence begun under a client lease that ended. A
+   * fence its holder renewed (CAN-9908 fix round 2, A) lasts until its
+   * expiry instead: a step the holder proved the fence for before the lease
+   * ended may still be running, so the scope stays closed until the expiry
+   * bounds it.
+   */
   leaseEnded(leaseId: string): void {
     for (const fence of [...this.fences.values()])
-      if (fence.leaseId === leaseId && !this.claimed.has(fence.id))
+      if (
+        fence.leaseId === leaseId &&
+        !this.claimed.has(fence.id) &&
+        fence.renewed !== true
+      )
         void this.end(fence.id, 'aborted').catch((error: unknown) => {
           this.onError(error, 'chat-scope:lease-ended');
         });
@@ -689,7 +893,7 @@ export class ChatScopeFenceRegistry {
   async runAdmitted<T>(scope: ScopeKey, run: () => Promise<T>): Promise<T> {
     const key = this.tryKey(scope);
     if (key === undefined) {
-      if (this.held.size > 0) throw chatScopeStorageUnresolvedError();
+      if (this.anyClosed()) throw chatScopeStorageUnresolvedError();
       this.unresolvedAdmitted += 1;
       try {
         return await run();
@@ -710,7 +914,7 @@ export class ChatScopeFenceRegistry {
     key: string,
     run: () => Promise<T>,
   ): Promise<T> {
-    if ((this.held.get(key) ?? 0) > 0) throw chatScopeDeletingError();
+    if (this.closedTo(key)) throw chatScopeDeletingError();
     this.admitted.set(key, (this.admitted.get(key) ?? 0) + 1);
     try {
       return await run();
@@ -773,6 +977,8 @@ export class ChatScopeFenceRegistry {
     admission: {
       readonly leaseId?: string | undefined;
       readonly signal?: AbortSignal;
+      /** CAN-9908: stop the scope's live turns instead of refusing them. */
+      readonly teardownLiveTurns?: boolean;
     } = {},
   ): Promise<{ fenceId: string; expiresAtMs: number }> {
     if (this.disposed) throw fencesClosed();
@@ -800,6 +1006,7 @@ export class ChatScopeFenceRegistry {
       kind,
       holder,
       leaseId: admission.leaseId,
+      ttlMs,
       expiresAtMs: 0,
       revision: 0,
     };
@@ -811,6 +1018,15 @@ export class ChatScopeFenceRegistry {
       await this.waitForDrain(key);
       await this.captures.get(key)?.done;
       stillWanted();
+      // CAN-9908: a worktree removal's begin is its owner-side teardown:
+      // admission is closed already, so the turns it stops are the last.
+      if (admission.teardownLiveTurns === true) {
+        await this.teardownLiveTurns(
+          key,
+          Math.min(ttlMs, DAEMON_CHAT_SCOPE_TURN_TEARDOWN_MS),
+        );
+        stillWanted();
+      }
       // Admission is closed, so no new turn starts; one still running
       // would outlive the fence's answer.
       if ((this.liveTurns.get(key) ?? 0) > 0 || this.unresolvedTurns > 0)
@@ -881,14 +1097,7 @@ export class ChatScopeFenceRegistry {
     } finally {
       this.opening -= 1;
     }
-    fence.expiresAtMs = this.now() + ttlMs;
-    const timer = setTimeout(() => {
-      void this.end(fence.id, 'expired').catch((error: unknown) => {
-        this.onError(error, 'chat-scope:expire');
-      });
-    }, ttlMs);
-    timer.unref?.();
-    fence.timer = timer;
+    this.arm(fence);
     this.fences.set(fence.id, fence);
     return { fenceId: fence.id, expiresAtMs: fence.expiresAtMs };
   }
@@ -980,13 +1189,69 @@ export class ChatScopeFenceRegistry {
   ): Promise<{ allowDuringScopeDeletion: boolean }> {
     const key = this.keyOf(scope);
     if (fenceId === undefined) {
-      if ((this.held.get(key) ?? 0) > 0) throw chatScopeDeletingError();
+      if (this.closedTo(key)) throw chatScopeDeletingError();
       return { allowDuringScopeDeletion: false };
     }
-    const fence = await this.get(fenceId, holder, true);
+    // CAN-9908 fix round 3b (meth M3): a write inside the fence (a capture)
+    // proves the fence and leaves it as it was. Only the holder's explicit
+    // flush ({@link renewHeld}) renews it and lets it outlive its lease, and
+    // a write the pinned storage refuses changes no fence state.
+    const fence = await this.proveHeld(scope, holder, fenceId);
+    // A write inside the fence touches storage: the scope must still
+    // resolve to the storage the fence froze.
     if (fence.key !== key) throw fenceNotFound();
-    if (this.heldByOther(key, holder)) throw chatScopeDeletingError();
     return { allowDuringScopeDeletion: true };
+  }
+
+  /**
+   * The holder's own live fence on `scope`'s ids, by fence id, with no other
+   * holder's fence on its storage; changes nothing. Another caller's fence,
+   * an ended one, or one on other scope ids is `fenceNotFound`
+   * (`leaseExpired` once it expired).
+   */
+  private async proveHeld(
+    scope: ScopeKey,
+    holder: string,
+    fenceId: string,
+  ): Promise<Fence> {
+    const fence = await this.get(fenceId, holder, true);
+    if (
+      fence.scope.projectId !== scope.projectId ||
+      fence.scope.worktreeId !== scope.worktreeId
+    )
+      throw fenceNotFound();
+    if (this.heldByOther(fence.key, holder)) throw chatScopeDeletingError();
+    return fence;
+  }
+
+  /**
+   * CAN-9908 fix round 2 (A): the holder's lease-bound check and renewal of
+   * its own fence, by fence id and holder against the storage the fence
+   * pinned at begin. The scope's storage key is not resolved again, so a
+   * worktree whose row was removed under the fence (a legacy storage key
+   * that no longer resolves once the row is gone) still proves and renews
+   * it. Another caller's fence, an ended one, or one on other scope ids is
+   * `fenceNotFound` (`leaseExpired` once it expired).
+   */
+  async renewHeld(
+    scope: ScopeKey,
+    holder: string,
+    fenceId: string,
+  ): Promise<Fence> {
+    const fence = await this.proveHeld(scope, holder, fenceId);
+    // CAN-9908: the holder's renewal keeps its fence alive (a worktree
+    // removal renews it this way for its whole callback). A claimed fence
+    // has no expiry until its claimer ends it.
+    if (!this.claimed.has(fence.id) && this.fences.get(fence.id) === fence) {
+      this.arm(fence);
+      fence.renewed = true;
+    }
+    return fence;
+  }
+
+  /** Whether `fence`'s scope still resolves to the storage it froze. */
+  resolvesToPinned(fence: Fence): boolean {
+    return this.tryKey(fence.scope) === fence.key;
   }
 
   /**
@@ -1188,6 +1453,14 @@ export class ChatScopeFenceRegistry {
    */
   async dispose(): Promise<void> {
     this.disposed = true;
+    const disposers = [...this.disposers];
+    this.disposers.clear();
+    for (const dispose of disposers)
+      try {
+        dispose();
+      } catch (error) {
+        this.onError(error, 'chat-scope:dispose');
+      }
     await Promise.all(
       [...this.fences.keys()]
         .filter((id) => !this.claimed.has(id))
@@ -1202,6 +1475,56 @@ export class ChatScopeFenceRegistry {
         ...[...this.claimEnds.values()].map(({ ended }) => ended),
         ...this.settlings,
       ]);
+  }
+
+  /**
+   * CAN-9912 L6: runs an unstarted Cowork send rollback exclusively against
+   * `scope`'s chat admission and repository mutations, matching Electron
+   * main's `ChatStateService.runWithScopeDeletion`. Refuses while a scope
+   * deletion fence or unfinished replay holds `scope`, closes new admission on
+   * `scope`, waits for admitted commands and captures to drain, then holds
+   * `repository.runWithScopeDeletion` through `operation` (without refusing
+   * unrelated sibling live turns on a reused Work Entry).
+   */
+  async runExclusiveRollback<T>(
+    repository: ChatStateV2Repository,
+    scope: ScopeKey,
+    operation: (pinned: PinnedChatScopeKey) => Promise<T>,
+  ): Promise<T> {
+    if (this.disposed) throw fencesClosed();
+    const key = this.keyOf(scope);
+    if (this.closedTo(key)) throw chatScopeDeletingError();
+    this.held.set(key, (this.held.get(key) ?? 0) + 1);
+    const run = (async (): Promise<T> => {
+      try {
+        await this.waitForDrain(key);
+        await this.captures.get(key)?.done;
+        if (this.disposed) throw fencesClosed();
+        if (this.keyOf(scope) !== key) throw chatScopeStorageUnresolvedError();
+        const pinned: PinnedChatScopeKey = this.pinsStorage
+          ? {
+              projectId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              storageDirectory: key,
+            }
+          : { projectId: scope.projectId, worktreeId: scope.worktreeId };
+        return await repository.runWithScopeDeletion(pinned, () =>
+          operation(pinned),
+        );
+      } finally {
+        this.release(key);
+      }
+    })();
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.settlings.add(settled);
+    try {
+      return await run;
+    } finally {
+      this.settlings.delete(settled);
+    }
   }
 }
 
@@ -1237,7 +1560,7 @@ export async function expireAdvisorScope(
  * wipe or flush writes. Each row is named by literal, so the agent host
  * namespace scan sees this writer's guards (CAN-9909 S4-I).
  */
-function requireDaemonChatWriter(
+export function requireDaemonChatWriter(
   ownership: readonly StorageOwnershipRow[],
 ): void {
   refuseUnlessAllowed(
@@ -1395,59 +1718,6 @@ async function assertNoLinks(directory: string, depth: number): Promise<void> {
       await assertNoLinks(path, depth - 1);
     } else if (!stats.isFile()) throw importInvalid();
   }
-}
-
-/**
- * Makes the chat import staging parent (`workspaces/<projectId>` under the
- * data root) one real directory at a time, and refuses before any staging
- * directory is made if a part of it is a link or not a directory, or if it
- * resolves outside the data root. A scope's own confinement checks that
- * scope's storage root, which for an app-managed scope (`app-workspaces`) is
- * not this parent (CAN-9909 S4-I).
- */
-export async function confineDaemonChatStagingParent(
-  dataRoot: string,
-  projectId: string,
-): Promise<string> {
-  const unconfined = (cause?: unknown): CanopyOperationError =>
-    new CanopyOperationError(
-      {
-        kind: 'failed_precondition',
-        message: 'The staging location is not confined to the data root.',
-        details: { reason: 'staging_unconfined' },
-        retry: { kind: 'never' },
-      },
-      cause,
-    );
-  const root = resolve(dataRoot);
-  let parent = root;
-  for (const part of ['workspaces', projectId]) {
-    parent = join(parent, part);
-    let stats: Awaited<ReturnType<typeof lstat>> | undefined;
-    try {
-      stats = await lstat(parent);
-    } catch (error) {
-      if (Reflect.get(Object(error), 'code') !== 'ENOENT')
-        throw unconfined(error);
-    }
-    if (stats === undefined) {
-      try {
-        // Not recursive: each part is made, then checked, on its own.
-        await mkdir(parent);
-      } catch (error) {
-        if (Reflect.get(Object(error), 'code') !== 'EEXIST')
-          throw unconfined(error);
-      }
-      stats = await lstat(parent);
-    }
-    if (stats.isSymbolicLink() || !stats.isDirectory()) throw unconfined();
-  }
-  const [realParent, realData] = await Promise.all([
-    realpath(parent),
-    realpath(root),
-  ]);
-  if (!isInside(realData, realParent)) throw unconfined();
-  return parent;
 }
 
 /**
@@ -1819,6 +2089,20 @@ export interface DaemonChatScopeModuleOptions {
   readonly dataRoot: string;
   /** The compiled ownership rows the chat host was composed with. */
   readonly ownership: readonly StorageOwnershipRow[];
+  /**
+   * How a deletion record's scope resolves its storage now (the fences'
+   * `chatScopeStorageIdentity`); tests inject a failing one (CAN-9908).
+   */
+  readonly storageIdentity?: (scope: ScopeKey) => string;
+  /**
+   * CAN-9908 fix round 3b (I2): a pending deletion record's retry backoff;
+   * defaults to {@link DELETION_REPLAY_RETRY_BASE_MS} doubling to
+   * {@link DELETION_REPLAY_RETRY_MAX_MS}. Tests shorten it.
+   */
+  readonly deletionReplayRetryMs?: {
+    readonly baseMs: number;
+    readonly maxMs: number;
+  };
   /** Optional recovery-dir remover for testing cleanup-pending failures. */
   readonly removeSplitRecoveryDir?: (path: string) => Promise<void>;
   /** Optional hook invoked before durable split/undo journal writes for fault-injection tests. */
@@ -1829,6 +2113,13 @@ export interface DaemonChatScopeModuleOptions {
   }) => Promise<void> | void;
   /** Optional directory-flush override for testing durability failures. */
   readonly flushSplitDirectory?: (dirPath: string) => Promise<void>;
+  /** Tests inject the workflow Library archive's repository options. */
+  /**
+   * The chat host's builder of the workflow archive's per-call repository;
+   * without it the archive is refused (a scope module composed outside the
+   * chat host serves no workflow scopes).
+   */
+  readonly createWorkflowArchiveRepository?: WorkflowArchiveOptions['createRepository'];
 }
 
 type KeyedResult =
@@ -1840,7 +2131,8 @@ type KeyedResult =
   | CopyResult
   | ImportTabsResult
   | SplitResult
-  | SplitUndoResult;
+  | SplitUndoResult
+  | WorkflowArchiveResult;
 
 interface WorkEntryWipeProgressRecord {
   readonly version: 1;
@@ -2073,9 +2365,27 @@ export async function isRetiringWorkEntry(
  * `composeDaemonChatHost` beside the lifecycle writes; its handlers refuse
  * until the host's start composes the repository and the fences.
  */
+/** The scope module, with the host's start hooks for deletion records. */
+export interface DaemonChatScopeModule extends RuntimeModule {
+  /**
+   * CAN-9908 fix round 2 (C): closes every recorded, unfinished wipe's
+   * storage in `fences`. The host runs it before it admits any chat write.
+   */
+  closeRecordedDeletions(fences: ChatScopeFenceRegistry): Promise<void>;
+  /**
+   * Replays the deletion records, each storage identity on its own, and
+   * retries a pending one with backoff until the fences are disposed; the
+   * host starts it once it serves (CAN-9908 fix round 3b).
+   */
+  replayDeletionRecords(
+    repository: ChatStateV2Repository,
+    fences: ChatScopeFenceRegistry,
+  ): Promise<void>;
+}
+
 export function createDaemonChatScopeModule(
   options: DaemonChatScopeModuleOptions,
-): RuntimeModule {
+): DaemonChatScopeModule {
   // The daemon's RepositoryPort members over its own Bot registry, as the
   // installed port answers them (chat-repository-port.ts, CAN-9909 8a-H SC-1).
   const { guardBotStorage: botGuard, isRegistryPrimaryChat } =
@@ -2134,13 +2444,7 @@ export function createDaemonChatScopeModule(
     });
   };
 
-  const stagingRoot = (projectId: string, stagingId: string): string =>
-    join(
-      resolve(options.dataRoot),
-      'workspaces',
-      projectId,
-      `chat-import-${stagingId}`,
-    );
+  const staging = chatImportStaging(options.dataRoot, options.ownership);
 
   const splitRecoveryRoot = (projectId: string, recoveryId: string): string =>
     join(
@@ -2156,14 +2460,19 @@ export function createDaemonChatScopeModule(
     requireDaemonStagingWriter(options.ownership, location);
     return location.kind === 'splitRecovery'
       ? splitRecoveryRoot(location.projectId, location.recoveryId)
-      : stagingRoot(location.projectId, location.stagingId);
+      : staging.resolve(location.projectId, location.stagingId);
   };
 
   /** The staging directory must be a real directory inside the data root. */
-  const assertSourceConfined = async (root: string): Promise<void> => {
-    let stats: Awaited<ReturnType<typeof lstat>>;
+  const assertSourceConfined = async (
+    root: string,
+    projectId: string,
+    /** The source's own row: staging, or split recovery (CAN-9908). */
+    namespace: 'chat_import_staging' | 'split_recovery',
+  ): Promise<BigIntStats> => {
+    let stats: BigIntStats;
     try {
-      stats = await lstat(root);
+      stats = await lstat(root, { bigint: true });
     } catch {
       throw refusal(
         'not_found',
@@ -2177,7 +2486,31 @@ export function createDaemonChatScopeModule(
       realpath(resolve(options.dataRoot)),
     ]);
     if (!isInside(realData, realRoot)) throw importInvalid();
+    assertChatStagingWriter(options.ownership, namespace);
+    try {
+      await confineDaemonChatStagingParent(
+        options.dataRoot,
+        projectId,
+        'existing',
+      );
+    } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        error.payload.kind === 'failed_precondition'
+      ) {
+        const details = error.payload.details;
+        if (
+          typeof details === 'object' &&
+          details !== null &&
+          'reason' in details &&
+          details.reason === 'staging_unconfined'
+        )
+          throw importInvalid(error);
+      }
+      throw error;
+    }
     await assertNoLinks(root, MAX_SOURCE_DEPTH);
+    return stats;
   };
 
   /** A keyed request's identity, for the mutation ids its writes record. */
@@ -2398,11 +2731,35 @@ export function createDaemonChatScopeModule(
     requireDaemonWriter();
     const { repository, fences } = requireHost();
     const scope = params.scope;
+    if (params.fenceId !== undefined) {
+      // CAN-9908 fix round 2 (A): a flush naming the caller's fence is the
+      // holder's lease-bound renewal, checked by fence id against the
+      // storage the fence pinned. It flushes that storage only while the
+      // scope still resolves to it (the path checks are for storage it
+      // touches); once the worktree row is gone it only renews.
+      await preflightScope(scope, botGuard);
+      const fence = await fences.renewHeld(
+        scope,
+        holderOf(context),
+        params.fenceId,
+      );
+      if (!fences.resolvesToPinned(fence)) return { flushed: true };
+      await confine(scope);
+      try {
+        await repository.flushScope(fences.pinnedScope(fence), {
+          allowDuringScopeDeletion: true,
+        });
+      } catch (error) {
+        if (isRepositoryDeletingError(error)) throw chatScopeDeletingError();
+        translateChatReadError(error, 'list');
+      }
+      return { flushed: true };
+    }
     await confine(scope);
     const { allowDuringScopeDeletion } = await fences.flushAdmission(
       scope,
       holderOf(context),
-      params.fenceId,
+      undefined,
     );
     try {
       await repository.flushScope(scope, { allowDuringScopeDeletion });
@@ -2413,6 +2770,359 @@ export function createDaemonChatScopeModule(
     return { flushed: true };
   };
 
+  /**
+   * CAN-9908 fix round 2 (C): closes the storage of every deletion record a
+   * previous host left, before the host admits any chat write, so no
+   * ordinary command lands in a scope whose wipe is still to be replayed
+   * (it would be wiped with it). Each stays closed until its replay settles.
+   * CAN-9908 fix round 3b (sec m1): records that cannot be read close every
+   * scope to chat writes until the replay reads them.
+   */
+  const closeRecordedDeletions = async (
+    fences: ChatScopeFenceRegistry,
+  ): Promise<void> => {
+    let records: readonly ChatScopeDeletionRecord[];
+    try {
+      records = await readChatScopeDeletionRecords(options.dataRoot);
+    } catch (error) {
+      // The replay the host starts retries the read, with backoff. Only a
+      // daemon that writes chat storage writes records, or replays them.
+      logScopeError('[chat-scope] Reading deletion records failed', error);
+      try {
+        requireDaemonWriter();
+      } catch {
+        return;
+      }
+      fences.closeUntilJournalRead();
+      return;
+    }
+    for (const record of records) fences.closeForReplay(record.storageIdentity);
+  };
+
+  /**
+   * CAN-9908 fix rounds 1, 2 and 3b: the replay of the deletion records a
+   * previous host (or a wipe of this one that failed part way) left
+   * (scope-deletion-records.ts), with each recorded storage closed
+   * ({@link closeRecordedDeletions}) until its record settles.
+   *
+   * Round 3b (I1): a storage identity's live wipe and its replay run one at
+   * a time ({@link underStorageLock}). A replay reads the identity's record
+   * again under that lock and acts only on the record there now: one a live
+   * wipe already settled is gone, so a chat admitted after that wipe is
+   * never wiped from a stale list of records.
+   *
+   * Round 3b (I2): a record left pending is retried by a daemon-owned timer
+   * with bounded backoff ({@link scheduleReplayRetry}), cancelled when the
+   * fences are disposed, so its storage reopens once the fault clears
+   * without another deletion call. Deletion RPCs never wait for a global
+   * pass: a begin settles its own storage identity's record only.
+   *
+   * A record whose scope still resolves to the storage it names is wiped
+   * again under a storage fence, which stops the scope's live turns first;
+   * one whose scope authoritatively resolves to other storage now is
+   * dropped. A replay that fails, or whose scope's storage could not be
+   * resolved (a transient failure), keeps its record and its storage closed
+   * for the next attempt.
+   */
+  interface ReplayState {
+    /** Per storage identity: the tail of its serialized wipes and replays. */
+    readonly locks: Map<string, Promise<void>>;
+    /** Per storage identity: its retry timer and failed attempts so far. */
+    readonly retries: Map<
+      string,
+      { attempts: number; timer?: ReturnType<typeof setTimeout> }
+    >;
+    /** The records' read, retried while it fails. */
+    scanRetry?: { attempts: number; timer?: ReturnType<typeof setTimeout> };
+    disposed: boolean;
+  }
+  const replayStates = new WeakMap<ChatScopeFenceRegistry, ReplayState>();
+  const replayStateOf = (fences: ChatScopeFenceRegistry): ReplayState => {
+    let state = replayStates.get(fences);
+    if (!state) {
+      const created: ReplayState = {
+        locks: new Map(),
+        retries: new Map(),
+        disposed: false,
+      };
+      state = created;
+      replayStates.set(fences, created);
+      fences.onDispose(() => {
+        created.disposed = true;
+        for (const retry of created.retries.values())
+          if (retry.timer) clearTimeout(retry.timer);
+        created.retries.clear();
+        if (created.scanRetry?.timer) clearTimeout(created.scanRetry.timer);
+        delete created.scanRetry;
+      });
+    }
+    return state;
+  };
+  const retryDelayMs = (attempts: number): number => {
+    const { baseMs, maxMs } = options.deletionReplayRetryMs ?? {
+      baseMs: DELETION_REPLAY_RETRY_BASE_MS,
+      maxMs: DELETION_REPLAY_RETRY_MAX_MS,
+    };
+    return Math.min(baseMs * 2 ** Math.min(attempts - 1, 30), maxMs);
+  };
+
+  /**
+   * Runs `run` once every earlier wipe or replay of `identity` settled, and
+   * before any later one starts (CAN-9908 fix round 3b, I1).
+   */
+  const underStorageLock = async <T>(
+    fences: ChatScopeFenceRegistry,
+    identity: string,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const { locks } = replayStateOf(fences);
+    const previous = locks.get(identity) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => mine);
+    locks.set(identity, tail);
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+      if (locks.get(identity) === tail) locks.delete(identity);
+    }
+  };
+
+  /**
+   * One replay of `identity`'s record, under its lock, on the record as it
+   * is now. `settled`: no record is left and the storage reopened.
+   * `pending`: the record (or an unreadable one) stays, with its storage
+   * closed. Never throws.
+   */
+  const replayIdentity = (
+    repository: ChatStateV2Repository,
+    fences: ChatScopeFenceRegistry,
+    identity: string,
+  ): Promise<'settled' | 'pending'> =>
+    underStorageLock(fences, identity, async () => {
+      if (replayStateOf(fences).disposed) return 'pending';
+      let record: ChatScopeDeletionRecord | undefined;
+      try {
+        record = await readChatScopeDeletionRecord(options.dataRoot, identity);
+      } catch (error) {
+        logScopeError('[chat-scope] Reading a deletion record failed', error);
+        fences.closeForReplay(identity);
+        return 'pending';
+      }
+      if (!record) {
+        // Settled meanwhile (the live wipe that wrote it, or an earlier
+        // replay): nothing is left to wipe, and the storage reopens.
+        fences.reopenAfterReplay(identity);
+        return 'settled';
+      }
+      // A record found now (one a failed wipe of this host left) closes its
+      // storage too, until it settles.
+      fences.closeForReplay(identity);
+      try {
+        let resolved: string;
+        try {
+          resolved = (options.storageIdentity ?? chatScopeStorageIdentity)(
+            record.scope,
+          );
+        } catch (error) {
+          // m-sec: a failure to resolve is not evidence the storage is
+          // obsolete; the record and its closure stay for the next attempt.
+          logScopeError(
+            '[chat-scope] Resolving a deletion record scope failed',
+            error,
+          );
+          return 'pending';
+        }
+        if (resolved !== identity) {
+          // The scope resolves to other storage now: the recorded storage is
+          // no scope's to wipe, and nothing is admitted to it either.
+          await removeChatScopeDeletionRecord(
+            options.dataRoot,
+            options.ownership,
+            identity,
+          );
+          fences.reopenAfterReplay(identity);
+          return 'settled';
+        }
+        const { fenceId } = await fences.begin(
+          repository,
+          record.scope,
+          'storage',
+          DELETION_REPLAY_TTL_MS,
+          DELETION_REPLAY_HOLDER,
+          { teardownLiveTurns: true },
+        );
+        const fence = await fences.take(fenceId, DELETION_REPLAY_HOLDER, false);
+        const progress = { chatsRemoved: false };
+        let applied = false;
+        try {
+          const result = await wipe(
+            repository,
+            fences.pinnedScope(fence),
+            progress,
+            () => fences.assertWipeStorage(fence),
+          );
+          applied = result.outcome === 'applied';
+        } finally {
+          await fences.end(fence.id, applied ? 'completed' : 'failed', {
+            chatsRemoved: progress.chatsRemoved || applied,
+          });
+        }
+        // Applied, or refused before it removed anything (a Primary chat):
+        // nothing is left to finish either way, and the storage reopens.
+        if (!applied && progress.chatsRemoved) return 'pending';
+        await removeChatScopeDeletionRecord(
+          options.dataRoot,
+          options.ownership,
+          identity,
+        );
+        fences.reopenAfterReplay(identity);
+        return 'settled';
+      } catch (error) {
+        logScopeError('[chat-scope] Replaying a deletion record failed', error);
+        return 'pending';
+      }
+    });
+
+  /**
+   * Replays `identity` now; a record left pending is retried later with
+   * backoff, and a settled one cancels its retry. Never throws.
+   */
+  const replayAndRecover = async (
+    repository: ChatStateV2Repository,
+    fences: ChatScopeFenceRegistry,
+    identity: string,
+  ): Promise<void> => {
+    const outcome = await replayIdentity(repository, fences, identity);
+    const { retries } = replayStateOf(fences);
+    if (outcome === 'pending') {
+      scheduleReplayRetry(repository, fences, identity);
+      return;
+    }
+    const retry = retries.get(identity);
+    if (retry?.timer) clearTimeout(retry.timer);
+    retries.delete(identity);
+  };
+
+  /**
+   * CAN-9908 fix round 3b (I2): the daemon's own retry of a pending record,
+   * off every RPC path: one timer per storage identity, each attempt after
+   * the last failed one doubling from the base delay up to the cap, for as
+   * long as the record is pending; cancelled when the fences are disposed.
+   */
+  const scheduleReplayRetry = (
+    repository: ChatStateV2Repository,
+    fences: ChatScopeFenceRegistry,
+    identity: string,
+  ): void => {
+    const state = replayStateOf(fences);
+    if (state.disposed) return;
+    const retry = state.retries.get(identity) ?? { attempts: 0 };
+    if (retry.timer) return;
+    retry.attempts += 1;
+    const timer = setTimeout(() => {
+      delete retry.timer;
+      void replayAndRecover(repository, fences, identity);
+    }, retryDelayMs(retry.attempts));
+    timer.unref?.();
+    retry.timer = timer;
+    state.retries.set(identity, retry);
+  };
+
+  /**
+   * Reads every record, closes its storage and replays each storage
+   * identity independently (at most {@link DELETION_REPLAY_CONCURRENCY} at
+   * a time). The host starts it as it serves; a failed read is retried with
+   * backoff, and keeps every scope closed while the host never read them.
+   */
+  const replayDeletionRecords = async (
+    repository: ChatStateV2Repository,
+    fences: ChatScopeFenceRegistry,
+  ): Promise<void> => {
+    // Only a daemon that writes chat storage wrote records, or wipes them.
+    try {
+      requireDaemonWriter();
+    } catch {
+      return;
+    }
+    const state = replayStateOf(fences);
+    if (state.disposed) return;
+    let records: readonly ChatScopeDeletionRecord[];
+    try {
+      records = await readChatScopeDeletionRecords(options.dataRoot);
+    } catch (error) {
+      logScopeError('[chat-scope] Reading deletion records failed', error);
+      const retry = state.scanRetry ?? { attempts: 0 };
+      state.scanRetry = retry;
+      if (!retry.timer) {
+        retry.attempts += 1;
+        const timer = setTimeout(() => {
+          delete retry.timer;
+          void replayDeletionRecords(repository, fences);
+        }, retryDelayMs(retry.attempts));
+        timer.unref?.();
+        retry.timer = timer;
+      }
+      return;
+    }
+    if (state.scanRetry?.timer) clearTimeout(state.scanRetry.timer);
+    delete state.scanRetry;
+    const identities = [
+      ...new Set(records.map((record) => record.storageIdentity)),
+    ];
+    for (const identity of identities) fences.closeForReplay(identity);
+    // Every pending wipe's storage is closed: the rest reopen.
+    fences.journalRead();
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < identities.length) {
+        const identity = identities[next];
+        next += 1;
+        if (identity !== undefined)
+          await replayAndRecover(repository, fences, identity);
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(DELETION_REPLAY_CONCURRENCY, identities.length) },
+        worker,
+      ),
+    );
+  };
+
+  /**
+   * CAN-9908 fix round 3b (I2): before a begin fences `scope`, its own
+   * storage's recorded wipe (if any) is replayed once, as the global pass
+   * did before; other storage's records never delay it. Storage that does
+   * not resolve refuses `core.chat.scope.storageUnresolved`, as the begin
+   * would.
+   */
+  const replayOwnRecord = async (
+    repository: ChatStateV2Repository,
+    fences: ChatScopeFenceRegistry,
+    scope: ScopeKey,
+  ): Promise<void> => {
+    try {
+      requireDaemonWriter();
+    } catch {
+      return;
+    }
+    let identity: string;
+    try {
+      identity = (options.storageIdentity ?? chatScopeStorageIdentity)(scope);
+    } catch (error) {
+      // The begin would fence nothing it could resolve: it refuses now.
+      throw error instanceof CanopyOperationError
+        ? error
+        : chatScopeStorageUnresolvedError(error);
+    }
+    await replayAndRecover(repository, fences, identity);
+  };
+
   const begin = async (
     params: BeginParams,
     context: CanopyHandlerContext,
@@ -2421,13 +3131,18 @@ export function createDaemonChatScopeModule(
     const { repository, fences } = requireHost();
     await confine(params.scope);
     return once('core.chat.scope.deletion.begin', params, context, async () => {
+      await replayOwnRecord(repository, fences, params.scope);
       const { fenceId, expiresAtMs } = await fences.begin(
         repository,
         params.scope,
         params.fence,
         params.ttlMs,
         holderOf(context),
-        { leaseId: context.lease?.leaseId, signal: context.signal },
+        {
+          leaseId: context.lease?.leaseId,
+          signal: context.signal,
+          teardownLiveTurns: params.teardownLiveTurns === true,
+        },
       );
       return { fenceId, expiresAt: new Date(expiresAtMs).toISOString() };
     });
@@ -2470,14 +3185,67 @@ export function createDaemonChatScopeModule(
           const pinned = fences.pinnedScope(fence);
           const assertStorage = (): void => fences.assertWipeStorage(fence);
           assertStorage();
-          const result =
-            fence.kind === 'storage'
-              ? await wipe(repository, pinned, progress, assertStorage)
-              : await repository.runWithScopeDeletion(pinned, () =>
-                  wipe(repository, pinned, progress, assertStorage),
+          // CAN-9908 fix round 3b (I1): one wipe or replay of this storage at
+          // a time, from its record's write to its settlement, so a replay
+          // never acts on this record once this wipe settled it.
+          return await underStorageLock(fences, fence.key, async () => {
+            assertStorage();
+            // CAN-9908 fix round 1: durable before anything is removed, bound
+            // to the storage this fence froze, so a wipe the daemon does not
+            // finish is replayed by the next host (never on another storage).
+            await writeChatScopeDeletionRecord(
+              options.dataRoot,
+              options.ownership,
+              fence.scope,
+              fence.key,
+              hostOperatingSystem(),
+            );
+            let keepRecord = true;
+            try {
+              const result =
+                fence.kind === 'storage'
+                  ? await wipe(repository, pinned, progress, assertStorage)
+                  : await repository.runWithScopeDeletion(pinned, () =>
+                      wipe(repository, pinned, progress, assertStorage),
+                    );
+              applied = result.outcome === 'applied';
+              // Applied, or refused before removing anything: done.
+              keepRecord = !applied && progress.chatsRemoved;
+              return result;
+            } catch (error) {
+              // Kept only once the wipe began removing the chats.
+              keepRecord = progress.chatsRemoved;
+              throw error;
+            } finally {
+              if (keepRecord) {
+                // CAN-9908 fix round 2 (C): a wipe that began removing the
+                // chats and did not finish keeps its record, and its storage
+                // stays closed when this fence ends, until a replay settles
+                // it; round 3b (I2): the daemon retries that replay itself.
+                fences.closeForReplay(fence.key);
+                scheduleReplayRetry(repository, fences, fence.key);
+              } else
+                await removeChatScopeDeletionRecord(
+                  options.dataRoot,
+                  options.ownership,
+                  fence.key,
+                ).then(
+                  // Settled, as a replay would: storage a record kept closed
+                  // reopens.
+                  () => fences.reopenAfterReplay(fence.key),
+                  (error: unknown) => {
+                    // The record stays, so its storage stays closed until a
+                    // replay removes it, never admitting writes it would wipe.
+                    fences.closeForReplay(fence.key);
+                    scheduleReplayRetry(repository, fences, fence.key);
+                    logScopeError(
+                      '[chat-scope] Removing a deletion record failed',
+                      error,
+                    );
+                  },
                 );
-          applied = result.outcome === 'applied';
-          return result;
+            }
+          });
         } finally {
           await fences.end(fence.id, applied ? 'completed' : 'failed', {
             chatsRemoved: progress.chatsRemoved || (params.wipe && applied),
@@ -2503,6 +3271,10 @@ export function createDaemonChatScopeModule(
   // CAN-9912 S27b. The launching desktop holds the archive operation and mutation locks,
   // checks the row generation and prepares the directory. Only the V2 copy
   // is ours. In particular we never create, replace or remove container.json.
+  // CAN-9912 L6: a worktree archive captures the same way, under the
+  // `service` fence its removal holds (the desktop then wipes the scope in
+  // its data cleanup), only when no Work Entry row has its id and only into
+  // a fresh archive. A Work Entry captures only under its `storage` fence.
   const captureWorkEntry = async (
     scope: ScopeKey,
     destination: Extract<
@@ -2518,7 +3290,23 @@ export function createDaemonChatScopeModule(
       evaluateDaemonStorageWrite('archived_containers', options.ownership),
       'archived_containers',
     );
-    if (destination.containerId !== scope.worktreeId)
+    // A resumed worktree archive keeps the container ID it began under: a
+    // build before UUID IDs began under the row's old name, a saved
+    // reference of this worktree (worktree-service.ts
+    // archiveContainerIdForRow). No other ID is this scope's archive.
+    const fencedWorktreeId = worktreeIdForSavedReference(
+      scope.projectId,
+      scope.worktreeId,
+    );
+    const historical = destination.containerId !== scope.worktreeId;
+    if (
+      historical &&
+      !isSavedWorktreeReference(
+        scope.projectId,
+        fencedWorktreeId,
+        destination.containerId,
+      )
+    )
       throw refusal(
         'permission_denied',
         undefined,
@@ -2532,7 +3320,7 @@ export function createDaemonChatScopeModule(
       fence.scope.worktreeId !== scope.worktreeId
     )
       throw fenceNotFound();
-    if (fence.kind !== 'storage') throw chatScopeDeletingError();
+    const worktreeArchive = fence.kind === 'service';
     const pinned = fences.pinnedScope(fence);
     return fences.withArchiveCapture(fence, async (guard) => {
       const { projectId, containerId } = destination;
@@ -2545,19 +3333,36 @@ export function createDaemonChatScopeModule(
       ];
       const registry = [...workspace, 'work-entries.json'];
       const dataRoot = await realpath(options.dataRoot);
-      if (
-        !(await assertNoSymlinkChain(
-          options.dataRoot,
-          registry,
-          'file',
-          dataRoot,
-        ))
-      )
+      const hasRegistry = await assertNoSymlinkChain(
+        options.dataRoot,
+        registry,
+        'file',
+        dataRoot,
+      );
+      if (!hasRegistry && !worktreeArchive)
         throw invalid('The Work Entry registry is missing.');
-      const rows = parseWorkEntryRegistry(
-        await readFile(join(options.dataRoot, ...registry), 'utf8'),
-      ).entries.filter((row) => row.id === containerId);
-      if (rows.length !== 1)
+      const rows = hasRegistry
+        ? parseWorkEntryRegistry(
+            await readFile(join(options.dataRoot, ...registry), 'utf8'),
+          ).entries.filter((row) => row.id === containerId)
+        : [];
+      // A Work Entry keeps the refusal it had under any other fence.
+      if (worktreeArchive && rows.length !== 0) throw chatScopeDeletingError();
+      if (
+        worktreeArchive &&
+        !readEveryWorktreeRow(projectId)?.some(
+          (row) => worktreeIdOfRow(row) === fencedWorktreeId,
+        )
+      )
+        throw invalid('The worktree is missing.');
+      // Only a worktree keeps a historical container ID; a Work Entry's is its own.
+      if (!worktreeArchive && historical)
+        throw refusal(
+          'permission_denied',
+          undefined,
+          'An archive must belong to its own chat scope.',
+        );
+      if (!worktreeArchive && rows.length !== 1)
         throw invalid('The Work Entry is missing or ambiguous.');
       const parts = [...workspace, 'archived-containers', containerId];
       const root = join(options.dataRoot, ...parts);
@@ -2588,6 +3393,8 @@ export function createDaemonChatScopeModule(
           'file',
           realRoot,
         );
+        if (append && worktreeArchive)
+          throw invalid('The worktree archive is already committed.');
         if (append) {
           const manifest = CoreWorktreeResidueArchiveManifestSchema.parse(
             JSON.parse(await readFile(join(root, 'container.json'), 'utf8')),
@@ -2625,13 +3432,23 @@ export function createDaemonChatScopeModule(
           const live = idsOf(await repository.getState(pinned));
           checkCount(live.chats.length + live.archives.length);
         }
+        // M1: stored under the checked container ID, the store desktop's
+        // archive reader opens (archived-containers.ts archivedChatStorage),
+        // which a resumed archive's historical ID differs from the UUID.
         const captured = idsOf(
-          await repository.captureArchivedScope(pinned, root, append, missing, {
-            check: guard.check,
-            beforePublish: guard.beforePublish,
-            onPublished: markFinal,
-            checkCount,
-          }),
+          await repository.captureArchivedScope(
+            pinned,
+            root,
+            append,
+            missing,
+            {
+              check: guard.check,
+              beforePublish: guard.beforePublish,
+              onPublished: markFinal,
+              checkCount,
+            },
+            containerId,
+          ),
         );
         return {
           location: destination,
@@ -2682,19 +3499,29 @@ export function createDaemonChatScopeModule(
               CORE_CHAT_SCOPE_MAX_ENTRIES
             )
               throw tooLarge();
-            const mintedId = randomUUID();
             const isRecovery = params.destination.kind === 'splitRecovery';
-            // CAN-9908 R4 m4: a split recovery capture is durable — new
-            // parent directories are flushed, and so is the new root's entry.
-            if (isRecovery) await confineSplitRecoveryParentDurably(projectId);
-            else
-              await confineDaemonChatStagingParent(options.dataRoot, projectId);
-            const root = isRecovery
-              ? splitRecoveryRoot(projectId, mintedId)
-              : stagingRoot(projectId, mintedId);
-            // Not recursive: the parent was just confined, and a fresh id
-            // never names an existing entry.
-            await mkdir(root);
+            // Staging goes through the core staging store (identity-checked
+            // discard, CAN-9909 S4-I); a split recovery capture is durable:
+            // new parent directories are flushed, and so is the new root's
+            // entry (CAN-9908 R4 m4).
+            let root: string;
+            let mintedId: string;
+            let identity:
+              | Awaited<ReturnType<typeof staging.create>>['identity']
+              | undefined;
+            if (isRecovery) {
+              mintedId = randomUUID();
+              await confineSplitRecoveryParentDurably(projectId);
+              root = splitRecoveryRoot(projectId, mintedId);
+              // Not recursive: the parent was just confined, and a fresh id
+              // never names an existing entry.
+              await mkdir(root);
+            } else {
+              const created = await staging.create(projectId);
+              root = created.root;
+              mintedId = created.stagingId;
+              identity = created.identity;
+            }
             let captured: ReturnType<typeof idsOf>;
             try {
               captured = idsOf(
@@ -2706,10 +3533,13 @@ export function createDaemonChatScopeModule(
                 ),
               );
             } catch (error) {
-              // The minted id was created for this attempt only.
-              await rm(root, { recursive: true, force: true }).catch(
-                () => undefined,
-              );
+              // The id was minted for this attempt only.
+              if (identity !== undefined)
+                await staging.discard(projectId, mintedId, identity);
+              else
+                await rm(root, { recursive: true, force: true }).catch(
+                  () => undefined,
+                );
               throw error;
             }
             if (isRecovery) await flushSplitDir(dirname(root));
@@ -2743,7 +3573,9 @@ export function createDaemonChatScopeModule(
       try {
         assertLocationProject(params.scope, params.source);
         requireDaemonWriter();
-        const root = resolveLocation(params.source);
+        const source = params.source;
+        requireDaemonStagingWriter(options.ownership, source);
+        const root = resolveLocation(source);
         // Without merge an import restores the whole staged scope; the
         // backend refuses a subset of it, so a selection needs merge.
         if (params.selection !== undefined && params.merge !== true)
@@ -2767,13 +3599,19 @@ export function createDaemonChatScopeModule(
           undefined,
           async () => {
             await requireFormat4(repository, params.scope);
-            if (params.source.kind === 'splitRecovery')
+            if (source.kind === 'splitRecovery')
               await confineDaemonSplitRecoveryParent(
                 options.dataRoot,
-                params.source.projectId,
+                source.projectId,
                 false,
               );
-            await assertSourceConfined(root);
+            const identity = await assertSourceConfined(
+              root,
+              source.projectId,
+              source.kind === 'splitRecovery'
+                ? 'split_recovery'
+                : 'chat_import_staging',
+            );
             // A staged source must be format 4 too; anything else is not a
             // chat storage this host imports.
             if (
@@ -2877,14 +3715,17 @@ export function createDaemonChatScopeModule(
                 };
               throw error;
             }
-            // Staging copies are consumed on import; split recovery copies stay
+            // Staging copies are consumed on import (a capture's output lives
+            // until the import that applies it); split recovery copies stay
             // until discarded so a partial target undo can be followed by full
             // undo (CAN-9908).
-            if (params.source.kind === 'staging') {
-              await rm(root, { recursive: true, force: true }).catch(
-                () => undefined,
-              );
-            }
+            if (source.kind === 'splitRecovery')
+              return {
+                outcome: 'applied' as const,
+                importedChatIds: incoming.chats,
+                importedArchiveIds: incoming.archives,
+              };
+            await staging.discard(source.projectId, source.stagingId, identity);
             return {
               outcome: 'applied' as const,
               importedChatIds: incoming.chats,
@@ -4340,7 +5181,11 @@ export function createDaemonChatScopeModule(
                   else throw error;
                 }
                 if (dirExists) {
-                  await assertSourceConfined(recoveryRoot);
+                  await assertSourceConfined(
+                    recoveryRoot,
+                    params.source.projectId,
+                    'split_recovery',
+                  );
                   existingProgress = await readSplitProgress(recoveryRoot);
                 }
               }
@@ -5219,7 +6064,11 @@ export function createDaemonChatScopeModule(
                     else throw error;
                   }
                   if (exists) {
-                    await assertSourceConfined(recoveryRoot);
+                    await assertSourceConfined(
+                      recoveryRoot,
+                      params.recoveryLocation.projectId,
+                      'split_recovery',
+                    );
                     const cleanup = await tryDiscardRecoveryRoot(recoveryRoot);
                     discardedRecovery = cleanup.discarded;
                     recoveryCleanupPending = cleanup.cleanupPending;
@@ -5302,7 +6151,11 @@ export function createDaemonChatScopeModule(
                   else throw error;
                 }
                 if (!exists) return { discarded: true, cleanupPending: false };
-                await assertSourceConfined(recoveryRoot);
+                await assertSourceConfined(
+                  recoveryRoot,
+                  params.recoveryLocation.projectId,
+                  'split_recovery',
+                );
                 return tryDiscardRecoveryRoot(recoveryRoot);
               };
 
@@ -5354,7 +6207,11 @@ export function createDaemonChatScopeModule(
                       'The storage location was not found.',
                     );
                   }
-                  await assertSourceConfined(recoveryRoot);
+                  await assertSourceConfined(
+                    recoveryRoot,
+                    params.recoveryLocation.projectId,
+                    'split_recovery',
+                  );
                   if (
                     (await repository.stagedScopeFormat(
                       recoveryRoot,
@@ -5598,8 +6455,47 @@ export function createDaemonChatScopeModule(
       },
     );
 
+  /**
+   * CAN-6995: the workflow assistant Library archive
+   * (chat-host-workflow-archive.ts). Its scopes are workflow assistant
+   * scopes, which no fence holds, so it is admitted by its own repository's
+   * cross-process writer lock rather than the fences.
+   */
+  const workflowArchive = async (
+    params: WorkflowArchiveParams,
+    context: CanopyHandlerContext,
+  ): Promise<WorkflowArchiveResult> =>
+    once(
+      'core.chat.scope.workflowArchive',
+      params,
+      context,
+      async (_final, fingerprint) => {
+        try {
+          requireDaemonWriter();
+          const createRepository = options.createWorkflowArchiveRepository;
+          if (!createRepository)
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message: 'Workflow Library archives are not served here.',
+              retry: { kind: 'never' },
+            });
+          return await runWorkflowArchive(
+            {
+              dataRoot: options.dataRoot,
+              ownership: options.ownership,
+              createRepository,
+            },
+            params,
+            fingerprint,
+          );
+        } catch (error) {
+          throw translateScopeWriteError(error);
+        }
+      },
+    );
+
   const definitions = CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
-  return defineRuntimeModule({
+  const module = defineRuntimeModule({
     name: DAEMON_CHAT_SCOPE_MODULE,
     plane: 'core',
     definitions: {
@@ -5618,6 +6514,8 @@ export function createDaemonChatScopeModule(
         'core.chat.scope.importTabs': definitions['core.chat.scope.importTabs'],
         'core.chat.scope.split': definitions['core.chat.scope.split'],
         'core.chat.scope.split.undo': definitions['core.chat.scope.split.undo'],
+        'core.chat.scope.workflowArchive':
+          definitions['core.chat.scope.workflowArchive'],
       },
       streams: {},
     },
@@ -5650,9 +6548,18 @@ export function createDaemonChatScopeModule(
           split(CoreChatScopeSplitParamsSchema.parse(params), context),
         'core.chat.scope.split.undo': (params, context) =>
           splitUndo(CoreChatScopeSplitUndoParamsSchema.parse(params), context),
+        'core.chat.scope.workflowArchive': (params, context) =>
+          workflowArchive(
+            CoreChatScopeWorkflowArchiveParamsSchema.parse(params),
+            context,
+          ),
       },
       streams: {},
     },
+  });
+  return Object.assign(module, {
+    closeRecordedDeletions,
+    replayDeletionRecords,
   });
 }
 
@@ -5669,7 +6576,9 @@ function writeScopeOf(params: unknown): ScopeKey | undefined {
   const scope: unknown =
     Reflect.get(params, 'scope') ?? Reflect.get(params, 'recipient');
   if (typeof scope !== 'object' || scope === null) return undefined;
-  const workspaceId: unknown = Reflect.get(scope, 'workspaceId');
+  // A core.chat.ingest write names its scope by project, as the scope ops do.
+  const workspaceId: unknown =
+    Reflect.get(scope, 'workspaceId') ?? Reflect.get(scope, 'projectId');
   const scopeWorktreeId: unknown = Reflect.get(scope, 'worktreeId');
   return typeof workspaceId === 'string' && typeof scopeWorktreeId === 'string'
     ? { projectId: workspaceId, worktreeId: scopeWorktreeId }

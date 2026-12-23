@@ -178,7 +178,8 @@ function FolderRow({
       type="button"
       onClick={onToggle}
       aria-expanded={expanded}
-      presentation="diff-folder"
+      presentation="diff-file"
+      appearance={{ width: 'content', tone: 'secondary' }}
       style={{ paddingLeft: `${depth * 16 + 8}px` }}
     >
       {expanded ? (

@@ -19,6 +19,7 @@ import {
 } from './canopy-cloud-account-store';
 import { getModelPolicyMarkerFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
+import { persistedMarkerMatches } from './persisted-marker';
 import {
   resolveEnforcementOwner,
   shouldRecordUnknownEnforcementOwner,
@@ -160,6 +161,8 @@ function writeMarker(marker: ModelPolicyMarkerFile): void {
   )}\n`;
   markerWriteQueue = markerWriteQueue
     .then(async () => {
+      // A fresh start's cache is empty; don't restamp an unchanged file.
+      if (await persistedMarkerMatches(path, marker)) return;
       await mkdir(dirname(path), { recursive: true });
       await writeFileAtomically(path, contents, {
         encoding: 'utf8',

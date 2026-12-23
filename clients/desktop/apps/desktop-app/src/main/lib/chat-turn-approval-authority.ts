@@ -47,6 +47,16 @@ export interface ChatTurnApprovalAuthority {
 
 const MISSING_CHAT_REFUSAL = 'The chat for this message could not be found.';
 
+/** The chat's saved tab from main's own chat state. */
+async function readMainChatTab(
+  target: ChatTurnApprovalTarget,
+): Promise<PersistedChatTab | undefined> {
+  const { tabs } = await readChatTabsFile(target.projectId, target.worktreeId, {
+    chatIds: [target.chatId],
+  });
+  return tabs.find((candidate) => candidate.id === target.chatId);
+}
+
 /**
  * The approval mode and session rules a chat's turn starts with, read from the
  * chat's saved tab when the turn starts, so a change committed after the
@@ -64,16 +74,24 @@ const MISSING_CHAT_REFUSAL = 'The chat for this message could not be found.';
  */
 export async function resolveChatTurnApprovalAuthority(
   target: ChatTurnApprovalTarget,
-  { checkAdmission = true }: { checkAdmission?: boolean } = {},
+  {
+    checkAdmission = true,
+    readTab = readMainChatTab,
+  }: {
+    checkAdmission?: boolean;
+    /**
+     * Where the saved tab is read: main's chat state unless given. A read
+     * that throws starts the turn at Ask, never at a default.
+     */
+    readTab?: (
+      target: ChatTurnApprovalTarget,
+    ) => Promise<PersistedChatTab | undefined>;
+  } = {},
 ): Promise<ChatTurnApprovalAuthority> {
   let tab: PersistedChatTab | undefined;
   let readable = true;
   try {
-    tab = (
-      await readChatTabsFile(target.projectId, target.worktreeId, {
-        chatIds: [target.chatId],
-      })
-    ).tabs.find((candidate) => candidate.id === target.chatId);
+    tab = await readTab(target);
   } catch (error) {
     readable = false;
     logMainProcessWarn(

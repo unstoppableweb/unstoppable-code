@@ -44,12 +44,14 @@ import { mcpScopeKeyForOwner } from '@canopy/core-runtime/node/workspace/workspa
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
 import { organizationLayerForWorkspace } from '../organization-capabilities/service';
 import { projectMayHoldSharedRun } from './shared-run-chats';
+import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
+import { rewriteMcpRefsInDaemon } from '../lib/daemon-mcp-server-route';
 import { getChatStateService } from '../services/chat-state-service';
 import {
   rewriteMcpSelections,
   rewriteMcpTombstones,
   type McpServerRefMatcher as RefMatcher,
-} from './server-ref-matching';
+} from '@canopy/core-runtime/node/catalog/mcp-server-ref-matching';
 import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   inMcpRefRewritePhase,
@@ -173,6 +175,14 @@ async function rewriteScopeChats(
   to: McpServerRef,
   tabIds: readonly string[] | null,
 ): Promise<number> {
+  if (tabIds?.length === 0) return 0;
+  if (selectAgentHostRoute() === 'daemon') {
+    return rewriteMcpRefsInDaemon({
+      scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId },
+      from: [...from],
+      to: { serverId: to.serverId, configId: to.configId },
+    });
+  }
   const chatState = getChatStateService();
   if (tabIds === null) {
     let rewritten = 0;

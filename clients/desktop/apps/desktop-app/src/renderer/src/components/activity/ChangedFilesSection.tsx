@@ -464,12 +464,14 @@ export function ChangedFilesHostSection({
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function useChangedFilesSectionHostModel({
+  card = false,
   projectId,
   worktreeId,
   originFileTabId,
   diffTree = false,
   turnDiff,
 }: {
+  card?: boolean;
   projectId: string;
   worktreeId: string;
   originFileTabId?: string;
@@ -698,6 +700,13 @@ export function useChangedFilesSectionHostModel({
     if (unavailable) files.notices = [{ kind: 'unavailable' }];
     return files;
   }, [filter.visibleCommitted, filter.visibleUncommitted, scope, unavailable]);
+  // Always keep a way to undo a filter, even if it hides the only file.
+  const availableFilter =
+    card &&
+    filter.hiddenCount === 0 &&
+    (filter.totalCount < 2 || filter.options.length === 0)
+      ? null
+      : filterAction;
   const total = filter.totalCount;
 
   return {
@@ -721,13 +730,13 @@ export function useChangedFilesSectionHostModel({
     }),
     totalFileCount: turnDiff || liveChangedFiles ? total : undefined,
     headerAction: diffTree ? (
-      filterAction
+      availableFilter
     ) : total > 0 ? (
       readOnly ? (
-        filterAction
+        availableFilter
       ) : (
-        <div className="flex items-center gap-1">
-          {filterAction}
+        <div className={card ? 'flex flex-col' : 'flex items-center gap-1'}>
+          {availableFilter}
           <HeaderActionButton
             iconOnly
             data-testid="view-change-diagram-button"

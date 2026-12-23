@@ -17,6 +17,7 @@ import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
+import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
 import type {
   DependentBaseBranchUpdate,
   GitHubRateLimitEvent,
@@ -279,17 +280,6 @@ interface SweptTarget {
 }
 
 const tracked = new Map<string, TrackedWorktree>();
-
-/** Read-only inventory for the PR tracking owner's lazy snapshot index. */
-export function getTrackedPrSnapshotLocations(): readonly {
-  projectId: string;
-  worktreeId: string;
-}[] {
-  return Array.from(tracked.values(), ({ projectId, worktreeId }) => ({
-    projectId,
-    worktreeId,
-  }));
-}
 const immediateQueue: string[] = [];
 const sweptTargets = new Map<string, SweptTarget>();
 let pollTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -786,7 +776,9 @@ function dispatchAutomaticHooks(args: {
         })
       : undefined;
     const hookKey = hook?.hookKey ?? fallbackHookKey;
-    const paused = hookKey ? args.pausedHookKeys.has(hookKey) : false;
+    const paused = hookKey
+      ? isHookKeyPaused(args.pausedHookKeys, hookKey)
+      : false;
     const variables = buildHookWatcherVariables({
       projectId: args.projectId,
       worktreeId: args.worktreeId,
@@ -889,7 +881,8 @@ export async function isPrHookActiveForRepo(args: {
     triggerName: args.triggerName,
     actions,
   });
-  return !(await readPausedHookKeys(args.projectId, args.worktreeId)).has(
+  return !isHookKeyPaused(
+    await readPausedHookKeys(args.projectId, args.worktreeId),
     hook.hookKey,
   );
 }
@@ -1355,6 +1348,7 @@ async function readInteractively(
     read.target.repoPath,
     read.branchName,
     {
+      includeActivity: true,
       includeCommentCollections: read.includeCommentCollections,
       onCommentFetchSkipped: notifyCommentFetchSkipped,
       priority: 'high',
@@ -1595,7 +1589,7 @@ async function readSwept(
     const trackingData = await fetchRepoPrTrackingData(
       read.target.repoPath,
       branchName,
-      options,
+      { ...options, includeActivity: true },
     );
     rememberRead(
       key,
@@ -1654,7 +1648,17 @@ async function readSwept(
               }
             : {}),
         });
-  const { trackingData } = result;
+  const { status } = result.trackingData;
+  const trackingData =
+    status && (status.relatedPullRequests || lookup.relatedPullRequests)
+      ? {
+          ...result.trackingData,
+          status: {
+            ...status,
+            relatedPullRequests: lookup.relatedPullRequests,
+          },
+        }
+      : result.trackingData;
   rememberRead(
     key,
     read,

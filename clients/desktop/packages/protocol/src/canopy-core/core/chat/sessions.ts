@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { CoreWorkspacePluginSelectionsSchema } from '../workspace/guarded-commands';
+import type { CoreChatDeleteParamsSchema } from './commands-lifecycle';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
   CanopyErrorPayloadSchema,
@@ -28,6 +30,44 @@ export const CORE_CHAT_DAEMON_SEED_FIELDS = [
   'messages',
   'title',
 ] as const;
+
+// The renderer resolves one durable billing choice for a new empty chat.
+// Session routing, quota state and other opaque JSON are not creation settings.
+const replacementCredits = z.strictObject({
+  active: z.literal(true),
+  scope: z.literal('persistent'),
+  activatedAt: z.number().int().nonnegative(),
+});
+
+type CloseAction = z.output<typeof CoreChatDeleteParamsSchema>['action'];
+
+type ResolvedReplacement = Omit<
+  NonNullable<CloseAction['replacementTab']>,
+  'aiCreditsRouting'
+> & {
+  aiCreditsRouting?: z.output<typeof replacementCredits>;
+};
+/** A resolved empty tab, undefined for an ID-only close, or false for an unsupported create. */
+export function daemonChatReplacement(
+  action: CloseAction,
+): ResolvedReplacement | false | undefined {
+  const tab = action.replacementTab;
+  if (!tab) return undefined;
+  if (
+    tab.tabId !== action.replacementTabId ||
+    tab.seedTab !== undefined ||
+    tab.seedFileRef !== undefined ||
+    tab.starter !== undefined ||
+    (tab.pluginSelections !== undefined &&
+      !CoreWorkspacePluginSelectionsSchema.safeParse(tab.pluginSelections)
+        .success)
+  )
+    return false;
+  const billing = replacementCredits.optional().safeParse(tab.aiCreditsRouting);
+  if (!billing.success || (billing.data && tab.subscriptionBillingOverride))
+    return false;
+  return { ...tab, aiCreditsRouting: billing.data };
+}
 
 const id = z.string().min(1).max(512);
 const scope = z.strictObject({ workspaceId: id, worktreeId: id });
@@ -181,7 +221,12 @@ export const CORE_CHAT_RETRY_INSTRUCTION_DEFINITIONS =
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.chat.write'],
-      params: writeTarget,
+      params: writeTarget.extend({
+        /** Only Stop targets a dispatched provider. Dismissal omits this field. */
+        stop: z
+          .strictObject({ expectedUserMessageId: id.optional() })
+          .optional(),
+      }),
       result: z.strictObject({ cancelled: z.boolean() }),
       error: instructionError,
     }),

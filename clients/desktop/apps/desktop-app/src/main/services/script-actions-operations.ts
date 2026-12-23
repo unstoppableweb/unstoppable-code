@@ -17,7 +17,7 @@ import {
   type ScriptActionsAddReceipt,
   type ScriptActionsResult,
 } from '@canopy/protocol/script-actions';
-import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions';
+import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions/service';
 
 export type ScriptActionsOperation =
   | 'list'

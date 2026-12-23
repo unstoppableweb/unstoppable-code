@@ -6,9 +6,11 @@ import * as path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { BRAND } from '@canopy/brand/current';
 import {
-  CODE_GRAPH_RUNTIME_ROOTS,
+  COPILOT_SDK_REQUIRED_FILES,
+  copilotSdkPayloadProblems,
   DAEMON_EXECUTION_HOST_ENTRIES,
   DAEMON_SECRET_PROTECTION_MEMBERS,
+  STAGED_RUNTIME_ROOTS,
 } from '@canopy/core-platform/execution-host/daemon-payload';
 import { daemonName } from '@canopy/protocol/brand';
 import type {
@@ -234,6 +236,31 @@ async function snapshotPackage(
   return { identity: identity.digest('hex'), files };
 }
 
+// Never follows a final link or blocks on a FIFO; callers fstat the handle to
+// confirm a regular file before reading it.
+function openUnfollowed(file: string): Promise<fs.FileHandle> {
+  return fs.open(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+}
+
+/** The file's text, or null when it is missing, a link or not a regular file. */
+async function readRegularFileIfPresent(file: string): Promise<string | null> {
+  let input: fs.FileHandle;
+  try {
+    input = await openUnfollowed(file);
+  } catch (error) {
+    if (hasCode(error, 'ENOENT') || hasCode(error, 'ELOOP')) return null;
+    throw error;
+  }
+  try {
+    return (await input.stat()).isFile() ? await input.readFile('utf8') : null;
+  } finally {
+    await input.close();
+  }
+}
+
 async function packageRevision(bundledCliPath: string): Promise<string | null> {
   const executable = absolutePath(bundledCliPath, 'Bundled CLI');
   try {
@@ -244,10 +271,7 @@ async function packageRevision(bundledCliPath: string): Promise<string | null> {
     }
     const revision = createHash('sha256');
     for (const file of snapshot.files) {
-      const input = await fs.open(
-        file.source,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      );
+      const input = await openUnfollowed(file.source);
       try {
         if (!(await input.stat()).isFile())
           throw new Error(`Unsafe CLI distribution member: ${file.source}`);
@@ -432,7 +456,7 @@ async function requirePayload(directory: string): Promise<void> {
       throw new Error(`Incomplete CLI distribution: ${directory}/${name}`);
     }
   }
-  for (const name of CODE_GRAPH_RUNTIME_ROOTS) {
+  for (const name of STAGED_RUNTIME_ROOTS) {
     if (!(await statIfPresent(path.join(directory, name)))?.isDirectory())
       throw new Error(`Incomplete CLI distribution: ${name}`);
     const files = await fs.readdir(path.join(directory, name), {
@@ -454,11 +478,26 @@ async function requirePayload(directory: string): Promise<void> {
       }
     }
     if (name.startsWith('node_modules/')) {
-      const stat = await fs.lstat(path.join(directory, name, 'package.json'));
-      if (!stat.isFile() || stat.size === 0)
-        throw new Error(`Incomplete CLI module: ${name}`);
+      // A raw ENOENT here would read as a missing bundled CLI.
+      const stat = await statIfPresent(
+        path.join(directory, name, 'package.json'),
+      );
+      if (!stat?.isFile() || stat.size === 0)
+        throw new Error(`Incomplete CLI distribution: ${name}/package.json`);
     }
   }
+  const sdkFiles = new Map<string, string | null>();
+  for (const name of COPILOT_SDK_REQUIRED_FILES) {
+    sdkFiles.set(
+      name,
+      await readRegularFileIfPresent(path.join(directory, name)),
+    );
+  }
+  const sdkProblems = copilotSdkPayloadProblems(
+    (name) => sdkFiles.get(name) ?? null,
+  );
+  if (sdkProblems.length > 0)
+    throw new Error(`Incomplete CLI distribution: ${sdkProblems.join('; ')}`);
 }
 
 function failure(error: unknown): CliInstallResult {

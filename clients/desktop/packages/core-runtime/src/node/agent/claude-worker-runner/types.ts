@@ -10,6 +10,7 @@ import type {
 } from '../claude-worker-launch';
 import type { ClaudeWorkerRuntimeFiles } from '../claude-worker-runtime-files';
 import type { ClaudeWorkerToolApprovalPort } from '../host-requests/claude-worker-approvals';
+import type { ClaudeWorkerSignInWork } from './sign-in';
 import type { TranscriptReadFs } from './transcript-read';
 import type { TranscriptRootFs } from './transcript-root';
 
@@ -133,7 +134,31 @@ export interface ClaudeWorkerRunnerScopePort {
 /** Daemon-owned eligibility and concurrency policy for Claude workers. */
 export interface ClaudeWorkerRunnerPolicyPort {
   isEnabled(signal?: AbortSignal): Promise<boolean>;
-  isSignedIn(signal?: AbortSignal): Promise<boolean>;
+  /** A workspace-dependent login check cannot run without a live stage. */
+  readonly requiresStagedWork?: boolean;
+  /** Captures the owner once, before the stage does any other async work. */
+  ownerAtStage?(
+    projectId: string,
+    signal: AbortSignal,
+  ): Promise<ClaudeWorkerSignInWork['ownerAtStage']>;
+  /** Refusal tears down the newly created terminal before publishing it. */
+  recheckOwnerAfterSpawn?(
+    work: ClaudeWorkerSignInWork,
+    signal: AbortSignal,
+  ): Promise<void>;
+  /** `false` is signed out; a live check refuses with `ClaudeWorkerSignInRefusedError`. */
+  isSignedIn(
+    signal?: AbortSignal,
+    work?: ClaudeWorkerSignInWork,
+  ): Promise<boolean>;
+  /**
+   * A last, cheap look at the sign-in right before the spawn, for a host whose
+   * `isSignedIn` is a live check (CAN-10760). Absent, there is none.
+   */
+  isStillSignedIn?(
+    signal?: AbortSignal,
+    work?: ClaudeWorkerSignInWork,
+  ): Promise<boolean>;
   concurrencyLimit(signal?: AbortSignal): Promise<number>;
 }
 

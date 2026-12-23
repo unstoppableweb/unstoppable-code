@@ -13,6 +13,7 @@ import {
   type CoreChatTurnLaunchResult,
 } from '@canopy/protocol/canopy-core';
 import { DAEMON_CHAT_MESSAGING_PLATFORMS } from './daemon-chat-messaging-route';
+import { recordDaemonLaunchedTurn } from './daemon-launched-turns';
 import {
   openDaemonChatSession,
   resolveDaemonChatRoute,
@@ -107,8 +108,9 @@ export async function launchAdmittedTurn(
     revision: CORE_CHAT_TURN_LAUNCH_REVISION,
     _meta: { idempotencyKey: input.launchRequestId },
   };
+  let result: LaunchResult;
   try {
-    return await runAgentHostWrite({
+    result = await runAgentHostWrite({
       operation: 'core.chat.turn.launch',
       daemon: (attempt) =>
         writes.launch(params, attempt, undefined, {
@@ -118,4 +120,20 @@ export async function launchAdmittedTurn(
   } catch (error) {
     throw typedChatDaemonError(error);
   }
+  // CAN-9909: a turn the daemon may run is a parent its subagent admission
+  // can serve children of. A parked launch waits behind the chat's running
+  // turn and must not replace that turn's entry.
+  if (
+    result.disposition === 'accepted' ||
+    result.disposition === 'pending' ||
+    result.disposition === 'outcome_unknown'
+  )
+    recordDaemonLaunchedTurn(
+      { ...input.scope, chatId: input.chatId },
+      {
+        messageId: input.messageId,
+        selectedModelId: input.intent.model.selectedModelId,
+      },
+    );
+  return result;
 }

@@ -22,9 +22,14 @@ import {
   readDocumentBytesWithChunks,
   resolveDocumentBytesIdentity,
   type DaemonDocumentBytesQueryClient,
+  type DaemonDocumentBytesRoute,
+  type DaemonDocumentBytesSession,
   type DocumentBytesReadOutcome,
 } from '../daemon-document-bytes-route';
+import { remoteBridgeCaller } from '../desktop-ipc-caller';
+import type { DeviceKind } from '@canopy/protocol/device-relay';
 import { createElectronDaemonCallerLifetime } from '../electron-daemon-caller-lifetime';
+import { DAEMON_FILES_EXCLUDED_WORKSPACE_IDS } from '../daemon-files-route';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../desktop-runtime-identity';
 import type { FileBrowserRootsResult } from '../../lib/file-browser-roots';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
@@ -49,15 +54,9 @@ function localCaller(senderId = 1): CanopyCallerDescriptor {
   };
 }
 
-function remoteBridgeCaller(senderId = 7): CanopyCallerDescriptor {
-  return {
-    principalId: 'remote-user',
-    clientInstanceId: `remote-bridge:${senderId}`,
-    authorityId: AUTHORITY_ID,
-    interfaceKind: 'desktop',
-    grants: [WORKER_FILESYSTEM_GRANTS.read],
-  };
-}
+const phone = remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 7 }, [
+  WORKER_FILESYSTEM_GRANTS.read,
+]);
 
 function senderOf(id = 1): {
   readonly id: number;
@@ -148,13 +147,20 @@ export function registerDaemonDocumentBytesRouteSuite(): void {
       });
     });
 
-    it('routes file:read-document-bytes (IPC_CHANNELS.fileReadDocumentBytes) local window reads to core-daemon without calling direct', async () => {
-      expect(IPC_CHANNELS.fileReadDocumentBytes).toBe(
-        'file:read-document-bytes',
-      );
-      const payload = Buffer.from('PDF-1.7-daemon-served-bytes');
-      await writeFile(join(repoDir, 'spec.pdf'), payload);
-
+    async function connectedRoute(
+      kind: DeviceKind | null = null,
+      latched = false,
+    ): Promise<{
+      route: DaemonDocumentBytesRoute;
+      get: jest.Mock<
+        Promise<DaemonDocumentBytesSession>,
+        [CanopyCallerDescriptor, AbortSignal]
+      >;
+      queryMock: jest.Mock<
+        Promise<WorkerFilesystemDocumentBytesReadResult>,
+        [string, WorkerFilesystemDocumentBytesReadParams]
+      >;
+    }> {
       const resolveScope = await createFilesystemScopeResolver({
         canonicalDataRoot,
         authorityId: AUTHORITY_ID,
@@ -179,13 +185,21 @@ export function registerDaemonDocumentBytesRouteSuite(): void {
         query: (name, params) => queryMock(name, params),
       };
 
+      const get = jest
+        .fn<
+          Promise<DaemonDocumentBytesSession>,
+          [CanopyCallerDescriptor, AbortSignal]
+        >()
+        .mockResolvedValue({ client });
       const route = createDaemonDocumentBytesRoute({
+        rangeBridgeKind: (sender, device) =>
+          sender.id === 7 && device === 'phone' ? kind : null,
+        reachability: {
+          isLatched: () => latched,
+          noteFallback: () => undefined,
+        },
         lifetime: createElectronDaemonCallerLifetime(),
-        connections: () => ({
-          get: (): Promise<{
-            readonly client: DaemonDocumentBytesQueryClient;
-          }> => Promise.resolve({ client }),
-        }),
+        connections: () => ({ get }),
         hostContext: () =>
           Promise.resolve({
             authorityId: AUTHORITY_ID,
@@ -200,6 +214,17 @@ export function registerDaemonDocumentBytesRouteSuite(): void {
         platform: 'win32',
       });
 
+      return { route, get, queryMock };
+    }
+
+    it('routes file:read-document-bytes (IPC_CHANNELS.fileReadDocumentBytes) local window reads to core-daemon without calling direct', async () => {
+      expect(IPC_CHANNELS.fileReadDocumentBytes).toBe(
+        'file:read-document-bytes',
+      );
+      const payload = Buffer.from('PDF-1.7-daemon-served-bytes');
+      await writeFile(join(repoDir, 'spec.pdf'), payload);
+
+      const { route, queryMock } = await connectedRoute();
       const direct = jest.fn<Promise<DocumentBytesReadOutcome>, []>();
       const outcome = await route.readDocumentBytes(
         {
@@ -232,6 +257,182 @@ export function registerDaemonDocumentBytesRouteSuite(): void {
       }
       route.dispose();
     });
+
+    const range = {
+      scope: { workspaceId: PROJECT_ID, worktreeId: WORKTREE_ID },
+      fileRootId: PROJECT_ID,
+      relativePath: 'download.bin',
+      maxFileBytes: 100 * 1024 * 1024,
+      offset: 1,
+      maxChunkBytes: 3,
+    };
+    const context = { caller: phone, signal: new AbortController().signal };
+    // The in-process reader, which only an admitted Bot or excluded scope may use.
+    const notInProcess = (): Promise<never> =>
+      Promise.reject(new Error('read in process'));
+
+    it.each(['mobile', 'desktop'] as const)(
+      'reads file:read-range over the %s bridge lease and pins the next chunk',
+      async (kind) => {
+        await writeFile(join(repoDir, range.relativePath), 'abcdef');
+        const { route, get, queryMock } = await connectedRoute(kind);
+        const request = { sender: senderOf(7) };
+        const first = await route.readDocumentBytesChunk(
+          range,
+          context,
+          request,
+          notInProcess,
+        );
+        expect(Buffer.from(first.data, 'base64').toString()).toBe('bcd');
+        expect(get).toHaveBeenCalledWith(
+          { ...phone, authorityId: AUTHORITY_ID },
+          expect.anything(),
+        );
+        const next = { ...range, offset: 4, expectedVersion: first.version };
+        await writeFile(join(repoDir, range.relativePath), 'changed');
+        await expect(
+          route.readDocumentBytesChunk(next, context, request, notInProcess),
+        ).rejects.toMatchObject({
+          payload: { code: 'worker.filesystem.documentBytes.versionConflict' },
+        });
+        expect(queryMock).toHaveBeenLastCalledWith(
+          'worker.filesystem.documentBytes.read',
+          {
+            ...next,
+            scope: {
+              ...range.scope,
+              authorityId: AUTHORITY_ID,
+              worktreeId: WORKTREE_UUID,
+            },
+          },
+        );
+        route.dispose();
+      },
+    );
+
+    it('refuses an incomplete screening window or an answer with the wrong version', async () => {
+      await writeFile(join(repoDir, range.relativePath), 'abcdef');
+      const { route, queryMock } = await connectedRoute('mobile');
+      const request = { sender: senderOf(7) };
+      const first = await route.readDocumentBytesChunk(
+        range,
+        context,
+        request,
+        notInProcess,
+      );
+      queryMock.mockResolvedValueOnce({ ...first, bytesRead: 2, data: 'YmM=' });
+      await expect(
+        route.readDocumentBytesChunk(range, context, request, notInProcess),
+      ).rejects.toMatchObject({
+        payload: { code: 'worker.filesystem.documentBytes.invalidState' },
+      });
+      queryMock.mockResolvedValueOnce({ ...first, version: 'different' });
+      await expect(
+        route.readDocumentBytesChunk(
+          { ...range, expectedVersion: first.version },
+          context,
+          request,
+          notInProcess,
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'worker.filesystem.documentBytes.versionConflict' },
+      });
+      route.dispose();
+    });
+
+    it.each(['browser', 'hosted', null] as const)(
+      'refuses a %s bridge before acquiring a lease, Bot scopes included',
+      async (kind) => {
+        const { route, get } = await connectedRoute(kind);
+        const inProcess = jest.fn(notInProcess);
+        for (const workspaceId of [PROJECT_ID, 'app-advisor'])
+          await expect(
+            route.readDocumentBytesChunk(
+              { ...range, scope: { ...range.scope, workspaceId } },
+              context,
+              { sender: senderOf(7) },
+              inProcess,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+        expect(get).not.toHaveBeenCalled();
+        expect(inProcess).not.toHaveBeenCalled();
+        route.dispose();
+      },
+    );
+
+    it('refuses a mismatched sender, device or grant, Bot scopes included, and fails closed on outage', async () => {
+      const { route, get } = await connectedRoute('mobile', true);
+      const request = { sender: senderOf(7) };
+      const inProcess = jest.fn(notInProcess);
+      for (const caller of [
+        { ...phone, clientInstanceId: 'remote-bridge:8' },
+        { ...phone, principalId: 'remote-device:other' },
+        { ...phone, grants: [] },
+      ]) {
+        for (const workspaceId of [PROJECT_ID, 'app-advisor'])
+          await expect(
+            route.readDocumentBytesChunk(
+              { ...range, scope: { ...range.scope, workspaceId } },
+              { ...context, caller },
+              request,
+              inProcess,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+      }
+      // Latched health: no lease, no in-process retry.
+      await expect(
+        route.readDocumentBytesChunk(range, context, request, inProcess),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      expect(get).not.toHaveBeenCalled();
+      expect(inProcess).not.toHaveBeenCalled();
+      route.dispose();
+    });
+
+    it.each(['app-advisor', ...DAEMON_FILES_EXCLUDED_WORKSPACE_IDS])(
+      'reads an admitted range of the %s scope, which core-daemon cannot resolve yet, in process with the same window checks',
+      async (workspaceId) => {
+        const { route, get } = await connectedRoute('mobile');
+        const request = { sender: senderOf(7) };
+        const scoped = { ...range, scope: { ...range.scope, workspaceId } };
+        const answer: WorkerFilesystemDocumentBytesReadResult = {
+          fileRootId: range.fileRootId,
+          relativePath: range.relativePath,
+          name: range.relativePath,
+          data: Buffer.from('bcd').toString('base64'),
+          offset: range.offset,
+          bytesRead: 3,
+          sizeBytes: 6,
+          eof: false,
+          modifiedAt: new Date(1).toISOString(),
+          version: '6:1',
+        };
+        const inProcess = jest
+          .fn<Promise<WorkerFilesystemDocumentBytesReadResult>, []>()
+          .mockResolvedValue(answer);
+        await expect(
+          route.readDocumentBytesChunk(scoped, context, request, inProcess),
+        ).resolves.toEqual(answer);
+        inProcess.mockResolvedValueOnce({ ...answer, bytesRead: 2 });
+        await expect(
+          route.readDocumentBytesChunk(scoped, context, request, inProcess),
+        ).rejects.toMatchObject({
+          payload: { code: 'worker.filesystem.documentBytes.invalidState' },
+        });
+        await expect(
+          route.readDocumentBytesChunk(
+            { ...scoped, expectedVersion: '6:0' },
+            context,
+            request,
+            inProcess,
+          ),
+        ).rejects.toMatchObject({
+          payload: { code: 'worker.filesystem.documentBytes.versionConflict' },
+        });
+        expect(inProcess).toHaveBeenCalledTimes(3);
+        expect(get).not.toHaveBeenCalled();
+        route.dispose();
+      },
+    );
 
     it('fails closed on latched daemon health with zero direct fallback', async () => {
       const direct = jest.fn<Promise<DocumentBytesReadOutcome>, []>();
@@ -281,7 +482,7 @@ export function registerDaemonDocumentBytesRouteSuite(): void {
       route.dispose();
     });
 
-    it('keeps remote bridge callers on direct', async () => {
+    it('keeps whole-document previews from remote bridges on direct', async () => {
       const direct = jest
         .fn<Promise<DocumentBytesReadOutcome>, []>()
         .mockResolvedValue({ status: 'missing' });
@@ -314,7 +515,7 @@ export function registerDaemonDocumentBytesRouteSuite(): void {
           relativePath: 'spec.pdf',
           maxFileBytes: 1024,
         },
-        { caller: remoteBridgeCaller(7), signal: new AbortController().signal },
+        { caller: phone, signal: new AbortController().signal },
         { sender: senderOf(7) },
         direct,
       );

@@ -20,6 +20,7 @@ import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-rou
 import {
   daemonChatScopeDecided,
   daemonServesChatScope,
+  ownerDecisionScope,
 } from '../canopy-runtime/daemon-chat-scope-route';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
@@ -459,20 +460,24 @@ export class WatcherChatUnreadableError extends DiscoveryError {
  * scopes the daemon does not serve (cowork, Bot and other unregistered
  * scopes), they keep main's own read, which for watchers starts no input
  * hydration or runtime recovery from inside a watcher mutation. Under the
- * daemon route a scope the workspace registry has not decided yet (before
- * main's first complete sidebar read) is unreadable, never main's store.
+ * daemon route, scopes the daemon already serves (including migration-mapped
+ * cowork/standalone scopes before main's workspace registry finishes) read
+ * from the daemon; an unserved scope the registry has not decided yet
+ * (decided on its {@link ownerDecisionScope}, matching `daemonOwnsChatScope`
+ * and `runningAutomationQueueTurn`) is unreadable, never main's store.
  */
 export function committedChatReadsCore(scope: {
   projectId: string;
   worktreeId: string;
 }): boolean {
   if (selectAgentHostRoute() !== 'daemon') return false;
-  if (!daemonChatScopeDecided(scope))
+  if (daemonServesChatScope(scope)) return true;
+  if (!daemonChatScopeDecided(ownerDecisionScope(scope)))
     throw new DiscoveryError(
       'execution_failed',
       'Chat state could not be read.',
     );
-  return daemonServesChatScope(scope);
+  return false;
 }
 
 /** CAN-10128: one tab of a task, as pipeline and automation checks read it. */

@@ -27,7 +27,16 @@ import {
   type LocalMemoryWriteTarget,
   type MemoryReplicaHooks,
 } from '@canopy/memory-store/explorer';
-import { readUsage, usageEntryFor } from '@canopy/memory-store/usage';
+import {
+  assertAdmittedWriter,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
+import {
+  readUsage,
+  recordUsage,
+  seedEntry,
+  usageEntryFor,
+} from '@canopy/memory-store/usage';
 import {
   parseMemoryDocument,
   type ParsedMemoryDocument,
@@ -49,6 +58,7 @@ import { createDaemonLocalMemoryPolicy } from '@canopy/core-runtime/node/memory'
 import { isBotId, projectIdForBotId } from '@canopy/protocol/chat-targets';
 import {
   CORE_MEMORY_DOCUMENT_LIST_SCHEMA_REVISION,
+  CORE_MEMORY_BOT_USAGE_INSTRUCTIONS,
   CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS,
   CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS,
   MEMORY_GRANTS,
@@ -431,6 +441,7 @@ export function createDaemonMemoryExplorerModule(
           CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS['core.memory.document.read'],
       },
       instructions: {
+        ...CORE_MEMORY_BOT_USAGE_INSTRUCTIONS,
         'core.memory.document.write':
           CORE_MEMORY_EXPLORER_INSTRUCTION_DEFINITIONS[
             'core.memory.document.write'
@@ -471,6 +482,35 @@ export function createDaemonMemoryExplorerModule(
           ),
       },
       instructions: {
+        'core.memory.entry.recordBotUsage': (params, context) =>
+          withScope(params, context, async ({ dir, beforeCommit }) => {
+            assertAdmittedWriter(
+              'bot_memory',
+              'daemon',
+              'packages/memory-store/src/usage.ts',
+              STORAGE_OWNERSHIP,
+            );
+            // Usage has its own cross-process lock. Supply the same live
+            // owner check at lock acquisition and every rename attempt.
+            if (!beforeCommit) throw botMemoryUnavailable();
+            let refused = false;
+            const admitted = async (): Promise<boolean> => {
+              if (refused) return false;
+              try {
+                await beforeCommit();
+                return true;
+              } catch {
+                refused = true;
+                return false;
+              }
+            };
+            const { change } = params;
+            if (change.kind === 'seed')
+              await seedEntry(dir, change.fileKey, admitted);
+            else await recordUsage(dir, change.fileKeys, admitted);
+            if (refused) throw botMemoryUnavailable();
+            return {};
+          }),
         'core.memory.document.write': (params, context) =>
           withScope(params, context, (scope) => {
             const { fileKey, revision, body, title } = params;

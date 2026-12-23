@@ -40,6 +40,25 @@ export function onBotMonitorsWritten(listener: () => void): () => void {
   };
 }
 
+const workListeners = new Set<() => void>();
+
+/**
+ * A Bot's work record or its check-in settings changed through main (the
+ * Bot's TrackWork, the person's Work panel, the chat's check-in card or the
+ * settings rows). The windows and Remote Control read it again over the
+ * same `bots:changed` notice.
+ */
+export function notifyBotWorkWritten(): void {
+  for (const listener of [...workListeners]) listener();
+}
+
+export function onBotWorkWritten(listener: () => void): () => void {
+  workListeners.add(listener);
+  return (): void => {
+    workListeners.delete(listener);
+  };
+}
+
 const updateListeners = new Set<() => void>();
 
 /**

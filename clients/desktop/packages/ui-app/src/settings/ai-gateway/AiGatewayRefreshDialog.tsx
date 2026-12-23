@@ -121,13 +121,14 @@ export function AiGatewayRefreshDialog({
       }
       setApiKey('');
       if (key && keepsKeys) onKeySaved();
-      else if (key) {
+      else if (key && config.isDefault !== false) {
         // Still loading and locked, so a second Connect can't race this save.
         await keepKeyForCloudChats(
           client,
           adapter.organizationId,
           key,
           config.baseUrl,
+          config.gatewayId,
         );
         onKeySaved();
         if (attempt !== attemptRef.current) return;

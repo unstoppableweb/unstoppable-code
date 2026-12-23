@@ -1,6 +1,7 @@
 import {
   createContext,
   useContext,
+  type ComponentPropsWithRef,
   type JSX,
   type MouseEventHandler,
   type ReactNode,
@@ -24,7 +25,14 @@ export function useInActivityCard(): boolean {
 /** The card's inset for content that is not a row (labels, notes, text). */
 export const ACTIVITY_CARD_INSET_CLASS = 'px-[var(--row-x,10px)]';
 
+type TriggerProps = Omit<
+  ComponentPropsWithRef<'button'>,
+  'children' | 'className' | 'onClick' | 'disabled' | 'title'
+>;
+
 export interface ActivityCardItemProps {
+  /** Menu anchors, progress popovers and other button semantics. */
+  readonly buttonProps?: TriggerProps;
   /** A status glyph or a quiet 14px icon, in the leading slot. */
   readonly icon?: ReactNode;
   readonly label: ReactNode;
@@ -32,7 +40,7 @@ export interface ActivityCardItemProps {
   readonly title?: string;
   /** Quiet facts at the right end (`42s`, `$3.10`): `ActivityCardState`. */
   readonly children?: ReactNode;
-  /** The row's buttons, always shown: `ActivityCardIconAction`, links. */
+  /** The row's inline buttons: `ActivityCardIconAction`, links. */
   readonly actions?: ReactNode;
   /** Opens the item. Absent, the row is plain text with its actions. */
   readonly onClick?: MouseEventHandler<HTMLButtonElement>;
@@ -47,6 +55,7 @@ export interface ActivityCardItemProps {
  * them, the row's actions.
  */
 export function ActivityCardItem({
+  buttonProps,
   icon,
   label,
   title,
@@ -76,7 +85,7 @@ export function ActivityCardItem({
       {label}
     </span>
   );
-  if (onClick === undefined) {
+  if (onClick === undefined && !buttonProps) {
     return (
       <ListRowStatic
         icon={leading}
@@ -93,6 +102,7 @@ export function ActivityCardItem({
   }
   return (
     <ListRow
+      {...buttonProps}
       icon={leading}
       trailing={trailing}
       actions={actions}
@@ -105,6 +115,31 @@ export function ActivityCardItem({
     >
       {text}
     </ListRow>
+  );
+}
+
+/** Whole-row actions share the item's hit area, typography and hover fill. */
+export function ActivityActionRow({
+  icon,
+  label,
+  ...props
+}: ActivityCardItemProps): JSX.Element {
+  return (
+    <ActivityCardItem
+      {...props}
+      icon={
+        icon == null ? (
+          <span aria-hidden className="size-4" />
+        ) : (
+          <span className="inline-flex fg-secondary">{icon}</span>
+        )
+      }
+      label={
+        <span className={icon == null ? 'fg-accent' : 'fg-primary'}>
+          {label}
+        </span>
+      }
+    />
   );
 }
 
@@ -198,12 +233,17 @@ export function ActivityCardNote({
  * row's 4px actions inset to 2px, so the gap matches the 2px above and below.
  */
 export function ActivityCardIconAction({
+  buttonProps,
+  revealOnHover = false,
   label,
   children,
   onClick,
   disabled,
   testId,
 }: {
+  readonly buttonProps?: TriggerProps;
+  /** Keep its space in the row. Touch and keyboard users can still reach it. */
+  readonly revealOnHover?: boolean;
   readonly label: string;
   readonly children: ReactNode;
   readonly onClick: MouseEventHandler<HTMLButtonElement>;
@@ -211,9 +251,16 @@ export function ActivityCardIconAction({
   readonly testId?: string;
 }): JSX.Element {
   return (
-    <span className="-mr-0.5 inline-flex">
+    <span
+      className={`-mr-0.5 inline-flex ${
+        revealOnHover
+          ? 'opacity-0 transition-opacity group-hover/list-row:opacity-100 group-focus-within/list-row:opacity-100 pointer-coarse:opacity-100'
+          : ''
+      }`}
+    >
       <Tooltip label={label}>
         <Button
+          {...buttonProps}
           variant="ghost"
           size="sm"
           iconOnly

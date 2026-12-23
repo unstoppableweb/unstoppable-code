@@ -487,6 +487,16 @@ export function createDesktopProjectBotPort(
           }));
         }
         case 'bots.propose': {
+          // A brief or instructions put this chat's text into a Bot, which
+          // forwards it (CAN-10777). Recorded before the proposal is kept.
+          const { contentShareRefusal } =
+            await import('../agent-secrets/content-lineage');
+          const refused = await contentShareRefusal(source);
+          if (refused !== null)
+            return {
+              ok: false,
+              error: { code: 'policy_blocked', message: refused },
+            };
           const { dispatchBotProposeAction } =
             await import('../project-discovery/bots/propose');
           return dispatchBotProposeAction(action, caller, {
@@ -498,6 +508,26 @@ export function createDesktopProjectBotPort(
         case 'bots.monitor.list':
         case 'bots.monitor.start':
         case 'bots.monitor.stop': {
+          // The task's updates go to the Bot's Primary chat (CAN-10777).
+          // Marked at the start, which covers values given up to a day
+          // later; the Bot's chat is withheld anyway, and what it sends on
+          // marks every source.
+          if (
+            action.type === 'bots.monitor.start' &&
+            typeof action.projectId === 'string' &&
+            action.projectId.length > 0
+          ) {
+            const { contentShareRefusal } =
+              await import('../agent-secrets/content-lineage');
+            const refused = await contentShareRefusal({
+              projectId: action.projectId,
+            });
+            if (refused !== null)
+              return {
+                ok: false,
+                error: { code: 'policy_blocked', message: refused },
+              };
+          }
           const { dispatchBotMonitorAction } =
             await import('../project-discovery/bots/monitor');
           return dispatchBotMonitorAction(action, caller, { chat: source });

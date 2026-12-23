@@ -530,6 +530,11 @@ export interface CodexProviderHostWorkspaceAndChatPort {
     readonly projectId: string;
     readonly chatId: string;
   }): boolean;
+  /** The Bot chat session's tools with the Bot work switch on. */
+  botChatSessionHasWorkTools?(target: {
+    readonly projectId: string;
+    readonly chatId: string;
+  }): boolean;
   readChatTabsFile(
     projectId: string,
     worktreeId: string,
@@ -965,6 +970,7 @@ export interface CodexProviderHostToolsPort {
     readonly includeLedger: boolean;
     readonly includeMemory: boolean;
     readonly includeDecision?: boolean;
+    readonly includeWork?: boolean;
     readonly includeUiState: boolean;
     readonly includeShowFiles?: boolean;
     readonly toolSchemaProfile?: AiGatewayToolSchemaProfile;

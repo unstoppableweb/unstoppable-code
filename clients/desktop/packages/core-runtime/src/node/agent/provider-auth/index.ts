@@ -6,6 +6,7 @@ export {
 export {
   createCoreProviderAuthModule,
   type CoreProviderAuthClaudeStatusPort,
+  type CoreProviderAuthModule,
   type CoreProviderAuthStatusPort,
   type CoreProviderAuthModuleOptions,
 } from './module';

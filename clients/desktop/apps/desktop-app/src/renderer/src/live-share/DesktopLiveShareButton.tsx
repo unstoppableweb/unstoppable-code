@@ -11,9 +11,10 @@ import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
 import { useOwnerLiveSharePeople } from './useOwnerLiveSharePeople';
 
 /**
- * The worktree header's Share button and who is here now (CAN-10120), by
- * their registered names and avatars (CAN-10562), who follows the owner's
- * view (CAN-10565), and the chat each has open (CAN-10560).
+ * The worktree header's Collaborate live button and who is here now
+ * (CAN-10120, CAN-10741), by their registered names and avatars (CAN-10562),
+ * who follows the owner's view (CAN-10565), and the chat each has open
+ * (CAN-10560).
  */
 export function DesktopLiveShareButton({
   projectId,

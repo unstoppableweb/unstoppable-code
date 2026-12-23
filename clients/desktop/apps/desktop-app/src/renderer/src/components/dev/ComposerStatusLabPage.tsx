@@ -364,7 +364,6 @@ export function ComposerStatusLabPage(): JSX.Element {
       error={null}
       onStart={(): void => void voice.start()}
       onStop={(): void => void voice.stop()}
-      capsule
       shortcut={DICTATION_SHORTCUT_LABEL}
     />
   );

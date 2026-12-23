@@ -174,6 +174,8 @@ export function pendingQuestionForComposer(
 }
 
 export interface AppAdvisorStore {
+  /** Mount point in the main sidebar for the docked page's local controls. */
+  dockActionsHost: HTMLDivElement | null;
   /**
    * Mirror of the main-process App Advisor BrowserWindow visibility, kept
    * in sync via {@link syncWindowState}. Both renderers read this from
@@ -425,6 +427,7 @@ function hideAppAdvisorWindow(
 }
 
 export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
+  dockActionsHost: null,
   open: false,
   layout: initialAppAdvisorLayout(),
   floatingSize: APP_ADVISOR_FLOATING_DEFAULT_SIZE,

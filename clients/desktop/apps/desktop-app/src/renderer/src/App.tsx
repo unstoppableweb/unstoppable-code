@@ -84,6 +84,7 @@ import {
 } from 'react';
 import { ImportPlanModalHost } from './components/activity/ImportPlanModal';
 import { AppAdvisorDockPage } from './components/app-advisor/AppAdvisorDockPage';
+import { useBotWorkPanelOpenRequests } from './components/bots/DesktopBotWork';
 import { AppAdvisorMinimizedBubble } from './components/app-advisor/AppAdvisorMinimizedBubble';
 import { AppAdvisorPanelShadow } from './components/app-advisor/AppAdvisorPanelShadow';
 import { AppAdvisorMainRuntimeBridge } from './components/app-advisor/AppAdvisorRuntimeBridge';
@@ -420,10 +421,16 @@ const LegalConsentGate = lazy(() =>
   })),
 );
 
-const CommandPalette = preloadablePalette(() =>
-  import('./components/command-palette/CommandPalette').then((m) => ({
-    default: m.CommandPalette,
-  })),
+const CommandPalette = preloadablePalette(
+  () =>
+    import('./components/command-palette/CommandPalette').then((m) => ({
+      default: m.CommandPalette,
+    })),
+  () =>
+    import('./components/command-palette/CommandPalette?palette-retry').then(
+      (m) => ({ default: m.CommandPalette }),
+    ),
+  (props) => props.historyProjectId ?? '',
 );
 
 const AppAdvisorQuickPromptModal = lazy(() =>
@@ -432,10 +439,15 @@ const AppAdvisorQuickPromptModal = lazy(() =>
   })),
 );
 
-const FileSearchPalette = preloadablePalette(() =>
-  import('./components/file-search-palette/FileSearchPalette').then((m) => ({
-    default: m.FileSearchPalette,
-  })),
+const FileSearchPalette = preloadablePalette(
+  () =>
+    import('./components/file-search-palette/FileSearchPalette').then((m) => ({
+      default: m.FileSearchPalette,
+    })),
+  () =>
+    import('./components/file-search-palette/FileSearchPalette?palette-retry').then(
+      (m) => ({ default: m.FileSearchPalette }),
+    ),
 );
 
 const PrPicker = lazy(() =>
@@ -713,6 +725,8 @@ function App(): JSX.Element {
   // does (CAN-10611). Starting it closes a docked page; until main has, the
   // docked page wins.
   const newBotSetupShown = useNewBotSetupActive() && !appAdvisorDocked;
+  // A Bot chat's Open shows its Work panel beside the Bot page here.
+  useBotWorkPanelOpenRequests();
   // An open live share replaces the page in this window's content area, over
   // the Orchestrator page too (CAN-10474).
   const liveShareOpen = useLiveShareViewerStore((s) => s.openGrantId !== null);
@@ -2163,15 +2177,11 @@ function App(): JSX.Element {
           </Suspense>
         )}
         {commandPaletteOpen && !shellLocked && (
-          <Suspense fallback={null}>
-            <CommandPalette
-              // A history search opened over the palette starts fresh.
-              key={commandPaletteHistoryProjectId ?? ''}
-              initialQuery={commandPaletteInitialQuery}
-              historyProjectId={commandPaletteHistoryProjectId}
-              onClose={closeCommandPalette}
-            />
-          </Suspense>
+          <CommandPalette
+            initialQuery={commandPaletteInitialQuery}
+            historyProjectId={commandPaletteHistoryProjectId}
+            onClose={closeCommandPalette}
+          />
         )}
         {appAdvisorQuickPromptOpen && !shellLocked && (
           <Suspense fallback={null}>
@@ -2184,12 +2194,10 @@ function App(): JSX.Element {
         <AppAdvisorPanelShadow />
         <AppAdvisorMinimizedBubble running={appAdvisorThinking} />
         {fileSearchPaletteOpen && !shellLocked && (
-          <Suspense fallback={null}>
-            <FileSearchPalette
-              initialQuery={fileSearchPaletteInitialQuery}
-              onClose={closeFileSearchPalette}
-            />
-          </Suspense>
+          <FileSearchPalette
+            initialQuery={fileSearchPaletteInitialQuery}
+            onClose={closeFileSearchPalette}
+          />
         )}
         {prPickerOpen && !shellLocked && (
           <Suspense fallback={null}>

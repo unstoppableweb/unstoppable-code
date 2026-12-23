@@ -8,11 +8,11 @@
  * right — expand/collapse toggle (left-most), settings, new work entry.
  * Because the overlay never moves, the controls stay put through the nav's
  * expand/collapse width transition; only the surface beneath them changes
- * (expanded: the nav's `bg-sidebar` header row; collapsed: the top bar's
- * corner spacer, see `app-advisor-top-bar-corner`).
+ * (expanded: the nav's `bg-sidebar` header row; collapsed: the panel grid's
+ * leading spacer).
  *
  * The header row is `h-10.75` (43px) here, in the nav's header spacer and in
- * the top bar, and its controls sit on the row's midpoint. Electron main
+ * the tab strip, and its controls sit on the row's midpoint. Electron main
  * centres the macOS traffic lights on that same midpoint at every interface
  * scale (`appAdvisorWindowButtonPosition` in
  * `@canopy/desktop-shared/lib/titlebar-geometry`), so a change to the row's

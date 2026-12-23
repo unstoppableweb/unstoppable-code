@@ -1,4 +1,5 @@
 import { isBornBeforeLaterDirectories } from '@canopy/core-runtime/node/w5/destructive-journal-move-aside';
+import { assertChatScopeFenceHeld } from '../canopy-runtime/chat-scope-fence-hold';
 import { lifecycleJournalSlotName } from '@canopy/core-runtime/node/w5/destructive-journal';
 import { matchesRecordedDirectoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
@@ -148,6 +149,21 @@ export function inFlightDestructiveOperationIds(): ReadonlySet<string> {
       continue;
     ids.add(lifecycle.record.operationId);
     if (lifecycle.supersedes) ids.add(lifecycle.supersedes);
+  }
+  return ids;
+}
+/**
+ * Discard requires an ownerless worktree journal. Even a lifecycle still
+ * saving its failure owns the record and any superseded journal.
+ */
+export function discardInspectionOperationIds(
+  workspaceId: string,
+): ReadonlySet<string> {
+  const ids = new Set(inFlightDestructiveOperationIds());
+  for (const { record, supersedes } of running) {
+    if (record.workspaceId !== workspaceId || !record.worktreeId) continue;
+    ids.add(record.operationId);
+    if (supersedes) ids.add(supersedes);
   }
   return ids;
 }
@@ -2573,6 +2589,10 @@ async function runDestructiveStep<T>(
       ? canonicalRemovalOrOptions
       : {};
   const bestEffort = options.bestEffort === true;
+  // CAN-9908 fix round 1 (S-I2): inside a W5 removal that holds the
+  // scope's daemon fence, no effect runs once that fence is lost.
+  const fenceHeld = assertChatScopeFenceHeld();
+  if (fenceHeld) await fenceHeld;
   const lifecycle = current();
   if (!lifecycle) return work();
   if (lifecycle.resumingArchiveCleanup && !isArchiveCleanupPhase(phase))
@@ -2636,6 +2656,13 @@ async function runDestructiveStep<T>(
     });
   let result: T;
   try {
+    // CAN-9908 fix round 2 (A): the identity checks and the journal save
+    // above await, and the fence can be lost meanwhile (a renewal the keep-
+    // alive timer saw fail, an expiry, a lease end). Authority is proven
+    // again at the irreversible boundary, with no await between the proof
+    // and the effect's start; a lost fence fails the step before it runs.
+    const stillHeld = assertChatScopeFenceHeld();
+    if (stillHeld) await stillHeld;
     result = await work();
   } catch (error) {
     const code = destructiveFailureCode(error);

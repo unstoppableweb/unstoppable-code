@@ -89,7 +89,6 @@ export interface CopilotLocalCompletion {
   readonly admittedCompletion: true;
 }
 export interface CopilotLocalHostOptions {
-  readonly platform: 'darwin' | 'win32' | 'linux';
   /** Checked before any process or recipient creation. */
   capable(): boolean;
   /** Trusted adapter projects workspace/config paths and host policy, never wire data. */
@@ -587,7 +586,6 @@ export function createCopilotLocalRecipientHost(
     channel: CopilotLocalChannel,
   ): Promise<CopilotRecipientOutcome> {
     if (closed) return refused('stale');
-    if (options.platform === 'linux') return refused('unsupported');
     try {
       if (!options.capable()) return refused('unavailable');
     } catch {

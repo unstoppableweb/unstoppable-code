@@ -1,13 +1,14 @@
 import type {
   CanopyCallerDescriptor,
   WorkerGitWorktreeAddParams,
+  WorkerGitWorktreeAddResult,
 } from '@canopy/protocol/canopy-core';
 
 type WorktreeCreateAddRoute = (
   caller: CanopyCallerDescriptor,
   params: WorkerGitWorktreeAddParams,
-  direct: () => Promise<string>,
-) => Promise<string>;
+  direct: () => Promise<WorkerGitWorktreeAddResult>,
+) => Promise<WorkerGitWorktreeAddResult>;
 
 let installed: WorktreeCreateAddRoute | undefined;
 
@@ -25,7 +26,7 @@ export function installWorktreeCreateAddRoute(
 export function routeWorktreeCreateAdd(
   caller: CanopyCallerDescriptor,
   params: WorkerGitWorktreeAddParams,
-  direct: () => Promise<string>,
-): Promise<string> {
+  direct: () => Promise<WorkerGitWorktreeAddResult>,
+): Promise<WorkerGitWorktreeAddResult> {
   return installed ? installed(caller, params, direct) : direct();
 }

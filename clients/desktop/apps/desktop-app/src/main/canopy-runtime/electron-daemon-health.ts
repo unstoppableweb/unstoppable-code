@@ -1,3 +1,9 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  selectAgentHostRoute,
+  type AgentHostRoute,
+} from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   INITIAL_BACKGROUND_SERVICE_STATUS,
   type BackgroundServiceConsumer,
@@ -91,6 +97,16 @@ export interface ElectronDaemonHealth {
   noteSettingsHeld(held: boolean): void;
   noteOperationTrackingLost(lost: boolean): void;
   /**
+   * Whether the service this app claimed answers with this computer's own
+   * Claude login (CAN-10760). Advisory: no latch, retry or restriction.
+   */
+  noteOwnLogin(
+    own: boolean,
+    noticeId?: string,
+    route?: AgentHostRoute,
+    platform?: PlatformOperatingSystem,
+  ): void;
+  /**
    * The security software the bounded probe found after a launch was
    * blocked by a security policy. Shown only beside that reason; a reach
    * clears it, and a later block probes nothing new this launch.
@@ -171,6 +187,8 @@ export function createElectronDaemonHealth(
   let backupWarning: BackgroundServiceBackupWarning | undefined;
   let settingsKept = false;
   let trackingLost = false;
+  let chatNoticeId: string | undefined;
+  let chatAdvisory: 'own_login' | 'unavailable' | undefined;
   /** Replaced, never mutated, so the status keeps one reference per probe. */
   let securityTools: BackgroundServiceSecurityTool[] = [];
   let securityToolCertain = false;
@@ -217,6 +235,9 @@ export function createElectronDaemonHealth(
     const settingsHeld =
       settingsKept && consumers.has('preferences') ? true : undefined;
     const operationTrackingLost = trackingLost ? true : undefined;
+    const ownLogin = chatAdvisory === 'own_login' ? true : undefined;
+    const serviceChatsUnavailable =
+      chatAdvisory === 'unavailable' ? true : undefined;
     const blocked =
       state === 'unavailable' &&
       reason === 'security_policy_blocked' &&
@@ -240,6 +261,9 @@ export function createElectronDaemonHealth(
       backupWarning === status.backupWarning &&
       settingsHeld === status.settingsHeld &&
       operationTrackingLost === status.operationTrackingLost &&
+      ownLogin === status.ownLogin &&
+      chatNoticeId === status.chatNoticeId &&
+      serviceChatsUnavailable === status.serviceChatsUnavailable &&
       tools === status.securityTools &&
       toolCertain === status.securityToolCertain &&
       policyLikely === status.securityPolicyLikely
@@ -257,6 +281,9 @@ export function createElectronDaemonHealth(
       ...(backupWarning && { backupWarning }),
       ...(settingsHeld && { settingsHeld }),
       ...(operationTrackingLost && { operationTrackingLost }),
+      ...(ownLogin && { ownLogin }),
+      ...(chatNoticeId && { chatNoticeId }),
+      ...(serviceChatsUnavailable && { serviceChatsUnavailable }),
       ...(tools && { securityTools: tools }),
       ...(toolCertain && { securityToolCertain: toolCertain }),
       ...(policyLikely && { securityPolicyLikely: policyLikely }),
@@ -554,6 +581,26 @@ export function createElectronDaemonHealth(
       securityPolicyLikely = likely;
       update(status.state, status.retry, status.reason);
       syncAutomaticRetry();
+    },
+    noteOwnLogin(
+      own,
+      noticeId,
+      route = selectAgentHostRoute(),
+      platform = hostPlatformOperatingSystem(),
+    ): void {
+      // Helpers can be daemon-hosted while the desktop still serves chats.
+      // Daemon custody can verify the login for Claude turns only on Linux.
+      const next =
+        !own || route !== 'daemon'
+          ? undefined
+          : platform === 'linux'
+            ? 'own_login'
+            : 'unavailable';
+      const nextId = next ? noticeId : undefined;
+      if (stopped || (next === chatAdvisory && nextId === chatNoticeId)) return;
+      chatNoticeId = nextId;
+      chatAdvisory = next;
+      update(status.state, status.retry, status.reason);
     },
     noteOperationTrackingLost(lost): void {
       if (stopped || lost === trackingLost) return;

@@ -299,6 +299,12 @@ import {
   dispatchTrustedChatCommand,
   setCoreChatSettingsHost,
 } from '../canopy-runtime/core-chat-command-adapter';
+import {
+  dispatchTrustedChatQueueCancel,
+  dispatchTrustedChatQueueForce,
+  dispatchTrustedChatQueueUpdate,
+  type DispatchChatQueueCommandOptions,
+} from '../canopy-runtime/core-chat-queue-dispatch';
 import type {
   CoreChatModelChange,
   CoreChatSettingsTarget,
@@ -314,6 +320,7 @@ import {
 } from '../canopy-runtime/daemon-chat-send-launch';
 import { resolveChatTurnCancelRoute } from '../canopy-runtime/core-chat-turn-adapter';
 import { resolveChatMessagingRoute } from '../canopy-runtime/daemon-chat-messaging-route';
+import { createDaemonHostChatSend } from '../canopy-runtime/daemon-host-chat-send';
 import { approvalModeHandle } from '../agent-runs/turn-control-worker';
 import type { ChatSettingsLiveEffects } from '../services/chat-settings-host';
 import {
@@ -373,6 +380,7 @@ import {
   OllamaRefusedBeforeSaveError,
   resumeStoppedWorktreeChatTurn,
   setAutoModelRoutingDispatcher,
+  setDaemonHostChatSend,
   setSendModelPreparer,
   setWorktreeChatWindowAccessor,
   setSpecialNativeChatDispatcher,
@@ -387,8 +395,10 @@ import {
   resumeDaemonStoppedChatTurn,
 } from '../canopy-runtime/daemon-chat-live-turns-route';
 import {
+  cancelDaemonChatTransientRetry,
   readDaemonChatActiveSessions,
   readDaemonChatSessionContextUsage,
+  readDaemonChatTransientRetrySnapshot,
   updateDaemonChatPlugins,
 } from '../canopy-runtime/daemon-chat-sessions-route';
 import { registerChatModelChangePublishGuard } from '../canopy-runtime/chat-model-change-owner-responder';
@@ -420,6 +430,7 @@ import { loadProviderSwitchSeed } from '../lib/provider-switch-seed';
 import {
   beginChatAutoRouting,
   captureChatTurnStopWithTurn,
+  hasChatTurnToStop,
   stopChatTurn,
 } from '../lib/chat-turn-stop';
 import type { ChatTurnStopContext } from '../lib/chat-turn-cancel';
@@ -618,6 +629,14 @@ async function standaloneChatOwner(
   return resolveSessionWorkOwner(session);
 }
 
+const LOCAL_DESKTOP_CHAT_CALLER = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'desktop-main-chat',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop' as const,
+  grants: ['core.chat.write' as const],
+};
+
 export function dispatchCanonicalChatCommand(
   request: ChatCommandRequest,
   executionOptions?: ChatCommandExecutionOptions,
@@ -638,13 +657,11 @@ export function dispatchCanonicalChatCommand(
     chatCommandRuntime.dispatcher.daemonChatStatePort ??
     getChatStateService();
   return dispatchTrustedChatCommand(request, {
-    ...createChatCommandDispatchOptions(port, chatCommandRuntime.dispatcher, {
-      principalId: 'local-desktop-user',
-      clientInstanceId: 'desktop-main-chat',
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-      interfaceKind: 'desktop',
-      grants: ['core.chat.write'],
-    }),
+    ...createChatCommandDispatchOptions(
+      port,
+      chatCommandRuntime.dispatcher,
+      LOCAL_DESKTOP_CHAT_CALLER,
+    ),
     ...(executionOptions ? { executionOptions } : {}),
     ...(throughSettingsHost ? { throughSettingsHost: true } : {}),
     ...(daemonHooks?.publishGuardId !== undefined
@@ -655,6 +672,71 @@ export function dispatchCanonicalChatCommand(
       : {}),
   });
 }
+
+type CanonicalChatCommandDispatch = (
+  request: ChatCommandRequest,
+  executionOptions?: ChatCommandExecutionOptions,
+) => Promise<ChatCommandResult>;
+
+/**
+ * CAN-9908: a queue command through its own `core.chat.queue.entry.*`
+ * instruction. Its port is the admitted in-process service, else the daemon
+ * chat port once the daemon hosts chats; with neither, it refuses typed
+ * rather than building main's chat state. Without the canonical runtime it
+ * runs in process, as `dispatchCanonicalChatCommand` does.
+ */
+function dispatchCanonicalChatQueueCommand(
+  dispatchQueue: (
+    request: ChatCommandRequest,
+    options: DispatchChatQueueCommandOptions,
+  ) => Promise<ChatCommandResult>,
+  request: ChatCommandRequest,
+  executionOptions?: ChatCommandExecutionOptions,
+): Promise<ChatCommandResult> {
+  if (!chatCommandRuntime)
+    return dispatchCanonicalChatCommand(request, executionOptions);
+  // The admitted in-process service and the daemon chat port never coexist
+  // (admission ends once the daemon reads chat state), so the order only
+  // picks whichever this computer has.
+  const port =
+    getAdmittedChatStateService() ??
+    chatCommandRuntime.dispatcher.daemonChatStatePort;
+  if (!port) throw canopyCapabilityUnavailableError();
+  return dispatchQueue(request, {
+    port,
+    dispatcher: chatCommandRuntime.dispatcher,
+    caller: LOCAL_DESKTOP_CHAT_CALLER,
+    ...(executionOptions ? { executionOptions } : {}),
+  });
+}
+
+const dispatchCanonicalChatQueueUpdate: CanonicalChatCommandDispatch = (
+  request,
+  executionOptions,
+) =>
+  dispatchCanonicalChatQueueCommand(
+    dispatchTrustedChatQueueUpdate,
+    request,
+    executionOptions,
+  );
+const dispatchCanonicalChatQueueCancel: CanonicalChatCommandDispatch = (
+  request,
+  executionOptions,
+) =>
+  dispatchCanonicalChatQueueCommand(
+    dispatchTrustedChatQueueCancel,
+    request,
+    executionOptions,
+  );
+const dispatchCanonicalChatQueueForce: CanonicalChatCommandDispatch = (
+  request,
+  executionOptions,
+) =>
+  dispatchCanonicalChatQueueCommand(
+    dispatchTrustedChatQueueForce,
+    request,
+    executionOptions,
+  );
 const codexCapabilityTransitionLocks = new Map<string, Promise<void>>();
 const modelChangeLocks = new Map<string, Promise<void>>();
 
@@ -1825,6 +1907,27 @@ async function readCanonicalChatTab(
   }
 }
 
+/**
+ * A daemon-route send's saved chat, for its approval mode. Throws when the
+ * chat can't be read or isn't there, so the send asks instead of taking the
+ * workspace default (CAN-9909).
+ */
+async function readDaemonSendTab(chat: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+}): Promise<PersistedChatTab> {
+  const tab = await readCanonicalChatTab(
+    chat.projectId,
+    chat.worktreeId,
+    chat.chatId,
+    false,
+    true,
+  );
+  if (!tab) throw new Error('The chat for this message could not be read.');
+  return tab;
+}
+
 /** Another device's send, pinned as a remote model change (CAN-8210). */
 type RemoteSendPin = { canCommit?: ChatPairingCheck };
 
@@ -2897,22 +3000,26 @@ function withChatScopeActivity(
     assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
     await assertCoworkChatRootPresent(request.projectId, request.worktreeId);
     assertChatPairingAuthorized(resolvedCanCommit);
+    const run = (): Promise<ChatSendMessageResult> =>
+      handler(
+        event,
+        request,
+        authorization,
+        resolvedCanCommit,
+        remoteSend,
+        onTurnAccepted,
+        prompt,
+        keptBotModeOrigins,
+      );
+    // CAN-6995: under the daemon chat route core-daemon holds the scope for
+    // the send and its turn; main never builds its chat state service.
+    if (resolveChatMessagingRoute()() === 'daemon') return run();
     return getChatStateService().runWithScopeActivity(
       {
         projectId: request.projectId,
         worktreeId: request.worktreeId,
       },
-      () =>
-        handler(
-          event,
-          request,
-          authorization,
-          resolvedCanCommit,
-          remoteSend,
-          onTurnAccepted,
-          prompt,
-          keptBotModeOrigins,
-        ),
+      run,
     );
   };
 }
@@ -3102,6 +3209,27 @@ export function registerChatHandlers(
 
   setSendModelPreparer((req, remote) =>
     prepareSendModel(req, getWindow, remote),
+  );
+  // CAN-9908: under the daemon chat route, main's host-initiated sends
+  // (usage-limit resumes, watcher deliveries, managed delegation messages) go
+  // to core-daemon, each as its own feature caller, and never run in main.
+  // Today the daemon send refuses every one of them typed: it takes their
+  // automation facts only from a trusted host send (#15254), not named here.
+  setDaemonHostChatSend(
+    createDaemonHostChatSend({
+      hasRuntime: () => chatCommandRuntime !== undefined,
+      send: (params, options) => {
+        if (!chatCommandRuntime) throw canopyCapabilityUnavailableError();
+        return chatCommandRuntime.dispatcher.instruction(
+          'core.chat.message.send',
+          params,
+          options,
+        );
+      },
+      findWorkerRoot,
+      resolveCwd: resolveWorktreeCwd,
+      approvalRevision: chatTurnApprovalRevision,
+    }),
   );
   setAutoModelRoutingDispatcher(
     async (req, origin, fromQueue, held): Promise<ChatSendMessageRequest> => {
@@ -5251,7 +5379,9 @@ export function registerChatHandlers(
               isCodexPersistentSendRoute(req)))
         )
           throw canopyCapabilityUnavailableError();
-        const chatState = getChatStateService();
+        // CAN-6995: in process only; under the daemon route main builds no
+        // chat state (its rows are daemon-owned).
+        const chatState = daemonRoute ? null : getChatStateService();
         // CAN-10119: a live share message the owner attached must still be
         // in this chat's store; the turn resolves it from core by id. A retry
         // of a send already accepted is answered as accepted below, even if
@@ -5266,7 +5396,7 @@ export function registerChatHandlers(
           await assertLiveShareQuoteAvailable(req, {
             daemonRoute,
             alreadyAccepted:
-              !daemonRoute &&
+              chatState !== null &&
               (await chatState.hasMutation(
                 req,
                 `${req.chatId}:${req.userMessageId}:accepted`,
@@ -5291,9 +5421,21 @@ export function registerChatHandlers(
               findWorkerRoot,
               resolveCwd: resolveWorktreeCwd,
               approvalRevision: chatTurnApprovalRevision,
+              // The saved chat's mode, bounded by its live and pending mode,
+              // as the in-process turn reads it (CAN-4469). The daemon holds
+              // the chat here, so it is read through its state port.
+              committedApprovalMode: async (chat) =>
+                (
+                  await resolveChatTurnApprovalAuthority(chat, {
+                    checkAdmission: false,
+                    readTab: readDaemonSendTab,
+                  })
+                ).chatApprovalMode,
             })
           : undefined;
         if (routed) return routed;
+        // The daemon route answered or threw above; nothing below runs there.
+        if (chatState === null) throw canopyCapabilityUnavailableError();
         const remoteSender = event
           ? resolveRemoteBridgeSender(event.sender)
           : null;
@@ -5613,52 +5755,76 @@ export function registerChatHandlers(
   registerIpcHandler<[ChatCancelIpcRequest], ChatCancelResult>(
     IPC_CHANNELS.chatCancel,
     async (event, req) => {
-      const stoppedOnDaemon =
-        resolveChatTurnCancelRoute()() === 'daemon'
-          ? await stopDaemonLaunchedTurn(req, {
-              caller: () => chatCommandRuntime?.resolveCaller(event),
-              oneWindow: remoteBridgeIsOneWindow(event.sender),
-            })
-          : undefined;
-      if (stoppedOnDaemon) return stoppedOnDaemon;
-      if (req.expectedUserMessageId !== undefined) {
-        // A one-window session's Stop ends only the running turn; it never
-        // withdraws a queued message, which would drain the queue (CAN-7854).
-        const runningTurnOnly = remoteBridgeIsOneWindow(event.sender);
-        if (runningTurnOnly) {
-          const stillAuthorized = remoteBridgeCommitGuard(event.sender);
-          validateId(req.projectId, 'projectId');
-          validateId(req.worktreeId, 'worktreeId');
-          validateId(req.chatId, 'chatId');
-          // A turn its managed terminal runs is outside the chat queue, in a
-          // worktree or a Work Entry, so this Stop could not reach it: refuse
-          // it rather than answer that it is not running. Read from the live
-          // terminals only, so a Stop for a deleted chat opens no storage.
-          if (await hasLiveClaudeTerminalTurn(req))
-            throw classifyError(
-              new Error(
-                'This chat runs in a terminal on the other computer. Stop it there.',
-              ),
-              'input.not_accepted',
-            );
-          // That check awaited: stop only while the session's pairing still
-          // holds. A Stop sends no input; holding the rest of the stop and
-          // the queue it releases to the pairing comes with CAN-7877.
-          if (stillAuthorized?.() !== true)
-            throw new Error('This session is no longer paired.');
+      // Main's own Stop, for a turn that runs in this process.
+      const stopInMain = async (): Promise<ChatCancelResult> => {
+        if (req.expectedUserMessageId !== undefined) {
+          // A one-window session's Stop ends only the running turn; it never
+          // withdraws a queued message, which would drain the queue (CAN-7854).
+          const runningTurnOnly = remoteBridgeIsOneWindow(event.sender);
+          if (runningTurnOnly) {
+            const stillAuthorized = remoteBridgeCommitGuard(event.sender);
+            validateId(req.projectId, 'projectId');
+            validateId(req.worktreeId, 'worktreeId');
+            validateId(req.chatId, 'chatId');
+            // A turn its managed terminal runs is outside the chat queue, in a
+            // worktree or a Work Entry, so this Stop could not reach it: refuse
+            // it rather than answer that it is not running. Read from the live
+            // terminals only, so a Stop for a deleted chat opens no storage.
+            if (await hasLiveClaudeTerminalTurn(req))
+              throw classifyError(
+                new Error(
+                  'This chat runs in a terminal on the other computer. Stop it there.',
+                ),
+                'input.not_accepted',
+              );
+            // That check awaited: stop only while the session's pairing still
+            // holds. A Stop sends no input; holding the rest of the stop and
+            // the queue it releases to the pairing comes with CAN-7877.
+            if (stillAuthorized?.() !== true)
+              throw new Error('This session is no longer paired.');
+          }
+          // Only that turn, never a newer one (CAN-5985).
+          return stopExactChatTurn(req, req.expectedUserMessageId, {
+            validateId,
+            isCoworkWorkspace,
+            stopActiveTurn: (request, expected) =>
+              stopChatForUser(request, getWindow, expected),
+            cancelWorktreeTurn: (request) =>
+              cancelWorktreeChatTurn(request, { runningTurnOnly }),
+          });
         }
-        // Only that turn, never a newer one (CAN-5985).
-        return stopExactChatTurn(req, req.expectedUserMessageId, {
-          validateId,
-          isCoworkWorkspace,
-          stopActiveTurn: (request, expected) =>
-            stopChatForUser(request, getWindow, expected),
-          cancelWorktreeTurn: (request) =>
-            cancelWorktreeChatTurn(request, { runningTurnOnly }),
-        });
-      }
-      const result = await stopChatForUser(req, getWindow);
-      return result ?? {};
+        const result = await stopChatForUser(req, getWindow);
+        return result ?? {};
+      };
+      const onDaemon = resolveChatTurnCancelRoute()() === 'daemon';
+      const stoppedOnDaemon = onDaemon
+        ? await stopDaemonLaunchedTurn(req, {
+            caller: () => chatCommandRuntime?.resolveCaller(event),
+            oneWindow: remoteBridgeIsOneWindow(event.sender),
+            inMain: {
+              hasTurn: () => hasChatTurnToStop(req),
+              stop: stopInMain,
+            },
+            // The host checked the controller's channel and arguments before
+            // replay. Recheck pairing here, immediately before cancellation.
+            remoteStopAuthorized: () =>
+              remoteBridgeCommitGuard(event.sender)?.() === true,
+            cancelRetry: async (): Promise<void> => {
+              assertWritableScope(req.projectId);
+              validateId(req.projectId, 'projectId');
+              validateId(req.worktreeId, 'worktreeId');
+              validateId(req.chatId, 'chatId');
+              await cancelDaemonChatTransientRetry(req).catch(
+                (error: unknown) =>
+                  logMainProcessWarn(
+                    '[chat-stop] Daemon retry cancel failed',
+                    error,
+                  ),
+              );
+            },
+          })
+        : undefined;
+      return stoppedOnDaemon ?? stopInMain();
     },
   );
 
@@ -5756,12 +5922,13 @@ export function registerChatHandlers(
 
   const queueCommandDispatchFor = (
     event: IpcMainInvokeEvent | undefined,
+    dispatch: CanonicalChatCommandDispatch,
     refuseUnapplied = true,
   ): QueueCommandDispatch => {
     const canCommit = captureRemotePairingGuard(event);
-    if (!canCommit) return dispatchCanonicalChatCommand;
+    if (!canCommit) return dispatch;
     return async (command) => {
-      const result = await dispatchCanonicalChatCommand(command, {
+      const result = await dispatch(command, {
         canCommitSend: canCommit,
         ...(event && remoteBridgeHasLegacyEffort(event.sender)
           ? { legacyCodexEffort: true }
@@ -5810,7 +5977,10 @@ export function registerChatHandlers(
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.chatId, 'chatId');
       validateId(request.entryId, 'entryId');
-      await projectQueueEdit(request, queueCommandDispatchFor(event));
+      await projectQueueEdit(
+        request,
+        queueCommandDispatchFor(event, dispatchCanonicalChatQueueUpdate),
+      );
     },
   );
 
@@ -5822,7 +5992,10 @@ export function registerChatHandlers(
       validateId(request.worktreeId, 'worktreeId');
       validateId(request.chatId, 'chatId');
       validateId(request.entryId, 'entryId');
-      await projectQueueCancel(request, queueCommandDispatchFor(event));
+      await projectQueueCancel(
+        request,
+        queueCommandDispatchFor(event, dispatchCanonicalChatQueueCancel),
+      );
     },
   );
 
@@ -5845,10 +6018,10 @@ export function registerChatHandlers(
         forced,
         releaseHold === true
           ? async (command): Promise<ChatCommandResult> =>
-              (result = await dispatchCanonicalChatCommand(command, {
+              (result = await dispatchCanonicalChatQueueForce(command, {
                 releaseHold,
               }))
-          : queueCommandDispatchFor(event),
+          : queueCommandDispatchFor(event, dispatchCanonicalChatQueueForce),
       );
       // A held row that stays held (it changed since it was shown, or can't
       // run now) says so, rather than nothing happening.
@@ -5875,7 +6048,7 @@ export function registerChatHandlers(
       // holding the row (CAN-8532).
       await projectQueueEditLock(
         request,
-        queueCommandDispatchFor(event, false),
+        queueCommandDispatchFor(event, dispatchCanonicalChatQueueUpdate, false),
       );
     },
   );
@@ -5899,20 +6072,29 @@ export function registerChatHandlers(
 
   registerIpcHandler<[ChatCancelRequest], void>(
     IPC_CHANNELS.chatTransientRetryCancel,
-    (_event, req) => {
+    async (_event, req) => {
       assertWritableScope(req.projectId);
       validateId(req.projectId, 'projectId');
       validateId(req.worktreeId, 'worktreeId');
       validateId(req.chatId, 'chatId');
+      // CAN-9908: under the daemon agent host route the daemon's scheduler
+      // owns daemon-hosted turns' retries; no in-process fallback.
+      const target = {
+        projectId: req.projectId,
+        worktreeId: req.worktreeId,
+        chatId: req.chatId,
+      };
+      if (await cancelDaemonChatTransientRetry(target)) return;
       cancelTransientRetryForChat(req, 'banner-dismiss');
     },
   );
 
   registerIpcHandler<[], ReturnType<typeof getTransientRetryStateSnapshot>>(
     IPC_CHANNELS.chatTransientRetryGetSnapshot,
-    // CAN-9199: transientRetry stays in Electron main on every route until
-    // Val's transient-error-retry-service work lands (Ruling 17:38 OQ2).
-    () => getTransientRetryStateSnapshot(),
+    // CAN-9908: the daemon's retries under the daemon route.
+    async () =>
+      (await readDaemonChatTransientRetrySnapshot()) ??
+      getTransientRetryStateSnapshot(),
   );
 
   registerIpcHandler<

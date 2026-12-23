@@ -19,6 +19,12 @@ import {
   queryLiveShareViewerFilesInDaemon,
   readLiveShareViewerRangeInDaemon,
 } from '../canopy-runtime/daemon-live-share-route';
+import {
+  openLiveShareViewerTranscriptEventsInDaemon,
+  queryLiveShareViewerChatsInDaemon,
+  queryLiveShareViewerTranscriptPageInDaemon,
+  selectDaemonLiveShareTranscript,
+} from '../canopy-runtime/daemon-live-share-transcript-route';
 import { filterLiveShareLayoutChats } from './layout-forwarding';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -46,7 +52,9 @@ import {
  * admission and file reads go to core-daemon's `core.liveShareHost.*`,
  * a viewer's own messages and who is in which chat to its
  * `core.liveShareComment.*` (CAN-10119, CAN-10563), and
- * transcript reads to `core.liveShareTranscript.*` on the in-process core.
+ * transcript reads to `core.liveShareTranscript.*`: the chat list, page and
+ * events on core-daemon where it hosts the chats (CAN-10172, CAN-9907),
+ * otherwise on the in-process core. No fallback between them.
  * Each call carries the relay's attestation only; the viewer's own params
  * never name who it is.
  */
@@ -82,17 +90,27 @@ const RangeReadRequestSchema = LiveShareRangeReadParamsSchema.omit({
   viewer: true,
 });
 
+/**
+ * The chats the share shows a viewer: core-daemon's admitted list where it
+ * hosts the chats (CAN-9907), otherwise the in-process core's.
+ */
+function listViewerChats(viewer: LiveShareViewerIdentity): Promise<unknown> {
+  if (selectDaemonLiveShareTranscript())
+    return queryLiveShareViewerChatsInDaemon(viewer);
+  return getDesktopCanopyRuntime().query(
+    'core.liveShareTranscript.chats.list',
+    { viewer },
+    { caller: viewerCaller(viewer) },
+  );
+}
+
 const COMMENT_PORTS: LiveShareCommentForwardingPorts = {
   sharedChatIds: cachedSharedChatIds(
     async (viewer) =>
       new Set(
-        ChatListSchema.parse(
-          await getDesktopCanopyRuntime().query(
-            'core.liveShareTranscript.chats.list',
-            { viewer },
-            { caller: viewerCaller(viewer) },
-          ),
-        ).chats.map((chat) => chat.chatId),
+        ChatListSchema.parse(await listViewerChats(viewer)).chats.map(
+          (chat) => chat.chatId,
+        ),
       ),
   ),
   call: callLiveShareViewerCommentInDaemon,
@@ -128,13 +146,15 @@ export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
           },
         );
       case 'core.liveShareTranscript.chats.list':
-        return getDesktopCanopyRuntime().query(
-          operation,
-          { viewer },
-          { caller: viewerCaller(viewer) },
-        );
+        return listViewerChats(viewer);
       case 'core.liveShareTranscript.page': {
         const before = ordinal(params, 'before');
+        // Where core-daemon hosts the chats (CAN-6995), it reads them too.
+        if (selectDaemonLiveShareTranscript())
+          return queryLiveShareViewerTranscriptPageInDaemon(viewer, {
+            chatId: text(params, 'chatId'),
+            ...(before !== undefined && { before }),
+          });
         return getDesktopCanopyRuntime().query(
           operation,
           {
@@ -175,6 +195,7 @@ export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
           viewer,
           onItem,
           () => onEnd({ code: LIVE_SHARE_HOST_ERROR_CODES.storeUnavailable }),
+          features,
         ),
         onEnd,
       });
@@ -199,6 +220,15 @@ export const LIVE_SHARE_HOST_CORE: LiveShareHostCore = {
         onItem,
         onEnd,
       );
+    if (
+      operation === 'core.liveShareTranscript.events' &&
+      selectDaemonLiveShareTranscript()
+    )
+      return openLiveShareViewerTranscriptEventsInDaemon({
+        viewer,
+        onItem,
+        onEnd,
+      });
     // Closing the stream ends it with a cancelled frame at once; that end
     // is ours, not a failure, so it is dropped (as the daemon watch does).
     let closed = false;

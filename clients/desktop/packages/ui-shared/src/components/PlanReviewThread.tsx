@@ -278,7 +278,7 @@ export function PlanReviewThread({
     <div
       data-testid={dataTestId}
       {...dataAttributes}
-      className={`overflow-hidden rounded-lg border bg-card transition-colors ${
+      className={`overflow-hidden rounded-lg border bg-card transition-colors focus-rings-inset ${
         active ? 'border-line-accent' : ''
       }`}
     >
@@ -415,6 +415,34 @@ export interface PlanCommentComposerProps {
   'aria-label'?: string;
 }
 
+const pendingReplyTextareas = new Set<HTMLTextAreaElement>();
+let replyResizeQueued = false;
+
+function queueReplyResize(textarea: HTMLTextAreaElement): void {
+  pendingReplyTextareas.add(textarea);
+  if (replyResizeQueued) return;
+
+  replyResizeQueued = true;
+  queueMicrotask((): void => {
+    replyResizeQueued = false;
+    const textareas = [...pendingReplyTextareas];
+    pendingReplyTextareas.clear();
+
+    // Reset and measure all fields before writing their final heights.
+    // The microtask applies the heights before the browser can paint again.
+    for (const field of textareas) {
+      field.style.height = 'auto';
+    }
+    const measurements = textareas.map((field) => ({
+      field,
+      height: field.scrollHeight,
+    }));
+    for (const { field, height } of measurements) {
+      field.style.height = `${height}px`;
+    }
+  });
+}
+
 /**
  * Compact reply composer: an auto-growing textarea (Enter to send, Shift+Enter
  * for a newline) with a primary submit and an optional quieter secondary action
@@ -452,8 +480,10 @@ export function PlanCommentComposer({
     if (!el) {
       return;
     }
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
+    queueReplyResize(el);
+    return (): void => {
+      pendingReplyTextareas.delete(el);
+    };
   }, [value]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {

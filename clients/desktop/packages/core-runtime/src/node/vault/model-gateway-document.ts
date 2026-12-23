@@ -18,10 +18,9 @@ import type { CloudAccountRecord } from '../cloud-account/record';
  * CAN-10597 (G-1): the `model-gateway` family's document and the pure slot
  * model, ported from Electron main's `model-gateway-credential-store.ts`
  * unchanged in meaning (CAN-10012 slots, staged endpoints, the default-slot
- * move, the removed-gateway clears and claim-legacy; adopting the device key
- * is G-1b's). The vault holds the plaintext: every record carries `apiKey`
- * where main's file carries `encryptedApiKeyBase64`. Main keeps its own copy
- * until G-2 retires it.
+ * move, the removed-gateway clears, claim-legacy and adopt). The vault holds
+ * the plaintext: every record carries `apiKey` where main's file carries
+ * `encryptedApiKeyBase64`. Main keeps its own copy until G-2 retires it.
  */
 
 /** One stored key, keyed in the document exactly as main keys it. */
@@ -30,7 +29,24 @@ export interface ModelGatewayRecord {
   organizationId: string;
   apiKey: string;
   baseUrlAtSave: string;
+  /**
+   * The key's credential version: strictly after every version the whole
+   * document held, so a lease's rejection names this key alone.
+   */
   updatedAt: string;
+  /**
+   * When it was saved, ordered within its slot only (main's `updatedAt`):
+   * `now`, but after the slot's other keys. No other slot's save moves it,
+   * so it is what adopting the device key compares (CAN-10670). Absent on a
+   * key main saved, whose `updatedAt` is that time.
+   */
+  savedAt?: string;
+  /**
+   * On a key adoption copied from the device (CAN-10670): the device key's
+   * credential version, which identifies it, so a retry recognizes its own
+   * copy whatever either clock did. Absent on every other key.
+   */
+  adoptedFrom?: string;
   lastValidatedAt?: string;
   /** A successful validation, independent of routing rejection state. */
   validated?: boolean;
@@ -85,7 +101,7 @@ export function newestCredentialVersion(
  * document has held (its high-water mark and its current keys); recorded as
  * the new high-water mark.
  */
-function issueCredentialVersion(
+export function issueCredentialVersion(
   document: { lastCredentialVersion?: string },
   held: Iterable<string | undefined>,
   now: Date,
@@ -102,6 +118,27 @@ function issueCredentialVersion(
   return version;
 }
 
+/**
+ * When a key was saved in its slot's own order (CAN-10670): `savedAt`, else
+ * `updatedAt` for a key main saved, whose `updatedAt` is exactly that.
+ */
+function modelGatewaySavedAt(record: ModelGatewayRecord): number {
+  return Date.parse(record.savedAt ?? record.updatedAt);
+}
+
+/** `now`, but strictly after every key the slot holds: main's save time. */
+function slotSaveTime(
+  owned: Iterable<readonly [string, ModelGatewayRecord]>,
+  now: Date,
+): string {
+  const times = Array.from(owned, ([, record]) =>
+    modelGatewaySavedAt(record),
+  ).filter(Number.isFinite);
+  return new Date(
+    Math.max(now.getTime(), ...times.map((time) => time + 1)),
+  ).toISOString();
+}
+
 function storedRecord(value: unknown): ModelGatewayRecord | null {
   if (
     !isRecord(value) ||
@@ -110,6 +147,8 @@ function storedRecord(value: unknown): ModelGatewayRecord | null {
     typeof value.apiKey !== 'string' ||
     typeof value.baseUrlAtSave !== 'string' ||
     typeof value.updatedAt !== 'string' ||
+    !optionalString(value.savedAt) ||
+    !optionalString(value.adoptedFrom) ||
     !optionalString(value.lastValidatedAt) ||
     !(value.validated === undefined || typeof value.validated === 'boolean') ||
     !optionalString(value.lastError) ||
@@ -123,6 +162,10 @@ function storedRecord(value: unknown): ModelGatewayRecord | null {
     apiKey: value.apiKey,
     baseUrlAtSave: value.baseUrlAtSave,
     updatedAt: value.updatedAt,
+    ...(typeof value.savedAt === 'string' ? { savedAt: value.savedAt } : {}),
+    ...(typeof value.adoptedFrom === 'string'
+      ? { adoptedFrom: value.adoptedFrom }
+      : {}),
     ...(typeof value.lastValidatedAt === 'string'
       ? { lastValidatedAt: value.lastValidatedAt }
       : {}),
@@ -713,6 +756,7 @@ export function applyModelGatewaySave(
     Object.values(document.records).map((record) => record.updatedAt),
     now,
   );
+  const savedAt = slotSaveTime(owned, now);
   if (key === slot.key) delete document.records[stagedKey];
   const gatewayId = slot.gatewayId;
   if (slot.legacy && gatewayId)
@@ -731,6 +775,7 @@ export function applyModelGatewaySave(
     apiKey,
     baseUrlAtSave: baseUrl ?? input.baseUrlAtSave,
     updatedAt,
+    savedAt,
     ...(input.lastValidatedAt === undefined
       ? {}
       : { lastValidatedAt: input.lastValidatedAt }),
@@ -921,14 +966,25 @@ export function applyModelGatewayClearForRemovedGateway(
   return deleted;
 }
 
+/** An owner's default gateway, as a claim names it (CAN-10598 G-2c). */
+export interface ModelGatewayClaimDefault {
+  readonly organizationId: string;
+  readonly gatewayId: string;
+  readonly baseUrlFingerprint: string;
+}
+
 /**
  * Name the default gateway on keys earlier builds saved into the legacy slot,
  * and move a default's key from its own slot into the legacy slot (main's
  * `claimLegacyModelGatewayCredentials` mutation). True when it changed.
+ * `named` replaces the defaults `owner` reports, as main's claim of an
+ * earlier account snapshot names that snapshot's, for the organizations
+ * `owner` holds only.
  */
 export function applyModelGatewayClaimLegacy(
   document: ModelGatewayDocument,
   owner: ModelGatewayOwnerFields | null,
+  named?: readonly ModelGatewayClaimDefault[],
 ): boolean {
   const accountId = owner?.accountId?.trim();
   if (!owner || !accountId) return false;
@@ -943,11 +999,22 @@ export function applyModelGatewayClaimLegacy(
     ),
     ...owner.enforcedSettings.map((org) => org.organizationId),
   ]);
-  for (const organizationId of organizationIds) {
-    const gatewayId = defaultModelGatewayId(owner, organizationId);
-    const fingerprint = defaultModelGatewayFingerprint(owner, organizationId);
-    if (gatewayId && fingerprint)
-      defaults.set(organizationId, { gatewayId, fingerprint });
+  if (named) {
+    // Only an organization this account's record holds: a caller's snapshot
+    // names the gateway, never which organizations the claim may touch.
+    for (const { organizationId, gatewayId, baseUrlFingerprint } of named)
+      if (organizationIds.has(organizationId))
+        defaults.set(organizationId, {
+          gatewayId,
+          fingerprint: baseUrlFingerprint,
+        });
+  } else {
+    for (const organizationId of organizationIds) {
+      const gatewayId = defaultModelGatewayId(owner, organizationId);
+      const fingerprint = defaultModelGatewayFingerprint(owner, organizationId);
+      if (gatewayId && fingerprint)
+        defaults.set(organizationId, { gatewayId, fingerprint });
+    }
   }
   if (defaults.size === 0) return false;
   let changed = false;
@@ -987,6 +1054,136 @@ export function applyModelGatewayClaimLegacy(
     changed = true;
   }
   return changed;
+}
+
+/** A device key as adopt moves it: no account, the device record's fields. */
+export interface AdoptedDeviceKey {
+  readonly apiKey: string;
+  readonly updatedAt: string;
+  readonly savedAt?: string;
+  readonly lastValidatedAt?: string;
+  readonly validated?: boolean;
+  readonly lastError?: string;
+}
+
+/**
+ * The most recently saved key a slot holds saved at exactly `baseUrl` (the
+ * URL adoption saves its copy at), if any, by its slot's own save order. A
+ * key saved at another URL is another endpoint, which the account lease's
+ * identity (stored === endpoint) never serves at `baseUrl`: counting it
+ * would report the device key covered, and clear it, with no key served
+ * there (CAN-10670).
+ */
+export function heldModelGatewayKey(
+  document: ModelGatewayDocument,
+  slot: ModelGatewayCredentialSlot,
+  organizationId: string,
+  baseUrl: string,
+): { readonly key: string; readonly record: ModelGatewayRecord } | undefined {
+  const [held] = Object.entries(document.records)
+    .filter(
+      ([key, record]) =>
+        recordBelongsToSlot(key, record, organizationId, slot) &&
+        record.baseUrlAtSave === baseUrl,
+    )
+    .sort(([, a], [, b]) => modelGatewaySavedAt(b) - modelGatewaySavedAt(a));
+  return held && { key: held[0], record: held[1] };
+}
+
+/**
+ * Whether the account's key was saved no earlier than the device key: main's
+ * comparison, on each side's save time (`savedAt`), never a credential
+ * version, which another slot's save or a cleared key's mark can move.
+ */
+function modelGatewayKeyCovers(
+  held: ModelGatewayRecord,
+  local: AdoptedDeviceKey,
+): boolean {
+  return modelGatewaySavedAt(held) >= deviceKeySavedAt(local);
+}
+
+/** The device key's save time, by the same rule as an account key's. */
+function deviceKeySavedAt(local: AdoptedDeviceKey): number {
+  return Date.parse(local.savedAt ?? local.updatedAt);
+}
+
+/**
+ * How adoption finds the slot against the device key: `copied` when the slot
+ * holds this very key's copy (a retry); `adopt` for a device key saved after
+ * the one the slot's copy came from, by the device's own versions, which only
+ * grow whatever the clock did. Otherwise main's comparison: `exists` when the
+ * slot's key was saved no earlier, else `adopt`.
+ */
+function modelGatewayAdoption(
+  held: ModelGatewayRecord | undefined,
+  local: AdoptedDeviceKey,
+): 'adopt' | 'exists' | 'copied' {
+  if (!held) return 'adopt';
+  const copiedFrom = held.adoptedFrom;
+  if (copiedFrom === local.updatedAt && held.apiKey === local.apiKey)
+    return 'copied';
+  // A version that never parsed (main's file accepts any string) orders
+  // nothing, and neither does a device reset below the copy's source.
+  if (Date.parse(local.updatedAt) > Date.parse(copiedFrom ?? ''))
+    return 'adopt';
+  return modelGatewayKeyCovers(held, local) ? 'exists' : 'adopt';
+}
+
+/**
+ * Move the device gateway's key for `baseUrl` into the account's slot for its
+ * Personal organization's default gateway (main's
+ * `adoptLocalModelGatewayCredential` mutation): the more recently saved of
+ * the device key and one the account already holds for that endpoint wins,
+ * and a copy names the device key it came from: `copied` when the slot holds
+ * this very key's copy. Only `adopted` writes.
+ */
+export function applyModelGatewayAdopt(
+  document: ModelGatewayDocument,
+  slot: ModelGatewayCredentialSlot,
+  input: {
+    readonly organizationId: string;
+    readonly baseUrl: string;
+    readonly local: AdoptedDeviceKey;
+  },
+  now: Date,
+): 'adopted' | 'exists' | 'copied' {
+  const { organizationId, baseUrl, local } = input;
+  const held = heldModelGatewayKey(document, slot, organizationId, baseUrl);
+  const adoption = modelGatewayAdoption(held?.record, local);
+  if (adoption !== 'adopt') return adoption;
+  // A new version, so a late 401 for a replaced or cleared key never matches
+  // this one; saved no earlier than the device key, as main's comparison
+  // expects of a key the account holds.
+  const updatedAt = issueCredentialVersion(
+    document,
+    Object.values(document.records).map((record) => record.updatedAt),
+    now,
+  );
+  const savedAt = new Date(
+    Math.max(now.getTime(), deviceKeySavedAt(local) || 0),
+  ).toISOString();
+  moveForeignLegacyRecords(document, organizationId, slot);
+  const key =
+    held?.key ??
+    (document.records[slot.key]
+      ? stagedCredentialKey(slot.accountId, organizationId, null, baseUrl)
+      : slot.key);
+  document.records[key] = {
+    accountId: slot.accountId,
+    organizationId,
+    apiKey: local.apiKey,
+    baseUrlAtSave: baseUrl,
+    updatedAt,
+    savedAt,
+    adoptedFrom: local.updatedAt,
+    ...(local.lastValidatedAt
+      ? { lastValidatedAt: local.lastValidatedAt }
+      : {}),
+    ...(local.validated === undefined ? {} : { validated: local.validated }),
+    ...(local.lastError ? { lastError: local.lastError } : {}),
+    ...(slot.gatewayId ? { gatewayId: slot.gatewayId } : {}),
+  };
+  return 'adopted';
 }
 
 /** The exact key a rejection names (CAN-10597 G-1). */

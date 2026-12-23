@@ -3,6 +3,8 @@ import type * as SharedAutomationClient from '../../automations/canopy-server-cl
 import type * as PlatformModule from '@canopy/core-platform';
 import type * as SeedRouteModule from '../daemon-codex-seed-route';
 import type * as ConnectionModule from '../electron-daemon-connection';
+import type * as HomeRoutes from '../../lib/workspace-reference-repo';
+import type * as PipelineOwner from '../../pipelines/daemon-pipeline-owner';
 import type * as CoreRuntimeModule from '@canopy/core-runtime';
 import type * as PipelineLaunchModule from '@canopy/desktop-shared/node/pipelines/daemon-launch';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
@@ -5408,6 +5410,162 @@ describe('CAN-10106 desktop daemon socket budget', () => {
     });
   }
 
+  describe('Home discovery (CAN-9912)', () => {
+    const discovery = {
+      discovery: {
+        slashCommands: [],
+        mcpServers: [],
+        discoveredAt: '2026-12-21T12:00:00Z',
+      },
+    };
+
+    function discover(
+      home: typeof HomeRoutes,
+    ): ReturnType<typeof HomeRoutes.discoverHomeEnvironmentInDaemon> {
+      return home.discoverHomeEnvironmentInDaemon(
+        { workspaceId: 'ws-1', target: { kind: 'baseline' } },
+        new AbortController().signal,
+      );
+    }
+
+    async function withHome(
+      query: FakeClient['query'],
+      run: (home: typeof HomeRoutes) => Promise<void>,
+      owner: Pick<
+        typeof PipelineOwner,
+        | 'setDaemonPipelineOwnerScopeHandler'
+        | 'ensureDaemonPipelineOwnerSettlement'
+      > = {
+        setDaemonPipelineOwnerScopeHandler: () => undefined,
+        ensureDaemonPipelineOwnerSettlement: () => Promise.resolve(),
+      },
+    ): Promise<void> {
+      const daemon = fakeDaemon();
+      const connections = service({
+        ...daemon,
+        attach: async (...args) =>
+          Object.assign(await daemon.attach(...args), {
+            manifest: { has: () => true },
+            query,
+          }),
+      });
+      const modules = {
+        '../electron-daemon-access': {
+          getElectronDaemonConnections: (): typeof connections => connections,
+          getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+            authorityId: AUTHORITY,
+          }),
+        },
+        '../electron-daemon-health': {
+          getElectronDaemonHealth: jest.fn().mockReturnValue({
+            isLatched: (): boolean => false,
+            setConsumerEnabled: jest.fn(),
+            noteFallback: jest.fn(),
+          }),
+        },
+        '../../pipelines/daemon-pipeline-owner': owner,
+      };
+      // The catalog route remembers registration for the lifetime of main.
+      try {
+        await jest.isolateModulesAsync(async () => {
+          for (const [path, mock] of Object.entries(modules))
+            jest.doMock(path, () => mock);
+          await run(await import('../../lib/workspace-reference-repo'));
+        });
+      } finally {
+        releaseMocks(Object.keys(modules));
+        await connections.dispose();
+      }
+    }
+
+    async function expectDiscoveryAlongside(
+      start: (home: typeof HomeRoutes) => Promise<unknown>,
+      firstReply: unknown,
+      expected = firstReply,
+    ): Promise<void> {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const query = jest
+        .fn<Promise<unknown>, [string, unknown]>()
+        .mockImplementationOnce(async () => {
+          started.resolve();
+          await release.promise;
+          return firstReply;
+        })
+        .mockResolvedValue(discovery);
+      await withHome(query, async (home) => {
+        const first = start(home);
+        await Promise.race([started.promise, first]);
+        // Keep the first query outstanding until the second answers. The
+        // real pool rejects a late reply if its session was replaced.
+        const second = discover(home).finally(release.resolve);
+        await expect(Promise.all([first, second])).resolves.toEqual([
+          expected,
+          discovery,
+        ]);
+      });
+    }
+
+    it('lets an in-flight Home file index read finish', async () => {
+      const repos = [
+        {
+          repoId: 'repo-1',
+          repoName: 'project',
+          absolutePath: '/project',
+          rootKind: 'git-repo',
+          files: [],
+        },
+      ];
+      await expectDiscoveryAlongside(
+        (home) => home.readBaselineFileIndexInDaemon('ws-1', undefined, false),
+        { repos, nextCursor: null },
+        { repos },
+      );
+    });
+
+    it('answers both overlapping Home discoveries', async () => {
+      await expectDiscoveryAlongside(discover, { discovery: null });
+    });
+
+    it('answers the first discovery before any catalog route has run', async () => {
+      const opening = Promise.withResolvers<void>();
+      const open = Promise.withResolvers<void>();
+      let registered = false;
+      let subscribed = false;
+      await withHome(
+        () => {
+          // Like raiseMainFacts, refuse a selection read without a way to ask main.
+          if (!registered || !subscribed)
+            return Promise.reject(
+              new CanopyClientError({
+                kind: 'unavailable',
+                message: 'Catalog selections are unavailable.',
+                retry: { kind: 'same_request' },
+              }),
+            );
+          return Promise.resolve(discovery);
+        },
+        async (home) => {
+          const first = discover(home);
+          await Promise.race([opening.promise, first]);
+          open.resolve();
+          await expect(first).resolves.toEqual(discovery);
+        },
+        {
+          setDaemonPipelineOwnerScopeHandler(scope, handler) {
+            if (scope === 'core:catalog')
+              registered = typeof handler === 'function';
+          },
+          async ensureDaemonPipelineOwnerSettlement() {
+            opening.resolve();
+            await open.promise;
+            subscribed = true;
+          },
+        },
+      );
+    });
+  });
+
   const tick = (ms = 0): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -7491,6 +7649,30 @@ describe('automation generators on worker.agent.helper.request (CAN-9910)', () =
       ]);
     },
   );
+
+  it('says why a schedule cannot be generated on a daemon in daemon custody, and sends nothing (CAN-10760)', async () => {
+    const { cron } = await load();
+    const { DaemonSelfCustodyHelperError } =
+      await import('../daemon-agent-custody');
+    const settle = jest.fn(() =>
+      Promise.reject(new DaemonSelfCustodyHelperError()),
+    );
+    Object.assign(jest.requireMock<object>('../electron-daemon-owner'), {
+      ensureDaemonAgentOwnerSettlement: settle,
+    });
+    await expect(
+      cron.generateCronExpression({
+        description: 'daily',
+        model: 'claude-haiku',
+        thinkingLevel: 'medium',
+      }),
+    ).rejects.toThrow('while the background service runs on its own');
+    expect(settle).toHaveBeenCalledWith(expect.any(Function), {
+      forHelper: true,
+    });
+    expect(instruction).not.toHaveBeenCalled();
+    expect(inMain).not.toHaveBeenCalled();
+  });
 
   it('fails a generation typed when the daemon is unreachable, and refuses an invalid answer, with nothing run in main', async () => {
     const { cron } = await load();

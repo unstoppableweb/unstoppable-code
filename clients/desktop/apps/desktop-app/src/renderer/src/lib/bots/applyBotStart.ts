@@ -31,6 +31,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
+  botScheduleIsOn,
   botScheduleRow,
   type BotScheduleRow,
 } from '@canopy/protocol/bots/bot-schedules';
@@ -177,9 +178,7 @@ function failure(error: unknown): BotStartOutcome {
 }
 
 function isOn(row: BotScheduleRow): boolean {
-  return (
-    row.status.kind === 'on' || row.status.kind === 'waiting-for-usage-limit'
-  );
+  return botScheduleIsOn(row.status);
 }
 
 /** A template's routine, off and held until the person turns it on. */

@@ -54,6 +54,10 @@ import { runInNewContext } from 'node:vm';
 import { BRAND } from '@canopy/brand/current';
 import type { appAdvisorWorkspaceSender } from '../../lib/daemon-app-advisor-route';
 import type * as ChatStateServiceModule from '../../services/chat-state-service';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
+import type * as ChatStateServiceFixtureModule from '../../__tests__/helpers/chat-state-service-fixture';
 
 const gate = { enabled: false };
 /** A 32-pixel PNG, the smallest Bot image avatar. */
@@ -303,16 +307,9 @@ import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canop
 import { createPersistedChatTab } from '@canopy/desktop-shared/persisted-chat-state';
 import type {
   AppAdvisorWatcher,
-  ChatRuntimeState,
   PersistedChatTab,
   SetupAppAdvisorWatchersInput,
 } from '@canopy/desktop-shared/types';
-import {
-  CHAT_WATCHER_INPUT_LIMIT,
-  chatQueuedInputs,
-  projectChatRuntimeEvidence,
-  projectChatTabFacts,
-} from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import type { ExecutionEvent } from '@canopy/execution-engine/node/pipelines/executor';
 import { startOrchestratorPrimaryProvisioning } from '../orchestrator-primary';
 import {
@@ -335,7 +332,6 @@ import {
   APP_ADVISOR_WORKTREE_ID,
   type ChatCommandRequest,
   type ChatCommandResult,
-  type ChatInputAttempt,
   type ArchivedContainerManifest,
   type ChatSendMessageRequest,
   type ChatStateSnapshot,
@@ -463,6 +459,7 @@ import type * as BotWriteAdmissionModule from '../../../renderer/src/stores/chat
 import type * as ChatNotificationsModule from '../../../renderer/src/stores/chat/notifications';
 import type * as AppAdvisorStoreModule from '../../../renderer/src/stores/appAdvisorStore';
 import type * as BotChatSeenModule from '../../../renderer/src/lib/bots/bot-chat-seen';
+import type * as BotConversationOpenModule from '../../../renderer/src/lib/bots/bot-conversation-open';
 import type * as BotChatsTrackedModule from '../../../renderer/src/lib/bots/bot-chats-tracked';
 import type * as ChatSidebarStoreModule from '../../../renderer/src/stores/chatSidebarStore';
 import { LABS_EXPERIMENTS } from '@canopy/desktop-shared/lib/labs-experiments';
@@ -487,7 +484,6 @@ import type * as BotModeOriginsModule from '@canopy/protocol/bots/bot-mode-origi
 import { BOT_MODE_ORIGINS_FLOOR } from '@canopy/protocol/bots/bot-mode-origins';
 import type * as MainBotModeOriginsModule from '../bot-mode-origins';
 import type * as ChatServiceModule from '../../services/chat-service';
-import type * as ChatQueueServiceModule from '../../services/chat-queue-service';
 import type * as SidebarItemsModule from '../../lib/sidebar-items';
 import type * as ConcurrencyModule from '../../lib/concurrency';
 import type * as EffectivePolicyModule from '../../approvals/effective-approval-policy';
@@ -513,20 +509,7 @@ import type * as BotWindowTargetModule from '../bot-window-target';
 import type * as AdvisorRuntimeModule from '../../app-advisor/runtime';
 import type { AppAdvisorToolRuntime } from '../../app-advisor/runtime';
 import type * as DiscoveryErrorsModule from '../../project-discovery/errors';
-import type * as BotWorkLimitModule from '../bot-work-limit';
-import type * as TasksListModule from '../../project-discovery/tasks-list';
-import type * as RuntimeStateModule from '../../project-discovery/runtime-state';
-import type * as ChatsListModule from '../../project-discovery/chats-list';
-import type * as ChatTargetModule from '../../project-discovery/chat-target';
-import type * as ActiveChatInputModule from '../../services/active-chat-input';
-import type * as TranscriptReaderModule from '../../project-discovery/reads/transcript';
-import type * as LastMessageModule from '../../project-discovery/reads/last-message';
-import type * as HistoryModule from '../../project-discovery/reads/history';
 import type * as DesktopRuntimeAccessModule from '../../canopy-runtime/desktop-runtime-access';
-import {
-  projectsListTaskChatsActionSchema,
-  projectsListTasksActionSchema,
-} from '@canopy/agent-actions/families/projects/actions';
 import type * as DesktopWatcherPortModule from '../../agent-actions/desktop-watcher-port';
 import type * as ArchiveHostModule from '../archive-host';
 import type * as PathsModule from '../../lib/paths';
@@ -548,7 +531,7 @@ import {
   CORE_SLACK_INTEREST_TERMS_INSTRUCTION_DEFINITIONS,
   CORE_SLACK_INTEREST_TERMS_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
-import type * as ProfileSyncModule from '../../slack-interest/profile-sync';
+import type * as ProfileSyncModule from '@canopy/core-runtime/node/slack-interest/profile-sync';
 import type * as SlackAgentRoutingDesktopModule from '../../remote-control/host/slack-agent-routing-desktop';
 import type * as TermsTabModule from '../../slack-interest/terms-tab';
 import type * as SlackInterestTermsIpcModule from '../../ipc/slack-interest-terms';
@@ -598,10 +581,64 @@ let dataDir = '';
 let previousDataDir: string | undefined;
 /** Every main graph this test started, drained in `afterEach`. */
 let hosts: Host[] = [];
+/**
+ * A staged build that has moved only one chat writer row to core-daemon
+ * (CAN-9910): the next `restart()` hands `chat_storage_v2` to the daemon and
+ * keeps the manifests row in process, whichever way the compiled rows point.
+ */
+let splitChatWriters = false;
+
+/**
+ * CAN-6995: each simulated main graph keeps its chats in process. The
+ * compiled rows hand chat storage to core-daemon, where main refuses to
+ * build its chat state, so every restarted graph reads the in-process rows:
+ * the compiled rows less the two chat writer rows, as the host
+ * authorization golden names them. Lazy: the hosting module reads these
+ * rows while it loads. `afterEach` lifts the mock.
+ */
+function keepChatsInProcess(): void {
+  jest.doMock('@canopy/core-runtime/storage', () => {
+    const actual = jest.requireActual<typeof StorageModule>(
+      '@canopy/core-runtime/storage',
+    );
+    let inProcess: readonly StorageOwnershipRow[] | undefined;
+    return {
+      __esModule: true,
+      ...actual,
+      get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+        if (!inProcess) {
+          const chatWriters: ReadonlySet<string> = new Set(
+            jest.requireActual<typeof HostingModule>(
+              '@canopy/core-runtime/node/agent/hosting',
+            ).CHAT_STORAGE_WRITER_NAMESPACES,
+          );
+          inProcess = splitChatWriters
+            ? actual.STORAGE_OWNERSHIP.filter(
+                (row) => row.id !== 'chat_storage_manifests',
+              ).map(
+                (row): StorageOwnershipRow =>
+                  row.id === 'chat_storage_v2'
+                    ? {
+                        ...row,
+                        transitionOwner: 'daemon',
+                        currentWriters: ['daemon'],
+                      }
+                    : row,
+              )
+            : actual.STORAGE_OWNERSHIP.filter(
+                (row) => !chatWriters.has(row.id),
+              );
+        }
+        return inProcess;
+      },
+    };
+  });
+}
 
 /** A fresh main process over the same data directory. */
 function restart(): Host {
   jest.resetModules();
+  keepChatsInProcess();
   resetResolvedCanopyDataDirForTests();
   const appAdvisorRoute = jest.requireActual<DaemonAppAdvisorRoute>(
     '../../lib/daemon-app-advisor-route',
@@ -930,6 +967,7 @@ beforeEach(async () => {
   daemonPrimary.afterCommit = null;
   daemonPrimary.refuse = null;
   daemonPrimary.loseReply = false;
+  splitChatWriters = false;
 });
 
 afterEach(async () => {
@@ -959,8 +997,14 @@ afterEach(async () => {
     host.terminalPersistence.terminalPersistenceStore.markAllLiveTerminalsExited(
       'app-quit',
     );
-  for (const host of hosts) await host.chatState.getChatStateService().drain();
+  // A graph on split chat writer rows never built its chat state.
+  for (const host of hosts)
+    await host.chatState.getAdmittedChatStateService()?.drain();
+  // A restarted graph's modules loaded on the in-process rows; drop them so
+  // a later block loads its modules on the compiled rows, as before.
+  if (hosts.length > 0) jest.resetModules();
   hosts = [];
+  jest.dontMock('@canopy/core-runtime/storage');
   if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = previousDataDir;
   resetResolvedCanopyDataDirForTests();
@@ -4470,9 +4514,230 @@ describe("A background Bot turn's presentation actions and questions never move 
       }),
     ).toBe('waits');
   });
+
+  /**
+   * CAN-10546: records the Bot chat's turn as its send does, then runs a
+   * legacy write through the real `dispatchRendererAction`, and returns the
+   * request main sends to the window.
+   */
+  const writeRequestFrom = async (
+    request: Parameters<
+      typeof PresentationStateModule.resolveSendPresentationSource
+    >[1],
+    turnId: string,
+    payloadPresentation?: 'background',
+  ): Promise<{ presentation?: 'background' }> => {
+    const presentation =
+      await import('@canopy/desktop-shared/node/lib/presentation-state');
+    const ipc = await import('../../ipc/app-advisor');
+    const { createAppAdvisorToolRuntime } =
+      await import('../../app-advisor/runtime');
+    const key = presentation.presentationChatKey(DUMMY_ORIGIN);
+    presentation.recordPresentationTurn(
+      key,
+      turnId,
+      presentation.resolveSendPresentationSource(
+        DUMMY_ORIGIN.projectId,
+        request,
+        'user',
+      ),
+    );
+    const sent: Parameters<typeof ipc.requestAppAdvisorRendererTool>[0][] = [];
+    const window = jest
+      .spyOn(ipc, 'requestAppAdvisorRendererTool')
+      .mockImplementation((rendererRequest) => {
+        sent.push(rendererRequest);
+        return Promise.resolve({ requestId: 'write', ok: true });
+      });
+    try {
+      const runtime = createAppAdvisorToolRuntime(
+        {
+          getMainWindow: () => null,
+          getAppAdvisorWindow: () => null,
+          openAppAdvisorWindow: jest.fn(),
+          ensureAppAdvisorWindow: jest.fn(),
+        },
+        {
+          projectId: DUMMY_ORIGIN.projectId,
+          worktreeId: DUMMY_ORIGIN.worktreeId,
+          chatId: DUMMY_ORIGIN.chatTabId,
+        },
+      );
+      const action = {
+        type: 'worktree.run_git_action' as const,
+        projectId: 'project-x',
+        worktreeId: 'worktree-x',
+        action: 'pull' as const,
+        // A model-supplied field rides in the action, never on the request.
+        ...(payloadPresentation ? { presentation: payloadPresentation } : {}),
+      };
+      await expect(
+        runtime.dispatchRendererAction(action, undefined, 'write'),
+      ).resolves.toMatchObject({ ok: true });
+      expect(sent).toHaveLength(1);
+      const [only] = sent;
+      if (only?.kind !== 'dispatch_action')
+        throw new Error('The write never reached the window.');
+      return only;
+    } finally {
+      window.mockRestore();
+      presentation.clearPresentationTurn(key, turnId);
+    }
+  };
+
+  it("a watcher's or another Bot's write reaches the window marked background; the person's own is not (CAN-10546)", async () => {
+    expect(
+      (await writeRequestFrom(WATCHER_WAKE, 'watcher-write')).presentation,
+    ).toBe('background');
+    expect(
+      (await writeRequestFrom({ agentSent: BOT_SENDER }, 'bot-write'))
+        .presentation,
+    ).toBe('background');
+    const person = await writeRequestFrom(
+      { initiationSource: 'user' },
+      'person-write',
+    );
+    expect('presentation' in person).toBe(false);
+  });
+
+  it("main never copies an action's own presentation onto the request, and the window's rule reads only the request (CAN-10546)", async () => {
+    const person = await writeRequestFrom(
+      { initiationSource: 'user' },
+      'person-payload',
+      'background',
+    );
+    expect('presentation' in person).toBe(false);
+    const { requestMayMovePerson } =
+      await import('../../../renderer/src/lib/app-actions/request-presentation');
+    expect(requestMayMovePerson(person)).toBe(true);
+    expect(requestMayMovePerson({})).toBe(true);
+    expect(requestMayMovePerson({ presentation: 'background' })).toBe(false);
+  });
+
+  it("a watcher's or another Bot's browser.open_external never opens the system browser; the person's own does (CAN-10712)", async () => {
+    const presentation =
+      await import('@canopy/desktop-shared/node/lib/presentation-state');
+    const { createAppAdvisorToolRuntime } =
+      await import('../../app-advisor/runtime');
+    const registry = await import('../../browser/browser-service-registry');
+    // This computer's own turn: no chat state service runs in this golden,
+    // so its read would refuse every turn as another computer's (CAN-8335).
+    const remoteTurn = jest
+      .spyOn(
+        await import('../../remote-control/host/remote-turn'),
+        'isRemoteTurn',
+      )
+      .mockResolvedValue(false);
+    const openExternal = jest.fn<Promise<void>, [string]>(() =>
+      Promise.resolve(),
+    );
+    const previous = registry.getBrowserService();
+    registry.setBrowserService(
+      // A URL action reaches only the task's state load and the
+      // system-browser open.
+      Object.assign(Object.create(null), {
+        loadWorktreeState: (): Promise<void> => Promise.resolve(),
+        openExternal,
+      }) as NonNullable<typeof previous>,
+    );
+    const openFrom = async (
+      request: Parameters<
+        typeof PresentationStateModule.resolveSendPresentationSource
+      >[1],
+      turnId: string,
+    ): Promise<unknown> => {
+      const key = presentation.presentationChatKey(DUMMY_ORIGIN);
+      presentation.recordPresentationTurn(
+        key,
+        turnId,
+        presentation.resolveSendPresentationSource(
+          DUMMY_ORIGIN.projectId,
+          request,
+          'user',
+        ),
+      );
+      try {
+        const runtime = createAppAdvisorToolRuntime(
+          {
+            getMainWindow: () => null,
+            getAppAdvisorWindow: () => null,
+            openAppAdvisorWindow: jest.fn(),
+            ensureAppAdvisorWindow: jest.fn(),
+          },
+          {
+            projectId: DUMMY_ORIGIN.projectId,
+            worktreeId: DUMMY_ORIGIN.worktreeId,
+            chatId: DUMMY_ORIGIN.chatTabId,
+          },
+        );
+        return await runtime.dispatchRendererAction(
+          { type: 'browser.open_external', url: 'https://example.com/' },
+          undefined,
+          turnId,
+        );
+      } finally {
+        presentation.clearPresentationTurn(key, turnId);
+      }
+    };
+    try {
+      for (const [request, turnId] of [
+        [WATCHER_WAKE, 'watcher-open'],
+        [{ agentSent: BOT_SENDER }, 'bot-open'],
+      ] as const) {
+        await expect(openFrom(request, turnId)).resolves.toMatchObject({
+          ok: false,
+          error: { code: 'surface_unavailable', retryable: false },
+        });
+      }
+      expect(openExternal).not.toHaveBeenCalled();
+      await expect(
+        openFrom({ initiationSource: 'user' }, 'person-open'),
+      ).resolves.toMatchObject({ ok: true });
+      expect(openExternal).toHaveBeenCalledTimes(1);
+      expect(openExternal).toHaveBeenCalledWith('https://example.com/');
+    } finally {
+      registry.setBrowserService(previous);
+      remoteTurn.mockRestore();
+    }
+  });
 });
 
 describe('Main never writes the Bot registry for a Primary (CAN-9910)', () => {
+  it('creates and caches the Orchestrator Primary without opening main chat state under daemon ownership', async () => {
+    const host = restart();
+    gate.enabled = true;
+    jest
+      .spyOn(host.chatState, 'getAdmittedChatStateService')
+      .mockReturnValue(null);
+    const local = jest.spyOn(host.chatState, 'getChatStateService');
+    daemonPrimary.loseReply = true;
+    await expect(ensure(host)).rejects.toThrow('may have completed');
+    daemonPrimary.loseReply = false;
+    await ensure(host);
+    await ensure(host);
+    expect(local).not.toHaveBeenCalled();
+    expect(daemonPrimary.writes).toHaveLength(2);
+    expect(daemonPrimary.writes[1]).toEqual(daemonPrimary.writes[0]);
+    expect(await defaultRecord(host)).toMatchObject({
+      primaryChatId: daemonPrimary.writes[0]?.primaryChatId,
+      primaryRevision: 1,
+    });
+  });
+
+  it('refuses, writing no registry Primary, when only one chat writer row has moved to the daemon', async () => {
+    splitChatWriters = true;
+    const host = restart();
+    gate.enabled = true;
+    expect(host.chatState.getAdmittedChatStateService()).toBeNull();
+
+    // Neither process may write the tab, so no writer names a Primary.
+    await expect(ensure(host)).rejects.toThrow(
+      'Storage write to chat_storage_v2 by electron_main refused: daemon_owned',
+    );
+    expect(daemonPrimary.writes).toEqual([]);
+    expect((await defaultRecord(host))?.primaryChatId ?? null).toBeNull();
+  });
+
   it("names the Primary through core-daemon only; main's own store never writes it", async () => {
     const host = restart();
     gate.enabled = true;
@@ -12414,6 +12679,23 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     const transientId = await reserveOne('transient');
     const goodId = await reserveOne('good');
 
+    // Each transient failure arms the post-startup retry timer, by default
+    // 1 s and then 2 s. On a loaded runner it can fire before the first-pass
+    // assertions and confirm transientId early, so only the two daemon
+    // recoveries below may run a pass. Arming caps the next delay at 30 s,
+    // so the delay is held again before the first recovery, whose
+    // transientId failure arms the timer that would race.
+    const internals = watchers as unknown as {
+      pendingInlineConfirmations: Map<string, unknown>;
+      postStartupRetryDelayMs: number;
+    };
+    // Fails if the field is renamed, rather than silently not holding.
+    expect(internals.postStartupRetryDelayMs).toBe(1_000);
+    const holdRetryTimer = (): void => {
+      internals.postStartupRetryDelayMs = 10 * 60_000;
+    };
+    holdRetryTimer();
+
     // Queue all four in pendingInlineConfirmations via initial transient failures.
     const queueSpy = jest
       .spyOn(storeMock, 'commitWatcherStore')
@@ -12510,9 +12792,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       });
 
     try {
-      const internals = watchers as unknown as {
-        pendingInlineConfirmations: Map<string, unknown>;
-      };
+      holdRetryTimer();
       daemonHealth.observe({ kind: 'unreachable', reason: 'start_failed' });
       daemonHealth.observe({ kind: 'reached' });
       // goodId must be confirmed in this pass even though earlier entries failed.
@@ -14144,6 +14424,27 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         const chatStateSvcMod = jest.requireActual<
           typeof ChatStateServiceModule
         >('../../services/chat-state-service');
+        // CAN-6995: the compiled rows refuse to build main's chat state; the
+        // turn state read runs on a host that keeps chats in process.
+        const inProcessChats = jest
+          .requireActual<
+            typeof ChatStateServiceFixtureModule
+          >('../../__tests__/helpers/chat-state-service-fixture')
+          .createChatStateServiceFixture({
+            ownershipRows: jest
+              .requireActual<
+                typeof StorageModule
+              >('@canopy/core-runtime/storage')
+              .STORAGE_OWNERSHIP.filter(
+                ({ id }) =>
+                  !(
+                    jest.requireActual<typeof HostingModule>(
+                      '@canopy/core-runtime/node/agent/hosting',
+                    ).CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]
+                  ).includes(id),
+              ),
+          });
+        chatStateSvcMod.resetChatStateServiceForTests(inProcessChats.service);
         const sTurnState = jest
           .spyOn(chatStateSvcMod.getChatStateService(), 'getTurnState')
           .mockReturnValue({
@@ -14169,6 +14470,8 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         } finally {
           sReadStore.mockRestore();
           sTurnState.mockRestore();
+          chatStateSvcMod.resetChatStateServiceForTests();
+          await inProcessChats.dispose();
         }
 
         // A failed `stopped_turn` replay logs 'Stopped chat watcher replay failed.'
@@ -14515,6 +14818,7 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
     '../../services/chat-queue-service',
     '../../ipc/chat',
     '../../lib/main-window-focus',
+    '@canopy/core-runtime/node/agent/session',
   ];
   const daemon = {
     route: 'daemon' as 'daemon' | 'in_process',
@@ -14530,6 +14834,14 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
     throw new Error('daemon_owned');
   });
   const stopChatForUser = jest.fn();
+  /** The chat sessions live in main. */
+  const sessions = new Map<string, object>();
+  const destroySession = jest.fn(
+    (_projectId: string, _worktreeId: string, chatId: string) => {
+      sessions.delete(chatId);
+      return Promise.resolve();
+    },
+  );
   const lifecycle = new Map<string, Lifecycle>();
   const logged: unknown[] = [];
   let extraStops: Stop[] = [];
@@ -14721,6 +15033,11 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
     jest.doMock('../../lib/main-window-focus', () => ({
       getMainWindow: (): null => null,
     }));
+    jest.doMock('@canopy/core-runtime/node/agent/session', () => ({
+      ...jest.requireActual<object>('@canopy/core-runtime/node/agent/session'),
+      getAllActiveSessionInfos: (): object[] => [...sessions.values()],
+      destroySession,
+    }));
     await jest.isolateModulesAsync(async () => {
       const { CanopyClientError } = await import('@canopy/core-client');
       refuse = (payload): Error =>
@@ -14774,6 +15091,8 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
       throw new Error('daemon_owned');
     });
     stopChatForUser.mockClear();
+    destroySession.mockClear();
+    sessions.clear();
     lifecycle.clear();
     lifecycle.set(BOT, 'active');
     logged.length = 0;
@@ -15025,6 +15344,44 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
     expect(mainQueue).not.toHaveBeenCalled();
     expect(daemon.calls).toEqual([]);
   });
+
+  it.each(['daemon', 'in_process'] as const)(
+    'ends a session live in main and releases main’s queue only when main owns one (%s, CAN-9907)',
+    async (route) => {
+      daemon.route = route;
+      const request = {
+        projectId: PROJECT,
+        worktreeId: PRIMARY,
+        chatId: 'main-chat',
+      };
+      sessions.set(request.chatId, { ...request, turnActive: true });
+      const onTurnTerminal = jest.fn();
+      if (route === 'in_process')
+        mainQueue.mockImplementation(() => ({
+          countUnfrozenQueuedMessages: (): number => 0,
+          worktreeIdsWithEntries: (): string[] => [],
+          onTurnTerminal,
+        }));
+
+      const outcome = await archiveBot();
+
+      expect(lifecycle.get(BOT)).toBe('archived');
+      expect(outcome.steps).toContainEqual(
+        expect.objectContaining({
+          kind: 'turns',
+          status: 'stopped',
+          found: 1,
+          remaining: 0,
+        }),
+      );
+      expect(stopChatForUser).toHaveBeenCalledTimes(1);
+      expect(destroySession).toHaveBeenCalledTimes(1);
+      expect(onTurnTerminal.mock.calls).toEqual(
+        route === 'in_process' ? [[request, 'cancelled']] : [],
+      );
+      if (route === 'daemon') expect(mainQueue).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps main’s own queue freeze in process, with no daemon call', async () => {
     daemon.route = 'in_process';
@@ -16929,7 +17286,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
       '../../slack-interest/block-list',
     );
     const sync = jest.requireActual<ProfileSync>(
-      '../../slack-interest/profile-sync',
+      '@canopy/core-runtime/node/slack-interest/profile-sync',
     );
     const { readRoutingBots } = jest.requireActual<SlackAgentRoutingDesktop>(
       '../../remote-control/host/slack-agent-routing-desktop',
@@ -20081,6 +20438,7 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
   let notifications: typeof ChatNotificationsModule;
   let appAdvisor: typeof AppAdvisorStoreModule;
   let botChatSeen: typeof BotChatSeenModule;
+  let botConversations: typeof BotConversationOpenModule;
   beforeAll(async () => {
     dom = new JSDOM('<!doctype html><html><body></body></html>', {
       url: 'http://localhost/?surface=app-advisor',
@@ -20140,6 +20498,8 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
       appAdvisor = await import('../../../renderer/src/stores/appAdvisorStore');
       botChatSeen =
         await import('../../../renderer/src/lib/bots/bot-chat-seen');
+      botConversations =
+        await import('../../../renderer/src/lib/bots/bot-conversation-open');
     });
     labs.useLabsExperimentsStore.setState({
       hydrated: true,
@@ -20245,7 +20605,7 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
     expect(unreadOf(SHOWN)).not.toBe(true);
   });
 
-  it("keeps a reply in a chat beside the shown Bot's Primary unread, and opening the Primary reads only the Primary (CAN-10248)", async () => {
+  it("keeps a reply in a chat beside the shown Bot's Primary unread, reads only the chat on screen, and opening the Bot returns to the tab its Primary scope last showed while its Primary row returns to the Primary (CAN-10248, CAN-10887)", async () => {
     // The shown Bot's page shows its Primary scope, on its Primary chat,
     // with a chat a person added beside it.
     const projectId = projectIdForBotId(SHOWN);
@@ -20318,9 +20678,9 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
             command.type !== 'chat.mark_unread' && command.chatId === beside.id,
         ),
       ).toBe(false);
-      // Back to the Primary from elsewhere, the scope's last tab still the
-      // chat beside it: while the page moves onto the Primary, the Primary is
-      // what it shows, so that chat stays unread.
+      // A move onto the Primary while the scope's last tab is still the chat
+      // beside it: while the page moves, the Primary is what it shows, so
+      // that chat stays unread.
       chatStore.useChatStore.setState((state) => ({
         worktreeChats: {
           ...state.worktreeChats,
@@ -20332,7 +20692,10 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
       }));
       expect(tabUnread(beside.id)).toBe(true);
       commands.length = 0;
-      const endLanding = botChatSeen.beginBotScopeLanding(projectId);
+      const endLanding = botChatSeen.beginBotScopeLanding(
+        projectId,
+        primary.id,
+      );
       try {
         appAdvisor.markSeenBotChatRead();
       } finally {
@@ -20342,42 +20705,96 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
       expect(commands.map((command) => command.chatId)).not.toContain(
         beside.id,
       );
-      // The same move through the Bot's row: from a Task, opening the Bot
-      // lands on the Primary, and the page reading what it shows the moment
-      // the Primary scope is the shown entry reads only the Primary.
-      standalone.useStandaloneChatStore.setState({
-        initialized: true,
-        scopedWorkspaceId: projectId,
-        activeChatProjectId: projectId,
-        activeWorkEntryId: ENTRY,
-      });
+      // Through the Bot's row: from a Task, opening the Bot lands on its
+      // Primary scope on the tab that scope last showed, the chat beside the
+      // Primary (CAN-10887). The page reading what it shows the moment the
+      // Primary scope is the shown entry reads that chat, and a Primary
+      // reply left unread meanwhile stays unread.
+      const openBotFromTask = async (): Promise<void> => {
+        standalone.useStandaloneChatStore.setState({
+          initialized: true,
+          scopedWorkspaceId: projectId,
+          activeChatProjectId: projectId,
+          activeWorkEntryId: ENTRY,
+        });
+        const unsubscribe = standalone.useStandaloneChatStore.subscribe(
+          (state, previous) => {
+            if (
+              state.activeWorkEntryId === BOT_PRIMARY_SCOPE_ID &&
+              previous.activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID
+            )
+              appAdvisor.markSeenBotChatRead();
+          },
+        );
+        try {
+          await standalone.useStandaloneChatStore
+            .getState()
+            .initializeScoped(projectId, { openPrimary: true });
+        } finally {
+          unsubscribe();
+        }
+        expect(
+          standalone.useStandaloneChatStore.getState().activeWorkEntryId,
+        ).toBe(BOT_PRIMARY_SCOPE_ID);
+      };
+      standalone.useStandaloneChatStore.setState({ activeWorkEntryId: ENTRY });
+      replyEndsIn(primary.id);
+      await waitFor(() => tabUnread(primary.id) === true);
       commands.length = 0;
-      const unsubscribe = standalone.useStandaloneChatStore.subscribe(
-        (state, previous) => {
-          if (
-            state.activeWorkEntryId === BOT_PRIMARY_SCOPE_ID &&
-            previous.activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID
-          )
-            appAdvisor.markSeenBotChatRead();
-        },
-      );
-      try {
-        await standalone.useStandaloneChatStore
-          .getState()
-          .initializeScoped(projectId, { openPrimary: true });
-      } finally {
-        unsubscribe();
-      }
+      await openBotFromTask();
       expect(
-        standalone.useStandaloneChatStore.getState().activeWorkEntryId,
-      ).toBe(BOT_PRIMARY_SCOPE_ID);
+        chatStore.useChatStore.getState().worktreeChats[key]?.activeTabId,
+      ).toBe(beside.id);
+      expect(tabUnread(beside.id)).not.toBe(true);
+      expect(commands).toContainEqual({
+        projectId,
+        type: 'chat.mark_read',
+        chatId: beside.id,
+      });
+      expect(tabUnread(primary.id)).toBe(true);
+      expect(commands.map((command) => command.chatId)).not.toContain(
+        primary.id,
+      );
+      // A tab the scope last showed that is gone falls back to the Primary,
+      // and only the Primary is read.
+      chatStore.useChatStore.setState((state) => ({
+        worktreeChats: {
+          ...state.worktreeChats,
+          [key]: {
+            activeTabId: 'chat-gone',
+            tabs: state.worktreeChats[key]?.tabs ?? [],
+          },
+        },
+      }));
+      commands.length = 0;
+      await openBotFromTask();
       expect(
         chatStore.useChatStore.getState().worktreeChats[key]?.activeTabId,
       ).toBe(primary.id);
-      expect(tabUnread(beside.id)).toBe(true);
+      expect(commands).toContainEqual({
+        projectId,
+        type: 'chat.mark_read',
+        chatId: primary.id,
+      });
       expect(commands.map((command) => command.chatId)).not.toContain(
         beside.id,
       );
+      // Landing before the scope's tabs load: no chat there is on screen
+      // yet; once they load, the tab the scope opens on is.
+      const endUnloadedLanding = botChatSeen.beginBotScopeLanding(projectId);
+      try {
+        expect(
+          botChatSeen.botScopeLandingChatId(projectId, undefined),
+        ).toBeUndefined();
+        expect(
+          botChatSeen.botScopeLandingChatId(projectId, {
+            activeTabId: beside.id,
+            tabs: [primary, beside],
+          }),
+        ).toBe(beside.id);
+      } finally {
+        endUnloadedLanding();
+      }
       // The reverse move: from a Task, Conversations opens the chat beside
       // the Primary. A Primary reply left unread meanwhile stays unread; only
       // the chat being opened is read.
@@ -20427,6 +20844,48 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
       expect(commands.map((command) => command.chatId)).not.toContain(
         primary.id,
       );
+      // The Conversations panel's Primary row, while the chat beside the
+      // Primary shows: it returns to the Primary (CAN-10248), although
+      // opening the Bot alone keeps the tab its scope last showed
+      // (CAN-10887). Its request goes the way main's `select_bot` sends it:
+      // a named chat selects that chat on the shown Bot.
+      const request = botConversations.botConversationOpenRequest(
+        SHOWN,
+        { key: 'primary', source: { kind: 'primary' }, title: '' },
+        primary.id,
+      );
+      Reflect.set(api, 'workEntries', {
+        resolveChat: (): Promise<{
+          entryId: null;
+          archivedInEntryId: null;
+        }> => Promise.resolve({ entryId: null, archivedInEntryId: null }),
+      });
+      Reflect.set(chatApi, 'loadTabs', () =>
+        Promise.resolve({
+          tabs: [
+            { id: primary.id, kind: 'chat' },
+            { id: beside.id, kind: 'chat' },
+          ],
+        }),
+      );
+      try {
+        await standalone.useStandaloneChatStore
+          .getState()
+          .initializeScoped(projectId, {
+            openPrimary: request?.chatId === undefined,
+          });
+        if (request?.chatId !== undefined)
+          await standalone.useStandaloneChatStore
+            .getState()
+            .selectChat(request.chatId);
+      } finally {
+        Reflect.set(api, 'workEntries', workEntriesBefore);
+        Reflect.set(chatApi, 'loadTabs', loadTabsBefore);
+      }
+      expect(
+        chatStore.useChatStore.getState().worktreeChats[key]?.activeTabId,
+      ).toBe(primary.id);
+      expect(request?.chatId).toBe(primary.id);
     } finally {
       notifications.cancelDelayedUnreadChatNotificationsForWorktree(
         projectId,
@@ -20647,2246 +21106,6 @@ describe("A custom Bot's row shows a reply left unread before a restart (CAN-103
       react.act(() => root.unmount());
       host.remove();
     }
-  });
-});
-
-describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
-  // Main's persisted state, read fresh at every admission: the project list,
-  // each project's worktrees, each task's chat runtime and the active runs.
-  const BOT = 'bot_01jabcdefghjkmnpqrstvwxyc3' as const;
-  const OTHER_BOT = 'bot_01jabcdefghjkmnpqrstvwxyd4' as const;
-  const PROJECT = 'project-code';
-  const OLD = '2026-01-01T00:00:00.000Z';
-  const SENTENCE =
-    'This Bot is at its limit of 1 task at once. It can start another when one finishes.';
-  const SENTENCE_2 =
-    'This Bot is at its limit of 2 tasks at once. It can start another when one finishes.';
-  // CAN-10100: each Bot's settings file as raw text, read through the
-  // production normalizer and written through the production writer.
-  const UNREADABLE = 'unreadable';
-  const settingsFiles = new Map<BotId, string>();
-  // CAN-10126: `tab` and `runtime` override the persisted chat a row reads.
-  type Chat = {
-    status: ChatRuntimeState['status'];
-    lastActivityAt?: number;
-    queued?: number;
-    tab?: Partial<PersistedChatTab>;
-    runtime?: Partial<ChatRuntimeState>;
-    // CAN-10128: the stored rows and turns the transcript page reads.
-    transcript?: {
-      rows: PersistedChatMessage[];
-      turns: Array<{
-        id: string;
-        start: number;
-        end: number;
-        complete: boolean;
-        finalMessageIds: string[];
-      }>;
-    };
-  };
-  type Task = {
-    taskId: string;
-    botId?: BotId;
-    createdAt: string;
-    chats: Record<string, Chat>;
-  };
-  type Run = { status: string; project_id: string; worktree_id: string };
-  // CAN-10110: which host serves chat state. The route is fixed per build in
-  // production; `flip` alternates per read to show the count never depends
-  // on one route's answer shape.
-  type Route = 'in_process' | 'daemon' | 'flip';
-  const state: {
-    tasks: Task[];
-    runs: Run[];
-    hungReads: number;
-    route: Route;
-    chatReads: number;
-    daemonDown: boolean;
-    misScoped: boolean;
-    hungChatReads: number;
-    snapshotReads: number;
-    olderDaemon:
-      | false
-      | 'no_facts'
-      | 'no_evidence'
-      | 'no_message_count'
-      | 'no_settings'
-      | 'no_stored_title'
-      | 'no_turn_outcomes'
-      | 'no_raw_ordinals'
-      | 'no_watcher_inputs'
-      | 'no_queued_inputs';
-    // CAN-10128: the agent host route App Advisor watchers see; the
-    // dispatcher fake above still picks the answering host per read.
-    watcherRoute: 'in_process' | 'daemon';
-    watcherScopeServed: boolean;
-    committedReads: number;
-    // CAN-10128: whether the workspace registry has decided the scope (it
-    // has not before main's first complete sidebar read), and main's own
-    // tabs-file reads.
-    watcherScopeDecided: boolean;
-    tabsFileReads: number;
-    // CAN-10147: runs inside main's tabs-file read, to move the route.
-    onTabsFileRead: (() => void) | undefined;
-  } = {
-    tasks: [],
-    runs: [],
-    hungReads: 0,
-    route: 'flip',
-    chatReads: 0,
-    daemonDown: false,
-    misScoped: false,
-    hungChatReads: 0,
-    snapshotReads: 0,
-    olderDaemon: false,
-    watcherRoute: 'in_process',
-    watcherScopeServed: true,
-    committedReads: 0,
-    watcherScopeDecided: true,
-    tabsFileReads: 0,
-    onTabsFileRead: undefined,
-  };
-  // The persisted chat both hosts project; the row facts go through the
-  // production reducers, so this fake changes when they do.
-  const legacyTab = (chatId: string, chat?: Chat): PersistedChatTab => ({
-    id: chatId,
-    title: chatId,
-    messages: [],
-    createdAt: OLD,
-    ...chat?.tab,
-  });
-  const legacyRuntime = (chat?: Chat): ChatRuntimeState => ({
-    status: chat?.status ?? 'idle',
-    queuedMessageIds: [],
-    ...(chat?.lastActivityAt === undefined
-      ? {}
-      : { lastActivityAt: chat.lastActivityAt }),
-    ...chat?.runtime,
-  });
-  const servingRoute = (): 'in_process' | 'daemon' => {
-    if (state.route !== 'flip') return state.route;
-    state.chatReads += 1;
-    return state.chatReads % 2 === 0 ? 'daemon' : 'in_process';
-  };
-  // CAN-10128: `core.chat.transcript.page` through the daemon's projection
-  // (the adapter golden holds the in-process one equal), so its hidden-row
-  // rule is production's. Raw pages hold two rows, so reads page back.
-  const chatTranscriptRead = async (params: {
-    scope: { worktreeId: string; chatId?: string };
-    before?: number;
-    view?: 'turns';
-  }): Promise<unknown> => {
-    const route = servingRoute();
-    if (route === 'daemon' && state.daemonDown)
-      throw new Error('The agent host is unavailable.');
-    const { portableDaemonTranscriptPage } =
-      await import('../../../../../core-daemon/src/chat-host-transcript-projection');
-    const transcript = state.tasks.find(
-      (task) => task.taskId === params.scope.worktreeId,
-    )?.chats[params.scope.chatId ?? '']?.transcript ?? { rows: [], turns: [] };
-    const { rows, turns } = transcript;
-    if (params.view === 'turns') {
-      const kept = rows.filter((row) =>
-        turns.some(
-          (turn) => turn.id === row.id || turn.finalMessageIds.includes(row.id),
-        ),
-      );
-      return {
-        ...portableDaemonTranscriptPage(
-          {
-            messages: kept,
-            view: 'turns',
-            messageOrdinals: Object.fromEntries(
-              kept.map((row) => [row.id, rows.indexOf(row)]),
-            ),
-            totalMessages: rows.length,
-            transcriptRevision: 1,
-          },
-          false,
-        ),
-        turns,
-      };
-    }
-    const end = params.before ?? rows.length;
-    const start = Math.max(0, end - 2);
-    const page = portableDaemonTranscriptPage(
-      {
-        messages: rows.slice(start, end),
-        ...(start > 0 ? { before: start } : {}),
-        totalMessages: rows.length,
-        transcriptRevision: 1,
-      },
-      true,
-    );
-    if (route === 'daemon' && state.olderDaemon === 'no_raw_ordinals')
-      delete page.messageOrdinals;
-    return page;
-  };
-  // `core.chat.snapshot.get` as the dispatcher serves it on each route. The
-  // daemon copies the requested scope back; the in-process adapter reports
-  // the snapshot's own scope. Both report queued messages as queue rows.
-  const chatSnapshotRead = (
-    operation: string,
-    scope: { workspaceId: string; worktreeId: string },
-  ): Promise<unknown> => {
-    if (operation !== 'core.chat.snapshot.get')
-      return Promise.reject(new Error(`Unexpected ${operation}.`));
-    state.snapshotReads += 1;
-    // CAN-10115: a chat read that never answers (a hung daemon).
-    if (state.hungChatReads > 0) {
-      state.hungChatReads -= 1;
-      return new Promise<never>(() => undefined);
-    }
-    const route = servingRoute();
-    if (route === 'daemon' && state.daemonDown)
-      return Promise.reject(new Error('The agent host is unavailable.'));
-    // CAN-10126: an older daemon build projects neither the tab facts nor
-    // the runtime evidence; each is checked on its own. CAN-10128: a
-    // CAN-10126 build projects the facts without the message count.
-    const older = route === 'daemon' ? state.olderDaemon : false;
-    const chats =
-      state.tasks.find((task) => task.taskId === scope.worktreeId)?.chats ?? {};
-    const ids = Object.keys(chats);
-    const queuedIds = (chatId: string): string[] =>
-      Array.from(
-        { length: chats[chatId]?.queued ?? 0 },
-        (_, index) => `${chatId}-q${String(index)}`,
-      );
-    return Promise.resolve({
-      workspaceId:
-        route === 'in_process' && state.misScoped
-          ? 'project-other'
-          : scope.workspaceId,
-      worktreeId: scope.worktreeId,
-      revision: 1,
-      tabs: {
-        activeTabId: ids[0] ?? '',
-        items: ids.map((chatId) => {
-          const tab = legacyTab(chatId, chats[chatId]);
-          const kind = tab.kind ?? 'chat';
-          const facts = projectChatTabFacts(tab);
-          const withoutCount = { ...facts };
-          delete withoutCount.messageCount;
-          // CAN-10128: a build before the turn outcomes.
-          const withoutOutcomes = { ...facts };
-          delete withoutOutcomes.turnOutcomes;
-          const withoutWatcherInputs = { ...facts };
-          delete withoutWatcherInputs.watcherInputs;
-          return {
-            chatId,
-            title: tab.customTitle ?? tab.title,
-            kind,
-            createdAt: tab.createdAt,
-            ...(tab.readOnly === undefined ? {} : { readOnly: tab.readOnly }),
-            ...(older === 'no_settings'
-              ? {}
-              : {
-                  settings: {
-                    model: tab.model ?? null,
-                    providerId: tab.providerType ?? null,
-                    executionHarness: tab.executionHarness ?? null,
-                    modelSelectionMode: 'manual',
-                    thinkingLevel: null,
-                    speed: null,
-                    planMode: false,
-                    approvalMode: null,
-                    interfaceMode: tab.interfaceMode ?? null,
-                    customTitle: tab.customTitle ?? null,
-                  },
-                }),
-            // CAN-10128: a host older than CAN-9138 sends no stored title.
-            ...(older === 'no_stored_title' ? {} : { storedTitle: tab.title }),
-            // Both hosts send facts on chat tabs only.
-            ...(older === 'no_facts' || kind === 'file'
-              ? {}
-              : {
-                  facts:
-                    older === 'no_message_count'
-                      ? withoutCount
-                      : older === 'no_turn_outcomes'
-                        ? withoutOutcomes
-                        : older === 'no_watcher_inputs'
-                          ? withoutWatcherInputs
-                          : facts,
-                }),
-          };
-        }),
-      },
-      archives: [],
-      runtimeByChatId: Object.fromEntries(
-        ids.map((chatId) => [
-          chatId,
-          {
-            status: chats[chatId]?.status,
-            queuedMessageIds: queuedIds(chatId),
-            ...(older === 'no_queued_inputs'
-              ? {}
-              : {
-                  queuedInputs: chatQueuedInputs(legacyRuntime(chats[chatId])),
-                }),
-            ...(chats[chatId]?.lastActivityAt === undefined
-              ? {}
-              : { lastActivityAt: chats[chatId]?.lastActivityAt }),
-            ...(older !== 'no_evidence'
-              ? {
-                  evidence: projectChatRuntimeEvidence(
-                    legacyRuntime(chats[chatId]),
-                  ),
-                }
-              : {}),
-          },
-        ]),
-      ),
-      queue: ids
-        .filter((chatId) => queuedIds(chatId).length > 0)
-        .map((chatId) => ({
-          chatId,
-          workspaceId: scope.workspaceId,
-          worktreeId: scope.worktreeId,
-          entries: queuedIds(chatId).map((id) => ({
-            id,
-            origin: 'desktop',
-            enqueuedAtMs: 1,
-          })),
-        })),
-    });
-  };
-  const MOCKED = [
-    '../../project-discovery/sources',
-    '../../canopy-runtime/desktop-runtime-access',
-    '../../lib/terminal-driven-chat',
-    '../../lib/cowork-migration-map',
-    '../../pipelines/pipeline-execution-registry',
-    '../bot-settings',
-    '../../project-discovery/owner-policy',
-    '@canopy/desktop-shared/node/agent-host-route/selector',
-    '../../canopy-runtime/daemon-chat-scope-route',
-    '../../lib/chat-tabs-reader',
-  ];
-  const mockState = (): void => {
-    jest.doMock('../bot-settings', () => ({
-      readBotSettings: (botId: BotId): Promise<unknown> => {
-        const raw = settingsFiles.get(botId);
-        if (raw === UNREADABLE)
-          return Promise.reject(new Error('Settings could not be read.'));
-        return Promise.resolve(
-          normalizeBotSettings(raw === undefined ? undefined : JSON.parse(raw)),
-        );
-      },
-    }));
-    jest.doMock('../../project-discovery/sources', () => ({
-      readProjectInventory: (): Promise<unknown> => {
-        // CAN-10101: a read that never answers (a hung disk or daemon).
-        if (state.hungReads > 0) {
-          state.hungReads -= 1;
-          return new Promise<never>(() => undefined);
-        }
-        return Promise.resolve({
-          items: [{ id: PROJECT, type: 'single-repo' }],
-        });
-      },
-      readProjectWorktrees: (): Promise<unknown[]> =>
-        Promise.resolve(
-          state.tasks.map((task) => ({
-            uuid: task.taskId,
-            branchName: task.taskId,
-            createdAt: task.createdAt,
-            ...(task.botId
-              ? { createdBy: { kind: 'bot', botId: task.botId } }
-              : {}),
-          })),
-        ),
-      readProjectEntries: (): Promise<unknown> =>
-        Promise.resolve({ entries: [] }),
-      readOptions: (): unknown => ({ caller: { principalId: 'reader' } }),
-      // CAN-10128: main's committed watcher read, which only the in-process
-      // route and unserved scopes use.
-      readCommittedTaskSnapshot: (
-        projectId: string,
-        taskId: string,
-      ): Promise<unknown> => {
-        state.committedReads += 1;
-        const chats =
-          state.tasks.find((entry) => entry.taskId === taskId)?.chats ?? {};
-        return Promise.resolve({
-          projectId,
-          worktreeId: taskId,
-          tabsFile: {
-            tabs: Object.entries(chats).map(([id, chat]) =>
-              legacyTab(id, chat),
-            ),
-          },
-          runtimeByChatId: Object.fromEntries(
-            Object.entries(chats).map(([id, chat]) => [
-              id,
-              legacyRuntime(chat),
-            ]),
-          ),
-        });
-      },
-      readTaskSnapshot: (
-        projectId: string,
-        taskId: string,
-      ): Promise<unknown> => {
-        // The compatibility read refuses under the daemon route, as in
-        // production; the count must not depend on it.
-        if (state.route === 'daemon')
-          return Promise.reject(new Error('capability_unavailable'));
-        const chats =
-          state.tasks.find((entry) => entry.taskId === taskId)?.chats ?? {};
-        return Promise.resolve({
-          projectId,
-          worktreeId: taskId,
-          tabsFile: {
-            tabs: Object.entries(chats).map(([id, chat]) =>
-              legacyTab(id, chat),
-            ),
-          },
-          runtimeByChatId: Object.fromEntries(
-            Object.entries(chats).map(([id, chat]) => [
-              id,
-              legacyRuntime(chat),
-            ]),
-          ),
-          queue: Object.entries(chats)
-            .filter(([, chat]) => (chat.queued ?? 0) > 0)
-            .map(([chatId, chat]) => ({
-              chatId,
-              queue: Array.from({ length: chat.queued ?? 0 }, () => ({})),
-            })),
-        });
-      },
-    }));
-    jest.doMock('../../canopy-runtime/desktop-runtime-access', () => ({
-      getDesktopCanopyRuntime: (): unknown => ({
-        query: (
-          operation: string,
-          params: {
-            scope: { workspaceId: string; worktreeId: string; chatId?: string };
-            before?: number;
-            view?: 'turns';
-          },
-        ): Promise<unknown> =>
-          operation === 'core.chat.transcript.page'
-            ? chatTranscriptRead(params)
-            : chatSnapshotRead(operation, params.scope),
-      }),
-    }));
-    jest.doMock(
-      '@canopy/desktop-shared/node/agent-host-route/selector',
-      () => ({
-        selectAgentHostRoute: (): string => state.watcherRoute,
-      }),
-    );
-    // The rest of the module is real: watcher delivery's scope activity loads
-    // it, and the cases here settle at the gate before that route is used.
-    jest.doMock('../../canopy-runtime/daemon-chat-scope-route', () => ({
-      ...jest.requireActual<object>(
-        '../../canopy-runtime/daemon-chat-scope-route',
-      ),
-      daemonServesChatScope: (): boolean => state.watcherScopeServed,
-      daemonChatScopeDecided: (): boolean => state.watcherScopeDecided,
-    }));
-    // CAN-10128: main's tabs file, which only the in-process route and
-    // unserved scopes read, serving the same rows as the snapshot fake.
-    jest.doMock('../../lib/chat-tabs-reader', () => ({
-      ...jest.requireActual<typeof ChatTabsReaderModule>(
-        '../../lib/chat-tabs-reader',
-      ),
-      readChatTabsFile: (
-        _projectId: string,
-        taskId: string,
-      ): Promise<unknown> => {
-        state.tabsFileReads += 1;
-        state.onTabsFileRead?.();
-        const chats =
-          state.tasks.find((entry) => entry.taskId === taskId)?.chats ?? {};
-        return Promise.resolve({
-          tabs: Object.entries(chats).map(([id, chat]) => legacyTab(id, chat)),
-        });
-      },
-    }));
-    jest.doMock('../../lib/terminal-driven-chat', () => ({
-      claudeTerminalTurnStates: (): Promise<() => undefined> =>
-        Promise.resolve(() => undefined),
-    }));
-    jest.doMock('../../lib/cowork-migration-map', () => ({
-      resolveCoworkWorkspaceId: (id: string): string => id,
-    }));
-    jest.doMock('../../pipelines/pipeline-execution-registry', () => ({
-      getActivePipelineExecutionHandles: (): unknown[] =>
-        state.runs.map((run) => ({
-          id: run.worktree_id,
-          getState: (): Run => run,
-        })),
-    }));
-  };
-  // A fresh main process: module state (locks, reservations) starts empty.
-  const launch = async (): Promise<typeof BotWorkLimitModule> => {
-    let loaded: typeof BotWorkLimitModule | undefined;
-    await jest.isolateModulesAsync(async () => {
-      mockState();
-      loaded = await import('../bot-work-limit');
-    });
-    if (!loaded) throw new Error('bot-work-limit did not load.');
-    return loaded;
-  };
-  const bot = (botId: BotId): { kind: 'bot'; botId: BotId } => ({
-    kind: 'bot',
-    botId,
-  });
-  const deferred = (): { promise: Promise<string>; resolve: () => void } => {
-    let resolve = (): void => undefined;
-    const promise = new Promise<string>((done) => {
-      resolve = (): void => done('created');
-    });
-    return { promise, resolve };
-  };
-
-  beforeEach(() => {
-    state.tasks = [];
-    state.runs = [];
-    state.hungReads = 0;
-    state.route = 'flip';
-    state.chatReads = 0;
-    state.daemonDown = false;
-    state.misScoped = false;
-    state.hungChatReads = 0;
-    state.snapshotReads = 0;
-    state.olderDaemon = false;
-    state.watcherRoute = 'in_process';
-    state.watcherScopeServed = true;
-    state.committedReads = 0;
-    state.watcherScopeDecided = true;
-    state.tabsFileReads = 0;
-    state.onTabsFileRead = undefined;
-    settingsFiles.clear();
-  });
-  afterAll(() => {
-    for (const path of MOCKED) forgetDoMock(path);
-  });
-  // Bot settings' save route in main, writing the Bot's settings file.
-  const settingsRoute = createBotSettingsHandlers({
-    isTrustedSender: () => true,
-    isEnabled: () => true,
-    runtime: () => {
-      throw new Error('not used');
-    },
-    readInstructions: () => Promise.resolve({ content: '', revision: 'r0' }),
-    readSettings: (botId) =>
-      Promise.resolve(
-        normalizeBotSettings(
-          settingsFiles.has(botId)
-            ? JSON.parse(settingsFiles.get(botId) ?? '')
-            : undefined,
-        ),
-      ),
-    updateSettings: (botId, patch) => {
-      const write = botSettingsForWrite(
-        settingsFiles.get(botId) ?? null,
-        patch,
-      );
-      settingsFiles.set(botId, write.text);
-      return Promise.resolve(write.settings);
-    },
-    readAlwaysAllow: () => Promise.resolve(false),
-    setAlwaysAllow: () => Promise.resolve(),
-  });
-  const ipcEvent = {} as IpcMainInvokeEvent;
-  const setWorkAtOnce = (value: unknown): Promise<unknown> =>
-    settingsRoute.save(ipcEvent, {
-      botId: BOT,
-      kind: 'workAtOnce',
-      workAtOnce: value,
-    });
-  const working = (taskId: string): Task => ({
-    taskId,
-    botId: BOT,
-    createdAt: OLD,
-    chats: { c1: { status: 'streaming' } },
-  });
-  const created = (): Promise<string> => Promise.resolve('created');
-
-  it('admits up to the Work at once saved in Bot settings, and refuses past it (CAN-10100)', async () => {
-    const limit = await launch();
-    expect(await settingsRoute.load(ipcEvent, { botId: BOT })).toMatchObject({
-      workAtOnce: 1,
-    });
-    await expect(setWorkAtOnce(2)).resolves.toEqual({
-      kind: 'workAtOnce',
-      workAtOnce: 2,
-    });
-    expect(JSON.parse(settingsFiles.get(BOT) ?? '')).toMatchObject({
-      workAtOnce: 2,
-    });
-    expect(await settingsRoute.load(ipcEvent, { botId: BOT })).toMatchObject({
-      workAtOnce: 2,
-    });
-    state.tasks.push(working('task-1'));
-    await expect(limit.admitBotStart(bot(BOT), created)).resolves.toBe(
-      'created',
-    );
-    state.tasks.push(working('task-2'));
-    const start = jest.fn(created);
-    await expect(limit.admitBotStart(bot(BOT), start)).rejects.toThrow(
-      SENTENCE_2,
-    );
-    expect(start).not.toHaveBeenCalled();
-    // Only 1, 2 or 3: anything else is refused and nothing is written.
-    for (const value of [0, 4, 2.5, '3', null]) {
-      await expect(setWorkAtOnce(value)).rejects.toThrow(
-        'Invalid Bot settings request.',
-      );
-    }
-    expect(JSON.parse(settingsFiles.get(BOT) ?? '')).toMatchObject({
-      workAtOnce: 2,
-    });
-    // Back to 1: the file no longer carries it.
-    await expect(setWorkAtOnce(1)).resolves.toEqual({
-      kind: 'workAtOnce',
-      workAtOnce: 1,
-    });
-    expect(JSON.parse(settingsFiles.get(BOT) ?? '')).not.toHaveProperty(
-      'workAtOnce',
-    );
-  });
-
-  it('refuses the next start once Work at once is lowered below the running tasks (CAN-10100)', async () => {
-    const limit = await launch();
-    await setWorkAtOnce(3);
-    state.tasks.push(working('task-1'), working('task-2'));
-    await expect(limit.admitBotStart(bot(BOT), created)).resolves.toBe(
-      'created',
-    );
-    await setWorkAtOnce(1);
-    // The same process, no restart: the next admission reads the new value.
-    await expect(limit.admitBotStart(bot(BOT), created)).rejects.toThrow(
-      SENTENCE,
-    );
-  });
-
-  it('reads Work at once at every admission; a bad or unreadable value is 1 (CAN-10100)', async () => {
-    const limit = await launch();
-    state.tasks.push(working('task-1'));
-    settingsFiles.set(BOT, JSON.stringify({ version: 1, workAtOnce: 2 }));
-    await expect(limit.admitBotStart(bot(BOT), created)).resolves.toBe(
-      'created',
-    );
-    for (const raw of [
-      JSON.stringify({ version: 1, workAtOnce: 7 }),
-      JSON.stringify({ version: 1, workAtOnce: '2' }),
-      UNREADABLE,
-    ]) {
-      settingsFiles.set(BOT, raw);
-      await expect(limit.admitBotStart(bot(BOT), created)).rejects.toThrow(
-        SENTENCE,
-      );
-    }
-    // Another Bot's setting never raises this one's.
-    settingsFiles.set(OTHER_BOT, JSON.stringify({ version: 1, workAtOnce: 3 }));
-    settingsFiles.delete(BOT);
-    await expect(limit.admitBotStart(bot(BOT), created)).rejects.toThrow(
-      SENTENCE,
-    );
-  });
-
-  it('refuses a Bot at its limit with the fixed sentence, before anything is created', async () => {
-    const limit = await launch();
-    state.tasks.push({
-      taskId: 'task-running',
-      botId: BOT,
-      createdAt: OLD,
-      chats: { c1: { status: 'streaming' } },
-    });
-    const start = jest.fn((): Promise<string> => Promise.resolve('created'));
-    await expect(limit.admitBotStart(bot(BOT), start)).rejects.toThrow(
-      SENTENCE,
-    );
-    expect(start).not.toHaveBeenCalled();
-  });
-
-  it('admits a Bot under its limit, and counts only its own working tasks', async () => {
-    const limit = await launch();
-    state.tasks.push(
-      {
-        taskId: 'task-done',
-        botId: BOT,
-        createdAt: OLD,
-        chats: { c1: { status: 'completed', lastActivityAt: 1 } },
-      },
-      {
-        taskId: 'task-other-bot',
-        botId: OTHER_BOT,
-        createdAt: OLD,
-        chats: { c2: { status: 'streaming' } },
-      },
-      {
-        taskId: 'task-person',
-        createdAt: OLD,
-        chats: { c3: { status: 'streaming' } },
-      },
-    );
-    await expect(
-      limit.admitBotStart(
-        bot(BOT),
-        (): Promise<string> => Promise.resolve('created'),
-      ),
-    ).resolves.toBe('created');
-  });
-
-  it('admits exactly one of two starts at once', async () => {
-    const limit = await launch();
-    const first = deferred();
-    const second = jest.fn((): Promise<string> => Promise.resolve('created'));
-    const a = limit.admitBotStart(bot(BOT), () => first.promise);
-    const b = limit.admitBotStart(bot(BOT), second);
-    await expect(b).rejects.toThrow(SENTENCE);
-    expect(second).not.toHaveBeenCalled();
-    first.resolve();
-    await expect(a).resolves.toBe('created');
-    // The start wrote its task: its stored state now holds the slot while
-    // its first chat has not run, not the released reservation.
-    state.tasks.push({
-      taskId: 'task-first',
-      botId: BOT,
-      createdAt: new Date().toISOString(),
-      chats: {},
-    });
-    await expect(limit.admitBotStart(bot(BOT), second)).rejects.toThrow(
-      SENTENCE,
-    );
-    expect(second).not.toHaveBeenCalled();
-  });
-
-  it('frees the slot when the Bot task’s workflow run finishes', async () => {
-    const limit = await launch();
-    state.tasks.push({
-      taskId: 'task-run',
-      botId: BOT,
-      createdAt: OLD,
-      chats: { c1: { status: 'completed', lastActivityAt: 1 } },
-    });
-    state.runs.push({
-      status: 'running',
-      project_id: PROJECT,
-      worktree_id: 'task-run',
-    });
-    await expect(
-      limit.admitBotStart(
-        bot(BOT),
-        (): Promise<string> => Promise.resolve('created'),
-      ),
-    ).rejects.toThrow(SENTENCE);
-    state.runs = [];
-    await expect(
-      limit.admitBotStart(
-        bot(BOT),
-        (): Promise<string> => Promise.resolve('created'),
-      ),
-    ).resolves.toBe('created');
-  });
-
-  it("never limits a person's own start or the Orchestrator", async () => {
-    const limit = await launch();
-    state.tasks.push({
-      taskId: 'task-running',
-      botId: BOT,
-      createdAt: OLD,
-      chats: { c1: { status: 'streaming' } },
-    });
-    await expect(
-      limit.admitBotStart(
-        undefined,
-        (): Promise<string> => Promise.resolve('person'),
-      ),
-    ).resolves.toBe('person');
-    await expect(
-      limit.admitBotStart(
-        bot(APP_ADVISOR_BOT_ID),
-        (): Promise<string> => Promise.resolve('orchestrator'),
-      ),
-    ).resolves.toBe('orchestrator');
-  });
-
-  it("refuses a start whose state read hangs past its deadline, reserving nothing and freeing the Bot's lock (CAN-10101)", async () => {
-    const limit = await launch();
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    try {
-      state.hungReads = 1;
-      const hungStart = jest.fn(
-        (): Promise<string> => Promise.resolve('created'),
-      );
-      const hung = limit.admitBotStart(bot(BOT), hungStart);
-      let settled = false;
-      hung
-        .catch(() => undefined)
-        .finally(() => {
-          settled = true;
-        });
-      const refused = expect(hung).rejects.toBeInstanceOf(
-        limit.BotAdmissionReadTimeoutError,
-      );
-      // Queued behind the hung read on the same Bot's lock.
-      const next = limit.admitBotStart(
-        bot(BOT),
-        (): Promise<string> => Promise.resolve('next'),
-      );
-      await jest.advanceTimersByTimeAsync(
-        limit.BOT_ADMISSION_READ_DEADLINE_MS - 1,
-      );
-      expect(settled).toBe(false);
-      await jest.advanceTimersByTimeAsync(1);
-      await refused;
-      expect(settled).toBe(true);
-      expect(hungStart).not.toHaveBeenCalled();
-      // The lock is free and nothing was reserved: the next start reads
-      // afresh and is admitted.
-      await expect(next).resolves.toBe('next');
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it('recomputes the count from state after a restart', async () => {
-    const before = await launch();
-    const pending = deferred();
-    let begin = (): void => undefined;
-    const begun = new Promise<void>((done) => {
-      begin = done;
-    });
-    const held = before.admitBotStart(bot(BOT), () => {
-      begin();
-      return pending.promise;
-    });
-    await begun;
-    // The start wrote its task, then the app quit before its chat ran.
-    state.tasks.push({
-      taskId: 'task-new',
-      botId: BOT,
-      createdAt: new Date().toISOString(),
-      chats: {},
-    });
-    const after = await launch();
-    await expect(
-      after.admitBotStart(
-        bot(BOT),
-        (): Promise<string> => Promise.resolve('created'),
-      ),
-    ).rejects.toThrow(SENTENCE);
-    // Its chat ran and finished: the stored state frees the slot.
-    state.tasks[0] = {
-      ...state.tasks[0],
-      chats: { c1: { status: 'completed', lastActivityAt: 1 } },
-    };
-    await expect(
-      after.admitBotStart(
-        bot(BOT),
-        (): Promise<string> => Promise.resolve('created'),
-      ),
-    ).resolves.toBe('created');
-    pending.resolve();
-    await expect(held).resolves.toBe('created');
-  });
-
-  const startNow = (limit: typeof BotWorkLimitModule): Promise<string> =>
-    limit.admitBotStart(bot(BOT), created);
-
-  it("counts a Bot's running chats when the daemon agent host serves chat state (CAN-10110)", async () => {
-    const limit = await launch();
-    state.route = 'daemon';
-    state.tasks.push(working('task-a'));
-    await expect(startNow(limit)).rejects.toThrow(SENTENCE);
-    state.tasks[0] = {
-      ...state.tasks[0],
-      chats: { c1: { status: 'completed', lastActivityAt: 1 } },
-    };
-    await expect(startNow(limit)).resolves.toBe('created');
-  });
-
-  it.each(['in_process', 'daemon'] as const)(
-    'counts a chat awaiting input or holding a queued message, not one left interrupted (CAN-10110, %s route)',
-    async (route) => {
-      const limit = await launch();
-      state.route = route;
-      const task = (chat: Chat): Task => ({
-        taskId: 'task-a',
-        botId: BOT,
-        createdAt: OLD,
-        chats: { c1: chat },
-      });
-      state.tasks = [task({ status: 'awaiting_input' })];
-      await expect(startNow(limit)).rejects.toThrow(SENTENCE);
-      state.tasks = [task({ status: 'idle', lastActivityAt: 1, queued: 1 })];
-      await expect(startNow(limit)).rejects.toThrow(SENTENCE);
-      state.tasks = [
-        task({ status: 'interrupted', lastActivityAt: 1, queued: 1 }),
-      ];
-      await expect(startNow(limit)).resolves.toBe('created');
-    },
-  );
-
-  it('counts a task whose chat state is unreadable or mis-scoped only within its start grace (CAN-10110)', async () => {
-    const limit = await launch();
-    const fresh = (): Task => ({
-      ...working('task-new'),
-      createdAt: new Date().toISOString(),
-    });
-    state.route = 'daemon';
-    state.daemonDown = true;
-    state.tasks = [fresh()];
-    await expect(startNow(limit)).rejects.toThrow(SENTENCE);
-    state.tasks = [working('task-old')];
-    await expect(startNow(limit)).resolves.toBe('created');
-    state.route = 'in_process';
-    state.daemonDown = false;
-    state.misScoped = true;
-    state.tasks = [fresh()];
-    await expect(startNow(limit)).rejects.toThrow(SENTENCE);
-    state.tasks = [working('task-old')];
-    await expect(startNow(limit)).resolves.toBe('created');
-  });
-  // CAN-10115: `projects.list_tasks` reads each task's chats through the
-  // same route-following read, with one mapping.
-  type ListModules = {
-    tasks: typeof TasksListModule;
-    runtime: typeof RuntimeStateModule;
-    chats: typeof ChatsListModule;
-    target: typeof ChatTargetModule;
-    transcript: typeof TranscriptReaderModule;
-    lastMessage: typeof LastMessageModule;
-    history: typeof HistoryModule;
-    chatService: typeof ChatServiceModule;
-    chatQueue: typeof ChatQueueServiceModule;
-    activeChatInput: typeof ActiveChatInputModule;
-    watcherDelivery: typeof WatcherChatDeliveryModule;
-  };
-  // Made outside `launchList`, so the mock module Jest keeps for this path
-  // until the next reset does not share a scope with the modules it loads.
-  const ownerPolicy = (): object => ({
-    requireAuthorizedProject: (projectId: string): Promise<unknown> =>
-      Promise.resolve({ projectId, type: 'code', readiness: 'ready' }),
-  });
-  const launchList = async (): Promise<ListModules> => {
-    let loaded: ListModules | undefined;
-    await jest.isolateModulesAsync(async () => {
-      mockState();
-      jest.doMock('../../project-discovery/owner-policy', ownerPolicy);
-      loaded = {
-        tasks: await import('../../project-discovery/tasks-list'),
-        runtime: await import('../../project-discovery/runtime-state'),
-        chats: await import('../../project-discovery/chats-list'),
-        target: await import('../../project-discovery/chat-target'),
-        transcript: await import('../../project-discovery/reads/transcript'),
-        lastMessage: await import('../../project-discovery/reads/last-message'),
-        history: await import('../../project-discovery/reads/history'),
-        chatService: await import('../../services/chat-service'),
-        chatQueue: await import('../../services/chat-queue-service'),
-        activeChatInput: await import('../../services/active-chat-input'),
-        watcherDelivery: await import('../../services/watcher-chat-delivery'),
-      };
-    });
-    if (!loaded) throw new Error('tasks-list did not load.');
-    return loaded;
-  };
-  const listTasks = (
-    list: ListModules,
-    filter: { hasRunningChats?: boolean } = {},
-  ): Promise<
-    Array<{
-      taskId: string;
-      chatCount: number;
-      hasRunningChats: boolean | null;
-    }>
-  > =>
-    list.tasks
-      .listTaskRows(
-        projectsListTasksActionSchema.parse({
-          type: 'projects.list_tasks',
-          projectId: PROJECT,
-          ...filter,
-        }),
-        { kind: 'app_advisor', chatId: 'advisor-chat' },
-      )
-      .then(({ items }) =>
-        items.map(({ taskId, chatCount, hasRunningChats }) => ({
-          taskId,
-          chatCount,
-          hasRunningChats,
-        })),
-      );
-  const listed = (taskId: string, chats: Record<string, Chat>): Task => ({
-    taskId,
-    createdAt: OLD,
-    chats,
-  });
-
-  it('lists tasks with their running chats when the daemon agent host serves chat state (CAN-10115)', async () => {
-    const list = await launchList();
-    state.route = 'daemon';
-    state.tasks = [
-      listed('t-streaming', {
-        c1: { status: 'streaming' },
-        c2: { status: 'completed', lastActivityAt: 1 },
-      }),
-      listed('t-completed', { c1: { status: 'completed', lastActivityAt: 1 } }),
-      listed('t-queued', {
-        c1: { status: 'idle', lastActivityAt: 1, queued: 1 },
-      }),
-      listed('t-waiting-queued', {
-        c1: { status: 'awaiting_input', queued: 1 },
-      }),
-      listed('t-waiting', { c1: { status: 'awaiting_input' } }),
-      listed('t-synthesized', { c1: { status: 'idle' } }),
-      listed('t-empty', {}),
-    ];
-    // Running is observed running only: a queued message is not running,
-    // and a chat waiting on a person or with no evidence is unknown.
-    await expect(listTasks(list)).resolves.toEqual([
-      { taskId: 't-streaming', chatCount: 2, hasRunningChats: true },
-      { taskId: 't-completed', chatCount: 1, hasRunningChats: false },
-      { taskId: 't-queued', chatCount: 1, hasRunningChats: false },
-      { taskId: 't-waiting-queued', chatCount: 1, hasRunningChats: false },
-      { taskId: 't-waiting', chatCount: 1, hasRunningChats: null },
-      { taskId: 't-synthesized', chatCount: 1, hasRunningChats: null },
-      { taskId: 't-empty', chatCount: 0, hasRunningChats: false },
-    ]);
-  });
-
-  it('filters by running chats with the same answer on either route (CAN-10115)', async () => {
-    const list = await launchList();
-    state.route = 'flip';
-    state.tasks = [
-      listed('t-running', { c1: { status: 'starting' } }),
-      listed('t-done', {
-        c1: { status: 'failed', lastActivityAt: 1, queued: 1 },
-      }),
-      listed('t-unknown', { c1: { status: 'idle' } }),
-    ];
-    // Three reads per listing on alternating routes: two listings in a row
-    // serve every task from both routes under the same filter.
-    const ids = (filter: { hasRunningChats: boolean }): Promise<string[]> =>
-      listTasks(list, filter).then((rows) => rows.map((row) => row.taskId));
-    for (const hasRunningChats of [true, true, false, false])
-      await expect(ids({ hasRunningChats })).resolves.toEqual(
-        hasRunningChats ? ['t-running'] : ['t-done'],
-      );
-  });
-
-  it('fails the listing when a chat read fails, is mis-scoped or never answers, and reads no further task (CAN-10115)', async () => {
-    const list = await launchList();
-    state.route = 'daemon';
-    state.daemonDown = true;
-    state.tasks = [
-      listed('t-a', { c1: { status: 'streaming' } }),
-      listed('t-b', { c1: { status: 'streaming' } }),
-    ];
-    await expect(listTasks(list)).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    // The listing ended at the failed read.
-    expect(state.snapshotReads).toBe(1);
-    state.daemonDown = false;
-    state.route = 'in_process';
-    state.misScoped = true;
-    await expect(listTasks(list)).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.misScoped = false;
-    state.route = 'daemon';
-    state.tasks = [
-      listed('t-a', { c1: { status: 'streaming' } }),
-      listed('t-b', { c1: { status: 'streaming' } }),
-    ];
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    try {
-      state.hungChatReads = 1;
-      state.snapshotReads = 0;
-      let settled = false;
-      const hung = listTasks(list);
-      hung
-        .catch(() => undefined)
-        .finally(() => {
-          settled = true;
-        });
-      const refused = expect(hung).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-      const deadline = list.runtime.TASK_CHAT_READ_DEADLINE_MS;
-      await jest.advanceTimersByTimeAsync(deadline - 1);
-      expect(settled).toBe(false);
-      await jest.advanceTimersByTimeAsync(1);
-      await refused;
-      await jest.advanceTimersByTimeAsync(deadline);
-      // The listing ended at the overdue read: the next task is never read.
-      expect(state.snapshotReads).toBe(1);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  // CAN-10126: `projects.list_task_chats` builds its rows from the same
-  // route-following read, with the row facts the core snapshot carries.
-  const listChats = (
-    list: ListModules,
-  ): Promise<Array<Record<string, unknown>>> =>
-    list.chats
-      .listChatRows(
-        projectsListTaskChatsActionSchema.parse({
-          type: 'projects.list_task_chats',
-          projectId: PROJECT,
-        }),
-        { kind: 'app_advisor', chatId: 'advisor-chat' },
-      )
-      .then((rows) =>
-        rows.map(({ runtimeObservedAt, ...row }) => {
-          expect(Number.isNaN(Date.parse(runtimeObservedAt))).toBe(false);
-          return row;
-        }),
-      );
-  const rowChats = (): Record<string, Chat> => ({
-    // An expired session with a dropped voice message and a selection.
-    c1: {
-      status: 'completed',
-      lastActivityAt: 1,
-      tab: {
-        description: 'Plan the release',
-        staleSessionDetected: {
-          droppedMessageText: 'hello',
-          droppedFileReferences: [{ displayPath: 'a.ts', absolutePath: '/a' }],
-          droppedInputMode: 'voice',
-        },
-        pluginSelections: {
-          collectionIds: ['collection-1'],
-          skillRefs: [],
-          pluginRefs: [],
-        },
-      },
-    },
-    // A named chat whose turn failed when the app restarted.
-    c2: {
-      status: 'failed',
-      tab: {
-        customTitle: 'Named',
-        providerType: 'claude',
-        executionHarness: 'claude',
-        model: 'opus',
-        pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
-      },
-      runtime: {
-        error: {
-          code: 'interrupted',
-          message: 'Interrupted.',
-          retryable: true,
-          occurredAt: OLD,
-        },
-      },
-    },
-    // A queued message its live session can take as a steer.
-    c3: {
-      status: 'idle',
-      lastActivityAt: 2,
-      queued: 1,
-      runtime: {
-        steeringCapabilities: {
-          provider: 'claude',
-          generation: 'g1',
-          steer: true,
-          withdraw: true,
-          interrupt: true,
-        },
-      },
-    },
-    // Idle with only an active turn as evidence; read-only.
-    c4: {
-      status: 'idle',
-      tab: { readOnly: true },
-      runtime: { activeTurn: { userMessageId: 'm1', startedAt: 1 } },
-    },
-  });
-  const idleSession = {
-    state: 'idle',
-    expired: false,
-    readOnly: false,
-    canHandOff: false,
-    undeliveredMessagePresent: false,
-    undeliveredMessageLength: 0,
-    undeliveredFileReferenceCount: 0,
-  };
-  const noSteer = {
-    canRead: true,
-    canSend: true,
-    canWatch: true,
-    canSteerQueuedMessage: false,
-    unavailableReason: 'no_queued_message',
-  };
-  const expectedRows = [
-    {
-      projectId: PROJECT,
-      taskId: 't-rows',
-      chatId: 'c1',
-      title: 'c1',
-      description: 'Plan the release',
-      createdAt: OLD,
-      lastActivityAt: new Date(1).toISOString(),
-      retentionState: 'retained',
-      runtimeState: 'idle',
-      queuedMessageCount: 0,
-      hasPluginSelections: true,
-      session: {
-        state: 'expired',
-        expired: true,
-        readOnly: true,
-        canHandOff: true,
-        undeliveredMessagePresent: true,
-        undeliveredMessageLength: 5,
-        undeliveredFileReferenceCount: 1,
-        undeliveredInputMode: 'voice',
-      },
-      capabilities: { ...noSteer, canSend: false },
-    },
-    {
-      projectId: PROJECT,
-      taskId: 't-rows',
-      chatId: 'c2',
-      title: 'Named',
-      createdAt: OLD,
-      retentionState: 'retained',
-      runtimeState: 'interrupted',
-      queuedMessageCount: 0,
-      providerType: 'claude',
-      executionHarness: 'claude',
-      model: 'opus',
-      hasPluginSelections: false,
-      session: idleSession,
-      capabilities: noSteer,
-    },
-    {
-      projectId: PROJECT,
-      taskId: 't-rows',
-      chatId: 'c3',
-      title: 'c3',
-      createdAt: OLD,
-      lastActivityAt: new Date(2).toISOString(),
-      retentionState: 'retained',
-      runtimeState: 'queued',
-      queuedMessageCount: 1,
-      session: { ...idleSession, state: 'active' },
-      capabilities: {
-        canRead: true,
-        canSend: true,
-        canWatch: true,
-        canSteerQueuedMessage: true,
-      },
-    },
-    {
-      projectId: PROJECT,
-      taskId: 't-rows',
-      chatId: 'c4',
-      title: 'c4',
-      createdAt: OLD,
-      retentionState: 'retained',
-      runtimeState: 'idle',
-      queuedMessageCount: 0,
-      session: { ...idleSession, readOnly: true },
-      capabilities: { ...noSteer, canSend: false },
-    },
-  ];
-
-  it('lists task chats when the daemon agent host serves chat state (CAN-10126)', async () => {
-    const list = await launchList();
-    state.route = 'daemon';
-    state.tasks = [listed('t-rows', rowChats())];
-    await expect(listChats(list)).resolves.toEqual(expectedRows);
-  });
-
-  it('builds the same chat rows on either route as the chat target row (CAN-10126)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-rows', rowChats())];
-    state.route = 'flip';
-    await expect(listChats(list)).resolves.toEqual(expectedRows);
-    await expect(listChats(list)).resolves.toEqual(expectedRows);
-    // Chat targets still project the legacy snapshot (sub-slice 2): the one
-    // row builder gives the same row from it.
-    state.route = 'in_process';
-    const snapshot = await list.runtime.readTaskRuntimeSnapshot(
-      PROJECT,
-      't-rows',
-    );
-    const targetRows = snapshot.tabsFile.tabs.map((tab) => {
-      const { runtimeObservedAt, ...row } = list.chats.projectChatRow(
-        PROJECT,
-        't-rows',
-        tab,
-        snapshot,
-      );
-      expect(Number.isNaN(Date.parse(runtimeObservedAt))).toBe(false);
-      return row;
-    });
-    expect(targetRows).toEqual(expectedRows);
-  });
-
-  it('fails the chat listing when an older daemon leaves out the row facts or a read fails or never answers (CAN-10126)', async () => {
-    const list = await launchList();
-    state.tasks = [
-      listed('t-a', { c1: { status: 'streaming' } }),
-      listed('t-b', { c1: { status: 'streaming' } }),
-    ];
-    state.route = 'daemon';
-    for (const older of ['no_facts', 'no_evidence'] as const) {
-      state.olderDaemon = older;
-      state.snapshotReads = 0;
-      await expect(listChats(list)).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-      // The listing ended at the unreadable read.
-      expect(state.snapshotReads).toBe(1);
-    }
-    // The in-process host projects them.
-    state.route = 'in_process';
-    await expect(listChats(list)).resolves.toHaveLength(2);
-    state.olderDaemon = false;
-    state.route = 'daemon';
-    state.daemonDown = true;
-    await expect(listChats(list)).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.daemonDown = false;
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    try {
-      state.hungChatReads = 1;
-      state.snapshotReads = 0;
-      const refused = expect(listChats(list)).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-      await jest.advanceTimersByTimeAsync(
-        list.runtime.TASK_CHAT_READ_DEADLINE_MS,
-      );
-      await refused;
-      await jest.advanceTimersByTimeAsync(
-        list.runtime.TASK_CHAT_READ_DEADLINE_MS,
-      );
-      // The listing ended at the overdue read.
-      expect(state.snapshotReads).toBe(1);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-  // CAN-10128: agent sends and creations read their target chats through the
-  // same route-following read, as stored facts only.
-  const targetChats = (): Record<string, Chat> => ({
-    // An empty chat that only inherited the default model. A person renamed
-    // it; agent targets carry the stored title.
-    empty: {
-      status: 'idle',
-      tab: {
-        customTitle: 'Renamed',
-        providerType: 'antigravity',
-        model: 'gemini',
-        defaultStampModel: 'gemini',
-      },
-    },
-    // A chat with history whose model a person chose.
-    used: {
-      status: 'completed',
-      tab: {
-        executionHarness: 'claude',
-        model: 'opus',
-        interfaceMode: 'claude-code',
-        modelExplicitlyChosen: true,
-        billingExplicitlyChosen: false,
-        transcript: {
-          format: 'complete-message-jsonl-v1',
-          committedMessageCount: 3,
-          committedByteLength: 10,
-          transcriptRevision: 1,
-          hasActiveSidecar: false,
-        },
-      },
-    },
-    stale: {
-      status: 'idle',
-      tab: { staleSessionDetected: { droppedMessageText: 'hello' } },
-    },
-    archived: { status: 'idle', tab: { readOnly: true } },
-    file: { status: 'idle', tab: { kind: 'file' } },
-  });
-  const reuseOf = (
-    chat: Partial<RuntimeStateModule.ReusableChatFacts>,
-  ): RuntimeStateModule.ReusableChatFacts => ({
-    kind: 'chat',
-    messageCount: 0,
-    interfaceMode: undefined,
-    model: undefined,
-    defaultStampModel: undefined,
-    harness: undefined,
-    ...chat,
-  });
-  const expectedTargets = {
-    // The file tab counts toward the starter check, never as a target.
-    tabCount: 5,
-    targets: [
-      {
-        chatId: 'empty',
-        title: 'empty',
-        acceptsInput: true,
-        executionHarness: undefined,
-        reuse: reuseOf({
-          model: 'gemini',
-          defaultStampModel: 'gemini',
-          harness: 'antigravity',
-        }),
-      },
-      {
-        chatId: 'used',
-        title: 'used',
-        acceptsInput: true,
-        executionHarness: 'claude',
-        reuse: reuseOf({
-          messageCount: 3,
-          interfaceMode: 'claude-code',
-          model: 'opus',
-          harness: 'claude',
-          modelExplicitlyChosen: true,
-          billingExplicitlyChosen: false,
-        }),
-      },
-      {
-        chatId: 'stale',
-        title: 'stale',
-        acceptsInput: false,
-        executionHarness: undefined,
-        reuse: reuseOf({}),
-      },
-      {
-        chatId: 'archived',
-        title: 'archived',
-        acceptsInput: false,
-        executionHarness: undefined,
-        reuse: reuseOf({}),
-      },
-    ],
-  };
-  const sendTarget = (
-    list: ListModules,
-    chatId: string,
-  ): Promise<ChatTargetModule.AuthorizedChatTarget> =>
-    list.target.resolveAuthorizedChatTarget(
-      { projectId: PROJECT, taskId: 't-send', chatId },
-      { kind: 'app_advisor', chatId: 'advisor-chat' },
-    );
-
-  it('reads the agent target that sends, steers, schedules and creations share on either route (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-send', targetChats())];
-    for (const route of ['daemon', 'in_process', 'flip', 'flip'] as const) {
-      state.route = route;
-      // Each pass reads an even number of times: shift the second `flip`
-      // pass so each read is served by the other route this time.
-      if (route === 'flip') state.chatReads += 1;
-      await expect(
-        list.runtime.readTaskChatTargets(PROJECT, 't-send'),
-      ).resolves.toEqual(expectedTargets);
-      await expect(sendTarget(list, 'empty')).resolves.toEqual({
-        address: { projectId: PROJECT, taskId: 't-send', chatId: 'empty' },
-        projectType: 'code',
-        scope: { workspaceId: PROJECT, worktreeId: 't-send', chatId: 'empty' },
-        title: 'empty',
-        acceptsInput: true,
-      });
-      // An expired session or an archived chat takes no agent message.
-      for (const chatId of ['stale', 'archived'])
-        await expect(sendTarget(list, chatId)).resolves.toMatchObject({
-          acceptsInput: false,
-        });
-      // A file tab or an unknown chat is not a chat of the task.
-      for (const chatId of ['file', 'missing'])
-        await expect(sendTarget(list, chatId)).rejects.toThrow(
-          'Chat was not found.',
-        );
-    }
-    // A task outside the project's discoverable tasks is refused first.
-    await expect(
-      list.target.resolveAuthorizedChatTarget(
-        { projectId: PROJECT, taskId: 't-other', chatId: 'empty' },
-        { kind: 'app_advisor', chatId: 'advisor-chat' },
-      ),
-    ).rejects.toThrow('Task was not found.');
-  });
-
-  it('refuses agent targets when an older daemon leaves out their facts or a read fails or never answers (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-send', targetChats())];
-    state.route = 'daemon';
-    for (const older of [
-      'no_facts',
-      'no_message_count',
-      'no_settings',
-      'no_stored_title',
-    ] as const) {
-      state.olderDaemon = older;
-      await expect(
-        list.runtime.readTaskChatTargets(PROJECT, 't-send'),
-      ).rejects.toThrow('Chat state could not be read.');
-      await expect(sendTarget(list, 'empty')).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-    }
-    // The in-process host projects them.
-    state.route = 'in_process';
-    await expect(sendTarget(list, 'empty')).resolves.toMatchObject({
-      acceptsInput: true,
-    });
-    state.olderDaemon = false;
-    state.route = 'daemon';
-    state.daemonDown = true;
-    await expect(sendTarget(list, 'empty')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.daemonDown = false;
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    try {
-      state.hungChatReads = 1;
-      const refused = expect(sendTarget(list, 'empty')).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-      await jest.advanceTimersByTimeAsync(
-        list.runtime.TASK_CHAT_READ_DEADLINE_MS,
-      );
-      await refused;
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  // CAN-10128: the project reads resolve their chat and page its transcript
-  // through the same route-following reads. A hidden host row sits between
-  // the prompt and the reply, and is a final row of the turn.
-  const settled = (
-    turnOutcome: 'completed' | 'failed',
-    turnSettledAt: number,
-  ): ChatInputAttempt<ChatSendMessageRequest> => ({
-    id: `attempt-${String(turnSettledAt)}`,
-    generation: 'g1',
-    provider: 'claude',
-    createdAt: 1,
-    rootUserMessageId: 'u1',
-    turnOutcome,
-    turnSettledAt,
-  });
-  const readChats = (): Record<string, Chat> => ({
-    replied: {
-      status: 'completed',
-      tab: {
-        inputDelivery: {
-          version: 1,
-          epoch: 1,
-          rows: [
-            {
-              id: 'row-1',
-              revision: 1,
-              createdAt: 1,
-              state: 'sending',
-              text: 'question',
-              payload: {
-                projectId: PROJECT,
-                worktreeId: 't-read',
-                chatId: 'replied',
-                userMessageId: 'u1',
-                text: 'question',
-              },
-              settingsKey: 'settings',
-              // A retried turn: its latest settlement is the outcome.
-              attempts: [settled('failed', 9), settled('completed', 5)],
-            },
-          ],
-        },
-      },
-      transcript: {
-        rows: [
-          {
-            id: 'u0',
-            role: 'user',
-            timestamp: 0,
-            blocks: [{ type: 'text', text: 'earlier' }],
-          },
-          {
-            id: 'u1',
-            role: 'user',
-            timestamp: 1,
-            blocks: [{ type: 'text', text: 'question' }],
-          },
-          {
-            id: 'h1',
-            role: 'user',
-            timestamp: 2,
-            hidden: true,
-            blocks: [{ type: 'text', text: 'host context' }],
-          },
-          {
-            id: 'a1',
-            role: 'assistant',
-            timestamp: 3,
-            blocks: [{ type: 'text', text: 'reply' }],
-          },
-        ],
-        // Each row's turn is its own, so an ordinal off by one reads the
-        // other turn.
-        turns: [
-          { id: 'u0', start: 0, end: 1, complete: true, finalMessageIds: [] },
-          {
-            id: 'u1',
-            start: 1,
-            end: 4,
-            complete: true,
-            finalMessageIds: ['h1', 'a1'],
-          },
-        ],
-      },
-    },
-  });
-  const readTarget = (
-    list: ListModules,
-  ): Promise<ChatTargetModule.AuthorizedChatRead> =>
-    list.target.resolveAuthorizedChatRead(
-      { projectId: PROJECT, taskId: 't-read', chatId: 'replied' },
-      { kind: 'app_advisor', chatId: 'advisor-chat' },
-    );
-  const lastMessages = async (
-    list: ListModules,
-  ): Promise<{
-    user: string | undefined;
-    userTurn: string | undefined;
-    agent: string | undefined;
-    disposition: string | undefined;
-  }> => {
-    const context = await readTarget(list);
-    const reader = (): TranscriptReaderModule.TranscriptReader =>
-      new list.transcript.TranscriptReader(context);
-    const user = await list.lastMessage.getLastUserMessage(reader(), context);
-    const agent = await list.lastMessage.getLastAgentResponse(
-      reader(),
-      context,
-    );
-    return {
-      user: user.message?.text,
-      userTurn: user.message?.turnId,
-      agent: agent.message?.text,
-      disposition: agent.terminalDisposition,
-    };
-  };
-
-  it('reads the last user message and agent response on either route (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-read', readChats())];
-    for (const route of ['daemon', 'in_process', 'flip', 'flip'] as const) {
-      state.route = route;
-      if (route === 'flip') state.chatReads += 1;
-      await expect(lastMessages(list)).resolves.toEqual({
-        user: 'question',
-        userTurn: 'u1',
-        agent: 'reply',
-        disposition: 'failed',
-      });
-      // History pages back across the hidden row; the cursor keeps raw
-      // positions.
-      const context = await readTarget(list);
-      const scan = await list.history.readHistory(
-        { pageSize: 2, order: 'desc' },
-        new list.transcript.TranscriptReader(context),
-        context,
-      );
-      expect(
-        scan.result.items.map(({ text, turnId }) => ({ text, turnId })),
-      ).toEqual([
-        { text: 'reply', turnId: 'u1' },
-        { text: 'question', turnId: 'u1' },
-      ]);
-      expect(scan.next).toEqual({ before: 2, offset: 1 });
-    }
-  });
-
-  it('refuses the reads when an older daemon leaves out turn outcomes or hidden-row ordinals (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-read', readChats())];
-    state.route = 'daemon';
-    state.olderDaemon = 'no_turn_outcomes';
-    await expect(readTarget(list)).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    // A raw page that dropped a hidden row without naming its ordinals.
-    state.olderDaemon = 'no_raw_ordinals';
-    await expect(lastMessages(list)).rejects.toThrow(
-      'Chat transcript could not be read.',
-    );
-    state.route = 'in_process';
-    await expect(lastMessages(list)).resolves.toMatchObject({
-      user: 'question',
-    });
-    state.olderDaemon = false;
-    state.route = 'daemon';
-    state.daemonDown = true;
-    await expect(readTarget(list)).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-  });
-
-  // CAN-10128: App Advisor chat watchers read a task's input ledger evidence
-  // and queued inputs through the daemon route when it serves the scope, and
-  // through main's committed read otherwise; both through the production
-  // reducers, so this fake changes when they do.
-  const request = (userMessageId: string): ChatSendMessageRequest => ({
-    projectId: PROJECT,
-    worktreeId: 't-watch',
-    chatId: 'watched',
-    userMessageId,
-    text: '',
-  });
-  type LedgerRow = NonNullable<
-    PersistedChatTab['inputDelivery']
-  >['rows'][number];
-  type LedgerAttempt = LedgerRow['attempts'][number];
-  const ledgerRow = (
-    id: string,
-    createdAt: number,
-    attempts: Array<Partial<LedgerAttempt>>,
-  ): LedgerRow => ({
-    id,
-    revision: 1,
-    createdAt,
-    state: 'picked-up',
-    text: '',
-    payload: request(id),
-    settingsKey: 'k',
-    attempts: attempts.map((attempt, index) => ({
-      id: `${id}-a${String(index)}`,
-      generation: 'g',
-      provider: 'claude',
-      createdAt,
-      ...attempt,
-    })),
-  });
-  const watchedChats = (
-    rows: LedgerRow[],
-    marker?: string,
-  ): Record<string, Chat> => ({
-    watched: {
-      status: 'idle',
-      tab: {
-        inputDelivery: { version: 1, epoch: 1, rows },
-        ...(marker === undefined
-          ? {}
-          : { newChatStartedWatcherFiredAt: marker }),
-      },
-      runtime: {
-        queuedMessages: [
-          {
-            id: 'q1',
-            request: request('u4'),
-            origin: 'desktop',
-            enqueuedAtMs: 1,
-          },
-        ],
-      },
-    },
-  });
-  // u1 started the chat and completed; u2 steered into u1; u3 failed twice.
-  const watchedRows = (): LedgerRow[] => [
-    ledgerRow('u3', 400, [
-      { rootUserMessageId: 'u3', turnOutcome: 'failed', turnSettledAt: 450 },
-      { rootUserMessageId: 'u3', turnOutcome: 'failed', turnSettledAt: 500 },
-    ]),
-    ledgerRow('u1', 100, [
-      {
-        rootUserMessageId: 'u1',
-        admittedAt: 110,
-        turnOutcome: 'completed',
-        turnSettledAt: 200,
-      },
-    ]),
-    ledgerRow('u2', 300, [
-      { rootUserMessageId: 'u1', turnOutcome: 'completed', turnSettledAt: 350 },
-    ]),
-  ];
-  const expectedWatched = (occurredAt: number): unknown => [
-    {
-      chatId: 'watched',
-      createdAt: OLD,
-      inputs: {
-        start: { inputId: 'u1', occurredAt },
-        rows: [
-          {
-            inputId: 'u3',
-            acceptedAt: 400,
-            settled: [
-              { outcome: 'failed', settledAt: 450 },
-              { outcome: 'failed', settledAt: 500 },
-            ],
-          },
-          { inputId: 'u2', acceptedAt: 300, settled: [] },
-          {
-            inputId: 'u1',
-            acceptedAt: 100,
-            settled: [{ outcome: 'completed', settledAt: 200 }],
-          },
-        ],
-        truncated: false,
-      },
-      queuedInputs: [{ queueId: 'q1', inputId: 'u4' }],
-    },
-  ];
-
-  it('reads watcher chats from the daemon route or the committed read with the same evidence (CAN-10128)', async () => {
-    const list = await launchList();
-    const marker = new Date(105).toISOString();
-    state.tasks = [listed('t-watch', watchedChats(watchedRows(), marker))];
-    // In process the watchers keep the committed read, never the dispatcher.
-    state.watcherRoute = 'in_process';
-    await expect(
-      list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-    ).resolves.toEqual(expectedWatched(105));
-    expect(state.snapshotReads).toBe(0);
-    expect(state.committedReads).toBe(1);
-    // Under the daemon route either host's projection gives the same answer.
-    state.watcherRoute = 'daemon';
-    for (const route of ['daemon', 'in_process'] as const) {
-      state.route = route;
-      await expect(
-        list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-      ).resolves.toEqual(expectedWatched(105));
-    }
-    expect(state.committedReads).toBe(1);
-    // Without a parsable marker the start is the first input's admission.
-    state.tasks = [listed('t-watch', watchedChats(watchedRows(), 'garbled'))];
-    await expect(
-      list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-    ).resolves.toEqual(expectedWatched(110));
-    // A first input that steered into another root is no start evidence.
-    state.tasks = [
-      listed(
-        't-watch',
-        watchedChats([
-          ledgerRow('s0', 50, [{ rootUserMessageId: 'u1', admittedAt: 60 }]),
-          ...watchedRows(),
-        ]),
-      ),
-    ];
-    const [steered] = await list.runtime.readTaskWatcherChats(
-      PROJECT,
-      't-watch',
-    );
-    expect(steered?.inputs.start).toBeNull();
-    // A long chat keeps only the newest inputs and says so.
-    const many = Array.from(
-      { length: CHAT_WATCHER_INPUT_LIMIT + 1 },
-      (_, index) =>
-        ledgerRow(`m${String(index)}`, 1_000 + index, [
-          { rootUserMessageId: `m${String(index)}`, admittedAt: 1_000 + index },
-        ]),
-    );
-    state.tasks = [listed('t-watch', watchedChats(many))];
-    const [long] = await list.runtime.readTaskWatcherChats(PROJECT, 't-watch');
-    expect(long?.inputs.truncated).toBe(true);
-    expect(long?.inputs.rows).toHaveLength(CHAT_WATCHER_INPUT_LIMIT);
-    expect(long?.inputs.rows[0]?.inputId).toBe(
-      `m${String(CHAT_WATCHER_INPUT_LIMIT)}`,
-    );
-    // The start is the first input, even when the window left it out.
-    expect(long?.inputs.start).toEqual({ inputId: 'm0', occurredAt: 1_000 });
-    // Main's own committed read keeps the whole ledger; only the wire is capped.
-    state.watcherRoute = 'in_process';
-    const [whole] = await list.runtime.readTaskWatcherChats(PROJECT, 't-watch');
-    expect(whole?.inputs.truncated).toBe(false);
-    expect(whole?.inputs.rows).toHaveLength(CHAT_WATCHER_INPUT_LIMIT + 1);
-    // A scope the daemon does not serve (cowork, a Bot) keeps the committed
-    // read under the daemon route, so its watchers never see the refusal.
-    state.watcherRoute = 'daemon';
-    state.watcherScopeServed = false;
-    state.daemonDown = true;
-    const reads = state.snapshotReads;
-    await expect(
-      list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-    ).resolves.toHaveLength(1);
-    expect(state.snapshotReads).toBe(reads);
-  });
-
-  it('refuses watcher chat reads when an older daemon leaves out their facts or a read fails (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-watch', watchedChats(watchedRows()))];
-    state.watcherRoute = 'daemon';
-    state.route = 'daemon';
-    for (const older of [
-      'no_facts',
-      'no_watcher_inputs',
-      'no_queued_inputs',
-    ] as const) {
-      state.olderDaemon = older;
-      await expect(
-        list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-      ).rejects.toThrow('Chat state could not be read.');
-    }
-    state.olderDaemon = false;
-    state.daemonDown = true;
-    await expect(
-      list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-    ).rejects.toThrow('Chat state could not be read.');
-    // In process the committed read answers regardless.
-    state.watcherRoute = 'in_process';
-    await expect(
-      list.runtime.readTaskWatcherChats(PROJECT, 't-watch'),
-    ).resolves.toHaveLength(1);
-    expect(state.snapshotReads).toBe(4);
-  });
-
-  // CAN-10128: the pipeline and automation chat checks (an automation's
-  // target chat, a pipeline send's chat) read a task's tabs through the same
-  // route choice as the watchers: the daemon for a scope it serves, main's
-  // tabs file otherwise, and never main's store for an undecided scope.
-  it('routes readTaskTabs, the pipeline and automation chat checks, to the daemon or main alike (CAN-10128)', async () => {
-    const list = await launchList();
-    const chats: Record<string, Chat> = {
-      open: { status: 'idle' },
-      archived: { status: 'idle', tab: { readOnly: true } },
-      notes: { status: 'idle', tab: { kind: 'file' } },
-    };
-    state.tasks = [listed('t-tabs', chats)];
-    const expected = [
-      { chatId: 'open', kind: 'chat', readOnly: false },
-      { chatId: 'archived', kind: 'chat', readOnly: true },
-      { chatId: 'notes', kind: 'file', readOnly: false },
-    ];
-    // In process: main's tabs file, never the dispatcher.
-    state.watcherRoute = 'in_process';
-    await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).resolves.toEqual(
-      expected,
-    );
-    expect(state.tabsFileReads).toBe(1);
-    expect(state.snapshotReads).toBe(0);
-    // Under the daemon route either host's projection gives the same answer,
-    // and main's tabs file is not read.
-    state.watcherRoute = 'daemon';
-    for (const route of ['daemon', 'in_process'] as const) {
-      state.route = route;
-      await expect(
-        list.runtime.readTaskTabs(PROJECT, 't-tabs'),
-      ).resolves.toEqual(expected);
-    }
-    expect(state.tabsFileReads).toBe(1);
-    expect(state.snapshotReads).toBe(2);
-    // A failed, mis-scoped or hung read is unreadable, never an empty task.
-    state.route = 'daemon';
-    state.daemonDown = true;
-    await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.daemonDown = false;
-    state.route = 'in_process';
-    state.misScoped = true;
-    await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.misScoped = false;
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    try {
-      state.hungChatReads = 1;
-      const hung = list.runtime.readTaskTabs(PROJECT, 't-tabs');
-      const settled = expect(hung).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-      await jest.advanceTimersByTimeAsync(
-        list.runtime.TASK_CHAT_READ_DEADLINE_MS,
-      );
-      await settled;
-    } finally {
-      jest.useRealTimers();
-    }
-    // Before the registry decides the scope, the read is unreadable: neither
-    // the daemon nor main's store answers. Watchers share the rule.
-    state.watcherScopeDecided = false;
-    const reads = state.snapshotReads;
-    await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    await expect(
-      list.runtime.readTaskWatcherChats(PROJECT, 't-tabs'),
-    ).rejects.toThrow('Chat state could not be read.');
-    expect(state.snapshotReads).toBe(reads);
-    expect(state.tabsFileReads).toBe(1);
-    expect(state.committedReads).toBe(0);
-    // Once decided, a scope the daemon does not serve (cowork, a Bot) keeps
-    // main's tabs file under the daemon route, so it never sees the refusal.
-    state.watcherScopeDecided = true;
-    state.watcherScopeServed = false;
-    state.daemonDown = true;
-    await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).resolves.toEqual(
-      expected,
-    );
-    expect(state.tabsFileReads).toBe(2);
-    expect(state.snapshotReads).toBe(reads);
-  });
-
-  // CAN-10128: every reader of `buildExistingTabDispatchOptions` goes
-  // through one gate (its callers include pipelines,
-  // automations, watcher delivery, delegation, the queue, usage-limit and
-  // auth resumes and split agents). Main's tabs file answers only when it is
-  // the authority; a daemon-served chat gets its presence and archive answer
-  // from the core snapshot and its settings refused, never read from main's
-  // store.
-  it('gates chat dispatch settings reads on the daemon chat route (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [
-      listed('t-set', {
-        open: { status: 'idle' },
-        archived: { status: 'idle', tab: { readOnly: true } },
-        notes: { status: 'idle', tab: { kind: 'file' } },
-      }),
-    ];
-    const route = (
-      chatId: string,
-    ): ReturnType<typeof list.runtime.routeTaskChatSettingsRead> =>
-      list.runtime.routeTaskChatSettingsRead(PROJECT, 't-set', chatId);
-    // In process: main's store is the authority, and nothing else is read.
-    state.watcherRoute = 'in_process';
-    await expect(route('open')).resolves.toEqual({ kind: 'main' });
-    expect(list.runtime.taskChatSettingsReadByMain(PROJECT, 't-set')).toBe(
-      true,
-    );
-    expect(state.tabsFileReads).toBe(0);
-    expect(state.snapshotReads).toBe(0);
-    // Under the daemon route either answering host gives the same answers.
-    state.watcherRoute = 'daemon';
-    for (const host of ['daemon', 'in_process'] as const) {
-      state.route = host;
-      await expect(route('open')).resolves.toEqual({
-        kind: 'settings_unserved',
-      });
-      await expect(route('archived')).resolves.toEqual({ kind: 'read_only' });
-      await expect(route('notes')).resolves.toEqual({ kind: 'missing' });
-      await expect(route('gone')).resolves.toEqual({ kind: 'missing' });
-    }
-    expect(state.snapshotReads).toBe(8);
-    expect(state.tabsFileReads).toBe(0);
-    // A polling caller (the usage-limit resume preview) skips a served chat
-    // without a read.
-    expect(list.runtime.taskChatSettingsReadByMain(PROJECT, 't-set')).toBe(
-      false,
-    );
-    expect(state.snapshotReads).toBe(8);
-    // The settings reads refuse through the gate with fixed text, never
-    // reading main's store.
-    const unserved = {
-      code: 'missing_capability',
-      message:
-        "This chat's settings are not served by the background service yet.",
-    };
-    await expect(
-      list.chatService.buildExistingTabDispatchOptions(
-        PROJECT,
-        't-set',
-        'open',
-      ),
-    ).rejects.toMatchObject(unserved);
-    await expect(
-      list.chatService.assertTerminalChatAcceptsSettings(
-        { projectId: PROJECT, worktreeId: 't-set', chatId: 'open' },
-        { model: 'other' },
-      ),
-    ).rejects.toMatchObject(unserved);
-    await expect(
-      list.chatService.buildExistingTabDispatchOptions(
-        PROJECT,
-        't-set',
-        'gone',
-      ),
-    ).rejects.toThrow(list.chatService.ExistingTabDispatchTargetNotFoundError);
-    await expect(
-      list.chatService.buildExistingTabDispatchOptions(
-        PROJECT,
-        't-set',
-        'archived',
-      ),
-    ).rejects.toThrow(list.chatService.TARGET_CHAT_READONLY_MESSAGE);
-    // Watcher delivery takes the gate's answer before main's recovered
-    // store: a served chat's delivery stays pending (refused, not dropped),
-    // and only a missing or archived chat is gone.
-    const deliver = (
-      chatId: string,
-    ): ReturnType<
-      typeof list.watcherDelivery.deliverGeneratedWatcherMessageToChat
-    > =>
-      list.watcherDelivery.deliverGeneratedWatcherMessageToChat({
-        projectId: PROJECT,
-        worktreeId: 't-set',
-        chatId,
-        userMessageId: `watcher-${chatId}`,
-        text: 'Watcher fired.',
-      });
-    const beforeDeliveries = state.snapshotReads;
-    await expect(deliver('open')).rejects.toMatchObject(unserved);
-    await expect(deliver('archived')).resolves.toBe('parent_gone');
-    await expect(deliver('gone')).resolves.toBe('parent_gone');
-    // The gate answered each one, not main's recovered store.
-    expect(state.snapshotReads).toBe(beforeDeliveries + 3);
-    expect(state.tabsFileReads).toBe(0);
-    // A mis-scoped answer is unreadable, never a missing chat.
-    state.misScoped = true;
-    await expect(route('gone')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.misScoped = false;
-    // A failed or hung read is unreadable, never a missing chat.
-    state.route = 'daemon';
-    state.daemonDown = true;
-    await expect(route('open')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.daemonDown = false;
-    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
-    try {
-      state.hungChatReads = 1;
-      const settled = expect(route('open')).rejects.toThrow(
-        'Chat state could not be read.',
-      );
-      await jest.advanceTimersByTimeAsync(
-        list.runtime.TASK_CHAT_READ_DEADLINE_MS,
-      );
-      await settled;
-    } finally {
-      jest.useRealTimers();
-    }
-    // An undecided scope is unreadable without any read.
-    state.watcherScopeDecided = false;
-    const reads = state.snapshotReads;
-    await expect(route('open')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    expect(() =>
-      list.runtime.taskChatSettingsReadByMain(PROJECT, 't-set'),
-    ).toThrow('Chat state could not be read.');
-    expect(state.snapshotReads).toBe(reads);
-    // A scope the daemon does not serve stays main's, even with it down.
-    state.watcherScopeDecided = true;
-    state.watcherScopeServed = false;
-    state.daemonDown = true;
-    await expect(route('open')).resolves.toEqual({ kind: 'main' });
-    expect(list.runtime.taskChatSettingsReadByMain(PROJECT, 't-set')).toBe(
-      true,
-    );
-    expect(state.snapshotReads).toBe(reads);
-    expect(state.tabsFileReads).toBe(0);
-  });
-
-  // CAN-10147: the committed-plugin read and the one gated tab read behind
-  // the dispatch and composer options take the same gate. A served chat
-  // refuses (the queue parks it), a missing or archived one answers no tab,
-  // and a route that moves while main's file is read refuses its answer.
-  it('gates committed plugin reads and re-checks the route after main reads (CAN-10147)', async () => {
-    const list = await launchList();
-    state.tasks = [
-      listed('t-set', {
-        open: { status: 'idle' },
-        archived: { status: 'idle', tab: { readOnly: true } },
-      }),
-    ];
-    const committed = (
-      chatId: string,
-    ): ReturnType<typeof list.chatQueue.readCommittedPluginSelections> =>
-      list.chatQueue.readCommittedPluginSelections({
-        projectId: PROJECT,
-        worktreeId: 't-set',
-        chatId,
-      });
-    const unserved = {
-      code: 'missing_capability',
-      message:
-        "This chat's settings are not served by the background service yet.",
-    };
-    // In process: main's tabs file answers, as before.
-    state.watcherRoute = 'in_process';
-    // The fake tab has no plugin fields; a found tab answers an object.
-    await expect(committed('open')).resolves.toEqual({});
-    await expect(committed('gone')).resolves.toBeUndefined();
-    expect(state.tabsFileReads).toBe(2);
-    await expect(
-      list.chatService.readExistingTabDispatch(PROJECT, 't-set', 'open'),
-    ).resolves.toMatchObject({ tab: { id: 'open' } });
-    expect(state.tabsFileReads).toBe(3);
-    // Under the daemon route a served chat refuses; missing and archived
-    // answer no tab. Main's file is never read.
-    state.watcherRoute = 'daemon';
-    state.route = 'daemon';
-    await expect(committed('open')).rejects.toBeInstanceOf(
-      list.runtime.TaskChatSettingsUnservedError,
-    );
-    await expect(committed('open')).rejects.toMatchObject(unserved);
-    await expect(committed('archived')).resolves.toBeUndefined();
-    await expect(committed('gone')).resolves.toBeUndefined();
-    expect(state.tabsFileReads).toBe(3);
-    // The workspace registry hands the scope to the daemon while main's file
-    // is read: both reads refuse instead of answering main's copy.
-    state.watcherScopeServed = false;
-    state.onTabsFileRead = (): void => {
-      state.watcherScopeServed = true;
-    };
-    await expect(committed('open')).rejects.toMatchObject(unserved);
-    state.watcherScopeServed = false;
-    await expect(
-      list.chatService.buildExistingTabDispatchOptions(
-        PROJECT,
-        't-set',
-        'open',
-      ),
-    ).rejects.toMatchObject(unserved);
-    // The scope becomes undecided during the read: unreadable, never main's.
-    state.watcherScopeServed = false;
-    state.onTabsFileRead = (): void => {
-      state.watcherScopeDecided = false;
-    };
-    await expect(
-      list.chatService.readExistingTabDispatch(PROJECT, 't-set', 'open'),
-    ).rejects.toThrow('Chat state could not be read.');
-    expect(state.tabsFileReads).toBe(6);
-  });
-
-  // CAN-10128: App Advisor watcher sources normalize a project chat address
-  // through the agent target read, never the compatibility snapshot the
-  // daemon route refuses. Only the address is used, so an archived or
-  // expired chat still resolves.
-  it('resolves canonical chat addresses through the agent target read on either route (CAN-10128)', async () => {
-    const list = await launchList();
-    state.tasks = [listed('t-send', targetChats())];
-    // Its lazy imports load after the isolated launch, under the same global
-    // `jest.doMock` fakes, as the chat service case above does.
-    const resolve = (
-      chatId: string,
-    ): ReturnType<typeof list.activeChatInput.resolveCanonicalChatAddress> =>
-      list.activeChatInput.resolveCanonicalChatAddress({
-        projectId: PROJECT,
-        worktreeId: 't-send',
-        chatId,
-      });
-    for (const route of ['daemon', 'in_process', 'flip', 'flip'] as const) {
-      state.route = route;
-      if (route === 'flip') state.chatReads += 1;
-      for (const chatId of ['empty', 'stale', 'archived'])
-        await expect(resolve(chatId)).resolves.toEqual({
-          projectId: PROJECT,
-          taskId: 't-send',
-          chatId,
-        });
-      for (const chatId of ['file', 'missing'])
-        await expect(resolve(chatId)).rejects.toThrow('Chat was not found.');
-    }
-    // Unreadable is an error, never a chat or no chat.
-    state.route = 'daemon';
-    state.olderDaemon = 'no_facts';
-    await expect(resolve('empty')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
-    state.olderDaemon = false;
-    state.daemonDown = true;
-    await expect(resolve('empty')).rejects.toThrow(
-      'Chat state could not be read.',
-    );
   });
 });
 
@@ -24058,6 +22277,8 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
   const domGlobals: string[] = [];
   let restoreStores: (() => void) | undefined;
   beforeAll(async () => {
+    // Earlier cases load React and the stores under a DOM that is closed by now.
+    jest.resetModules();
     dom = new JSDOM('<!doctype html><html><body></body></html>', {
       url: 'http://localhost/',
     });
@@ -25787,6 +24008,10 @@ describe("A Bot's Answer Telegram messages setting (CAN-10495)", () => {
       triggers: settings.triggers,
       answersTelegram: settings.answersTelegram,
       createdFromTemplate: settings.createdFromTemplate,
+      // Version 11: the check-in settings, as the core module returns them.
+      checkIns: settings.checkIns,
+      activeHours: settings.activeHours,
+      suggestionsPerDay: settings.suggestionsPerDay,
     });
   };
   const saveResult = (raw: unknown): unknown => {
@@ -26054,6 +24279,40 @@ describe('After a describe that loaded a module set ends (CAN-9907)', () => {
     expect(releasedSets.has('describe')).toBe(true);
     await collect();
     expect(releasedSets.get('describe')?.deref()).toBeUndefined();
+  });
+});
+
+/**
+ * CAN-10767: each test's definition stack holds the describe callback that was
+ * running when the test was defined, and so whatever that callback closes over.
+ * The root environment formats the stacks of a finished describe's passing
+ * tests and hooks, which lets that go.
+ */
+const definitionStackValues = new Map<string, WeakRef<object>>();
+
+/** Defines a describe whose callback alone closes over a value of this scope. */
+function describeHoldingValue(label: string): void {
+  const value = { label, payload: new Array<string>(10_000).fill(label) };
+  definitionStackValues.set(label, new WeakRef(value));
+  describe(`A describe whose callback holds a value (${label}) (CAN-10767)`, () => {
+    // Read while the cases are collected, so the callback captures `value`.
+    expect(value.label).toBe(label);
+    it('defines a test while the callback runs', () => {
+      expect(label).toBe(label);
+    });
+  });
+}
+
+describeHoldingValue('definition stack');
+
+describe('After a describe whose callback held a value ends (CAN-10767)', () => {
+  it('no longer holds that value', async () => {
+    // Recorded first, so a run that skipped the defining describe can't pass.
+    expect(definitionStackValues.has('definition stack')).toBe(true);
+    await collect();
+    expect(
+      definitionStackValues.get('definition stack')?.deref(),
+    ).toBeUndefined();
   });
 });
 

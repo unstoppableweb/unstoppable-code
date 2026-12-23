@@ -33,7 +33,11 @@ const keyedMetadata = CanopyRequestMetadataSchema.extend({
   idempotencyKey: id,
 });
 
-/** A deletion fence's lifetime; it is never extended. */
+/**
+ * A deletion fence's lifetime. A flush that names the caller's own fence
+ * renews it for another `ttlMs` (CAN-9908: a worktree removal holds its
+ * fence for its whole callback this way); nothing else extends it.
+ */
 export const CORE_CHAT_SCOPE_FENCE_TTL_MS = { min: 1_000, max: 900_000 };
 const ttlMs = z
   .number()
@@ -559,6 +563,12 @@ export const CoreChatScopeDeletionBeginParamsSchema = z.strictObject({
    */
   fence: z.enum(['service', 'storage']),
   ttlMs,
+  /**
+   * CAN-9908: after closing admission, stop the scope's live turns on the
+   * host and wait for them to settle before the fence holds (a worktree
+   * removal's owner-side teardown). Without it a live turn refuses the begin.
+   */
+  teardownLiveTurns: z.literal(true).optional(),
   _meta: keyedMetadata,
 });
 export const CoreChatScopeDeletionBeginResultSchema = z.strictObject({
@@ -585,6 +595,72 @@ export const CoreChatScopeDeletionAbortParamsSchema = z.strictObject({
 export const CoreChatScopeDeletionAbortResultSchema = z.strictObject({
   released: z.literal(true),
 });
+
+/**
+ * CAN-6995: a workflow assistant Library scope (`wf-<uuid>`) archived into
+ * its owner's legacy archive scope (`wf-legacy-<uuid>`). The scopes are
+ * opaque ids under the workflow assistant chat root; their owner and
+ * registry binding stay in Electron main's sealed workflow chat registry,
+ * which checks both before it calls.
+ */
+const workflowLibraryScopeId = z
+  .string()
+  .regex(/^wf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+const workflowArchiveScopeId = z
+  .string()
+  .regex(
+    /^wf-legacy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+  );
+/** A workflow attachment blob's name; never a path. */
+const workflowAttachmentName = z
+  .string()
+  .regex(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.cwfblob$/,
+  );
+/** The most attachment names one workflow archive call carries. */
+export const CORE_CHAT_SCOPE_WORKFLOW_ARCHIVE_MAX_ATTACHMENTS = 10_000;
+
+export const CoreChatScopeWorkflowArchiveParamsSchema = z
+  .strictObject({
+    sourceScopeId: workflowLibraryScopeId,
+    /**
+     * Absent: a plan that writes nothing and names the attachments the
+     * archive needs. Present: the archive write, once the caller copied
+     * those attachments into this scope.
+     */
+    archiveScopeId: workflowArchiveScopeId.optional(),
+    /** The attachments the caller copied into the archive scope. */
+    attachmentNames: z
+      .array(workflowAttachmentName)
+      .max(CORE_CHAT_SCOPE_WORKFLOW_ARCHIVE_MAX_ATTACHMENTS)
+      .optional(),
+    _meta: keyedMetadata,
+  })
+  .superRefine((params, context) => {
+    if (params.archiveScopeId === undefined && params.attachmentNames)
+      context.addIssue({
+        code: 'custom',
+        path: ['attachmentNames'],
+        message: 'Attachment names come only with an archive scope.',
+      });
+  });
+export const CoreChatScopeWorkflowArchiveResultSchema = z.discriminatedUnion(
+  'outcome',
+  [
+    /** The Library holds no chat to archive. */
+    z.strictObject({ outcome: z.literal('empty') }),
+    z.strictObject({
+      outcome: z.literal('planned'),
+      attachmentNames: z
+        .array(workflowAttachmentName)
+        .max(CORE_CHAT_SCOPE_WORKFLOW_ARCHIVE_MAX_ATTACHMENTS),
+    }),
+    z.strictObject({
+      outcome: z.literal('applied'),
+      archivedChatIds: z.array(id).max(CORE_CHAT_SCOPE_MAX_ENTRIES),
+    }),
+  ],
+);
 
 const SCOPE_CODES = [
   'core.chat.scopeReadOnly',
@@ -735,6 +811,17 @@ export const CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
       params: CoreChatScopeDeletionAbortParamsSchema,
       result: CoreChatScopeDeletionAbortResultSchema,
+      error: keyedOperationErrorSchema(SCOPE_CODES),
+    }),
+    'core.chat.scope.workflowArchive': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'chat',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'keyed',
+      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
+      params: CoreChatScopeWorkflowArchiveParamsSchema,
+      result: CoreChatScopeWorkflowArchiveResultSchema,
       error: keyedOperationErrorSchema(SCOPE_CODES),
     }),
   });

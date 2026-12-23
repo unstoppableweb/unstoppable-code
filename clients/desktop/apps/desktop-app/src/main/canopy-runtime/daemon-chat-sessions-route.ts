@@ -10,14 +10,17 @@ import {
   selectAgentHostRoute,
   type AgentHostRoute,
 } from '@canopy/desktop-shared/node/agent-host-route/selector';
-import type {
-  ChatActiveSessions,
-  ChatContextUsageBreakdown,
-  ChatUpdatePluginsRequest,
-  ChatUpdatePluginsResponse,
+import {
+  TRANSIENT_RETRY_STATE_EVENT_TYPE,
+  type ChatActiveSessions,
+  type ChatContextUsageBreakdown,
+  type ChatUpdatePluginsRequest,
+  type ChatUpdatePluginsResponse,
+  type TransientRetryStateSnapshotEntry,
 } from '@canopy/desktop-shared/types';
 import type {
   CoreChatActiveSession,
+  CoreChatTransientRetryEntry,
   CanopyInstructionHandlerMap,
   CanopyQueryHandlerMap,
 } from '@canopy/protocol/canopy-core';
@@ -28,6 +31,7 @@ import {
   daemonOnly,
   type DaemonChatSessionOpener,
 } from './daemon-chat-session';
+import { isAgentProviderType } from './agent-provider-type';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 /**
@@ -182,6 +186,91 @@ export async function readDaemonChatSessionContextUsage(
     options,
     wire(target),
   );
+}
+
+// A renderer can hydrate without the legacy push ever seeing an active
+// patch. Each chat keeps the newest live entry any snapshot read gave it
+// until the relay takes it on that chat's next patch or tab removal.
+const hydratedRetries = new Map<
+  string,
+  TransientRetryStateSnapshotEntry['data']
+>();
+export function takeHydratedRetry(
+  key: string,
+): TransientRetryStateSnapshotEntry['data'] | undefined {
+  const data = hydratedRetries.get(key);
+  hydratedRetries.delete(key);
+  return data;
+}
+
+/**
+ * `chat:transient-retry-get-snapshot` under the daemon route; null in
+ * process. Daemon-hosted turns' retries live in the daemon's scheduler
+ * (CAN-9908), so the renderer hydrates its retry banners from there.
+ */
+export async function readDaemonChatTransientRetrySnapshot(
+  options: ChatSessionsRouteOptions = {},
+): Promise<TransientRetryStateSnapshotEntry[] | null> {
+  const found = await viaDaemon<{ entries: CoreChatTransientRetryEntry[] }>(
+    'core.chat.transientRetry.snapshot.get',
+    options,
+    {},
+  );
+  if (!found) return null;
+  // Every window reads the same daemon snapshot. A chat's entry is replaced
+  // by a newer live state and otherwise kept, so one window's read never
+  // drops the shown banner another window still has to clear.
+  return found.entries.flatMap(({ projectId, worktreeId, chatId, state }) => {
+    const { provider } = state;
+    if (!isAgentProviderType(provider)) return [];
+    const data: TransientRetryStateSnapshotEntry['data'] = {
+      type: TRANSIENT_RETRY_STATE_EVENT_TYPE,
+      ...state,
+      provider,
+    };
+    if (data.active)
+      hydratedRetries.set(
+        JSON.stringify([projectId, worktreeId, chatId]),
+        data,
+      );
+    return [{ projectId, worktreeId, chatId, data }];
+  });
+}
+
+/**
+ * `chat:transient-retry-cancel` under the daemon route: the daemon ends the
+ * chat's retry (`banner-dismiss`). Null in process.
+ */
+export async function cancelDaemonChatTransientRetry(
+  target: Target,
+  options: ChatSessionsRouteOptions = {},
+): Promise<{ cancelled: boolean } | null> {
+  return viaDaemon<{ cancelled: boolean }>(
+    'core.chat.transientRetry.cancel',
+    options,
+    wire(target),
+  );
+}
+
+/**
+ * Stop only a daemon-launched retry. The ordinary banner cancel never
+ * includes this arm, even if its IPC argument has extra properties.
+ */
+export async function stopDaemonChatRetry(
+  target: Target & { readonly expectedUserMessageId?: string },
+  options: ChatSessionsRouteOptions = {},
+): Promise<boolean> {
+  const { expectedUserMessageId } = target;
+  const reply = await viaDaemon<{ cancelled: boolean }>(
+    'core.chat.transientRetry.cancel',
+    options,
+    {
+      ...wire(target),
+      stop:
+        expectedUserMessageId === undefined ? {} : { expectedUserMessageId },
+    },
+  );
+  return reply?.cancelled === true;
 }
 
 /** Returns false when session destruction is routed in process. */

@@ -1,35 +1,6 @@
 import type { ComponentPropsWithRef, JSX } from 'react';
 import { ListRowFrame } from '../primitives/ListRow';
 
-export function SidebarAccountRowSurface({
-  tall,
-  ...props
-}: Omit<ComponentPropsWithRef<'div'>, 'className'> & {
-  readonly tall: boolean;
-}): JSX.Element {
-  return (
-    <ListRowFrame
-      as="div"
-      layout="sidebar-account"
-      state={tall ? 'account-tall' : 'account-default'}
-      {...props}
-    />
-  );
-}
-
-export function SidebarModeToggleFrame({
-  active,
-  className,
-  ...props
-}: ComponentPropsWithRef<'span'> & { readonly active: boolean }): JSX.Element {
-  return (
-    <span
-      {...props}
-      className={`inline-flex rounded-md ${active ? 'bg-subtle' : ''} ${className ?? ''}`}
-    />
-  );
-}
-
 export function SidebarActivityRowSurface(
   props: Omit<ComponentPropsWithRef<'div'>, 'className'>,
 ): JSX.Element {

@@ -10,12 +10,16 @@ import {
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
 import { refusingExecutionSecretSource } from '@canopy/core-runtime/node/execution-secrets';
-import { pipelineLaunchRefusedError } from '@canopy/core-runtime/node/pipeline';
+import {
+  pipelineLaunchRefusedError,
+  pipelineServiceLoginRefusedError,
+} from '@canopy/core-runtime/node/pipeline';
 import {
   PIPELINE_HOST_CONTROL_DEFINITIONS,
   PIPELINE_HOST_DEFINITIONS,
   createPipelineHostModule,
   prepareNativePipelineSurvival,
+  type GatewayPipelineOwnerPorts,
   type ManagedPipelineOwnerPorts,
   type PipelineHostLaunch,
   type PipelineHostModuleOptions,
@@ -29,6 +33,7 @@ import type {
 import { DAEMON_PIPELINE_HOST_ENTRY } from '@canopy/core-platform/execution-host/daemon-payload';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type {
+  CanopyAgentCustodyMode,
   CanopyHostExecution,
   CanopyWorkspaceScope,
   WorkerPipelineExecutionStartParams,
@@ -50,7 +55,10 @@ import {
 } from './execution';
 import type { StructuredHelperService } from '@canopy/core-runtime/node/agent/helpers';
 import type { PreferencesData } from '@canopy/protocol/preferences';
-import { WorkerPipelineAdvisorRunParamsSchema } from '@canopy/protocol/canopy-core';
+import {
+  WORKER_PIPELINE_EXECUTION_START_SCHEMA_REVISIONS,
+  WorkerPipelineAdvisorRunParamsSchema,
+} from '@canopy/protocol/canopy-core';
 import {
   DAEMON_PIPELINE_ADVISOR_DEFINITIONS,
   createDaemonPipelineAdvisor,
@@ -186,8 +194,15 @@ export interface DaemonPipelineOptions {
   readonly shutdown?: () => Promise<void>;
   /** Resolves the selected scope and its trusted owner on every request. */
   readonly resolveScope: FilesystemScopeResolver;
+  /** Whose login model steps run on; only `desktop` runs them (CAN-10760). */
+  readonly agentCustody: CanopyAgentCustodyMode;
   /** The daemon's canonical data root. */
   readonly dataRoot: string;
+  /**
+   * The secure data root the daemon's vault key owner uses (CAN-10781). The
+   * pipeline host's Codex sandbox denies the key folder under exactly it.
+   */
+  readonly secureDataRoot: string;
   /** The daemon's brand, for its Claude binary override prefix (CAN-9912). */
   readonly brandId?: string;
   /** The daemon's own command; the pipeline host's Codex MCP launcher (CAN-5095 D18). */
@@ -225,6 +240,12 @@ export interface DaemonPipelineOptions {
    */
   readonly managed?: ManagedPipelineOwnerPorts;
   /**
+   * The daemon's AI gateway ports (CAN-10602), composed whether or not a
+   * Cloud account is: AI gateway launches are admitted only from them, and
+   * refuse while custody isn't served. Absent, those runs pause at quit.
+   */
+  readonly gateway?: GatewayPipelineOwnerPorts;
+  /**
    * The helper host Workflow Advisor turns run on, read at each turn
    * (CAN-9910 run-advisor). Its routes keep proxy, gateway and AI Credits
    * models unavailable (CAN-9909 QR-4). Absent, the advisor is not served.
@@ -246,8 +267,16 @@ async function resolveLaunch(
   execution: CanopyHostExecution & { pipelineLaunch: WorkerPipelineHostLaunch },
 ): Promise<PipelineHostLaunch> {
   const { workspaceId, worktreeId } = params;
-  const dataRoot = await verifiedPipelineRoot(options.dataRoot);
   const launch = execution.pipelineLaunch;
+  // Model steps get none of a chat turn's limits on the service's own login.
+  // The host runs no model step, its children's included, without these
+  // binaries, and Resume and Retry reuse a launch this let through.
+  if (
+    launch.providerBinaries !== undefined &&
+    options.agentCustody !== 'desktop'
+  )
+    throw pipelineServiceLoginRefusedError();
+  const dataRoot = await verifiedPipelineRoot(options.dataRoot);
   // A worktree run is admitted in its worktree, a directory run only in its
   // cowork folder, a global run in the data root (CAN-9910 P1-G1).
   let worktree = dataRoot;
@@ -401,6 +430,7 @@ export function createDaemonPipelineModule(
       ),
     configure: {
       dataRoot: options.dataRoot,
+      secureDataRoot: options.secureDataRoot,
       codexMcpLauncher: options.codexMcpLauncher,
       platform: hostOperatingSystem(),
     },
@@ -408,8 +438,21 @@ export function createDaemonPipelineModule(
       resolveLaunch(options, params, execution),
     // Selected in code only for positively closed native launches. All other
     // owner-bound runs retain the existing app_shutdown checkpoint path.
-    prepareOwnerRun: (identity, start, signal) =>
-      prepareNativePipelineSurvival(
+    prepareOwnerRun: (identity, start, signal) => {
+      // The pause explains the account or gateway blocker, not a setup failure.
+      const onBlockers = (
+        blockers: readonly NonNullable<
+          WorkerPipelineHostLaunch['nativeRouteBlockers']
+        >[number][],
+      ): void => {
+        start.launch.nativeRouteBlockers = [
+          ...new Set([
+            ...(start.launch.nativeRouteBlockers ?? []),
+            ...blockers,
+          ]),
+        ];
+      };
+      return prepareNativePipelineSurvival(
         identity,
         start,
         options.dataRoot,
@@ -418,18 +461,7 @@ export function createDaemonPipelineModule(
         (reason): void => {
           start.launch.nativeSetupFailure = reason;
         },
-        options.managed && {
-          ...options.managed,
-          // The pause explains the account blocker, not a setup failure.
-          onBlockers: (blockers): void => {
-            start.launch.nativeRouteBlockers = [
-              ...new Set([
-                ...(start.launch.nativeRouteBlockers ?? []),
-                ...blockers,
-              ]),
-            ];
-          },
-        },
+        options.managed && { ...options.managed, onBlockers },
         (home, configDir, bootstrapSignal) =>
           bootstrapClaudePipelineProfile(
             home,
@@ -438,10 +470,12 @@ export function createDaemonPipelineModule(
             process.env,
             options.brandId,
           ),
+        options.gateway && { ...options.gateway, onBlockers },
       ).catch(() => {
         start.launch.nativeSetupFailure ??= 'daemon-validation';
         return undefined;
-      }),
+      });
+    },
     holdExecution: (executionId): (() => void) => {
       const releaseHold =
         options.obligations.current?.hold('pipeline execution') ??
@@ -488,7 +522,15 @@ export function createDaemonPipelineModule(
       await options.shutdown?.();
     },
   }).module;
-  return advisor ? withPipelineAdvisor(module, advisor) : module;
+  // Revision 2 of the start admits launch gateway observations (CAN-10602).
+  const served: RuntimeModule = {
+    ...module,
+    schemaRevisions: {
+      ...module.schemaRevisions,
+      ...WORKER_PIPELINE_EXECUTION_START_SCHEMA_REVISIONS,
+    },
+  };
+  return advisor ? withPipelineAdvisor(served, advisor) : served;
 }
 
 /** Adds `worker.pipeline.advisor.run` to the daemon's pipelines module. */

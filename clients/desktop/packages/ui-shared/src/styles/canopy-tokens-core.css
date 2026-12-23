@@ -1614,6 +1614,18 @@ body {
 }
 
 /* Focus visible styles */
+
+/* The default for every button and link, so one without `focus-ring` never
+ * falls back to the browser's own ring. `:where()` and `base` keep it under
+ * every class: `outline-none`, `focus-ring-inset` and a surface's own focus
+ * style still win. Fields are left out; they show focus as a halo. */
+@layer base {
+  :where(a[href], button, summary, [role='button']):focus-visible {
+    outline: 2px solid var(--line-focus);
+    outline-offset: 2px;
+  }
+}
+
 .focus-ring {
   outline: none;
 }
@@ -1624,7 +1636,7 @@ body {
 }
 
 /* An invalid dropdown (a `combobox` trigger or a native `select`) draws its
- * focus with the destructive field halo (`DROPDOWN_INVALID_CLASS`), so the
+ * focus with the destructive field halo (`FIELD_INVALID_CLASS`), so the
  * accent outline stays off: one colour family. Any other invalid element
  * keeps the outline, since it may have no halo of its own. Unlayered like the
  * rule above, which a utility cannot override. */
@@ -1813,11 +1825,30 @@ body {
   outline-offset: -2px;
 }
 
+/* The same, for every control in a box that clips at their edges: put it on
+ * the box (a list in a scroller, a card, a tab strip) so a control added later
+ * cannot lose part of its ring. `:where()` keeps a control's own ring rule on
+ * top. */
+:where(.focus-rings-inset)
+  :is(
+    .focus-ring,
+    a[href],
+    button,
+    summary,
+    [role='button'],
+    [tabindex='0']
+  ):focus-visible {
+  outline-offset: -2px;
+}
+
 /* An inset ring drawn on an accent fill (a primary SplitButton's halves),
  * where the accent-coloured ring would vanish: it takes the fill's own ink.
+ * It sits 2px in from the edge: at the very edge it would merge with a page of
+ * the same colour and read as a smaller button.
  * Use with `focus-ring focus-ring-inset`. */
 .focus-ring-on-accent:focus-visible {
   outline-color: var(--fg-emphasis);
+  outline-offset: -4px;
 }
 
 /* The ring around a row, for a toggle whose `::before` stretches its hit area
@@ -1833,7 +1864,8 @@ body {
 }
 
 /* Stretched targets in a scroll viewport keep the same ring inside the row. */
-.focus-ring-stretched.focus-ring-inset:focus-visible::before {
+.focus-ring-stretched.focus-ring-inset:focus-visible::before,
+.focus-rings-inset .focus-ring-stretched:focus-visible::before {
   outline-offset: -2px;
 }
 
@@ -1932,6 +1964,22 @@ body {
     > [data-overlay-scroll-content]:empty
 ) {
   display: none;
+}
+
+/* Only the menu body knows the final row order. A divider at the start of
+ * a nested group can separate it from rows outside that group. */
+:is(
+    [role='menu'],
+    [role='listbox'],
+    .canopy-floating-menu,
+    [data-floating-menu-scroll-viewport] > [data-overlay-scroll-content]
+  )
+  > [data-menu-divider] {
+  &:not(:not([hidden], .hidden, [data-menu-divider]) ~ *),
+  &:not(:has(~ :not([hidden], .hidden, [data-menu-divider]))),
+  &:not([hidden], .hidden) + [data-menu-divider] {
+    display: none;
+  }
 }
 
 .canopy-floating-menu-content {

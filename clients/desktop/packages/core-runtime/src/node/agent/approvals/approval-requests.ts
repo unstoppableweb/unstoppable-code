@@ -70,6 +70,12 @@ export interface OpenApprovalRequest<TPresentation> {
   port: ApprovalClientPort<TPresentation>;
   /** The caller's deadline in ms; null or <= 0 for none. */
   timeoutMs: number | null;
+  /**
+   * Holds the request while no client can see it, until one attaches and
+   * answers or the deadline expires it. Only with a deadline; without one, or
+   * by default, a request no client can see fails at once (CAN-4128).
+   */
+  holdWithoutClient?: boolean;
   /** Re-runs policy for this request under the current revision. */
   revalidate(): Promise<ApprovalRevalidation>;
   /** If supplied, used as the request ID instead of generating one. */
@@ -254,7 +260,12 @@ export class CoreApprovalRequests<TPresentation> {
         scope: request.scope,
         sessionKey: request.owner,
         ...(request.timeoutMs !== null && request.timeoutMs > 0
-          ? { timeoutMs: request.timeoutMs }
+          ? {
+              timeoutMs: request.timeoutMs,
+              ...(request.holdWithoutClient === true
+                ? { noClientMode: 'wait' as const }
+                : {}),
+            }
           : {}),
       }).settled;
     } catch (error) {

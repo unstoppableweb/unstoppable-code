@@ -39,8 +39,6 @@ export function SidebarSelectionHeaderActions({
         icon={ListChecks}
         aria-label={allSelected ? 'Select none' : 'Select all'}
         aria-pressed={allSelected}
-        tone="section"
-        hoverSurface
         onClick={onToggleAll}
       />
       <Button
@@ -96,9 +94,14 @@ export function SidebarSelectionToolbar({
   const displayedItems = visible ? items : lastItems;
   const pin = displayedItems.find((item) => item.key === 'bulk-pin');
   const archive = displayedItems.find((item) => item.key === 'bulk-archive');
-  const more = displayedItems.filter(
-    (item) => item !== pin && item !== archive,
-  );
+  // With Archive on the toolbar, Delete starts the removal group in More.
+  const more = displayedItems
+    .filter((item) => item !== pin && item !== archive)
+    .map((item, index) => ({
+      ...item,
+      separatorBefore:
+        index > 0 && (item.separatorBefore || item.key === 'bulk-delete'),
+    }));
   return (
     <div
       ref={presence}
@@ -128,7 +131,6 @@ export function SidebarSelectionToolbar({
               tooltipLabel={moreOpen ? '' : 'More actions'}
               aria-haspopup="menu"
               aria-expanded={moreOpen}
-              tone="secondary"
               coarsePointerTarget
               onClick={(): void => setMoreOpen((open) => !open)}
             />
@@ -137,7 +139,6 @@ export function SidebarSelectionToolbar({
             <RailIconButton
               icon={PinIcon}
               aria-label={pin.label}
-              tone="secondary"
               coarsePointerTarget
               disabled={pin.disabled}
               onClick={(): void => pin.onSelect?.()}
@@ -147,7 +148,6 @@ export function SidebarSelectionToolbar({
             <RailIconButton
               icon={ArchiveIcon}
               aria-label={archive.label}
-              tone="secondary"
               coarsePointerTarget
               disabled={archive.disabled}
               onClick={(): void => archive.onSelect?.()}
@@ -156,7 +156,6 @@ export function SidebarSelectionToolbar({
           <RailIconButton
             icon={CloseIcon}
             aria-label="Cancel selection"
-            tone="secondary"
             coarsePointerTarget
             onClick={onCancel}
           />

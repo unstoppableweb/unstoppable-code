@@ -1,5 +1,11 @@
-import type { AgentProviderType } from '@canopy/desktop-shared/types';
+import {
+  isRefusedBeforeStartEventData,
+  NO_BILLING_SOURCE_ERROR_CODE,
+  type AgentProviderType,
+  type StaleSessionInfo,
+} from '@canopy/desktop-shared/types';
 import { STALE_SESSION_DETECTION_THRESHOLD_MS } from './constants';
+import type { ChatTab } from './types';
 
 /**
  * Providers whose runtime reopens or rebuilds a lost session itself, so a
@@ -28,6 +34,55 @@ export function providerRecoversLostSessions(
   );
 }
 
+/**
+ * Error codes main emits when it refuses a turn before the provider starts
+ * (CAN-10865). The saved session was never touched, so such a refusal says
+ * nothing about whether it can be resumed. An allow-list: a refusal without
+ * one of these codes, or the session's refused-before-start stamp
+ * (CAN-10866), still reads as a possible expiry.
+ */
+const REFUSED_BEFORE_START_ERROR_CODES: ReadonlySet<string> = new Set([
+  NO_BILLING_SOURCE_ERROR_CODE,
+]);
+
+/** Whether a terminal event is a refusal issued before the provider started. */
+export function isRefusedBeforeStartErrorData(
+  data: Readonly<Record<string, unknown>>,
+): boolean {
+  return (
+    isRefusedBeforeStartEventData(data) ||
+    (data.type === 'error' &&
+      typeof data.error_code === 'string' &&
+      REFUSED_BEFORE_START_ERROR_CODES.has(data.error_code))
+  );
+}
+
+/**
+ * The tab change for a session judged expired. An ordinary chat is retired:
+ * read-only, with "Start new session". A Primary chat is persistent and is
+ * never retired (CAN-10866): it drops the saved resume ID and stays writable,
+ * so its next send starts a fresh provider session in the same chat, with the
+ * transcript kept. The caller also clears the ID in main's canonical tab.
+ */
+export function staleSessionTabPatch(
+  tab: Pick<ChatTab, 'role' | 'sdkSessionId'>,
+  info: StaleSessionInfo,
+): Partial<ChatTab> {
+  const cleared = {
+    sdkSessionId: undefined,
+    claudeForkSessionOnNextSend: undefined,
+    lastTurnWasResumeAttempt: undefined,
+    cancelRequestedByUser: undefined,
+  };
+  if (tab.role === 'primary') return cleared;
+  return {
+    ...cleared,
+    staleSessionDetected: info,
+    staleSessionResumeId: tab.sdkSessionId,
+    readOnly: true,
+  };
+}
+
 export interface StaleSessionResumeSignal {
   isTerminal: boolean;
   isCancellationTerminal: boolean;
@@ -42,6 +97,8 @@ export interface StaleSessionResumeSignal {
   hasExplicitExpirySignal: boolean;
   /** Read only when every cheaper check passes; this walks the transcript. */
   lastTurnDurationMs: () => number | null | undefined;
+  /** The terminal is a refusal before the provider started. */
+  refusedBeforeStart: boolean;
 }
 
 /**
@@ -54,6 +111,8 @@ export function shouldDetectStaleSessionResume(
   return (
     signal.isTerminal &&
     !signal.isCancellationTerminal &&
+    // Refused before any work started: the session is as resumable as before.
+    !signal.refusedBeforeStart &&
     // Codex reports a missing rollout explicitly on its own send path.
     signal.provider !== 'codex' &&
     !providerRecoversLostSessions(signal.provider) &&

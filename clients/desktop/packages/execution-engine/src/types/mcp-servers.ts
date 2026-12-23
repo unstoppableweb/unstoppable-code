@@ -3,7 +3,7 @@ import type {
   InspectMcpRemovalRequest,
   InspectMcpRemovalResult,
   ForceMcpRemovalRequest,
-  ForceMcpRemovalResult,
+  ForceMcpRemovalWindowResult,
 } from '@canopy/protocol/mcp-removal';
 import type {
   AccountMcpClientSetup,
@@ -750,7 +750,9 @@ export interface McpServersAPI {
   inspectRemoval(
     request: InspectMcpRemovalRequest,
   ): Promise<InspectMcpRemovalResult>;
-  forceRemoval(request: ForceMcpRemovalRequest): Promise<ForceMcpRemovalResult>;
+  forceRemoval(
+    request: ForceMcpRemovalRequest,
+  ): Promise<ForceMcpRemovalWindowResult>;
   startAccountConnection(
     request: StartAccountMcpConnectionRequest,
   ): Promise<StartAccountMcpConnectionResponse | AccountMcpConnectionFailure>;

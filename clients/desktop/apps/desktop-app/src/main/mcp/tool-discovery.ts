@@ -12,6 +12,7 @@ import { getMcpHttpProxyService } from './http-proxy-service';
 import {
   computeMcpAccountConnectionRevision,
   computeMcpToolsSourceFingerprint,
+  withoutLegacyMcpToolsCacheEntries,
 } from '@canopy/core-runtime/node/catalog';
 import { readFile } from 'node:fs/promises';
 import type { LookupAddress } from 'node:dns';
@@ -197,7 +198,11 @@ export async function writeMcpToolsCacheEntry(
   if (isUncachedSource(entry.sourceFingerprint)) return;
   const mutation = toolsCacheMutationQueue.then(() =>
     withMcpToolsCacheLock(async () => {
-      const cache = await readMcpToolsCache();
+      const read = await readMcpToolsCache();
+      const cache: McpServerToolsCacheFile = {
+        version: 1,
+        entries: withoutLegacyMcpToolsCacheEntries(read.entries),
+      };
       cache.entries[cacheKey(serverId, configId)] = {
         tools: [...entry.tools],
         discoveredAt: entry.discoveredAt,
@@ -241,7 +246,7 @@ export async function getMcpToolsCacheEntry(
   };
 }
 
-/** Stable hash of every server/config field that can affect tools/list. */
+/** The tools source fingerprint; see `computeMcpToolsSourceFingerprint`. */
 export async function mcpToolsSourceFingerprint(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,

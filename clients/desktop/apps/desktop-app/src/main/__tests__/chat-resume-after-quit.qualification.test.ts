@@ -10,6 +10,7 @@
  * `usage-limited-chats:resume` handler (IPC_CHANNELS.resumeUsageLimitedChats),
  * and the resume queue through dispatchResumeQueueEntry.
  */
+import { registerResumeQueueOutageSuite } from '../services/__tests__/resume-queue-service-outage-suite';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -30,6 +31,9 @@ import type * as PathsModule from '../lib/paths';
 import type * as QueueModule from '../services/resume-queue-service';
 import type * as QueueStorageModule from '../services/resume-queue-storage';
 import type { ChatStateServiceOptions } from '../services/chat-state-service';
+import type * as StorageModule from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
+import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 
 interface SentResume {
   userMessageId: string;
@@ -42,6 +46,12 @@ const mockChat: { tab: PersistedChatTab | undefined; sent: SentResume[] } = {
   sent: [],
 };
 let mockFailNextClear = false;
+/** CAN-9908: what reached the doubled daemon dispatcher's message send. */
+const mockDaemonSends: { params: unknown; caller: unknown }[] = [];
+/** CAN-9908: what main's real daemon host send route threw, in order. */
+const mockRouteRefusals: unknown[] = [];
+/** CAN-9908: whether the host send's caller has its canonical runtime. */
+const mockHostRuntime = { composed: true };
 
 /** Overrides a few exports and reads every other one lazily, for import cycles. */
 function mockPartially(
@@ -104,50 +114,57 @@ jest.mock('../lib/chat-usage-limit-cleanup', () => ({
   clearPersistedUsageLimitBanner: (): Promise<void> => Promise.resolve(),
 }));
 
+/**
+ * The chat's resume send: under the daemon chat route core-daemon takes it
+ * (CAN-9908, `setDaemonHostChatSend`); on in-process rows main's
+ * `sendWorktreeChatMessage` does. Either way the chat records it once.
+ */
+function mockRecordResumeSend(request: {
+  worktreeId: string;
+  chatId: string;
+  text: string;
+  userMessageId: string;
+  autoResume?: PersistedChatMessage['autoResume'];
+}): Promise<{ ok: true; chatId: string }> {
+  const tab = mockChat.tab;
+  if (!tab) throw new Error('No chat to send to.');
+  mockChat.sent.push({
+    userMessageId: request.userMessageId,
+    text: request.text,
+    worktreeId: request.worktreeId,
+  });
+  const anchor = request.autoResume?.resumesUserMessageId;
+  mockChat.tab = {
+    ...tab,
+    messages: [
+      ...tab.messages,
+      {
+        id: request.userMessageId,
+        role: 'user',
+        timestamp: Date.now(),
+        userMessageSource: 'auto_resume',
+        ...(request.autoResume ? { autoResume: request.autoResume } : {}),
+        blocks: [{ type: 'text', text: request.text }],
+      },
+    ],
+    lastAcceptedUserMessageId: request.userMessageId,
+    interruptedTurns: anchor
+      ? {
+          ...tab.interruptedTurns,
+          [anchor]: {
+            ...tab.interruptedTurns?.[anchor],
+            resumedBy: request.userMessageId,
+          },
+        }
+      : tab.interruptedTurns,
+  };
+  return Promise.resolve({ ok: true, chatId: request.chatId });
+}
+
 jest.mock('../services/chat-service', () =>
   mockPartially('../services/chat-service', {
     buildExistingTabDispatchOptions: (): Promise<object> => Promise.resolve({}),
-    sendWorktreeChatMessage: (request: {
-      worktreeId: string;
-      chatId: string;
-      text: string;
-      userMessageId: string;
-      autoResume?: PersistedChatMessage['autoResume'];
-    }): Promise<{ ok: true; chatId: string }> => {
-      const tab = mockChat.tab;
-      if (!tab) throw new Error('No chat to send to.');
-      mockChat.sent.push({
-        userMessageId: request.userMessageId,
-        text: request.text,
-        worktreeId: request.worktreeId,
-      });
-      const anchor = request.autoResume?.resumesUserMessageId;
-      mockChat.tab = {
-        ...tab,
-        messages: [
-          ...tab.messages,
-          {
-            id: request.userMessageId,
-            role: 'user',
-            timestamp: Date.now(),
-            userMessageSource: 'auto_resume',
-            ...(request.autoResume ? { autoResume: request.autoResume } : {}),
-            blocks: [{ type: 'text', text: request.text }],
-          },
-        ],
-        lastAcceptedUserMessageId: request.userMessageId,
-        interruptedTurns: anchor
-          ? {
-              ...tab.interruptedTurns,
-              [anchor]: {
-                ...tab.interruptedTurns?.[anchor],
-                resumedBy: request.userMessageId,
-              },
-            }
-          : tab.interruptedTurns,
-      };
-      return Promise.resolve({ ok: true, chatId: request.chatId });
-    },
+    sendWorktreeChatMessage: mockRecordResumeSend,
   }),
 );
 
@@ -181,6 +198,9 @@ beforeEach(async () => {
   process.env.CANOPY_DATA_DIR = root;
   resetResolvedCanopyDataDirForTests();
   mockChat.sent = [];
+  mockDaemonSends.length = 0;
+  mockRouteRefusals.length = 0;
+  mockHostRuntime.composed = true;
   mockFailNextClear = false;
   mockChat.tab = {
     id: 'chat-1',
@@ -216,10 +236,91 @@ interface App {
 }
 
 /** One app process with its own session, queue and registry module state. */
-async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
+async function inProcess<T>(
+  run: (app: App) => Promise<T>,
+  /**
+   * CAN-6995: compose main as a host that keeps chats in process (the two
+   * chat writer rows unlisted, as the host authorization golden names them),
+   * or as one whose chats core-daemon hosts (every agent host namespace the
+   * daemon's), whatever the compiled rows say. A process whose case reads no
+   * chat route names neither. The usage-limit rows stay the daemon's.
+   */
+  options: { inProcessChats?: true; daemonChats?: true } = {},
+): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
+    const namesRows = options.inProcessChats || options.daemonChats;
+    if (namesRows)
+      jest.doMock('@canopy/core-runtime/storage', () => {
+        const actual = jest.requireActual<typeof StorageModule>(
+          '@canopy/core-runtime/storage',
+        );
+        // Lazy: the hosting module reads these rows while it loads.
+        let rows: readonly StorageOwnershipRow[] | undefined;
+        return {
+          __esModule: true,
+          ...actual,
+          get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
+            if (!rows) {
+              const hosting = jest.requireActual<typeof HostingModule>(
+                '@canopy/core-runtime/node/agent/hosting',
+              );
+              const replaced: ReadonlySet<string> = new Set(
+                options.daemonChats
+                  ? hosting.AGENT_HOST_NAMESPACES
+                  : hosting.CHAT_STORAGE_WRITER_NAMESPACES,
+              );
+              rows = [
+                ...actual.STORAGE_OWNERSHIP.filter(
+                  (row) => !replaced.has(row.id),
+                ),
+                ...(options.daemonChats
+                  ? hosting.AGENT_HOST_NAMESPACES.map(
+                      (id): StorageOwnershipRow => ({
+                        id,
+                        transitionOwner: 'daemon',
+                        currentWriters: ['daemon'],
+                        schemaVersion: 1,
+                        backupPolicy: 'required_before_flip',
+                      }),
+                    )
+                  : []),
+              ];
+            }
+            return rows;
+          },
+        };
+      });
     const paths = await import('../lib/paths');
+    // CAN-9908: under the daemon chat route a Resume's send goes to core-daemon
+    // through main's real host send composition; only the daemon dispatcher
+    // is doubled, and it records every instruction that reaches it.
+    if (options.daemonChats) {
+      const { createDaemonHostChatSend } =
+        await import('../canopy-runtime/daemon-host-chat-send');
+      const hostSend = createDaemonHostChatSend({
+        hasRuntime: () => mockHostRuntime.composed,
+        send: (params, sendOptions) => {
+          mockDaemonSends.push({ params, caller: sendOptions.caller });
+          return Promise.reject(new Error('No daemon in this golden.'));
+        },
+        findWorkerRoot: () => Promise.resolve({ id: 'root' }),
+        resolveCwd: () => '/unused',
+        approvalRevision: () => 0,
+      });
+      // Records what the real route threw, so a case can tell its refusal
+      // (the writer check or the wire-field gate) from main's own pre-check.
+      (await import('../services/chat-service')).setDaemonHostChatSend(
+        async (request, feature, initiator) => {
+          try {
+            return await hostSend(request, feature, initiator);
+          } catch (error) {
+            mockRouteRefusals.push(error);
+            throw error;
+          }
+        },
+      );
+    }
     // Fresh modules have no row source; main installs one at startup.
     const uninstallRowSource = paths.installDesktopWorktreeRowSource();
     try {
@@ -236,6 +337,7 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
       };
     } finally {
       uninstallRowSource();
+      if (namesRows) jest.dontMock('@canopy/core-runtime/storage');
     }
   });
   if (!outcome) throw new Error('The app process returned no result.');
@@ -302,7 +404,7 @@ it('CAN-7225 a clean quit records the interrupted turn, and a repeat Resume afte
     }
     expect(mockChat.sent).toHaveLength(1);
     expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-  });
+  }, IN_PROCESS_CHATS);
 });
 
 it('CAN-10390 a clean quit notes every chat whose turn was running, not only a Bot project’s, for the restart Continue', async () => {
@@ -330,7 +432,7 @@ it('CAN-7225 a resumed turn interrupted by a later quit replaces the stored entr
     const [sent] = mockChat.sent;
     if (!sent) throw new Error('The first Resume sent nothing.');
     return sent.userMessageId;
-  });
+  }, IN_PROCESS_CHATS);
   // The resumed turn is running when the next quit interrupts it.
   mockChat.tab = {
     ...mockChat.tab,
@@ -388,7 +490,7 @@ it('CAN-7225 a resumed turn interrupted by a later quit replaces the stored entr
     ).toEqual({ resumedCount: 1, failedTargets: [] });
     expect(mockChat.sent).toHaveLength(2);
     expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-  });
+  }, IN_PROCESS_CHATS);
 });
 
 it('CAN-7225 auto-resume through the resume queue after a clean quit and a manual Resume sends once and ends resumed, not failed', async () => {
@@ -428,7 +530,7 @@ it('CAN-7225 auto-resume through the resume queue after a clean quit and a manua
     expect(service.snapshot().entries[0]?.error).toBeUndefined();
     expect(mockChat.sent).toHaveLength(1);
     expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-  });
+  }, IN_PROCESS_CHATS);
 });
 
 function shutdownEntry(
@@ -656,7 +758,7 @@ it('CAN-7225 a stale shutdown entry without its turn gives way to a later turn r
     expect(service.snapshot().entries[0]?.error).toBeUndefined();
     expect(mockChat.sent).toHaveLength(1);
     expect(await registry.readUsageLimitedChats(true)).toEqual([other]);
-  });
+  }, IN_PROCESS_CHATS);
 });
 
 /**
@@ -711,6 +813,9 @@ async function resumeEveryWay(
 }
 
 const RELAUNCHED_AT = 1_786_104_000_000;
+const IN_PROCESS_CHATS = { inProcessChats: true } as const;
+/** CAN-9908: core-daemon hosts chats, so the daemon chat route is selected. */
+const DAEMON_CHATS = { daemonChats: true } as const;
 
 /** Inert host callbacks: nothing dispatches, authorizes or launches. */
 function inertHost(): Omit<ChatStateServiceOptions, 'repository'> {
@@ -784,7 +889,7 @@ async function relaunchWithRunningTurn(startedAt: number): Promise<void> {
       { source: 'provider' },
     );
     await repository.drainAll();
-  });
+  }, IN_PROCESS_CHATS);
   await inProcess(async () => {
     const chatState = await import('../services/chat-state-service');
     const app = new chatState.ChatStateService(inertHost());
@@ -794,7 +899,7 @@ async function relaunchWithRunningTurn(startedAt: number): Promise<void> {
     } finally {
       await app.drain();
     }
-  });
+  }, IN_PROCESS_CHATS);
 }
 
 it('CAN-7225 a terminal quit then relaunch reconciliation: the turn running at the quit merges into the stored entry, its queued resume stays valid and it resumes once; a turn started after it replaces the entry and resumes once', async () => {
@@ -859,7 +964,7 @@ it('CAN-7225 a terminal quit then relaunch reconciliation: the turn running at t
       expect(entries[0]?.error).toBeUndefined();
       expect(mockChat.sent).toHaveLength(1);
       expect(await app.registry.readUsageLimitedChats(true)).toEqual([]);
-    });
+    }, IN_PROCESS_CHATS);
   }
 });
 
@@ -912,7 +1017,7 @@ it('CAN-7225 a stored shutdown entry and a later turn never send twice, whatever
         String(stale.detectedAt),
         String(recorded?.detectedAt),
       ]);
-    });
+    }, IN_PROCESS_CHATS);
     expect(mockChat.sent.length).toBeLessThanOrEqual(1);
     // No interrupted turn's prompt is ever sent again.
     const texts = mockChat.sent.map((sent) => sent.text);
@@ -1014,5 +1119,340 @@ it('CAN-7153 a shutdown entry saved under the old name of a worktree gives way t
       expect.objectContaining({ worktreeId: LEGACY_UUID }),
     ]);
     expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-  });
+  }, IN_PROCESS_CHATS);
 });
+
+const refusedFor = (reason: string): object => ({
+  payload: { kind: 'capability_unavailable', details: { reason } },
+});
+
+it('CAN-9908 under the daemon chat route a manual Resume of a recorded interruption is refused typed by main’s pre-check, never the route: nothing reaches the daemon or runs in main', async () => {
+  const recorded = await quitWithRunningTurn();
+
+  await inProcess(async ({ resume, registry }) => {
+    const { daemonHostChatCaller } =
+      await import('../canopy-runtime/daemon-host-chat-send');
+    const { isDaemonRoutableChatWriteCaller } =
+      await import('../canopy-runtime/daemon-routable-caller');
+    // A Resume writes as its own main feature caller, which the route's
+    // writer check admits.
+    expect(daemonHostChatCaller('usage-resume')).toMatchObject({
+      clientInstanceId: 'desktop-main:usage-resume',
+      interfaceKind: 'desktop',
+    });
+    expect(
+      isDaemonRoutableChatWriteCaller(daemonHostChatCaller('usage-resume')),
+    ).toBe(true);
+
+    const manual = await resume.handleResumeUsageLimitedChats(
+      { targets: [target] },
+      () => null,
+    );
+    expect(manual).toEqual({
+      resumedCount: 0,
+      failedTargets: [target],
+      heldTargets: [target],
+    });
+    // Every Resume of a recorded interruption has its durable message id,
+    // whose registry flag has no daemon form, so main refuses it before the
+    // route: the route threw nothing. The route's own refusals are below.
+    expect(mockRouteRefusals).toEqual([]);
+    expect(mockDaemonSends).toEqual([]);
+    expect(mockChat.sent).toEqual([]);
+    expect(await registry.readUsageLimitedChats(true)).toEqual([recorded]);
+  }, DAEMON_CHATS);
+});
+
+it('CAN-9908 main’s real daemon host send reaches the daemon as the named feature caller for a wire-only send, and its writer check refuses a caller without the runtime', async () => {
+  await inProcess(async () => {
+    const chat = await import('../services/chat-service');
+    const wireOnly = {
+      ...target,
+      userMessageId: 'wire-only',
+      text: 'Continue',
+    };
+    await expect(
+      chat.sendHostChatThroughDaemon(wireOnly, 'usage-resume', 'local'),
+    ).rejects.toThrow('No daemon in this golden.');
+    expect(mockDaemonSends).toHaveLength(1);
+    expect(mockDaemonSends[0]?.params).toMatchObject({
+      chatId: target.chatId,
+      messageId: 'wire-only',
+      text: 'Continue',
+    });
+    expect(mockDaemonSends[0]?.caller).toMatchObject({
+      clientInstanceId: 'desktop-main:usage-resume',
+    });
+    // No canonical runtime, no caller: the route's writer check refuses
+    // before the daemon.
+    mockHostRuntime.composed = false;
+    await expect(
+      chat.sendHostChatThroughDaemon(
+        { ...wireOnly, userMessageId: 'no-caller' },
+        'usage-resume',
+        'local',
+      ),
+    ).rejects.toBeInstanceOf(Error);
+    expect(mockDaemonSends).toHaveLength(1);
+    expect(mockRouteRefusals).toHaveLength(2);
+  }, DAEMON_CHATS);
+});
+
+it('CAN-9908 a queued Resume is refused by main’s pre-check, stays waiting with its reason, is held for the process past the start spacing, and drops the reason once it settles', async () => {
+  const recorded = await quitWithRunningTurn();
+
+  await inProcess(async ({ resume, registry, queue, queueStorage }) => {
+    const storage = new queueStorage.ResumeQueueStorage();
+    let now = recorded.detectedAt;
+    let dispatches = 0;
+    const service = new queue.ResumeQueueService({
+      load: (): Promise<ResumeQueueSnapshot | null> => storage.load(),
+      save: (next): Promise<void> => storage.save(next),
+      dispatch: (entry: ResumeQueueEntry): Promise<'resumed' | 'skipped'> => {
+        dispatches += 1;
+        return resume.dispatchResumeQueueEntry(entry, () => null);
+      },
+      reconcile: (): Promise<{ status: 'waiting' }> =>
+        Promise.resolve({ status: 'waiting' }),
+      now: (): number => now,
+      changed: (): void => undefined,
+    });
+    await service.enqueue([
+      {
+        target: { kind: 'chat', ...target },
+        title: 'Running chat',
+        workspaceName: 'Workspace',
+        interruptionId: String(recorded.detectedAt),
+      },
+    ]);
+    await service.tick();
+    expect(dispatches).toBe(1);
+    expect(service.snapshot().entries).toEqual([
+      expect.objectContaining({
+        status: 'waiting',
+        error: 'This resume waits for the background service to accept it.',
+      }),
+    ]);
+    // A recorded Resume (its entry's durable message id) is refused by
+    // main's pre-check, before the route: the route threw nothing.
+    expect(mockRouteRefusals).toEqual([]);
+    // Past the start spacing another tick still does not dispatch it.
+    now += 60_000;
+    await service.tick();
+    expect(dispatches).toBe(1);
+    expect(service.snapshot().entries).toEqual([
+      expect.objectContaining({ status: 'waiting' }),
+    ]);
+    expect(mockDaemonSends).toEqual([]);
+    expect(mockChat.sent).toEqual([]);
+    expect(await registry.readUsageLimitedChats(true)).toEqual([recorded]);
+
+    // A later process that can resume it settles it without the old reason.
+    const later = new queue.ResumeQueueService({
+      load: (): Promise<ResumeQueueSnapshot | null> => storage.load(),
+      save: (next): Promise<void> => storage.save(next),
+      dispatch: (): Promise<'resumed'> => {
+        dispatches += 1;
+        return Promise.resolve('resumed');
+      },
+      reconcile: (): Promise<{ status: 'waiting' }> =>
+        Promise.resolve({ status: 'waiting' }),
+      now: (): number => now,
+      changed: (): void => undefined,
+    });
+    await later.tick();
+    expect(dispatches).toBe(2);
+    expect(later.snapshot().entries).toEqual([
+      expect.objectContaining({ status: 'resumed' }),
+    ]);
+    expect(later.snapshot().entries[0]?.error).toBeUndefined();
+  }, DAEMON_CHATS);
+});
+
+it('CAN-9908 under the daemon chat route a Resume with no recorded interruption reaches main’s real daemon host send, whose wire-field gate refuses it typed; the same Resume from another device is refused before the route', async () => {
+  await inProcess(async ({ resume }) => {
+    const unwired = {
+      resumedCount: 0,
+      failedTargets: [target],
+      heldTargets: [target],
+    };
+    await expect(
+      resume.handleResumeUsageLimitedChats({ targets: [target] }, () => null),
+    ).resolves.toEqual(unwired);
+    // The route itself refused it, after its writer check admitted the
+    // desktop-main:usage-resume caller: the wire-field gate, on the
+    // Resume's automation facts.
+    expect(mockRouteRefusals).toHaveLength(1);
+    expect(mockRouteRefusals[0]).toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: {
+          reason: 'host_send_untrusted',
+          operation: 'core.chat.message.send',
+        },
+      },
+    });
+    // A Remote Control click is a remote initiator, taken from the real
+    // sender: the host send refuses it typed, so it never reaches the daemon
+    // as this computer's user.
+    await expect(
+      resume.handleResumeUsageLimitedChats(
+        { targets: [target] },
+        () => null,
+        undefined,
+        { remote: true },
+      ),
+    ).resolves.toEqual(unwired);
+    expect(mockRouteRefusals).toHaveLength(2);
+    expect(mockRouteRefusals[1]).toMatchObject(
+      refusedFor('remote_host_send_unwired'),
+    );
+    expect(mockDaemonSends).toEqual([]);
+    expect(mockChat.sent).toEqual([]);
+  }, DAEMON_CHATS);
+});
+
+it('CAN-9908 under the daemon chat route a recorded Remote Control Resume is refused as a remote initiator, and a local Resume pinned to an account-proxy connection by main’s pre-check', async () => {
+  const recorded = await quitWithRunningTurn();
+
+  await inProcess(async ({ resume, registry }) => {
+    const remote = await resume.handleResumeUsageLimitedChats(
+      { targets: [target] },
+      () => null,
+      undefined,
+      { remote: true },
+    );
+    expect(remote).toEqual({
+      resumedCount: 0,
+      failedTargets: [target],
+      heldTargets: [target],
+    });
+    // Even a recorded one: the remote initiator is refused first.
+    expect(mockRouteRefusals).toHaveLength(1);
+    expect(mockRouteRefusals[0]).toMatchObject(
+      refusedFor('remote_host_send_unwired'),
+    );
+
+    await registry.recordUsageLimitedChat({
+      ...recorded,
+      detectedAt: recorded.detectedAt + 1,
+      resumeReason: 'usage_limit',
+      accountProxyConnectionId: 'proxy-connection-1',
+    });
+    const pinned = await resume.handleResumeUsageLimitedChats(
+      { targets: [target] },
+      () => null,
+    );
+    expect(pinned).toEqual({
+      resumedCount: 0,
+      failedTargets: [target],
+      heldTargets: [target],
+    });
+    // The local pinned Resume is refused by main's pre-check, not the route.
+    expect(mockRouteRefusals).toHaveLength(1);
+    expect(mockDaemonSends).toEqual([]);
+    expect(mockChat.sent).toEqual([]);
+  }, DAEMON_CHATS);
+});
+
+it('CAN-9908 under the daemon chat route a host send refuses typed when it is another device’s, start-now-only, names no feature or names one its facts do not match, and reaches the route only as its own feature', async () => {
+  await inProcess(async () => {
+    const chat = await import('../services/chat-service');
+    const resumeSend = {
+      ...target,
+      userMessageId: 'host-send',
+      text: 'Continue',
+      resumesInterruptedTurn: true,
+    };
+    const unwired = refusedFor('host_send_unwired');
+    const remote = refusedFor('remote_host_send_unwired');
+    // Another device's send (its decision passed, or its pairing check) is a
+    // remote initiator for every host feature: refused typed by the host
+    // send, never sent as this computer's user.
+    const watcherSend = {
+      ...target,
+      userMessageId: 'watcher-send',
+      text: 'Watcher fired',
+      watcherFired: { kind: 'ci' },
+    };
+    const delegateSend = {
+      ...target,
+      userMessageId: 'delegate-send',
+      text: 'From the delegate',
+      managedDelegationDeliveryId: 'delegate-send',
+    };
+    for (const [send, feature] of [
+      [resumeSend, 'usage-resume'],
+      [watcherSend, 'watcher-delivery'],
+      [delegateSend, 'managed-delegation'],
+    ] as const) {
+      await expect(
+        chat.dispatchLocalWorktreeChatMessage(
+          send,
+          undefined,
+          true,
+          undefined,
+          feature,
+        ),
+      ).rejects.toMatchObject(remote);
+      await expect(
+        chat.dispatchLocalWorktreeChatMessage(
+          send,
+          () => true,
+          false,
+          undefined,
+          feature,
+        ),
+      ).rejects.toMatchObject(remote);
+    }
+    expect(mockRouteRefusals).toHaveLength(6);
+    expect(
+      mockRouteRefusals.every(
+        (error) =>
+          error instanceof Error &&
+          JSON.stringify(Reflect.get(error, 'payload')).includes(
+            'remote_host_send_unwired',
+          ),
+      ),
+    ).toBe(true);
+    mockRouteRefusals.length = 0;
+    await expect(
+      chat.dispatchLocalWorktreeChatMessage(
+        resumeSend,
+        undefined,
+        false,
+        true,
+        'usage-resume',
+      ),
+    ).rejects.toMatchObject(unwired);
+    await expect(
+      chat.dispatchLocalWorktreeChatMessage(resumeSend),
+    ).rejects.toMatchObject(unwired);
+    await expect(
+      chat.dispatchLocalWorktreeChatMessage(
+        resumeSend,
+        undefined,
+        false,
+        undefined,
+        'watcher-delivery',
+      ),
+    ).rejects.toMatchObject(unwired);
+    expect(mockRouteRefusals).toEqual([]);
+    // Its own feature reaches the route, whose wire-field gate refuses the
+    // Resume's automation facts.
+    await expect(
+      chat.dispatchLocalWorktreeChatMessage(
+        resumeSend,
+        undefined,
+        false,
+        undefined,
+        'usage-resume',
+      ),
+    ).rejects.toMatchObject(refusedFor('host_send_untrusted'));
+    expect(mockRouteRefusals).toHaveLength(1);
+    expect(mockDaemonSends).toEqual([]);
+    expect(mockChat.sent).toEqual([]);
+  }, DAEMON_CHATS);
+});
+
+registerResumeQueueOutageSuite();

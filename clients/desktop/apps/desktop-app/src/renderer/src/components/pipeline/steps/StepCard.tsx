@@ -61,7 +61,8 @@ export function StepCard({
               {...attributes}
               {...listeners}
               aria-label="Reorder step"
-              presentation="workflow-step-handle"
+              presentation="workspace-drag-handle"
+              appearance={{ mark: 'grip' }}
             >
               <DragHandleIcon size="sm" />
             </ControlButton>

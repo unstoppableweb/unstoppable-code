@@ -1,6 +1,6 @@
 import { THINKING_LEVELS, type StandardThinkingLevel } from '../thinking/index';
 
-export const AI_GATEWAY_MODEL_CATALOG_VERSION = 10 as const;
+export const AI_GATEWAY_MODEL_CATALOG_VERSION = 11 as const;
 /** First clients that honor exact thinking sets without adding legacy Off. */
 export const AI_GATEWAY_EXACT_THINKING_CATALOG_VERSION = 9 as const;
 export const AI_GATEWAY_MODEL_CATALOG_MAX_MODELS = 500;
@@ -245,6 +245,9 @@ export function parseAiGatewayModelCatalogResponse(
       (model) => isPlainRecord(model) && !('supportsImages' in model),
     )
   ) {
+    value = { ...value, version: 10 };
+  }
+  if (isPlainRecord(value) && value.version === 10) {
     value = { ...value, version: AI_GATEWAY_MODEL_CATALOG_VERSION };
   }
   if (!isAiGatewayModelCatalogResponse(value, bodyByteLength)) {

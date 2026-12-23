@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
 import { join, win32 } from 'node:path';
 import type { UserEnvironmentPort } from '@canopy/core-platform/user-environment';
@@ -46,15 +46,28 @@ export interface DaemonClaudeExecResult {
   readonly stderr: string;
 }
 
+interface DaemonClaudeExecOptions {
+  readonly timeout: number;
+  readonly env: NodeJS.ProcessEnv;
+  readonly windowsHide: boolean;
+  readonly cwd?: string;
+  /** Ends the process at once when it fires. */
+  readonly signal?: AbortSignal;
+}
+
 export type DaemonClaudeExecFile = (
   file: string,
   args: readonly string[],
-  options: {
-    readonly timeout: number;
-    readonly env: NodeJS.ProcessEnv;
-    readonly windowsHide: boolean;
-  },
+  options: DaemonClaudeExecOptions,
 ) => Promise<DaemonClaudeExecResult>;
+
+/** The status port, whose run a caller with a time limit can also end. */
+export interface DaemonClaudeAuthStatusPort extends CoreProviderAuthClaudeStatusPort {
+  /** `signal` covers the whole run, a second try included. */
+  probe(run?: {
+    readonly signal?: AbortSignal;
+  }): Promise<CoreProviderAuthStatus>;
+}
 
 export interface DaemonClaudeAuthStatusOptions {
   readonly os: PlatformOperatingSystem;
@@ -71,6 +84,8 @@ export interface DaemonClaudeAuthStatusOptions {
   ) => Promise<string>;
   readonly execFile?: DaemonClaudeExecFile;
   readonly readFileUtf8?: (filePath: string) => Promise<string>;
+  /** Tests only: how long one `claude auth status` may take. */
+  readonly probeTimeoutMs?: number;
   readonly retryBackoffMs?: number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
@@ -79,26 +94,34 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Runs one CLI process and leaves none behind: SIGKILL ends it at its time
+ * limit, when its caller gives up, and when the daemon exits. A stuck CLI can
+ * ignore SIGTERM, which is all that `execFile`'s own `signal` option sends.
+ */
 function defaultExecFile(
   file: string,
   args: readonly string[],
-  options: {
-    readonly timeout: number;
-    readonly env: NodeJS.ProcessEnv;
-    readonly windowsHide: boolean;
-  },
+  options: DaemonClaudeExecOptions,
 ): Promise<DaemonClaudeExecResult> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const kill = (): void => {
+      child.kill('SIGKILL');
+    };
+    const child = execFile(
       file,
       [...args],
       {
         timeout: options.timeout,
+        killSignal: 'SIGKILL',
         env: options.env,
+        ...(options.cwd !== undefined && { cwd: options.cwd }),
         encoding: 'utf8',
         windowsHide: options.windowsHide,
       },
       (error, stdout, stderr) => {
+        process.off('exit', kill);
+        options.signal?.removeEventListener('abort', kill);
         if (error) {
           const enriched: Error & { stdout?: string; stderr?: string } = error;
           if (typeof stdout === 'string') enriched.stdout = stdout;
@@ -109,6 +132,9 @@ function defaultExecFile(
         resolve({ stdout, stderr });
       },
     );
+    process.once('exit', kill);
+    if (options.signal?.aborted) kill();
+    else options.signal?.addEventListener('abort', kill, { once: true });
   });
 }
 
@@ -434,8 +460,9 @@ export async function readMockAuthInE2e(
 
 export function createDaemonClaudeAuthStatusPort(
   options: DaemonClaudeAuthStatusOptions,
-): CoreProviderAuthClaudeStatusPort {
+): DaemonClaudeAuthStatusPort {
   const exec = options.execFile ?? defaultExecFile;
+  const probeTimeoutMs = options.probeTimeoutMs ?? AUTH_PROBE_TIMEOUT_MS;
   const readFileUtf8 =
     options.readFileUtf8 ??
     ((filePath: string): Promise<string> => readFile(filePath, 'utf8'));
@@ -470,7 +497,7 @@ export function createDaemonClaudeAuthStatusPort(
   };
 
   return {
-    async probe(): Promise<CoreProviderAuthStatus> {
+    async probe({ signal } = {}): Promise<CoreProviderAuthStatus> {
       if (typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__) {
         return buildClaudeAuthStatusFromPayload(
           await readMockAuthInE2e('claude/auth'),
@@ -478,12 +505,31 @@ export function createDaemonClaudeAuthStatusPort(
       }
       const probeEnv = await resolveCleanProbeEnvironment(options);
       const executable = await resolveBinary(probeEnv);
-      const runOnce = (): Promise<DaemonClaudeExecResult> =>
-        exec(executable, ['auth', 'status', '--json'], {
-          timeout: AUTH_PROBE_TIMEOUT_MS,
+      // The person's own folder, wherever the daemon was started: a project's
+      // `.claude` settings must not take part, nor a folder others may write.
+      const home =
+        (options.os === 'win32'
+          ? probeEnv.USERPROFILE
+          : probeEnv.HOME
+        )?.trim() || homedir();
+      // A missing home would make spawn report the executable as missing.
+      const hasHome = await stat(home).then(
+        (entry) => entry.isDirectory(),
+        (error: unknown) => {
+          if (isRecord(error) && error.code === 'ENOENT') return false;
+          throw error;
+        },
+      );
+      const runOnce = async (): Promise<DaemonClaudeExecResult> => {
+        signal?.throwIfAborted();
+        return exec(executable, ['auth', 'status', '--json'], {
+          timeout: probeTimeoutMs,
           env: probeEnv,
           windowsHide: options.os === 'win32',
+          ...(hasHome && { cwd: home }),
+          ...(signal && { signal }),
         });
+      };
 
       let stdout: string;
       try {
@@ -492,7 +538,7 @@ export function createDaemonClaudeAuthStatusPort(
         const confirmedLogout = readConfirmedClaudeLogoutStdout(error);
         if (confirmedLogout !== null) {
           stdout = confirmedLogout;
-        } else if (isMissingClaudeExecutableError(error)) {
+        } else if (signal?.aborted || isMissingClaudeExecutableError(error)) {
           throw error;
         } else {
           await sleep(retryBackoffMs);

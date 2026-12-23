@@ -46,6 +46,7 @@ import { workflowDesignerScenarios } from './workflow-designer-scenario.mjs';
 import { turnCardsSharingScenarios } from './turn-cards-sharing-scenario.mjs';
 import {
   FALLBACK_BASELINE_READ_MS,
+  measureRetainedPhases,
   padRetainedWorktreeRow,
   retainedIdleRates,
   retainedEventWork,
@@ -869,8 +870,7 @@ async function visibleChatTabIds(page) {
 
 export async function createFreshChatTab(page) {
   const before = new Set(await visibleChatTabIds(page));
-  await openPanelAddMenu(page, 'group-chat');
-  await page.getByTestId('panel-add-menu-item-new-chat').click();
+  await page.getByTestId('panel-add-tab-group-chat').click();
   let createdChatId = null;
   await expect
     .poll(async () => {
@@ -4247,6 +4247,7 @@ async function runRetainedWorktreesIdle({
   app,
   electronApp,
   config,
+  profile,
   tasks,
   fixture,
 }) {
@@ -4331,17 +4332,55 @@ async function runRetainedWorktreesIdle({
   await page.waitForTimeout(config.retainedIdleMs);
   const end = await readRetainedIdleSample(electronApp);
   const idle = retainedIdleRates(start, end);
-  // Main's own invalidation path, which the throttled stale broadcast follows.
-  const stale = await retainedActivePhase({
-    page,
-    electronApp,
-    durationMs: config.retainedActiveMs,
-    intervalMs: config.retainedStaleIntervalMs,
-    act: () =>
-      page.evaluate(() => window.api.invalidateDesktopSessionSnapshot()),
-    events: { key: 'send.desktop:session-snapshot-stale.main.messages' },
+  const phases = await measureRetainedPhases({
+    profile,
+    idle,
+    // Main's own invalidation path, which the throttled stale broadcast follows.
+    stale: () =>
+      retainedActivePhase({
+        page,
+        electronApp,
+        durationMs: config.retainedActiveMs,
+        intervalMs: config.retainedStaleIntervalMs,
+        act: () =>
+          page.evaluate(() => window.api.invalidateDesktopSessionSnapshot()),
+        events: { key: 'send.desktop:session-snapshot-stale.main.messages' },
+      }),
+    settle: () => page.waitForTimeout(config.retainedSettleMs),
+    focus: () => retainedFocusPhase({ page, electronApp, config }),
+    chat: () => retainedChatPhase({ page, electronApp, config }),
   });
-  await page.waitForTimeout(config.retainedSettleMs);
+  const rowsAfter = retainedRowBytes(userDataDir);
+  if (retained.activeChatWatchers) {
+    retained.activeChatWatchers = {
+      ...retained.activeChatWatchers,
+      afterRun: retainedActiveChatWatchersAfterRun(
+        await page.evaluate(() => window.api.appAdvisor.listWatchers()),
+        retained.activeChatWatchers,
+      ),
+    };
+  }
+  const retainedWork = retainedEventWork(phases);
+  if (retainedWork) tasks.extraWork.retained = retainedWork;
+  console.log(
+    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
+  );
+  for (const [label, phase] of Object.entries(phases)) {
+    if (!phase) continue;
+    console.log(
+      `[perf] retained-worktrees-idle ${label}: main ${phase.mainCpuPercentOfCore}% of one core; ${phase.metadataReadsPerSecond} metadata reads/s; ${phase.configReadsPerSecond} config reads/s; ${phase.snapshotBuildsPerSecond ?? 'n/a'} snapshot builds/s${phase.events ? `; ${phase.events.count} events, ${phase.events.perEvent?.metadataReads ?? 'n/a'} metadata and ${phase.events.perEvent?.configReads ?? 'n/a'} config reads and ${phase.events.perEvent?.snapshotBuilds ?? 'n/a'} snapshot builds each` : ''}`,
+    );
+  }
+  return {
+    ...fixture.shape,
+    retainedWorktrees: config.retainedWorktrees,
+    worktreesPerRepository: fixture.worktreesPerRepository,
+    retained: { ...retained, rowsMeasured, rowsAfter },
+    ...phases,
+  };
+}
+
+async function retainedFocusPhase({ page, electronApp, config }) {
   // A window focus event as the renderer's focus listeners receive it.
   let focuses = 0;
   const focus = await retainedActivePhase({
@@ -4354,56 +4393,13 @@ async function runRetainedWorktreesIdle({
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     },
   });
-  const focusRates = {
+  return {
     ...focus,
     events: {
       key: 'window.focus',
       count: focuses,
       perEvent: retainedPerEventFromRates(focus, focuses),
     },
-  };
-  await page.waitForTimeout(config.retainedSettleMs);
-  const chat = await retainedChatPhase({ page, electronApp, config });
-  const rowsAfter = retainedRowBytes(userDataDir);
-  if (retained.activeChatWatchers) {
-    retained.activeChatWatchers = {
-      ...retained.activeChatWatchers,
-      afterRun: retainedActiveChatWatchersAfterRun(
-        await page.evaluate(() => window.api.appAdvisor.listWatchers()),
-        retained.activeChatWatchers,
-      ),
-    };
-  }
-  const retainedWork = retainedEventWork({
-    idle,
-    stale,
-    focus: focusRates,
-    chat,
-  });
-  if (retainedWork) tasks.extraWork.retained = retainedWork;
-  console.log(
-    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
-  );
-  for (const [label, phase] of [
-    ['idle', idle],
-    ['stale', stale],
-    ['focus', focusRates],
-    ['chat', chat],
-  ]) {
-    if (!phase) continue;
-    console.log(
-      `[perf] retained-worktrees-idle ${label}: main ${phase.mainCpuPercentOfCore}% of one core; ${phase.metadataReadsPerSecond} metadata reads/s; ${phase.configReadsPerSecond} config reads/s; ${phase.snapshotBuildsPerSecond ?? 'n/a'} snapshot builds/s${phase.events ? `; ${phase.events.count} events, ${phase.events.perEvent?.metadataReads ?? 'n/a'} metadata and ${phase.events.perEvent?.configReads ?? 'n/a'} config reads and ${phase.events.perEvent?.snapshotBuilds ?? 'n/a'} snapshot builds each` : ''}`,
-    );
-  }
-  return {
-    ...fixture.shape,
-    retainedWorktrees: config.retainedWorktrees,
-    worktreesPerRepository: fixture.worktreesPerRepository,
-    retained: { ...retained, rowsMeasured, rowsAfter },
-    idle,
-    stale,
-    focus: focusRates,
-    chat,
   };
 }
 
@@ -19024,33 +19020,44 @@ async function runInnerPanelCollapse({ page, app, config, tasks }) {
     });
   });
 
-  const collapse = page.getByTestId('panel-group-collapse-inner-A');
-  const expand = page.getByTestId('panel-group-expand-inner-A');
-  await expect(collapse).toBeVisible();
+  // The workspace toggle hides and restores the full-height left panel A.
+  // The panel's own close button would remove it on the first iteration.
+  const toggle = page
+    .getByTestId('workspace-layout-side-panel-toggle')
+    .filter({ visible: true });
+  const title = page.getByTestId('panel-group-title-group-extras');
+  // A narrow window can start with the side panel hidden. Settle the
+  // workspace before reaching for the toggle in its new position.
+  const settle = () =>
+    page.waitForFunction(
+      () => !document.querySelector('[data-layout-animating]'),
+    );
+  await expect(toggle).toBeVisible();
+  if ((await toggle.getAttribute('aria-pressed')) === 'false') {
+    await toggle.click();
+  }
+  await expect(title).toBeVisible();
+  await settle();
 
-  for (let index = 0; index < config.innerPanelCollapseWarmups; index += 1) {
-    await collapse.click();
-    await expect(expand).toBeVisible();
-    await expand.click();
-    await expect(collapse).toBeVisible();
+  const cycle = async () => {
+    await toggle.click();
+    await expect(title).toBeHidden();
+    await settle();
+    await toggle.click();
+    await expect(title).toBeVisible();
+    await settle();
     await nextPaint(page);
+  };
+  for (let index = 0; index < config.innerPanelCollapseWarmups; index += 1) {
+    await cycle();
   }
 
   const collapseCycleDurationsMs = [];
   for (let index = 0; index < config.innerPanelCollapseIterations; index += 1) {
     const startedAt = performance.now();
-    await recordTask(
-      tasks,
-      'inner_panel_collapse_cycle',
-      async () => {
-        await collapse.click();
-        await expect(expand).toBeVisible();
-        await expand.click();
-        await expect(collapse).toBeVisible();
-        await nextPaint(page);
-      },
-      { iteration: index + 1 },
-    );
+    await recordTask(tasks, 'inner_panel_collapse_cycle', cycle, {
+      iteration: index + 1,
+    });
     collapseCycleDurationsMs.push(performance.now() - startedAt);
   }
 
@@ -19325,11 +19332,19 @@ async function browserPanelBindings(page) {
 }
 
 async function openPanelAddMenu(page, groupId) {
-  // Classic rows have a separate Add panel control; standard filled rows
-  // open the same menu from their tab-strip + control.
+  // A chat's + opens the catalog on secondary click.
   const classic = page.getByTestId(`panel-add-panel-${groupId}`);
-  if (await classic.isVisible()) await classic.click();
-  else await page.getByTestId(`panel-add-tab-${groupId}`).click();
+  if (await classic.isVisible()) {
+    await classic.click();
+    return;
+  }
+  const button = page.getByTestId(`panel-add-tab-${groupId}`);
+  await button.click({
+    button:
+      (await button.getAttribute('aria-haspopup')) === 'menu'
+        ? 'left'
+        : 'right',
+  });
 }
 
 async function addBrowserPanel(page, expectedCount) {
@@ -25365,6 +25380,7 @@ async function runPerformanceScenarioAttempt(
           app,
           electronApp,
           config,
+          profile: options.profile,
           tasks,
           fixture,
           launchStartedAt,

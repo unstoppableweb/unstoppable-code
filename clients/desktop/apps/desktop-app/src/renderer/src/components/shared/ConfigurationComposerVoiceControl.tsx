@@ -57,7 +57,6 @@ function ConfigurationVoiceSession({
         onStop={(): void => {
           void voice.stop();
         }}
-        capsule
       />
       <VoiceDictationErrorModal
         guidance={voice.errorGuidance}

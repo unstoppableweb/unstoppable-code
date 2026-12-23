@@ -1,4 +1,3 @@
-import { ControlButton } from '@canopy/ui-shared/components';
 import { memo, useEffect, useRef, useState, type JSX } from 'react';
 import type {
   NormalizedStep,
@@ -8,7 +7,12 @@ import { MATRIX_JOB_ID_PREFIX } from '@canopy/execution-engine/pipelines/matrix'
 import { isStepDefaultExpanded } from '@/lib/pipelineDetailsView';
 import type { SelectedStepSource } from '@/lib/pipelineAttemptTimeline';
 import { pipelineStatusBadge, pipelineStatusGlyphState } from '../utils';
-import { Badge, StatusGlyph, Surface } from '@canopy/ui-shared/components';
+import {
+  ListRow,
+  Badge,
+  StatusGlyph,
+  Surface,
+} from '@canopy/ui-shared/components';
 import { PipelineTimer } from '../PipelineTimer';
 import { ChevronIcon } from '@canopy/ui-shared/icons';
 import { PipelineStepDetail } from './PipelineStepDetail';
@@ -106,8 +110,9 @@ function PipelineStepRowComponent({
           : `pipeline-step-${stepDef.id}`
       }
     >
-      <ControlButton
-        type="button"
+      <ListRow
+        shape="square"
+        size="lg"
         aria-expanded={expanded}
         onClick={(): void => {
           userToggledRef.current = true;
@@ -118,44 +123,44 @@ function PipelineStepRowComponent({
             stepExpanded: { ...previous.stepExpanded, [sessionKey]: next },
           }));
         }}
-        presentation="workflow-step-detail"
+        icon={
+          <span className="flex items-center gap-2">
+            <ChevronIcon open={expanded} />
+            <StatusGlyph state={pipelineStatusGlyphState(status)} />
+          </span>
+        }
+        description={<span className="font-mono text-2xs">{stepDef.id}</span>}
+        trailing={
+          <span className="flex items-center gap-2">
+            {isRunning && <Badge tone="info">Live</Badge>}
+            {hasTimingData(
+              stepResult?.started_at,
+              stepResult?.completed_at,
+            ) && (
+              <span className="text-2xs fg-secondary">
+                <PipelineTimer
+                  identity={`step-row:${executionId}:${jobId}:${stepDef.id}:${attempt}:${iteration}`}
+                  kind="step"
+                  status={status}
+                  startedAt={stepResult?.started_at}
+                  completedAt={stepResult?.completed_at}
+                />
+              </span>
+            )}
+            {costAmount !== undefined ? (
+              <span
+                className="text-2xs tabular-nums fg-secondary"
+                data-testid={`pipeline-step-cost-${stepDef.id}`}
+              >
+                {costAmount}
+              </span>
+            ) : null}
+            <Badge {...pipelineStatusBadge(status)}>{status}</Badge>
+          </span>
+        }
       >
-        <div className="flex min-w-0 items-center gap-2">
-          <ChevronIcon open={expanded} />
-          <StatusGlyph state={pipelineStatusGlyphState(status)} />
-          <div className="min-w-0">
-            <div className="truncate text-s fg-primary/80">
-              {stepDef.name ?? stepDef.id}
-            </div>
-            <div className="truncate font-mono text-2xs fg-secondary">
-              {stepDef.id}
-            </div>
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {isRunning && <Badge tone="info">Live</Badge>}
-          {hasTimingData(stepResult?.started_at, stepResult?.completed_at) && (
-            <span className="text-2xs fg-secondary">
-              <PipelineTimer
-                identity={`step-row:${executionId}:${jobId}:${stepDef.id}:${attempt}:${iteration}`}
-                kind="step"
-                status={status}
-                startedAt={stepResult?.started_at}
-                completedAt={stepResult?.completed_at}
-              />
-            </span>
-          )}
-          {costAmount !== undefined ? (
-            <span
-              className="text-2xs tabular-nums fg-secondary"
-              data-testid={`pipeline-step-cost-${stepDef.id}`}
-            >
-              {costAmount}
-            </span>
-          ) : null}
-          <Badge {...pipelineStatusBadge(status)}>{status}</Badge>
-        </div>
-      </ControlButton>
+        <span className="fg-primary/80">{stepDef.name ?? stepDef.id}</span>
+      </ListRow>
       {expanded && (
         <Surface variant="pane" boundary="top">
           <PipelineStepDetail

@@ -89,7 +89,6 @@ import {
   MODEL_PICKER_ROW_CUE_COPY,
   modelLibraryRowLock,
   Menu,
-  MenuControl,
   MenuItem,
   ChatComposerToolbarChip,
   type ModelCatalog,
@@ -856,6 +855,9 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     cursorAvailable && !modelGatewayEnforced,
     cursorMenuOpen,
   );
+  // An expired login keeps discovery running, so reconnecting recovers, but
+  // no view (Cursor, All or Favorites) may offer a Cursor model meanwhile.
+  const cursorSelectable = cursorAvailable && !cursorCatalog.signInRequired;
   const copilotCatalog = useCopilotModels(
     copilotAvailable && !modelGatewayEnforced,
     cursorMenuOpen,
@@ -921,7 +923,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     void catalogSnapshot;
     return {
       cursor:
-        cursorAvailable && !modelGatewayEnforced
+        cursorSelectable && !modelGatewayEnforced
           ? getModelPickerMappings('cursor')
           : {},
       copilot:
@@ -938,7 +940,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     copilotModels,
     opencodeModels,
     catalogSnapshot,
-    cursorAvailable,
+    cursorSelectable,
     copilotAvailable,
     opencodeAvailable,
     modelGatewayEnforced,
@@ -1091,7 +1093,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
           'claude')
         : 'claude';
       if (baseProvider === 'antigravity' && !antigravityAvailable) return null;
-      if (baseProvider === 'cursor' && !cursorAvailable) return null;
+      if (baseProvider === 'cursor' && !cursorSelectable) return null;
       if (baseProvider === 'copilot' && !copilotAvailable) return null;
       if (baseProvider === 'opencode' && !opencodeAvailable) return null;
       const row = resolveRow(
@@ -1199,7 +1201,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
             },
           ]
         : []),
-      ...(cursorAvailable
+      ...(cursorSelectable
         ? [
             {
               key: 'cursor',
@@ -1284,7 +1286,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
     managedMappings,
     antigravityAvailable,
     antigravityModels,
-    cursorAvailable,
+    cursorSelectable,
     cursorModels,
     copilotAvailable,
     copilotModels,
@@ -2485,7 +2487,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
       ...(opencodeCatalog.message
         ? { opencode: harnessStatusLine(opencodeCatalog.message) }
         : {}),
-      ...(cursorCatalog.message
+      ...(cursorCatalog.message && !cursorCatalog.signInRequired
         ? { cursor: harnessStatusLine(cursorCatalog.message) }
         : {}),
       ...(copilotCatalog.message
@@ -2547,8 +2549,22 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
         ? [
             {
               id: 'cursor' as const,
-              connected: cursorAvailable,
-              ...unsupportedHarnessReason('cursor'),
+              // An expired login asks to reconnect in Settings, as Copilot
+              // and Antigravity do, instead of offering a model that fails.
+              ...(cursorAvailable && cursorCatalog.signInRequired
+                ? {
+                    connected: false,
+                    connectVia: 'settings' as const,
+                    unavailableReason: modelPickerHarnessSetupReason(
+                      'cursor',
+                      'signed_out',
+                      { kind: 'local' },
+                    ),
+                  }
+                : {
+                    connected: cursorAvailable,
+                    ...unsupportedHarnessReason('cursor'),
+                  }),
             },
           ]
         : []),
@@ -3293,12 +3309,9 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
                                 </span>
                               }
                             >
-                              <MenuControl
-                                type="button"
-                                choice={{
-                                  type: 'checkbox',
-                                  checked: billing.value === 'ai-credits',
-                                }}
+                              <MenuItem
+                                role="menuitemcheckbox"
+                                aria-checked={billing.value === 'ai-credits'}
                                 aria-disabled={billing.disabled === true}
                                 disabled={billing.disabled === true}
                                 aria-label="Bill this chat to AI Credits"
@@ -3384,16 +3397,19 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
                                   billing.onChange(nextBilling);
                                   if (separateVendorTabs) closeMenu();
                                 }}
-                                presentation="model-billing-option"
-                                appearance={billing.disabled === true}
+                                className={
+                                  billing.disabled === true ? '' : 'group'
+                                }
                               >
                                 {/* Verb-framed billing-mode label keeps the chat-wide switch
                     distinct from the family-grouped model rows above. */}
-                                <span>Use AI Credits</span>
+                                <span className="min-w-0 flex-1 truncate">
+                                  Use AI Credits
+                                </span>
                                 <CompactToggleIndicator
                                   checked={billing.value === 'ai-credits'}
                                 />
-                              </MenuControl>
+                              </MenuItem>
                             </HoverCard>
                           </div>
                           {billing.value === 'ai-credits' &&

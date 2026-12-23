@@ -253,7 +253,7 @@ export function CuratedMcpDetail<T extends McpDetailEntry>({
   }
   return (
     <div
-      className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto${flush ? '' : ' px-5'}`}
+      className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto focus-rings-inset${flush ? '' : ' px-5'}`}
       data-testid="mcp-browse-detail"
     >
       <div className="flex items-start gap-3">
@@ -448,7 +448,7 @@ function McpLayoutDetail<T extends McpDetailEntry>({
   return (
     <McpPlacementSlotProvider value={placementSlot}>
       <div
-        className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto${flush ? '' : ' px-5'}`}
+        className={`flex flex-1 min-h-0 flex-col gap-6 pb-5 overflow-y-auto focus-rings-inset${flush ? '' : ' px-5'}`}
         data-testid="mcp-browse-detail"
       >
         <CapabilityDetailLayout

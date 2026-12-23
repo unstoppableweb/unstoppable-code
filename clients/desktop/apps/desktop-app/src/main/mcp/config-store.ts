@@ -10,7 +10,7 @@ import { inspectRemovalInDaemon } from '../lib/daemon-mcp-curated-route';
 import { McpConfigRepository, mcpConfigDisk } from './config-repository';
 import { createMcpRemovalSourceReader } from './config-removal-source';
 
-/** Single production config/index authority; root resolvers follow canonical relocation. */
+/** Main's one config/index reader (core-daemon writes); root resolvers follow canonical relocation. */
 export const mcpConfigRepository: McpConfigRepository = new McpConfigRepository(
   { index: getMcpServersIndexFilePath, server: getMcpServerFilePath },
   mcpConfigDisk,

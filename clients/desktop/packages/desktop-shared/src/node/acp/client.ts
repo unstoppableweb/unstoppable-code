@@ -63,10 +63,18 @@ const PROVIDER_MESSAGE_SCAN_CHARS = 4_000;
 
 /**
  * The SDK's bare JSON-RPC wrappers carry no information. A bare "Invalid
- * request" is also how the SDK itself rejects a malformed response.
+ * request" is also how the SDK itself rejects a malformed response, and
+ * `RequestError.invalidParams(data)` says "Invalid params" with the agent's
+ * text in `data.message`.
  */
 const JSON_RPC_BOILERPLATE =
-  /^(?:Internal error|Invalid request|Parse error)(?::\s*|$)/;
+  /^(?:Internal error|Invalid request|Invalid params|Parse error)(?::\s*|$)/;
+
+/**
+ * A URL's query and fragment can carry a sign-in challenge or token, such as
+ * the login link Cursor puts in a refused `authenticate`; the address stays.
+ */
+const URL_QUERY = /(https?:\/\/[^\s?#]+)[?#][^\s]*/g;
 
 /** Node, Python and Go stack traces start on a line of their own. */
 const STACK_TRACE_START =
@@ -76,8 +84,9 @@ const STACK_TRACE_START =
  * The agent's own explanation of a failed request, such as "Insufficient
  * account funds", bounded for display in a chat. Agents built on the ACP SDK
  * report an uncaught error as "Internal error: <text>" or as "Internal error"
- * with the text in `data.details`. Only JSON-RPC errors qualify, so transport
- * faults never read as the agent's explanation. Stack traces are dropped,
+ * with the text in `data.details`, and invalid parameters with the text in
+ * `data.message`. Only JSON-RPC errors qualify, so transport faults never read
+ * as the agent's explanation. Stack traces and URL queries are dropped,
  * secrets are redacted, and the text is capped, because the agent controls it.
  */
 function providerMessageOf(error: unknown): string | undefined {
@@ -91,18 +100,21 @@ function providerMessageOf(error: unknown): string | undefined {
     'message' in error && typeof error.message === 'string'
       ? error.message.trim().replace(JSON_RPC_BOILERPLATE, '').trim()
       : '';
+  const data =
+    'data' in error && typeof error.data === 'object' && error.data !== null
+      ? error.data
+      : {};
   const details =
-    'data' in error &&
-    typeof error.data === 'object' &&
-    error.data !== null &&
-    'details' in error.data &&
-    typeof error.data.details === 'string'
-      ? error.data.details
-      : '';
+    'details' in data && typeof data.details === 'string' && data.details
+      ? data.details
+      : 'message' in data && typeof data.message === 'string'
+        ? data.message
+        : '';
   const text = redactSecrets(
     (message || details)
       .slice(0, PROVIDER_MESSAGE_SCAN_CHARS)
       .split(STACK_TRACE_START, 1)[0]
+      .replace(URL_QUERY, '$1')
       .replace(/\s+/g, ' ')
       .trim(),
   );

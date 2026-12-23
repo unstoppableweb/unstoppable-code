@@ -687,6 +687,10 @@ export interface FilesystemSearchEngineOptions {
 
 export const FILESYSTEM_SEARCH_MAX_OPEN_WALKS = 256;
 export const FILESYSTEM_SEARCH_CURSOR_IDLE_MS = 60_000;
+/** Paused walks one paired Remote Control device keeps (CAN-10850). */
+export const FILESYSTEM_SEARCH_REMOTE_DEVICE_MAX_WALKS = 4;
+/** Paused walks any other caller keeps: a quarter of the pool (CAN-10850). */
+export const FILESYSTEM_SEARCH_MAX_OWNER_WALKS = 64;
 
 /**
  * Room for the page's envelope, `nextCursor` and `catalogRevision`. The match

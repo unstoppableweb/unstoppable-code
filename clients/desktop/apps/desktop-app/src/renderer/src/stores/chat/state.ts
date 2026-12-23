@@ -1,3 +1,4 @@
+import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import type { FileDiffContext } from '@canopy/desktop-shared/types/code-review';
 // Chat store state contract, split into per-domain slices. ChatState is the
 // intersection of all slices; the store itself is still a single Zustand
@@ -643,6 +644,11 @@ export interface ChatTabsSlice {
       includeActiveTurn?: boolean;
       sourceSdkSessionId?: string;
       syncWarning?: string;
+      /**
+       * CAN-10546: false keeps the worktree's active tab: a fork a Bot turn
+       * the person didn't start makes lands beside it. Absent: activated.
+       */
+      activate?: false;
     },
   ) => void;
   /**
@@ -697,6 +703,16 @@ export interface ChatTabsSlice {
        * are guaranteed to happen.
        */
       onCommitted?: () => void;
+      /**
+       * CAN-10546: a branch a Bot turn the person didn't start makes. The
+       * new worktree is created in the background and not selected.
+       */
+      background?: true;
+      /**
+       * CAN-10712: set with `background`. A dirty source or a create that
+       * needs repair opens no dialog; the branch stops and this is called.
+       */
+      onNeedsPerson?: OnBackgroundTurnNeedsPerson;
     },
   ) => Promise<BranchTabResult>;
   /**

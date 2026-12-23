@@ -1,4 +1,5 @@
 import type { PipelineOwnerSettlement } from '@canopy/core-runtime/node/pipeline';
+import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import type {
   CanopyJsonValue,
   LedgerGlobalOwner,
@@ -15,7 +16,11 @@ import {
   WORKER_PIPELINE_OWNER_TOOL_JSON_MAX_BYTES,
   ledgerUnavailableResult,
 } from '@canopy/protocol/canopy-core';
-import { getExecutionHarnessForModel } from '@canopy/execution-engine/model-catalog';
+import {
+  getExecutionHarnessForModel,
+  getGatewayModelEntry,
+} from '@canopy/execution-engine/model-catalog';
+import { CLOUD_DEFAULT_STEP_MODEL } from '@canopy/pipeline-interop/cloud-model-preflight';
 import {
   isModelHarness,
   isModelHarnessSource,
@@ -147,6 +152,11 @@ function expectKind<K extends Kind>(
   kind: K,
 ): ResultOf<K> {
   const { result } = settlement;
+  // CAN-5727: the owner refused the step's model for want of AI Credits.
+  if (result.status === 'failure' && result.failureReason === 'no_credits')
+    throw new PipelineCreditsRefusalError(result.message, {
+      billing_owner: result.outputs.billing_owner ?? '',
+    });
   if (result.status === 'failure') throw new Error(result.message);
   if (result.status !== 'owner' || result.value.kind !== kind)
     throw new Error(UNANSWERED);
@@ -197,7 +207,7 @@ export function createDaemonPipelineOwnerPorts(
      * The owner is remote (a cloud run's web core, CAN-6422): the Feed tools
      * run here, over `owner.ledger.operation`, instead of in the owner.
      */
-    readonly remoteLedgerTools?: boolean;
+    readonly remoteOwner?: boolean;
     /** Local Ledger tools are hosted here, but their writer remains in the app. */
     readonly ledgerOwner?: PipelineLedgerOwnerLifetime;
   },
@@ -335,6 +345,13 @@ export function createDaemonPipelineOwnerPorts(
     return Promise.resolve();
   };
 
+  const ownerModelId = (model: string): string =>
+    run.remoteOwner ? (getGatewayModelEntry(model)?.gatewayId ?? model) : model;
+  const ownerModel = (model: string | undefined): { model?: string } =>
+    model === undefined && !run.remoteOwner
+      ? {}
+      : { model: ownerModelId(model ?? CLOUD_DEFAULT_STEP_MODEL) };
+
   const resolveAiCreditsRouting: NonNullable<
     ExecutionRuntime['resolveAiCreditsRouting']
   > = async (model, provider, context) => {
@@ -342,7 +359,7 @@ export function createDaemonPipelineOwnerPorts(
       {
         action: 'owner.model.routing',
         provider,
-        ...(model !== undefined ? { model: model } : {}),
+        ...ownerModel(model),
         ...(context?.routeSessionId !== undefined
           ? { routeSessionId: context?.routeSessionId }
           : {}),
@@ -471,7 +488,7 @@ export function createDaemonPipelineOwnerPorts(
   };
   const hostedOwner = ledgerGlobalOwnerOf(run.owner);
   const hostedLedgerTools =
-    run.remoteLedgerTools === true || run.ledgerOwner !== undefined;
+    run.remoteOwner === true || run.ledgerOwner !== undefined;
 
   /** One Ledger operation as the attempt the remote owner opened. */
   const operate =
@@ -881,7 +898,7 @@ export function createDaemonPipelineOwnerPorts(
         {
           action: 'owner.model.invocation',
           harness,
-          ...(model !== undefined ? { model: model } : {}),
+          ...ownerModel(model),
           ...(options?.routeSessionId !== undefined
             ? { routeSessionId: options?.routeSessionId }
             : {}),
@@ -928,12 +945,19 @@ export function createDaemonPipelineOwnerPorts(
     resolveAiCreditsRouting,
     releaseAiCreditsRouting: release,
     isModelBlockedByOrgPolicy: (modelId) =>
-      policy({ action: 'owner.model.policy', check: 'blocked', modelId }),
+      policy({
+        action: 'owner.model.policy',
+        check: 'blocked',
+        modelId: ownerModelId(modelId),
+      }),
     isOrgModelPolicyActive: () =>
       policy({ action: 'owner.model.policy', check: 'active' }),
     recordModelPolicyRefusal: (context) => {
       void ask(
-        { action: 'owner.model.policyRefusal', modelId: context.modelId },
+        {
+          action: 'owner.model.policyRefusal',
+          modelId: ownerModelId(context.modelId),
+        },
         PIPELINE_OWNER_DEADLINE_MS.short,
         undefined,
         { jobId: context.jobId, stepId: context.stepId },

@@ -1,14 +1,16 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
 import type { StandaloneArchiveListEntry } from '@canopy/desktop-shared/types';
 import {
   buildHistoryEntry as buildSharedHistoryEntry,
   listHistoryChatIdsIn,
 } from '@canopy/core-runtime/node/chat/history-index';
-import {
-  getWorkspaceChatHistoryRootDir,
-  getWorkspaceDerivedDir,
-} from './paths';
+import { getWorkspaceChatHistoryRootDir, getWorkspaceDir } from './paths';
+import { ensureCoworkDerivedDirInDaemon } from './daemon-cowork-derived-route';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isRecord } from './type-guards';
 import {
@@ -19,7 +21,8 @@ import {
 
 function getHistoryIndexFilePath(projectId: string): string {
   return join(
-    getWorkspaceDerivedDir(resolveCoworkWorkspaceId(projectId)),
+    getWorkspaceDir(resolveCoworkWorkspaceId(projectId)),
+    'derived',
     'history-index.json',
   );
 }
@@ -84,7 +87,21 @@ export async function rebuildHistoryIndex(
   );
 
   const filePath = getHistoryIndexFilePath(projectId);
-  await mkdir(dirname(filePath), { recursive: true });
+  // CAN-9908 fix round 1 (S-I4): the cache has its own legacy row inside the
+  // daemon's workspace_derived, so this rebuild stays Electron main's.
+  assertStorageWriteAllowed(
+    'workspace_derived_history_index',
+    'electron_main',
+    STORAGE_OWNERSHIP,
+  );
+  // The cache file stays local. Only the daemon may create its parent.
+  // Returning the rebuilt entries without caching keeps history available
+  // if the daemon cannot prepare the directory.
+  const outcome = await ensureCoworkDerivedDirInDaemon(
+    resolveCoworkWorkspaceId(projectId),
+  );
+  if (outcome !== 'created' && outcome !== 'already_created') return built;
+  // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the workspace_derived_history_index cache file (its own legacy row) inside the folder the daemon created, never the workspace_derived folder; remove when a daemon history-index writer lands (CAN-9908 S-I4).
   await writeFile(
     filePath,
     JSON.stringify(

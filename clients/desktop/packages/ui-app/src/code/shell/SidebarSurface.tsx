@@ -36,6 +36,7 @@ import { DEFAULT_SIDEBAR_WIDTH_PX } from '@canopy/protocol';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
 import type { ArchiveScheduleImpact } from '@canopy/protocol/automations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   recordSurfacedError,
   useSidebarHeaderRest,
@@ -159,6 +160,7 @@ import {
 } from './SidebarProjectsSkeleton';
 import { newWorktreeIdsAfterSnapshot } from './workspace-sections-model';
 import {
+  hasHoistedPinnedStandaloneChats,
   StandaloneChatsSidebarSection,
   standaloneChatsForWorkspace,
 } from './StandaloneChatsSidebarSection';
@@ -174,6 +176,7 @@ import {
   PROJECTS_HEADER_SELECTOR,
   RAIL_SECTION_HEADER_PADDING_RIGHT,
   shouldShowProjectsPin,
+  sidebarPinnedChatsContextKey,
   sidebarNavigationMaskStops,
   SIDEBAR_FOOTER_CALLOUT_HOST_SELECTOR,
   SIDEBAR_ROOT_SELECTOR,
@@ -384,7 +387,7 @@ export interface SidebarSurfaceTestIds {
   readonly worktreeActionToggleHidden?: WorktreeTestId;
   readonly worktreeActionTogglePin?: WorktreeTestId;
   readonly worktreeActionMoveToOrganization?: WorktreeTestId;
-  /** "Share…", live share (CAN-10120). */
+  /** "Collaborate live…", live share (CAN-10120, CAN-10741). */
   readonly worktreeActionShare?: WorktreeTestId;
   /** The branch-grouping item (group/ungroup with base or children). */
   readonly worktreeActionGrouping?: WorktreeTestId;
@@ -1978,9 +1981,8 @@ function SidebarNavItemRow({
         aria-current={action.active ? 'page' : undefined}
         aria-label={ariaLabel}
         data-selected={action.active || undefined}
-        presentation={
-          action.active ? 'sidebar-icon-selected' : 'sidebar-icon-idle'
-        }
+        presentation="sidebar-icon"
+        appearance={{ selected: action.active }}
       >
         {content}
       </ControlButton>
@@ -3140,6 +3142,8 @@ function SidebarSurfaceContent(
   const cloudChatsWorkspace =
     cloudChatsCandidates.length === 1 ? cloudChatsCandidates[0] : undefined;
   const chatsOwner = defaultChatsWorkspace ?? cloudChatsWorkspace;
+  const chatsSectionHoistsPinned =
+    defaultChatsWorkspace !== undefined && shownSections.includes('chats');
   const selectionRows = useSidebarSelectionRows();
   const worktreeBulk = useSidebarWorktreeBulk({
     enabled: props.onRemoveWorktreeInBatch !== undefined,
@@ -3166,13 +3170,14 @@ function SidebarSurfaceContent(
     dialogTestId: testIds?.worktreeBatchRemovalDialog,
     // The same commands the rows' own Pin to top, Hide, and notification
     // choices run, with the same gates (see the row's callbacks below).
-    setWorktreePinned:
-      props.capabilities.worktreePinning === true && props.onUpdateWorktree
-        ? (workspaceLocalId, worktreeLocalId, pinned): void =>
-            props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
-              pinned,
-            })
-        : undefined,
+    setWorktreePinned: props.onUpdateWorktree
+      ? (workspaceLocalId, worktreeLocalId, pinned): void => {
+          if (capabilitiesOf(worktreeLocalId).worktreePinning !== true) return;
+          props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
+            pinned,
+          });
+        }
+      : undefined,
     hideWorktree: props.onUpdateWorktree
       ? (workspaceLocalId, worktreeLocalId): void =>
           props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
@@ -3890,7 +3895,7 @@ function SidebarSurfaceContent(
         // it, so the portal — whose snapshot never carries `pinned` — shows no
         // dead item.
         onTogglePinnedRequested:
-          props.capabilities.worktreePinning === true &&
+          capabilitiesOf(worktree.localId).worktreePinning === true &&
           gate(props.onUpdateWorktree)
             ? (): void =>
                 props.onUpdateWorktree?.(workspace.localId, worktree.localId, {
@@ -4375,6 +4380,38 @@ function SidebarSurfaceContent(
         .standaloneChatArchive === true
     );
   };
+  // Live collaboration on a Work Entry (CAN-10742), judged by its owning
+  // project as Archive is: a local Cowork project of this computer, with the
+  // host's live share owner capability (CAN-10120). Bots aren't shared live
+  // yet.
+  const collaborateLiveProps = (
+    readOnly: boolean,
+  ): {
+    readonly collaborateLiveFor?: (
+      workspaceLocalId: string,
+    ) => ((workEntryId: string) => void) | undefined;
+  } => {
+    const share = props.onShareWorktreeRequested;
+    if (readOnly || share === undefined) return {};
+    return {
+      collaborateLiveFor: (workspaceLocalId) => {
+        const owner = scopedSnapshot.workspaces.find(
+          (workspace) => workspace.localId === workspaceLocalId,
+        );
+        return owner !== undefined &&
+          owner.type === 'cowork' &&
+          owner.backend !== 'cloud' &&
+          owner.sharedFrom !== true &&
+          !isBotProjectId(workspaceLocalId) &&
+          !props.sharedWorkspaceIds?.has(workspaceLocalId) &&
+          !props.isWorkspaceCommandDisabled?.(workspaceLocalId) &&
+          (props.capabilitiesFor?.(workspaceLocalId) ?? capabilities)
+            .liveShareOwner === true
+          ? (workEntryId): void => share(workspaceLocalId, workEntryId)
+          : undefined;
+      },
+    };
+  };
   const standaloneChatArchiveProps = (
     readOnly: boolean,
   ): {
@@ -4714,11 +4751,13 @@ function SidebarSurfaceContent(
               <StandaloneChatsSidebarSection
                 snapshot={scopedSnapshot}
                 workspace={workspace}
+                excludePinnedChats={chatsSectionHoistsPinned}
                 archivedNav={props.renderCoworkArchivedSection?.(
                   workspace.localId,
                 )}
                 workEntryMultiSelect={workEntryMultiSelect}
                 {...standaloneChatArchiveProps(readOnly)}
+                {...collaborateLiveProps(readOnly)}
                 itemGroupCommands={
                   !readOnly &&
                   !props.isWorkspaceCommandDisabled?.(workspace.localId) &&
@@ -4952,12 +4991,16 @@ function SidebarSurfaceContent(
   const chatsSectionLoading =
     (railLoading && (props.loadingChatsSection ?? hostKeepsChatsSection)) ||
     (contentState === 'ready' && props.chatsSectionRowsLoading === true);
+  const hasHoistedPinnedChats =
+    chatsSectionHoistsPinned && hasHoistedPinnedStandaloneChats(scopedSnapshot);
+  const pinnedChatsContextKey = sidebarPinnedChatsContextKey(props.context);
   const chatsSectionVisible =
     cloudChatsWorkspace !== undefined ||
     (defaultChatsWorkspace !== undefined &&
       (props.renderChatsSectionRows !== undefined ||
         props.onCreateChatsSectionChat !== undefined ||
         defaultChatsCount > 0 ||
+        hasHoistedPinnedChats ||
         Boolean(
           props.renderCoworkArchivedSection?.(defaultChatsWorkspace.localId),
         )));
@@ -5084,11 +5127,39 @@ function SidebarSurfaceContent(
           onCreateInGroup={(groupId) =>
             props.onCreateStandaloneGroupItem?.(chatsOwner.localId, groupId)
           }
+          hoistPinnedChats={chatsSectionHoistsPinned}
+          pinnedChatOrder={sectionPrefs.pinnedChatOrder[pinnedChatsContextKey]}
+          onReorderPinnedChats={
+            cloudChatsWorkspace === undefined
+              ? (order): void => {
+                  void sectionsStore.setPinnedChatOrder(
+                    pinnedChatsContextKey,
+                    order,
+                  );
+                }
+              : undefined
+          }
+          itemGroupCommandsFor={
+            cloudChatsWorkspace === undefined
+              ? (
+                  workspaceLocalId,
+                ): ReturnType<
+                  NonNullable<SidebarSurfaceProps['itemGroupCommandsFor']>
+                > =>
+                  !props.isWorkspaceCommandDisabled?.(workspaceLocalId) &&
+                  (props.capabilitiesFor?.(workspaceLocalId) ?? capabilities)
+                    .itemGrouping === true
+                    ? props.itemGroupCommandsFor?.(workspaceLocalId)
+                    : undefined
+              : undefined
+          }
+          onWorkspaceGroupError={props.onGroupError}
           onGroupError={(error) =>
             props.onGroupError?.(chatsOwner.localId, error)
           }
           headerPresentation="section"
           {...standaloneChatArchiveProps(cloudChatsWorkspace !== undefined)}
+          {...collaborateLiveProps(cloudChatsWorkspace !== undefined)}
           workEntryNotifications={workEntryNotifications}
           selectionActions={selectionActionsFor('chats')}
           onEnterSelection={
@@ -5475,19 +5546,15 @@ function SidebarSurfaceContent(
         aria-controls={chatSearchRevealed ? chatSearchInputId : undefined}
         aria-label={searchPresentation.ariaLabel}
         data-testid="remote-control-sidebar-chat-search-toggle"
-        presentation={
-          navStrip
-            ? chatSearchRevealed
-              ? 'sidebar-icon-selected'
-              : 'sidebar-icon-idle'
-            : chatSearchRevealed
-              ? touch
-                ? 'sidebar-nav-touch-selected'
-                : 'sidebar-nav-selected'
-              : touch
-                ? 'sidebar-nav-touch-idle'
-                : 'sidebar-nav-idle'
-        }
+        {...(navStrip
+          ? {
+              presentation: 'sidebar-icon',
+              appearance: { selected: chatSearchRevealed },
+            }
+          : {
+              presentation: 'sidebar-nav',
+              appearance: { selected: chatSearchRevealed, touchTarget: touch },
+            })}
       >
         {searchPresentation.content}
       </ControlButton>
@@ -5708,6 +5775,7 @@ function SidebarSurfaceContent(
               <StandaloneChatsSidebarSection
                 snapshot={scopedSnapshot}
                 {...standaloneChatArchiveProps(false)}
+                {...collaborateLiveProps(false)}
                 selectedStandaloneChatId={
                   selection?.kind === 'standalone-chat'
                     ? selection.standaloneChatId

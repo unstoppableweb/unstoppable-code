@@ -12,6 +12,7 @@ import {
   type CanopyCloudAccountEntry,
 } from './canopy-cloud-account-store';
 import { logMainProcessWarn } from './main-process-logging';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from './model-gateway-owned-custody';
 
 export interface StaleGatewayEndpoint {
   accountId: string;
@@ -323,6 +324,16 @@ async function heldPersonalGatewayIds(
   accountId: string,
   organizationId: string,
 ): Promise<readonly string[]> {
+  if (MODEL_GATEWAY_OWNED_CUSTODY) {
+    const { listModelGatewayCredentialGatewayIdsInDaemon } =
+      await import('../canopy-runtime/electron-daemon-model-gateway-custody-access');
+    return (
+      await listModelGatewayCredentialGatewayIdsInDaemon({
+        accountId,
+        organizationId,
+      })
+    ).gatewayIds;
+  }
   const { listModelGatewayCredentialGatewayIds } =
     await import('./model-gateway-credential-store');
   return listModelGatewayCredentialGatewayIds(accountId, organizationId);
@@ -330,6 +341,27 @@ async function heldPersonalGatewayIds(
 
 async function claimLegacyKeys(entry: GatewayEntry | null): Promise<void> {
   if (!entry || !listsGateways(entry)) return;
+  if (MODEL_GATEWAY_OWNED_CUSTODY) {
+    const accountId = entry.account?.id.trim();
+    if (!accountId) return;
+    const [
+      { claimLegacyModelGatewayCredentialsInDaemon },
+      { legacyClaimDefaults },
+    ] = await Promise.all([
+      import('../canopy-runtime/electron-daemon-model-gateway-custody-access'),
+      import('./model-gateway-credential-store'),
+    ]);
+    // This snapshot's defaults, never the daemon's newer record: a claim for
+    // the account before a default change names the earlier default. Fenced
+    // to this account. A fingerprint that isn't hex matches no saved key.
+    await claimLegacyModelGatewayCredentialsInDaemon({
+      expectedAccountId: accountId,
+      defaults: legacyClaimDefaults(entry).filter((named) =>
+        /^[a-f0-9]{64}$/.test(named.baseUrlFingerprint),
+      ),
+    });
+    return;
+  }
   const { claimLegacyModelGatewayCredentials } =
     await import('./model-gateway-credential-store');
   await claimLegacyModelGatewayCredentials(entry);

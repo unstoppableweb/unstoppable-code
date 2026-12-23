@@ -209,6 +209,7 @@ import {
   registeredClaudePluginId,
 } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { probeMcpHttpOAuthRequirement } from '../mcp/oauth-probe';
+import { standaloneMcpOAuthProbeCacheKey } from '../mcp/oauth-probe-inputs';
 import {
   mcpOAuthSubjectForRegistration,
   type McpOAuthSubject,
@@ -2450,10 +2451,14 @@ async function determineStandaloneProxyAuth(args: {
     return { oauthEnabled: false, oauthRequired: false };
   }
 
+  // Inventory reads this entry by the same value-free key.
   const probe = await probeMcpHttpOAuthRequirement(
     args.definition.url,
     args.headers,
     1_000,
+    {
+      cacheKey: standaloneMcpOAuthProbeCacheKey(args.definition, args.config),
+    },
   );
   if (probe.requirement === 'oauth') {
     return { oauthEnabled: true, oauthRequired: true };

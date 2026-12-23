@@ -20,6 +20,7 @@ import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
+import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 // The shared `unavailable` (retry same_request) refusal of a fail-closed read.
 import { daemonWorktreeReadUnavailable } from '../canopy-runtime/electron-daemon-worktree-access';
@@ -67,9 +68,6 @@ export const DAEMON_WORKSPACE_READ_PLATFORMS: Readonly<
 
 /** The most per-caller daemon read sessions kept open; the oldest closes. */
 const DAEMON_CALLER_SESSION_LIMIT = 16;
-
-const LEASE_REQUIRED_MESSAGE =
-  'This operation requires a live client lease on this connection.';
 
 function hostPlatform(): PlatformOperatingSystem | null {
   try {
@@ -182,19 +180,6 @@ async function queryOnSession<Result>(
   }
 }
 
-/** A lapsed lease, which no workspace read answers on its own. */
-function isLeaseRefusal(error: unknown): boolean {
-  const payload =
-    error instanceof CanopyClientError || error instanceof CanopyOperationError
-      ? error.payload
-      : undefined;
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
-    payload.message === LEASE_REQUIRED_MESSAGE
-  );
-}
-
 /**
  * Main checks a scope against its own authority and the daemon against its
  * own, so a scope naming main's authority is sent naming the daemon's.
@@ -241,7 +226,7 @@ async function onDaemon<Result>(
       getElectronDaemonHealth().noteFallback('workspace_reads', reason);
       throw daemonWorktreeReadUnavailable();
     }
-    if (isLeaseRefusal(error)) throw daemonWorktreeReadUnavailable();
+    if (isReadLeaseLost(error)) throw daemonWorktreeReadUnavailable();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;

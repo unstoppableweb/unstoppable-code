@@ -562,28 +562,45 @@ export function codeSidebarItemGroupRowMenu(
     // Groups belong to one project: a selection reaching past this list
     // has no group every row can join, so it offers none.
     if (selectedUnits.length !== selectionCount) return [];
-    // Pinned rows keep their own order and never join groups, and a row its
-    // host holds back from drag stays put, as for drag.
+    // Pinned rows keep their pinned slots and take membership-only edits; an
+    // unpinned row its host holds back from drag stays put.
     const movable = selectedUnits.filter(
       ({ unit }) =>
-        unit.pinned !== true && unit.hidden !== true && canDragRow(unit.rootId),
+        unit.hidden !== true &&
+        unit.groupable !== false &&
+        (unit.pinned === true || canDragRow(unit.rootId)),
     );
     const movableIds = movable.map(({ unit }) => unit.rootId);
-    const membershipOnly = mode !== 'manual';
-    // Rows already in the target stay where they are.
+    const pinnedSet = new Set(
+      movable
+        .filter(({ unit }) => unit.pinned === true)
+        .map(({ unit }) => unit.rootId),
+    );
+    // Rows already in the target stay where they are; pinned rows keep their
+    // pinned slots while unpinned rows join the group block in manual mode.
     const moveAll = (groupId: string | null): void => {
       const moving = movable
-        .filter(({ block }) => (block.group?.id ?? null) !== groupId)
+        .filter(
+          ({ block }) =>
+            (block.group?.id ?? block.memberGroupId ?? null) !== groupId,
+        )
         .map(({ unit }) => unit.rootId);
-      for (const move of sidebarItemGroupMultiMoves(blocks, moving, {
-        groupId,
-        membershipOnly,
-      }))
-        commands.moveItem(move.itemId, move.drop);
+      for (const pinnedId of moving.filter((itemId) => pinnedSet.has(itemId)))
+        commands.moveItem(pinnedId, { groupId, membershipOnly: true });
+      const unpinnedMoving = moving.filter((itemId) => !pinnedSet.has(itemId));
+      if (unpinnedMoving.length > 0) {
+        for (const move of sidebarItemGroupMultiMoves(blocks, unpinnedMoving, {
+          groupId,
+          membershipOnly: mode !== 'manual',
+        }))
+          commands.moveItem(move.itemId, move.drop);
+      }
     };
     return sidebarItemGroupBulkMenu({
       groups: navGroups,
-      currentGroupIds: movable.map(({ block }) => block.group?.id),
+      currentGroupIds: movable.map(
+        ({ block }) => block.group?.id ?? block.memberGroupId,
+      ),
       onNewGroup:
         create &&
         ((): void => {
@@ -591,15 +608,55 @@ export function codeSidebarItemGroupRowMenu(
           if (first === undefined) return;
           void create(first)
             .then((group): void => {
-              // The rest follow the first row into the new group, in order.
-              for (const move of sidebarItemGroupMultiMoves(blocks, rest, {
-                groupId: group.id,
-                ...(membershipOnly ? {} : { after: first }),
-                membershipOnly,
-              }))
-                commands.moveItem(move.itemId, move.drop);
-              // On a row in the new group: the right-clicked one may be pinned.
-              edit(group.id, first);
+              for (const pinnedId of rest.filter((itemId) =>
+                pinnedSet.has(itemId),
+              )) {
+                commands.moveItem(pinnedId, {
+                  groupId: group.id,
+                  membershipOnly: true,
+                });
+              }
+              const unpinnedRest = rest.filter(
+                (itemId) => !pinnedSet.has(itemId),
+              );
+              if (unpinnedRest.length > 0) {
+                if (mode !== 'manual') {
+                  for (const move of sidebarItemGroupMultiMoves(
+                    blocks,
+                    unpinnedRest,
+                    { groupId: group.id, membershipOnly: true },
+                  ))
+                    commands.moveItem(move.itemId, move.drop);
+                } else if (!pinnedSet.has(first)) {
+                  for (const move of sidebarItemGroupMultiMoves(
+                    blocks,
+                    unpinnedRest,
+                    { groupId: group.id, after: first, membershipOnly: false },
+                  ))
+                    commands.moveItem(move.itemId, move.drop);
+                } else {
+                  const [firstUnpinned, ...followingUnpinned] = unpinnedRest;
+                  if (firstUnpinned !== undefined) {
+                    commands.moveItem(firstUnpinned, {
+                      groupId: group.id,
+                      membershipOnly: false,
+                    });
+                    if (followingUnpinned.length > 0) {
+                      for (const move of sidebarItemGroupMultiMoves(
+                        blocks,
+                        followingUnpinned,
+                        {
+                          groupId: group.id,
+                          after: firstUnpinned,
+                          membershipOnly: false,
+                        },
+                      ))
+                        commands.moveItem(move.itemId, move.drop);
+                    }
+                  }
+                }
+              }
+              edit(group.id, movableIds.includes(id) ? id : first);
             })
             .catch(onError);
         }),
@@ -607,11 +664,13 @@ export function codeSidebarItemGroupRowMenu(
       onRemove: (): void => moveAll(null),
     });
   }
+  const unit = block.units.find((candidate) => candidate.rootId === id);
+  const rowMembershipOnly = mode !== 'manual' || unit?.pinned === true;
   return sidebarItemGroupRowMenu({
     groups: navGroups,
-    currentGroupId: block.group?.id,
+    currentGroupId: block.group?.id ?? block.memberGroupId,
     unitLabel,
-    eligible: block.units.find((unit) => unit.rootId === id)?.pinned !== true,
+    eligible: unit?.hidden !== true && unit?.groupable !== false,
     onNewGroup:
       create &&
       ((): void => {
@@ -622,7 +681,7 @@ export function codeSidebarItemGroupRowMenu(
     onMove: (groupId): void =>
       commands.moveItem(id, {
         groupId,
-        membershipOnly: mode !== 'manual',
+        membershipOnly: rowMembershipOnly,
       }),
     onEdit: update && ((groupId): void => edit(groupId, id)),
     onToggle:
@@ -634,13 +693,14 @@ export function codeSidebarItemGroupRowMenu(
     onRemove: (): void =>
       commands.moveItem(id, {
         groupId: null,
-        membershipOnly: mode !== 'manual',
+        membershipOnly: rowMembershipOnly,
       }),
   });
 }
 
 export function CodeSidebarItemGroups({
   blocks: ownerBlocks,
+  menuBlocks,
   selectedItemId,
   keepRenderedItemIds,
   windowRows = false,
@@ -699,6 +759,8 @@ export function CodeSidebarItemGroups({
   itemGap?: SidebarListRowGap;
   unitLabel?: SidebarItemGroupUnitLabel;
   blocks: readonly SidebarItemGroupBlock[];
+  /** Complete workspace blocks including hoisted pinned rows for bulk menus. */
+  menuBlocks?: readonly SidebarItemGroupBlock[];
   selectedItemId?: string;
   groups: readonly GroupData[];
   mode: SidebarSortMode;
@@ -1134,7 +1196,7 @@ export function CodeSidebarItemGroups({
       ? []
       : codeSidebarItemGroupRowMenu(
           {
-            blocks,
+            blocks: menuBlocks ?? blocks,
             groups,
             mode,
             commands,
@@ -1273,7 +1335,12 @@ export function CodeSidebarItemGroups({
         edge,
       };
       const zone = register(target);
-      if (!dragEnabled || (!block.group && !groupDrag)) return null;
+      if (
+        !dragEnabled ||
+        (!block.group && !groupDrag) ||
+        (block.units.length === 0 && !groupDrag)
+      )
+        return null;
       return (
         <span
           key={edge}
@@ -1360,7 +1427,9 @@ export function CodeSidebarItemGroups({
             className={`py-1 ${SIDEBAR_ROW_TEXT_INSET_CLASSNAME} pr-2 text-s fg-quaternary`}
             data-testid="sidebar-item-group-empty"
           >
-            Nothing in this group
+            {block.allMembersPinned
+              ? `All ${unitLabel.plural} pinned`
+              : 'Nothing in this group'}
           </div>
         )}
       </>
@@ -1412,7 +1481,7 @@ export function CodeSidebarItemGroups({
           // only the thin edges outside it place a row beside the group.
           <DropZone zone={inside} position="inside" active={rowDrop} />
         )}
-        {block.units.length > 0 && edgeZones(block)}
+        {edgeZones(block)}
       </GroupDropHighlight>
     );
   };
@@ -1425,8 +1494,8 @@ export function CodeSidebarItemGroups({
     if (active === undefined) return false;
     const target = zone.target;
     if (target.kind === 'block')
-      return active.kind !== 'group'
-        ? true
+      return active.kind === 'child'
+        ? false
         : resolveSidebarItemGroupDrop(blocks, active, target, mode) !== null;
     if (active.kind === 'group') return false;
     if (target.kind === 'row') return canDragRow(target.rootId);

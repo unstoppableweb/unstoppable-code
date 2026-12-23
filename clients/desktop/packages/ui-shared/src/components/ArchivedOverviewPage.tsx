@@ -219,7 +219,8 @@ function ArchivedOverviewListSkeleton(): JSX.Element {
             }
             date={row.date}
             onOpen={noop}
-            actions={null}
+            // The ⋯ button's room, so the dates sit where the loaded ones will.
+            actions={<span className="size-7" />}
           />
         ))}
       </div>

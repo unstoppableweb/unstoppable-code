@@ -183,6 +183,21 @@ const ROW_DECLINED_CODES = [
 ] as const;
 
 /**
+ * The project's own refusals on `recommendedPlugins.apply` keep their code, so
+ * main shows a refusal as definite instead of an unknown outcome (CAN-9911).
+ */
+const RECOMMENDED_APPLY_WORKSPACE_CODES = [
+  'core.workspace.notFound',
+  'core.workspace.configurationUnavailable',
+  'core.workspace.invalidState',
+  'core.workspace.revisionConflict',
+  'core.workspace.idempotencyKeyReused',
+  'core.workspace.requestInProgress',
+  'core.workspace.recoveryRequired',
+  'core.workspace.outcomeExpired',
+] as const;
+
+/**
  * Version 2 of `installExternal`, `installForHarnesses`, `retryHarnessInstall`
  * and `recommendedPlugins.apply` requires `origin`, the originating window or
  * paired device (CAN-9911): their effects depend on who asked, and the
@@ -350,12 +365,15 @@ export const CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS =
       version: 2,
       placement: 'core-only',
       idempotency: 'keyed',
+      // An apply aborted after it was sent may still commit on the daemon.
+      abandonedRetry: 'same_idempotency_key',
       requiredGrants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
       params: CatalogRecommendedPluginsApplyParamsSchema,
       result: CatalogRecommendedPluginsApplyResultSchema,
       error: keyedOperationErrorSchema([
         ...COMMON_WRITE_CODES,
         CORE_CATALOG_PLUGIN_WRITE_CODES.originRejected,
+        ...RECOMMENDED_APPLY_WORKSPACE_CODES,
       ]),
     }),
   });

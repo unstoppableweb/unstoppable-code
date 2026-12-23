@@ -52,6 +52,21 @@ export interface CoreProviderAuthModuleOptions {
   readonly codexStatus?: CoreProviderAuthStatusPort;
 }
 
+export interface CoreProviderAuthModule extends RuntimeModule {
+  /**
+   * Trusted composition only: the status `core.providerAuth.<provider>.status`
+   * answers, from the same cache and coalesced probe, never forcing a refresh.
+   */
+  readStatus(
+    provider: CoreProviderAuthProvider,
+    signal?: AbortSignal,
+    options?: {
+      /** False skips the user-supplied credential check, which may open the vault. */
+      readonly checkUserSupplied?: boolean;
+    },
+  ): Promise<CoreProviderAuthStatus>;
+}
+
 function toOperationError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   const message =
@@ -71,7 +86,7 @@ function toOperationError(error: unknown): CanopyOperationError {
 
 export function createCoreProviderAuthModule(
   options: CoreProviderAuthModuleOptions = {},
-): RuntimeModule {
+): CoreProviderAuthModule {
   const now = options.now ?? Date.now;
   const machine =
     options.machine ??
@@ -113,29 +128,22 @@ export function createCoreProviderAuthModule(
     return userSupplied ? { ...status, userSuppliedCredential: true } : status;
   };
 
+  const cancelled = (): CanopyOperationError =>
+    new CanopyOperationError({
+      kind: 'cancelled',
+      message: 'Authentication check was cancelled.',
+      retry: { kind: 'never' },
+    });
+
   const awaitWithSignal = <T>(
     promise: Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> => {
     if (!signal) return promise;
-    if (signal.aborted) {
-      return Promise.reject(
-        new CanopyOperationError({
-          kind: 'cancelled',
-          message: 'Authentication check was cancelled.',
-          retry: { kind: 'never' },
-        }),
-      );
-    }
+    if (signal.aborted) return Promise.reject(cancelled());
     return new Promise<T>((resolve, reject) => {
       const onAbort = (): void => {
-        reject(
-          new CanopyOperationError({
-            kind: 'cancelled',
-            message: 'Authentication check was cancelled.',
-            retry: { kind: 'never' },
-          }),
-        );
+        reject(cancelled());
       };
       signal.addEventListener('abort', onAbort, { once: true });
       void promise.then(
@@ -209,6 +217,7 @@ export function createCoreProviderAuthModule(
     provider: CoreProviderAuthProvider,
     forceRefresh: boolean | undefined,
     signal?: AbortSignal,
+    checkUserSupplied = true,
   ): Promise<StatusResult> => {
     const port =
       provider === 'claude' ? options.claudeStatus : options.codexStatus;
@@ -226,15 +235,23 @@ export function createCoreProviderAuthModule(
       cache?.status.probeFailed && cache.status.probeRetryable !== false
         ? PROBE_FAILURE_TTL_MS
         : AUTH_STATUS_CACHE_TTL_MS;
+    const flagged = (
+      status: CoreProviderAuthStatus,
+    ): Promise<CoreProviderAuthStatus> =>
+      checkUserSupplied
+        ? withUserSuppliedFlag(port, status, signal)
+        : Promise.resolve(status);
     if (!forceRefresh && cache && now() - cache.checkedAtMs <= ttl) {
       return {
-        status: await withUserSuppliedFlag(port, cache.status, signal),
+        status: await flagged(cache.status),
         snapshot: current,
         transition: null,
       };
     }
     let pending = probes.get(provider);
     if (!pending) {
+      // A cold probe may prompt for credentials no one is waiting for.
+      if (signal?.aborted) throw cancelled();
       pending = probe(provider, port).finally(() => {
         probes.delete(provider);
       });
@@ -243,11 +260,11 @@ export function createCoreProviderAuthModule(
     const result = await awaitWithSignal(pending, signal);
     return {
       ...result,
-      status: await withUserSuppliedFlag(port, result.status, signal),
+      status: await flagged(result.status),
     };
   };
 
-  return defineRuntimeModule({
+  const module = defineRuntimeModule({
     name: 'core.providerAuth',
     plane: 'core',
     services: [
@@ -305,4 +322,16 @@ export function createCoreProviderAuthModule(
       },
     },
   });
+  return {
+    ...module,
+    readStatus: async (provider, signal, readOptions) =>
+      (
+        await readStatus(
+          provider,
+          false,
+          signal,
+          readOptions?.checkUserSupplied ?? true,
+        )
+      ).status,
+  };
 }

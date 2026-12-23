@@ -72,7 +72,7 @@ export const InvocableMention = memo(function InvocableMention({
         <ControlButton
           ref={triggerRef}
           type="button"
-          presentation="prose-mention"
+          presentation="inline-mention"
           aria-label={`Open ${target.label} details`}
           onClick={(event) => {
             event.preventDefault();

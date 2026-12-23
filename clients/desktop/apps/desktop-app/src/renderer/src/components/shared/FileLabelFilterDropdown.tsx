@@ -109,7 +109,6 @@ export function FileLabelFilterDropdown({
           title={title}
           data-testid={`${testIdPrefix}-trigger`}
           data-active={isActive ? 'true' : 'false'}
-          hoverSurface
         />
       )}
       {isActive && (

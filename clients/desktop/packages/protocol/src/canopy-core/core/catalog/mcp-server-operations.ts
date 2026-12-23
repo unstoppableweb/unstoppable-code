@@ -25,6 +25,8 @@ import {
   CatalogMcpServerHealthCheckResultSchema,
   CatalogMcpServerIndexListParamsSchema,
   CatalogMcpServerIndexListResultSchema,
+  CatalogMcpServerRefsRewriteParamsSchema,
+  CatalogMcpServerRefsRewriteResultSchema,
   CatalogMcpServerSaveParamsSchema,
   CatalogMcpServerSaveResultSchema,
   CatalogMcpServerStatusListParamsSchema,
@@ -272,5 +274,23 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
       error: inherentOperationErrorSchema(
         CORE_CATALOG_MCP_SERVER_CODES.accountProbe,
       ),
+    }),
+  });
+
+// Composed with the chat writer, separately from the device server repository.
+export const CORE_CATALOG_MCP_SERVER_REF_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.catalog.mcpServer.refs.rewriteScope': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.write],
+      params: CatalogMcpServerRefsRewriteParamsSchema,
+      result: CatalogMcpServerRefsRewriteResultSchema,
+      error: inherentOperationErrorSchema([
+        'core.catalog.mcpServer.rewriteFailed',
+      ]),
     }),
   });

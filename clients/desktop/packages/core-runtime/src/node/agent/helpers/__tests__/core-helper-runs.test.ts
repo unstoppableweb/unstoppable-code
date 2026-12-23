@@ -30,6 +30,7 @@ import {
 import { registerClaudeWorkerHardeningSuite } from './claude-worker-hardening-suite';
 import { registerClaudeWorkerTranscriptReadSuite } from './claude-worker-transcript-read-suite';
 import { registerClaudeWorkerTranscriptRootSuite } from './claude-worker-transcript-root-suite';
+import { registerDaemonModelPolicySuite } from './daemon-model-policy-suite';
 
 const caller: CanopyCallerDescriptor = {
   principalId: 'core',
@@ -368,3 +369,4 @@ describe.each(['direct', 'bundled'] as const)(
 registerClaudeWorkerHardeningSuite();
 registerClaudeWorkerTranscriptRootSuite();
 registerClaudeWorkerTranscriptReadSuite();
+registerDaemonModelPolicySuite();

@@ -11,12 +11,43 @@ import {
   TranscriptFileLink,
 } from '@canopy/ui-shared/components';
 import {
+  FileLinkStatus,
+  type FileLinkFailure,
+} from '@canopy/ui-app/file-link-status';
+import {
   SpecimenCell,
   SpecimenGrid,
   SpecimenPanel,
 } from './componentsLabParts';
 
 const noop = (): void => undefined;
+
+/** Every reason a file link gives beside it (CAN-6665, CAN-10318). */
+const FILE_LINK_FAILURES: readonly {
+  readonly label: string;
+  readonly failure: FileLinkFailure;
+  readonly opening?: boolean;
+}[] = [
+  {
+    label: "Outside the chat's folder, with its action",
+    failure: { kind: 'outside' },
+  },
+  {
+    label: 'Opening in its default app',
+    failure: { kind: 'outside' },
+    opening: true,
+  },
+  { label: 'Missing file', failure: { kind: 'missing' } },
+  { label: "Can't open from a chat", failure: { kind: 'not-allowed' } },
+  { label: 'No app for a link', failure: { kind: 'no-handler' } },
+  { label: "A link that didn't open", failure: { kind: 'link-failed' } },
+  { label: "Outside a cloud task's folder", failure: { kind: 'refused' } },
+  {
+    label: 'Sandbox asleep',
+    failure: { kind: 'not-awake', message: 'This project is asleep' },
+  },
+  { label: 'Failed', failure: { kind: 'failed' } },
+];
 
 // Inline sources keep the lab off the network: one that renders, and one that
 // is not a decodable image, so the browser fires `error` and the fallback shows.
@@ -100,6 +131,23 @@ export function KeysAndMarkdownSpecimen(): JSX.Element {
               example.ts
             </TranscriptFileLink>
           </SpecimenCell>
+          {FILE_LINK_FAILURES.map(({ label, failure, opening }) => (
+            <SpecimenCell key={label} label={label}>
+              <FileLinkStatus
+                failure={failure}
+                defaultApp={{ onOpen: noop, opening: opening === true }}
+              >
+                <TranscriptFileLink
+                  href="/Users/me/Obsidian Vault/Q4 plan with a long name.md"
+                  location={null}
+                  opening={false}
+                  onClick={noop}
+                >
+                  Q4 plan with a long name
+                </TranscriptFileLink>
+              </FileLinkStatus>
+            </SpecimenCell>
+          ))}
           <SpecimenCell label="In-page fragment">
             <TranscriptMarkdownAnchor href="#details">
               Jump to details

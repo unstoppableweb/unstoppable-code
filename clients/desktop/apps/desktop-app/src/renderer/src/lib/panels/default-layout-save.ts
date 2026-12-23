@@ -3,6 +3,11 @@
  * template for its surface (code worktrees vs cowork workspaces keep
  * independent defaults).
  */
+import type { SerializablePanelLayoutFile } from '@canopy/protocol';
+import {
+  createNamedPanelLayouts,
+  type NamedPanelLayouts,
+} from '@canopy/ui-app/panel-layout-store';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
 import {
   templateHasChatHost,
@@ -12,21 +17,42 @@ import { panelSurfaceForWorktreeKey } from './panel-surface';
 import { withoutEphemeralPanels } from './ephemeral-panels';
 import { getWorkspaceLayoutMode } from '@/stores/workspaceLayoutModeStore';
 
-export async function saveCurrentLayoutAsDefault(
+export function namedLayoutsFor(worktreeKey: string): NamedPanelLayouts {
+  return createNamedPanelLayouts(
+    'canopy:named-panel-layouts:v1:' + panelSurfaceForWorktreeKey(worktreeKey),
+    () => window.localStorage,
+    worktreeKey,
+  );
+}
+
+// Both kinds of save use the same portable, worktree-independent template.
+export function captureLayoutTemplate(
   worktreeKey: string,
-): Promise<boolean> {
+): SerializablePanelLayoutFile | null {
   if (getWorkspaceLayoutMode(worktreeKey) !== 'advanced') {
-    return false;
+    return null;
   }
   const file = usePanelLayoutStore.getState().serializeLayout(worktreeKey);
   if (file === null) {
-    return false;
+    return null;
   }
   // New tabs are never written (older builds reject the kind).
   const template = templatizeLayoutForDefault(withoutEphemeralPanels(file));
-  if (!templateHasChatHost(template)) {
-    return false;
-  }
+  return templateHasChatHost(template) ? template : null;
+}
+
+export async function saveCurrentLayoutAsDefault(
+  worktreeKey: string,
+): Promise<boolean> {
+  const template = captureLayoutTemplate(worktreeKey);
+  if (!template) return false;
+  return saveLayoutTemplateAsDefault(worktreeKey, template);
+}
+
+export async function saveLayoutTemplateAsDefault(
+  worktreeKey: string,
+  template: SerializablePanelLayoutFile,
+): Promise<boolean> {
   try {
     await window.api.panelLayout.saveDefaultLayout({
       surface: panelSurfaceForWorktreeKey(worktreeKey),

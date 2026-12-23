@@ -50,7 +50,7 @@ import {
 } from '../../services/split-lock-service';
 import { desktopChatReader, readChatTabRow } from '../chat-snapshot-reader';
 import { peekDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
-import { getChatStateService } from '../../services/chat-state-service';
+import { getAdmittedChatStateService } from '../../services/chat-state-service';
 import { getResumeQueue } from '../../services/resume-queue-host';
 import { loadExecutionState } from '@canopy/execution-engine/node/pipelines/executor';
 import { outsideStorageAdmission } from '@canopy/execution-engine/node/lib/storage-admission';
@@ -266,17 +266,23 @@ const ARMED_BY_CHAT_READER = desktopChatReader('work-entry-auto-delete');
 /**
  * The arming chat's tab row through the runtime's snapshot route. Before the
  * runtime is set, and after quit clears it while a renderer can still list
- * arms, the in-process chat state answers as it always did.
+ * arms, main's in-process chat state answers when it is admitted. Under the
+ * daemon route (CAN-9908) main builds no chat state, so there is no row: the
+ * arm shows no chat title and no report is delivered.
  */
-const readArmedByTab = (
+const readArmedByTab = async (
   scope: { projectId: string; worktreeId: string },
   chatId: string,
 ): Promise<{
   tabs: ReadonlyArray<{ id: string; title: string; readOnly?: boolean }>;
-}> =>
-  peekDesktopCanopyRuntime()
-    ? readChatTabRow(scope, chatId, ARMED_BY_CHAT_READER)
-    : getChatStateService().getCompatibilityTabs(scope, { chatIds: [] });
+}> => {
+  if (peekDesktopCanopyRuntime())
+    return readChatTabRow(scope, chatId, ARMED_BY_CHAT_READER);
+  const service = getAdmittedChatStateService();
+  return service
+    ? service.getCompatibilityTabs(scope, { chatIds: [] })
+    : { tabs: [] };
+};
 const describe = (candidate: AutoArchiveCandidate): string =>
   `${candidate.surface === 'single-repo' || candidate.surface === 'multi-repo' ? 'worktree' : 'work entry'} “${candidate.targetName}”`;
 

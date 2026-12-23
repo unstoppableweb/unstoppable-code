@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { randomBytes } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { createCanopyOwnerProof } from '@canopy/core-transport';
 import {
@@ -52,13 +53,37 @@ export type CanopyOwnerProcessState =
   | { readonly state: 'absent' }
   | { readonly state: 'unknown' };
 
-interface CanopyOwnerHandoverBase {
-  /** The spawn's owner secret; copied, so the caller zero-fills its own. */
-  readonly secret: Uint8Array;
+type CanopyOwnerHandoverStart =
+  | {
+      /** The spawn's owner secret; copied, so the caller zero-fills its own. */
+      readonly secret: Uint8Array;
+      /** The launcher that spawned this daemon, from its handoff. */
+      readonly owner: CanopyOwnerProcess;
+      readonly vacant?: never;
+    }
+  | {
+      /**
+       * A service daemon with no handoff (CAN-10787): no secret verifies
+       * and the first authorized claim takes ownership.
+       */
+      readonly vacant: true;
+      readonly secret?: never;
+      readonly owner?: never;
+    };
+
+type CanopyOwnerHandoverBase = CanopyOwnerHandoverStart & {
   readonly dataRootHash: string;
-  /** The launcher that spawned this daemon, from its handoff. */
-  readonly owner: CanopyOwnerProcess;
   readonly inspectProcess: (pid: number) => Promise<CanopyOwnerProcessState>;
+  /**
+   * Whether `pid` exists, read synchronously; when false, `inspectProcess`
+   * reports `absent` too, so `state()` sees a reaped owner as claim
+   * admission does. A zombie or a reused pid reads present until a claim
+   * inspects it or the lease lapses: at most the 10 s grace after the
+   * owner's last owner connection closes, or, under the spawn owner's pid
+   * rule (before its first owner connection), until the zombie is reaped.
+   * Without it, `state()` knows only what a claim saw.
+   */
+  readonly processPresent?: (pid: number) => boolean;
   /**
    * How long the owner stays alive after its last owner-proved connection
    * closes, or after a claim before its first one (CAN-10553). Defaults to
@@ -67,7 +92,7 @@ interface CanopyOwnerHandoverBase {
   readonly leaseGraceMs?: number;
   /** A monotonic clock in ms; tests pass their own. */
   readonly now?: () => number;
-}
+};
 
 export type CanopyOwnerHandoverOptions = CanopyOwnerHandoverBase &
   (
@@ -123,7 +148,18 @@ export interface CanopyOwnerHandover {
   ownerConnected(): () => void;
   /** Fires after each swap; returns its unsubscribe. */
   onSwap(listener: (ownerGeneration: number) => void): () => void;
+  /**
+   * `vacant` once claim admission would find the owner dead: no lease holds
+   * it, or its process is gone or was seen with another start identity. The
+   * last owner's secret still verifies until someone claims.
+   */
+  state(): CanopyOwnerHandoverState;
   dispose(): void;
+}
+
+export interface CanopyOwnerHandoverState {
+  readonly owner: 'vacant' | 'held';
+  readonly ownerGeneration: number;
 }
 
 const SECRET_PATTERN = /^[0-9a-f]{64}$/;
@@ -167,20 +203,32 @@ function positivePid(pid: number): boolean {
 export function createCanopyOwnerHandover(
   options: CanopyOwnerHandoverOptions,
 ): CanopyOwnerHandover {
+  const secret = options.vacant === true ? randomBytes(32) : options.secret;
   let current = createCanopyOwnerProofVerifier({
-    secret: options.secret,
+    secret,
     dataRootHash: options.dataRootHash,
   });
-  let owner: CanopyOwnerProcess = options.owner;
+  // The verifier holds its own copy; a vacant start's secret is never shared.
+  if (options.vacant === true) secret.fill(0);
+  // pid 0 never matches an authorized claimant, whose pid is positive.
+  let owner: CanopyOwnerProcess = options.owner ?? {
+    pid: 0,
+    startIdentity: '',
+  };
   let generation = 0;
   const graceMs = options.leaseGraceMs ?? CANOPY_OWNER_LEASE_GRACE_MS;
   const now = options.now ?? ((): number => performance.now());
   /** The current generation's open owner-proved connections. */
   let connected = 0;
-  /** When the lease last lost its connections; null: the spawn owner's pid rule. */
-  let releasedAt: number | null = null;
+  /**
+   * When the lease last lost its connections; null: the spawn owner's pid
+   * rule. A vacant start's lease lapsed long ago, so its owner is dead.
+   */
+  let releasedAt: number | null = options.vacant ? -Infinity : null;
   /** Counts owner-proved connections ever reported, so a takeover sees a renewal. */
   let renewals = 0;
+  /** The generation whose owner a process check proved dead; death is final. */
+  let deadGeneration: number | null = null;
   let disposed = false;
   let queue: Promise<unknown> = Promise.resolve();
   const listeners = new Set<(ownerGeneration: number) => void>();
@@ -202,17 +250,40 @@ export function createCanopyOwnerHandover(
   const leased = (): boolean =>
     connected > 0 || (releasedAt !== null && now() - releasedAt < graceMs);
 
+  const lapsed = (): boolean => releasedAt !== null && !leased();
+
+  /** Records the current owner's death, unless a claim replaced it meanwhile. */
+  const died = (inspected: number): true => {
+    if (inspected === generation) deadGeneration = inspected;
+    return true;
+  };
+
   const dead = async (recorded: CanopyOwnerProcess): Promise<boolean> => {
+    if (deadGeneration === generation || lapsed()) return true;
     const pidRule = releasedAt === null && connected === 0;
-    if (!pidRule && !leased()) return true;
+    const inspected = generation;
     const observed = await options.inspectProcess(recorded.pid);
-    if (observed.state === 'absent') return true;
+    if (observed.state === 'absent') return died(inspected);
     if (observed.state === 'unknown') {
       // An unreadable pid proves nothing either way: a held lease still holds.
       if (pidRule) throw new CanopyOperationError(OWNER_UNKNOWN);
       return false;
     }
-    return observed.startIdentity !== recorded.startIdentity;
+    return observed.startIdentity !== recorded.startIdentity && died(inspected);
+  };
+
+  /** `dead()`'s verdict without inspecting: an absent pid is its first test. */
+  const knownDead = (): boolean => {
+    if (deadGeneration === generation || lapsed()) return true;
+    const present = options.processPresent;
+    if (!present || !positivePid(owner.pid)) return false;
+    let exists: boolean;
+    try {
+      exists = present(owner.pid);
+    } catch {
+      return false;
+    }
+    return !exists && died(generation);
   };
 
   /**
@@ -305,6 +376,12 @@ export function createCanopyOwnerHandover(
       listeners.add(listener);
       return (): void => {
         listeners.delete(listener);
+      };
+    },
+    state(): CanopyOwnerHandoverState {
+      return {
+        owner: knownDead() ? 'vacant' : 'held',
+        ownerGeneration: generation,
       };
     },
     dispose(): void {

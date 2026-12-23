@@ -1,4 +1,9 @@
 import {
+  BRANCH_PR_LIMIT,
+  readPullRequestActivity,
+  type PullRequestActivityRow,
+} from '@canopy/protocol/pull-requests';
+import {
   type GitHubBrokerError,
   GitHubGraphQlRateLimitError,
   isGitHubBrokerError,
@@ -40,7 +45,11 @@ export interface SweptPullRequest {
  */
 export type BranchPullRequestLookup =
   | { kind: 'none' }
-  | { kind: 'found'; pullRequest: SweptPullRequest }
+  | {
+      kind: 'found';
+      pullRequest: SweptPullRequest;
+      relatedPullRequests?: PullRequestActivityRow[];
+    }
   | { kind: 'unresolved' };
 
 export interface PullRequestSweepDocument {
@@ -113,7 +122,7 @@ export function buildPullRequestSweepDocuments(
       declarations.push(`$${variable}: String!`);
       return [
         `    ${branchAlias(index)}: pullRequests(headRefName: $${variable}, states: [OPEN], first: 1, ${CREATED_DESC}) { nodes { ${OPEN_PULL_REQUEST_FIELDS} } }`,
-        `    ${latestAlias(index)}: pullRequests(headRefName: $${variable}, first: 1, ${CREATED_DESC}) { nodes { ${LATEST_PULL_REQUEST_FIELDS} } }`,
+        `    ${latestAlias(index)}: pullRequests(headRefName: $${variable}, first: ${BRANCH_PR_LIMIT}, ${CREATED_DESC}) { nodes { ${LATEST_PULL_REQUEST_FIELDS} additions deletions } }`,
       ].join('\n');
     });
     documents.push({
@@ -430,12 +439,36 @@ export function decodePullRequestSweepResponse(
       openNode !== undefined
         ? decodeOpenPullRequest(openNode)
         : decodeLatestPullRequest(latestNode);
-    lookups.set(
-      branch,
-      decoded && matchesOwner(decoded.headOwner, owner)
-        ? { kind: 'found', pullRequest: decoded.pullRequest }
-        : { kind: 'unresolved' },
-    );
+    if (!decoded || !matchesOwner(decoded.headOwner, owner)) {
+      lookups.set(branch, { kind: 'unresolved' });
+      return;
+    }
+    // Read the small projection in the existing sweep. Siblings never
+    // enter the fingerprint or trigger a full read of checks and reviews.
+    const relatedPullRequests = latestNodes.flatMap((node) => {
+      const match = decodeIdentity(node);
+      if (!match || !isRecord(node) || !matchesOwner(match.headOwner, owner))
+        return [];
+      const pr = match.pullRequest;
+      return [
+        {
+          prNumber: pr.number,
+          prUrl: pr.url,
+          title: pr.title,
+          state: pr.state === 'open' && pr.isDraft ? 'draft' : pr.state,
+          additions: node.additions,
+          deletions: node.deletions,
+        },
+      ];
+    });
+    lookups.set(branch, {
+      kind: 'found',
+      pullRequest: decoded.pullRequest,
+      ...readPullRequestActivity(
+        { relatedPullRequests },
+        decoded.pullRequest.number,
+      ),
+    });
   });
   return lookups;
 }

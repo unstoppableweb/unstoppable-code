@@ -17,10 +17,21 @@ import {
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime';
 import {
+  CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   CoreRuntimeInitializeParamsSchema,
   CoreRuntimeInitializeResultSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import type { PreferencesData } from '@canopy/protocol/preferences';
+import { DEFAULT_PREFERENCES } from '@canopy/core-runtime/node/preferences/domain/defaults';
+import type {
+  DaemonWorkspaceContextHeld,
+  DaemonWorkspaceContextStore,
+} from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
+import {
+  installedItemSetStatusHandlers,
+  type InstalledItemIntentDocument,
+} from '../installed-item-status';
 import {
   createDaemonCatalogMcpCurated,
   DAEMON_RECOMMENDED_CONNECTORS_PEER_GRANT,
@@ -515,6 +526,129 @@ export function registerCatalogCapabilitySetupSuite(): void {
       ).resolves.toMatchObject({
         items: [{ target: account, status: 'active' }],
       });
+    });
+
+    it('commits a set-status intent only under its scope fence and unchanged document', async () => {
+      const op = 'core.catalog.installedItems.setStatus';
+      // Composed with no preference document: fails closed, nothing written.
+      const fence = {
+        accountId: ACCOUNT,
+        instanceId: 'core-1',
+        accountEpoch: 4,
+        revision: 9,
+        context: { kind: 'personal' },
+      };
+      const target = { kind: 'collection', collectionId: 'cab' };
+      const change = {
+        target,
+        status: 'disabled',
+        scopeFence: fence,
+        expected: { disabledInstalledItems: [] },
+        next: { disabledInstalledItems: ['["v1","collection","cab"]'] },
+      };
+      await expect(
+        harness.dispatcher.instruction(op, change, { caller: PEER }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: 'core.catalog.installedItems.unavailable',
+        },
+      });
+      for (const [, caller] of NOT_PEER)
+        await expect(
+          harness.dispatcher.instruction(op, change, { caller }),
+        ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+
+      let stored: PreferencesData = {
+        ...DEFAULT_PREFERENCES,
+        disabledInstalledItems: ['other'],
+      };
+      let writes = 0;
+      const held: DaemonWorkspaceContextHeld = {
+        snapshot: {
+          accountEpoch: 4,
+          revision: 9,
+          organizations: [],
+        } as unknown as DaemonWorkspaceContextHeld['snapshot'],
+        instanceId: 'core-1',
+        accountId: ACCOUNT,
+        organizationProjectsAvailable: true,
+      };
+      let current = held;
+      const document: InstalledItemIntentDocument = {
+        readTyped: () =>
+          Promise.resolve({ authority: 'ok', preferences: stored }),
+        updateTyped: (updater): Promise<void> => {
+          const patch = updater(stored);
+          if (patch) {
+            writes += 1;
+            stored = { ...stored, ...patch };
+          }
+          return Promise.resolve();
+        },
+      };
+      const workspaceContext: Pick<DaemonWorkspaceContextStore, 'hold'> = {
+        hold: <T>(
+          work: (held: DaemonWorkspaceContextHeld) => Promise<T>,
+        ): Promise<T> => work(current),
+      };
+      const dispatcher = createCanopyDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
+          streams: {},
+        },
+        handlers: {
+          queries: {},
+          streams: {},
+          instructions: installedItemSetStatusHandlers({
+            preferences: () => document,
+            workspaceContext,
+          }),
+        },
+      }) as unknown as RelayDispatcher;
+      const send = (params: unknown): Promise<unknown> =>
+        dispatcher.instruction(op, params, { caller: PEER });
+
+      // The caller read a stale document: answered with the core's intent.
+      await expect(send(change)).resolves.toMatchObject({
+        outcome: 'conflict',
+        current: { disabledInstalledItems: ['other'] },
+      });
+      expect(writes).toBe(0);
+      const rebased = {
+        ...change,
+        expected: { disabledInstalledItems: ['other'] },
+        next: {
+          disabledInstalledItems: ['other', '["v1","collection","cab"]'],
+        },
+      };
+      // A moved scope (another revision, a restarted core, scoping turned
+      // off) refuses before any write.
+      for (const moved of [
+        { ...held, snapshot: { ...held.snapshot, revision: 10 } },
+        { ...held, instanceId: 'core-2' },
+        { ...held, organizationProjectsAvailable: false },
+      ]) {
+        current = moved;
+        await expect(send(rebased)).rejects.toMatchObject({
+          payload: { code: 'core.catalog.installedItems.scopeChanged' },
+        });
+      }
+      expect(writes).toBe(0);
+      current = held;
+      await expect(send(rebased)).resolves.toEqual({ outcome: 'committed' });
+      expect(writes).toBe(1);
+      expect(stored.disabledInstalledItems).toEqual([
+        'other',
+        '["v1","collection","cab"]',
+      ]);
+      // Only the three intent fields are accepted from the peer.
+      await expect(
+        send({ ...rebased, next: { telemetrySharing: true } }),
+      ).rejects.toBeDefined();
+      expect(writes).toBe(1);
     });
 
     it('binds organization setup to custody and refuses an unproven reader', async () => {

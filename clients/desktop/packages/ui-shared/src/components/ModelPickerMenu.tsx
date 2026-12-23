@@ -1,6 +1,9 @@
 'use client';
 
-import { ModelPickerTriggerControl } from './ModelPickerTriggerControl';
+import {
+  ModelPickerTriggerControl,
+  TRIGGER_ICON_SLOT_PX,
+} from './ModelPickerTriggerControl';
 
 import {
   Fragment,
@@ -973,9 +976,6 @@ function sectionIconProvider(option: ModelCatalogOption): string {
   if (vendor) return vendor;
   return 'other';
 }
-
-/** The capsule trigger's icon plus its inset: 16px glyph and 6px gap. */
-const TRIGGER_ICON_SLOT_PX = 22;
 
 /** Room left in a flex row after its items and gaps (never negative). */
 function fitContainerSpareWidth(container: HTMLElement): number {
@@ -2837,17 +2837,14 @@ export function ModelPickerMenu({
         }
         delay="long"
       >
-        <MenuControl
-          presentation="icon-toggle"
-          appearance={{
-            pressed: autoPressed,
-            labelled: true,
-            offTone: 'accent',
-          }}
+        <Button
+          variant="ghost"
+          size="compact"
+          iconShape="nested"
+          stateFill="accent"
           data-picker-auto-toggle=""
-          choice={
-            autoActionable ? undefined : { type: 'radio', checked: autoPressed }
-          }
+          role={autoActionable ? 'menuitem' : 'menuitemradio'}
+          aria-checked={autoActionable ? undefined : autoPressed}
           aria-label={autoLabel}
           disabled={autoUnavailable && !autoActionable}
           onClick={(): void => {
@@ -2857,18 +2854,16 @@ export function ModelPickerMenu({
           }}
           data-testid={`${testIdPrefix}-option-${autoModeOption.id}`}
         >
-          {
-            <AutoModelIcon
-              size={PICKER_ROW_GLYPH_SIZE}
-              exactSize
-              data-testid={`${testIdPrefix}-option-auto-icon`}
-            />
-          }
+          <AutoModelIcon
+            size={PICKER_ROW_GLYPH_SIZE}
+            exactSize
+            data-testid={`${testIdPrefix}-option-auto-icon`}
+          />
           <span aria-hidden="true">{MODEL_PICKER_AUTO_LABEL}</span>
           {autoActionable ? (
             <ArrowUpRightIcon size="sm" aria-hidden="true" />
           ) : null}
-        </MenuControl>
+        </Button>
       </Tooltip>
     ) : null;
   const railIconSize = PICKER_RAIL_GLYPH_SIZE;

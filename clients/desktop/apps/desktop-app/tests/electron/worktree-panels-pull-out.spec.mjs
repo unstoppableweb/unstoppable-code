@@ -3,8 +3,8 @@
 // createPortal from the main React root).
 //
 // Flow under test:
-//   1. pop out the default terminal group via its overflow menu
-//      (`panel-group-menu-group-terminal` -> `panel-group-pop-out-
+//   1. pop out the default terminal group from its tab bar
+//      (`panel-group-title-group-terminal` -> `panel-group-pop-out-
 //      group-terminal`) — main's setWindowOpenHandler
 //      narrowly allows the `about:blank` + `canopy-panel-aux:` frame-name
 //      open, and Playwright observes the new Electron window;
@@ -1068,8 +1068,8 @@ test('composer command stays in the source layout when history recovery publishe
     await spawnPanelTerminal(window);
     const auxWindowPromise = electronApp.waitForEvent('window');
     await window
-      .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.terminal}`)
-      .click();
+      .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
+      .press('Enter');
     await window
       .getByTestId(`panel-group-pop-out-${DEFAULT_GROUP_IDS.terminal}`)
       .click();
@@ -1127,8 +1127,8 @@ test('terminal command stays in the source layout when another terminal is poppe
     await spawnPanelTerminal(window);
     const auxWindowPromise = electronApp.waitForEvent('window');
     await window
-      .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.terminal}`)
-      .click();
+      .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
+      .press('Enter');
     await window
       .getByTestId(`panel-group-pop-out-${DEFAULT_GROUP_IDS.terminal}`)
       .click();
@@ -1167,8 +1167,8 @@ test('new terminal from an aux window stays in that window when main also has on
     await spawnPanelTerminal(window);
     const auxWindowPromise = electronApp.waitForEvent('window');
     await window
-      .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.terminal}`)
-      .click();
+      .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
+      .press('Enter');
     await window
       .getByTestId(`panel-group-pop-out-${DEFAULT_GROUP_IDS.terminal}`)
       .click();
@@ -1285,11 +1285,11 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       xterm.__canopyIdentityMarker = 'no-remount';
     });
 
-    // ---- 1. Pop out via the overflow ("…") menu. -------------------------
+    // ---- 1. Pop out from the terminal tab bar. -------------------------
     const auxWindowPromise = electronApp.waitForEvent('window');
     await window
-      .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.terminal}`)
-      .click();
+      .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
+      .press('Enter');
     await window
       .getByTestId(`panel-group-pop-out-${DEFAULT_GROUP_IDS.terminal}`)
       .click();
@@ -1498,16 +1498,20 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
       })
       .toContain('browser');
 
-    // The pop-out item is not offered in the browser group's overflow menu…
-    await window.getByTestId(`panel-group-menu-${browserGroupId}`).click();
+    // Window-bound browser groups cannot pop out…
+    await window
+      .getByTestId(`panel-group-title-${browserGroupId}`)
+      .press('Enter');
     await expect(
       window.getByTestId(`panel-group-pop-out-${browserGroupId}`),
     ).toHaveCount(0);
     await window.keyboard.press('Escape');
     // …while poppable groups still offer it.
+    // The closed drawer has no strip. Reveal it before focusing the bar.
+    await spawnPanelTerminal(window);
     await window
-      .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.terminal}`)
-      .click();
+      .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
+      .press('Enter');
     await expect(
       window.getByTestId(`panel-group-pop-out-${DEFAULT_GROUP_IDS.terminal}`),
     ).toBeVisible();

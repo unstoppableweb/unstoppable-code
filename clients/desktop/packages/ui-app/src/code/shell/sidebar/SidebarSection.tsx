@@ -138,7 +138,8 @@ export function SidebarSection({
       {collapsible ? (
         <ControlButton
           {...headerButtonProps}
-          presentation="sidebar-section-disclosure"
+          presentation="workspace-header-primary"
+          appearance={{}}
           aria-expanded={!isCollapsed}
           aria-controls={contentId}
           onClick={toggle}

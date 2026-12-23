@@ -114,7 +114,6 @@ export function LedgerFilterMenu<Filters extends LedgerViewFilters>({
         title="Filter entries"
         data-testid="ledger-filter-trigger"
         data-active={active ? 'true' : 'false'}
-        hoverSurface
       />
       {active && (
         <Dot

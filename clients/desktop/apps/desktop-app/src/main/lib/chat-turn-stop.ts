@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { ChatCancelRequest } from '@canopy/desktop-shared/types';
-import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
+import {
+  buildChatSessionKey,
+  getChatSessionLiveness,
+} from '@canopy/core-runtime/node/agent/session';
 import { captureWaitingSecretRequests } from '../agent-secrets/waiting-secret-requests';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import { getChatTurnOwnership } from '../services/chat-turn-ownership';
@@ -11,7 +14,10 @@ import {
   type ChatTurnStopContext,
 } from './chat-turn-cancel';
 import { logMainProcessWarn } from './main-process-logging';
-import { cancelTransientRetryForChat } from './transient-error-retry-service';
+import {
+  cancelTransientRetryForChat,
+  hasActiveTransientRetryForChat,
+} from './transient-error-retry-service';
 import { captureTurnEndAndDiff } from './turn-diff-capture';
 
 const autoRoutingControllers = new Map<string, AbortController>();
@@ -51,6 +57,24 @@ export function captureChatTurnStopWithTurn(request: ChatCancelRequest): {
 } {
   const context = captureChatTurnStop(request);
   return { context, userMessageId: context.turn?.userMessageId };
+}
+
+/**
+ * Whether Electron main has a turn an ordinary Stop of this chat would end: a
+ * running one, a send still being prepared or routed, or a waiting retry.
+ */
+export function hasChatTurnToStop(request: ChatCancelRequest): boolean {
+  const { turn, preparations } = captureChatTurnStop(request);
+  const { projectId, worktreeId, chatId } = request;
+  return (
+    turn !== undefined ||
+    // The capture names no Codex turn while turn ownership is unbound; the
+    // live session says it runs, whatever its provider.
+    getChatSessionLiveness(projectId, worktreeId, chatId).foreground ||
+    (preparations?.size ?? 0) > 0 ||
+    autoRoutingControllers.has(routingKey(request)) ||
+    hasActiveTransientRetryForChat(request)
+  );
 }
 
 /**

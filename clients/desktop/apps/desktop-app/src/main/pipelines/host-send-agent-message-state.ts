@@ -57,6 +57,13 @@ export const sendHostResultSchema = z.union([
     error: z.string(),
     outputs: outputsSchema,
     chatSend: pipelineChatSendRecordSchema.optional(),
+    /** CAN-5727: the wallet a send refused for credits read. */
+    creditsRefusal: z
+      .strictObject({
+        billingOwner: z.string().max(80),
+        signInProvider: z.enum(['claude', 'codex', 'either']).optional(),
+      })
+      .optional(),
   }),
 ]);
 

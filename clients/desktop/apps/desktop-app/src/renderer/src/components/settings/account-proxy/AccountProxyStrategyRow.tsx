@@ -11,13 +11,12 @@ import {
 } from '@canopy/ui-shared/components';
 import { useAccountProxyStore } from '@/stores/accountProxyStore';
 import { SettingsRow } from '../SettingsLayout';
+import { ACCOUNT_PROXY_ROUTING_STRATEGY_LABELS } from './accountProxyCopy';
 
 const STRATEGY_OPTIONS: readonly SettingsSelectOption<AccountProxyRoutingStrategy>[] =
-  [
-    { value: 'round-robin', label: 'Round robin' },
-    { value: 'weighted-round-robin', label: 'Weighted round robin' },
-    { value: 'fill-first', label: 'Fill first' },
-  ];
+  (['round-robin', 'weighted-round-robin', 'fill-first'] as const).map(
+    (value) => ({ value, label: ACCOUNT_PROXY_ROUTING_STRATEGY_LABELS[value] }),
+  );
 
 const STRATEGY_DESCRIPTION =
   "Round robin sends each request to the next ready account. Weighted round robin spreads requests by each account's weight. Fill first uses one account until it reaches a limit.";

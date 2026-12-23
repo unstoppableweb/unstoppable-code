@@ -874,6 +874,6 @@ export function registerTerminalHandlers(
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
     validateId(request.chatId, 'chatId');
-    return getClaudeTerminalSessionService().syncTranscriptForChat(request);
+    return getClaudeTerminalSessionService().syncTranscriptForWindow(request);
   });
 }

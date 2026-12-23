@@ -1,3 +1,4 @@
+import { createDaemonSubagentRunRoute } from '../canopy-runtime/daemon-subagent-run-route';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   WorkerAgentSubagentRunResult,
@@ -388,7 +389,11 @@ export const desktopTurnWorker: TurnExecutionWorker = {
   },
 };
 
-export const desktopSubagentWorker: SubagentExecutionWorker = {
+/**
+ * A child the daemon does not serve yet runs where it always ran: its runner
+ * started in Electron main, staged here (main-op-ratchet-exceptions.json).
+ */
+const stagedSubagentWorker: SubagentExecutionWorker = {
   run: async (params): Promise<WorkerAgentSubagentRunResult> => {
     const run = takeStagedAgentRun(params.subagentRunId);
     const subagent = run ? stagedSubagents.get(run) : undefined;
@@ -401,4 +406,18 @@ export const desktopSubagentWorker: SubagentExecutionWorker = {
       subagent.run.close();
     }
   },
+};
+
+const daemonSubagentWorker = createDaemonSubagentRunRoute();
+
+/**
+ * Routed before the run starts, never after a refusal: a dispatch carrying a
+ * broker reference is a child Electron main sent to the daemon
+ * (daemonServesSubagent); any other is a staged one.
+ */
+export const desktopSubagentWorker: SubagentExecutionWorker = {
+  run: (params, signal) =>
+    params.delegationRef
+      ? daemonSubagentWorker.run(params, signal)
+      : stagedSubagentWorker.run(params, signal),
 };

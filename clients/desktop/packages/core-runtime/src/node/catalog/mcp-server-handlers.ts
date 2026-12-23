@@ -104,6 +104,7 @@ export interface CoreMcpServerHost {
   ): Promise<CatalogMcpServerToolsCacheEntry | null>;
   listDetected(
     selections: CatalogMcpServerDetectedSelections,
+    signal?: AbortSignal,
   ): Promise<CatalogMcpServerDetectedListResult>;
   /**
    * One account connection's live tools through the Cloud MCP proxy
@@ -524,9 +525,9 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
           throw toAccountToolsError(error);
         }
       },
-      'core.catalog.mcpServer.detected.list': async (params) => {
+      'core.catalog.mcpServer.detected.list': async (params, context) => {
         try {
-          return await host.listDetected(params.selections);
+          return await host.listDetected(params.selections, context.signal);
         } catch (error) {
           throw toReadError(error);
         }

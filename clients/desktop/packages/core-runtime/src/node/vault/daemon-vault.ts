@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { vaultError } from '@canopy/protocol/canopy-core';
 import type {
+  CoreRuntimeSetupVaultOpenFailure,
   VaultEntryMetadata,
   VaultProtectionLoadFailure,
   VaultSecretRef,
@@ -35,6 +36,7 @@ import {
 } from './repository/read-repository';
 import { openVaultStore, type VaultStore } from './repository/store';
 import type { MigrationStorage } from './repository/migration-storage';
+import { COPILOT_MIGRATION_SLOT } from './repository/migration-codec';
 import type { VaultFamilyJournal } from './repository/family-custody';
 import type {
   CopilotPilotInitialization,
@@ -46,6 +48,8 @@ export interface DaemonVault {
   readonly signal: AbortSignal;
   readonly service: RuntimeService;
   status(): VaultStatusGetResult;
+  /** Why the last open failed; null once it opens or before any failure. */
+  openFailure(): CoreRuntimeSetupVaultOpenFailure | null;
   list(): Promise<readonly VaultEntryMetadata[]>;
   get(ref: VaultSecretRef): Promise<VaultEntryMetadata | null>;
   /** Trusted composition only; never exposed by core.vault. */
@@ -110,13 +114,6 @@ export interface DaemonVaultOptions {
    * own flag.
    */
   readonly selectedFamilies?: readonly DaemonVaultFamily[];
-  /**
-   * Trusted composition only; never an RPC grant or environment switch.
-   * Whether {@link DaemonVault.copilotPilotState} opens the Copilot pilot
-   * state: on only where the compiled sealed-import switch for this OS is on
-   * (CAN-4513 P9-S1b).
-   */
-  readonly copilotPilotSelected?: boolean;
   /** Tests only; production reads within 5 s. */
   readonly readTimeoutMs?: number;
   /**
@@ -140,6 +137,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
   const issuedJournals = new Set<string>();
   const issuedDeletionJournals = new Set<string>();
   let copilotPilotIssued = false;
+  let openFailure: CoreRuntimeSetupVaultOpenFailure | null = null;
   let last: VaultStatusGetResult = {
     protection: slots
       ? { state: 'unknown', backend: slots.backend }
@@ -210,6 +208,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
     let candidate: VaultStore | undefined;
     let reader: VaultReadRepository | undefined;
     let slotBlock: PlatformKeySlotBlocked | undefined;
+    let failure: CoreRuntimeSetupVaultOpenFailure = 'storage_failed';
     try {
       const folder = resolveDaemonVaultFolder(options.secureDataRoot);
       // Existing roots also hold Electron secrets: they are verified, and only
@@ -248,7 +247,11 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       // otherwise the vault, and the account custody in it, never opens.
       if (permissions.state !== 'private' && permissions.cause === 'broad_mode')
         permissions = await checkRoot('restrict');
-      if (permissions.state !== 'private') throw refused();
+      if (permissions.state !== 'private') {
+        // An inspection that threw proves nothing about privacy.
+        if (permissions.state === 'insecure') failure = 'storage_not_private';
+        throw refused();
+      }
       lifetime.signal.throwIfAborted();
       await options.platform.secureFiles.syncDirectory(
         dirname(options.secureDataRoot),
@@ -261,6 +264,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       if (opened.kind !== 'opened') throw refused();
       candidate = opened.store;
       lifetime.signal.throwIfAborted();
+      failure = 'key_unavailable';
       const read = await openVaultReadRepository({
         store: candidate,
         slots,
@@ -271,15 +275,19 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       });
       if (read.kind !== 'opened') {
         slotBlock = read.slotBlock;
+        // Diagnosis only: of a refused open, only a key slot call is the key's fault.
+        if (read.step !== 'init') failure = 'storage_failed';
         throw refused();
       }
       reader = read.vault;
       lifetime.signal.throwIfAborted();
+      failure = 'storage_failed';
       await reader.reconcile();
       lifetime.signal.throwIfAborted();
       store = candidate;
       vault = reader;
       last = reader.repository.status();
+      openFailure = null;
       return reader;
     } catch {
       reader?.dispose();
@@ -294,6 +302,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
           }).protection,
           observedAt: new Date().toISOString(),
         };
+        openFailure = failure;
       }
       throw refused();
     }
@@ -335,12 +344,15 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
     service: {
       name: 'daemon.vault',
       plane: 'core',
+      // A failed open is recorded in `status()` and `openFailure()`; the
+      // daemon still starts, and entry access retries the open.
       start: async (): Promise<void> => {
         if (slots) await repository().catch(() => undefined);
       },
       stop: { 7: dispose },
     },
     status: () => vault?.repository.status() ?? last,
+    openFailure: () => openFailure,
     list,
     get: async (ref): Promise<VaultEntryMetadata | null> => {
       const reader = await repository();
@@ -369,10 +381,13 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       // The closed family table (families.ts): an active row, or the Cloud
       // account's row once trusted CAN-6997 composition selects it. The
       // selection flag names that one family, never another composition row;
-      // an active composition row needs its own selection.
+      // an active composition row needs its own selection. ADR 7 custody
+      // (`migration`, `copy-slot`) writes only through its own state.
       const row = daemonVaultFamilyRow(family, options.rows);
       if (
         !row ||
+        row.custody === 'migration' ||
+        row.custody === 'copy-slot' ||
         !composed(row) ||
         (row.state !== 'active' &&
           !(row.family === 'cloud-account' && row.selection === 'composition'))
@@ -461,9 +476,16 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       return journal;
     },
     copilotPilotState: async (mode): Promise<CopilotPilotState> => {
-      // The reserved `copilot-account` row mints no writer through `writer()`;
-      // only the pilot state's own combined transaction writes it.
-      if (options.copilotPilotSelected !== true || copilotPilotIssued)
+      // The `copilot-account` row mints no writer through `writer()`; only
+      // the pilot state's own combined transaction writes it, once the active
+      // row is selected by composition (CAN-10637).
+      const row = daemonVaultFamilyRow(COPILOT_MIGRATION_SLOT, options.rows);
+      if (
+        row?.state !== 'active' ||
+        row.selection !== 'composition' ||
+        !composed(row) ||
+        copilotPilotIssued
+      )
         throw new CanopyOperationError(
           vaultError('core.vault.entry.writerRefused', {
             reason: 'managed_family',

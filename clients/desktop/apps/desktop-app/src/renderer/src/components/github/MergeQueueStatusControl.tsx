@@ -1,5 +1,8 @@
 import { memo, useEffect, useMemo, useState, type JSX } from 'react';
-import { MergeQueueStatus } from '@canopy/ui-shared/components';
+import {
+  MergeQueueStatus,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import {
   estimateMinutes,
   mergeQueueLabel,
@@ -114,6 +117,7 @@ interface MergeQueueStatusControlProps {
 export const MergeQueueStatusControl = memo(function MergeQueueStatusControl({
   pullRequests,
 }: MergeQueueStatusControlProps): JSX.Element | null {
+  const inCard = useInActivityCard();
   const [open, setOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const targets = useMemo(
@@ -172,7 +176,9 @@ export const MergeQueueStatusControl = memo(function MergeQueueStatusControl({
       updatedAt={updatedAt}
       // The `· #N` goes at the tier where the header drops the PR and CI
       // badges (`HEADER_PRIORITY.badges` in PrStatusBar); the estimate stays.
-      positionClassName="hidden @[420px]/topbar:inline-flex"
+      positionClassName={
+        inCard ? 'inline-flex' : 'hidden @[420px]/topbar:inline-flex'
+      }
       data-testid="pr-status-bar-merge-queue"
     />
   );

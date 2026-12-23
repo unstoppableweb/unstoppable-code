@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { app, shell, type HandlerDetails } from 'electron';
@@ -197,6 +197,19 @@ export function openExternalGuarded(url: string): Promise<void> {
     rollbackLoopGuard?.();
     throw error;
   });
+}
+
+/**
+ * Open a local file in its default app, unless running under the
+ * UI-automation/E2E build, which captures its `file:` URL instead. Rejects
+ * with the OS's reason when nothing opens it. Callers must already have
+ * decided the file may open.
+ */
+export async function openPathGuarded(absolutePath: string): Promise<void> {
+  const capture = captureE2eExternalOpen(pathToFileURL(absolutePath).href);
+  if (capture) return capture;
+  const failure = await shell.openPath(absolutePath);
+  if (failure !== '') throw new Error(failure);
 }
 
 const NO_DEFAULT_WEB_BROWSER_MESSAGE =

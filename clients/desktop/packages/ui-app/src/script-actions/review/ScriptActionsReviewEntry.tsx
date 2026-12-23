@@ -2,7 +2,12 @@
 
 import type { JSX } from 'react';
 import { useCapabilities } from '@canopy/app-state';
-import { Button, SettingsRowsRow } from '@canopy/ui-shared/components';
+import {
+  ActivityCardShowMore,
+  Button,
+  SettingsRowsRow,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import {
   requestScriptActionsReview,
   type ScriptActionsReviewSource,
@@ -27,7 +32,21 @@ export function ScriptActionsReviewEntry({
   compact = false,
 }: ScriptActionsReviewEntryProps): JSX.Element | null {
   const capabilities = useCapabilities();
+  const inCard = useInActivityCard();
   if (capabilities.scriptActions !== true) return null;
+  if (compact && inCard) {
+    if (worktreeId === null) return null;
+    return (
+      <ActivityCardShowMore
+        testId="script-actions-review-entry-open"
+        onClick={() =>
+          requestScriptActionsReview({ projectId, worktreeId, source })
+        }
+      >
+        Review scripts
+      </ActivityCardShowMore>
+    );
+  }
   if (compact)
     return (
       <Button

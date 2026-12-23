@@ -63,6 +63,7 @@ import {
   revokeClosedChatSecretsDurably,
   revokeScopeChatSecrets,
 } from '../agent-secrets/lifecycle';
+import { noteContentShared } from '../agent-secrets/content-lineage';
 import { TrackedPlanImplementationInputSchema } from '@canopy/protocol/remote-control/shell';
 import { isPersistedChatMessageVisible } from '@canopy/agent-transcript/lib/message-sanitization';
 import type {
@@ -10702,7 +10703,7 @@ export class ChatStateService implements ChatStateCommandPort {
     beforeMs: number,
   ): Promise<void> {
     const { expireAppAdvisorArchives } =
-      await import('@canopy/core-runtime/node/app-advisor');
+      await import('@canopy/core-runtime/node/app-advisor/archive-retention');
     await expireAppAdvisorArchives(this.repository, worktreeId, beforeMs);
   }
 
@@ -10954,6 +10955,16 @@ export class ChatStateService implements ChatStateCommandPort {
       ),
     ];
     await this.assertPrimaryTabsUnprotected(source, sourceTabIds, purpose);
+    // The copies carry the source's content into another scope; a loss
+    // there must reach them (CAN-10777). Recorded before they exist.
+    if (
+      source.projectId !== destination.projectId ||
+      source.worktreeId !== destination.worktreeId
+    )
+      await noteContentShared({
+        projectId: source.projectId,
+        worktreeId: source.worktreeId,
+      });
     const copiedTabsFile: ChatTabsFile = {
       ...tabsFile,
       // A chat copied or moved into another scope leaves its pending bind
@@ -11194,19 +11205,6 @@ export class ChatStateService implements ChatStateCommandPort {
   /** Whether the daemon owns this scope's chat storage now (scope route). */
   public isDaemonScope(scope: ChatScopeKey): boolean {
     return this.scopeRoute.isDaemon(scope);
-  }
-
-  /**
-   * CAN-9909 8a-H SC-5a: the deletion lifecycle for a cleanup whose only chat
-   * storage write is `deleteScope`, which takes the daemon's fenced wipe
-   * under the daemon route. Unlike `runWithScopeDeletionLifecycle` it is not
-   * refused there: it holds main's admission and the daemon's service fence.
-   */
-  public async runWithRoutedScopeDeletionLifecycle<T>(
-    scope: ChatScopeKey,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    return this.withScopeDeletionLifecycle(scope, operation);
   }
 
   /**
@@ -16837,6 +16835,32 @@ export class ChatStateService implements ChatStateCommandPort {
     releaseArchivedChatSessionWhenIdle({ ...scope, chatId: tabId }, this);
   }
 
+  /**
+   * CAN-9908: tears down what this process keeps for a chat core-daemon
+   * closed (`owner.chat.close.teardown`), as `teardownClosedTab` does after
+   * an in-process close: held sends settle, then the provider session is
+   * released (auto-archive `keepSession` marks it idle and releases it once
+   * idle).
+   */
+  public async teardownChatClosedOnDaemon(
+    target: ChatScopeKey & { chatId: string },
+    keepSession: boolean,
+  ): Promise<void> {
+    const scope = {
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+    };
+    await this.settleHeldSendsOfChat(scope, target.chatId);
+    if (!keepSession) {
+      await this.cleanupClosedChatSession(target);
+      return;
+    }
+    const { releaseArchivedChatSessionWhenIdle } =
+      await import('../lib/archived-chat-session-release');
+    markChatSessionIdle(target.projectId, target.worktreeId, target.chatId);
+    releaseArchivedChatSessionWhenIdle(target, this);
+  }
+
   private async closeTabs(
     scope: ChatScopeKey,
     envelope: ChatCommandEnvelope,
@@ -17912,7 +17936,10 @@ export class ChatStateService implements ChatStateCommandPort {
             tab: fork,
             transcriptSourceChatId: source.id,
           },
-          { type: 'tab.active_changed' as const, activeTabId: fork.id },
+          // CAN-10546: a background fork keeps the scope's active tab.
+          ...(command.activate === false
+            ? []
+            : [{ type: 'tab.active_changed' as const, activeTabId: fork.id }]),
         ];
       },
       {

@@ -2,6 +2,7 @@ import {
   CoreWorkspacePluginsUpdateResultSchema,
   CoreWorkspacePluginSelectionsSchema,
   type CoreWorkspacePluginSelections,
+  type CoreWorkspacePluginsUpdateParams,
   type CoreWorkspacePluginsUpdateResult,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -11,6 +12,10 @@ import {
 } from '@canopy/protocol/mcp-servers';
 import { CanopyOperationError } from '../../../runtime/errors';
 import { CoreGuardedRefusedError } from '../../workspace/guarded-wire-errors';
+import {
+  hasAnyTombstones,
+  normalizePluginSelectionTombstones,
+} from '../../workspace/plugin-selection-tombstones';
 import {
   w5ExpectedRevision,
   type W5BoundaryOptions,
@@ -252,6 +257,136 @@ function createW5PluginsDecision<Source extends string>(
             });
           },
         ),
+    );
+  };
+}
+
+type RecommendedChange = Extract<
+  CoreWorkspacePluginsUpdateParams['change'],
+  { kind: 'selectRecommended' }
+>;
+
+/** Merge only the selected refs and opt-out delta in one fenced manifest decision. */
+export function createW5RecommendedPluginsCommand(
+  host: Omit<W5PluginDefaultsHost, 'decision'> &
+    Pick<W5WorkspaceCommandHost<'recommended_plugins'>, 'decision'>,
+): (
+  request: Omit<W5PluginDefaultsSave, 'defaultPluginSelections'> & {
+    readonly change: RecommendedChange;
+  },
+) => Promise<CoreWorkspacePluginsUpdateResult> {
+  const decision = createW5PluginsDecision<'recommended_plugins'>(host);
+  return (request) => {
+    const { workspaceId, change } = request;
+    host.validateId(workspaceId, 'workspaceId');
+    refuseReadOnly(workspaceId);
+    let mapper: W5AccountMcpRefMapper | null = null;
+    return decision(
+      {
+        ...request,
+        source: 'recommended_plugins',
+        parameters: { workspaceId, change },
+        reservedAdmit: async () => {
+          if (!host.accountMcpRefs || !request.expectedCloudAccountId) return;
+          const manifest = readable(
+            await host.manifest.read(workspaceId),
+            workspaceId,
+          );
+          const current = CoreWorkspacePluginSelectionsSchema.parse(
+            host.normalizeSelections(manifest.document.defaultPluginSelections),
+          );
+          mapper = await loadAccountMcpRefMapper(
+            host.accountMcpRefs,
+            request.expectedCloudAccountId,
+            hasLegacyAccountMcpRef(current) ||
+              hasLegacyAccountMcpRef(
+                normalizePluginSelectionTombstones(
+                  manifest.document.disabledGlobalPluginSelections,
+                ),
+              ),
+          );
+        },
+      },
+      ({ document }) => {
+        const current = CoreWorkspacePluginSelectionsSchema.parse(
+          host.normalizeSelections(document.defaultPluginSelections),
+        );
+        const selections = withMappedAccountMcpRefs(current, mapper);
+        for (const selection of change.selections) {
+          if (selection.kind === 'skill') {
+            const { sourceId, skillName } = selection;
+            if (
+              !selections.skillRefs.some(
+                (ref) =>
+                  ref.sourceId === sourceId && ref.skillName === skillName,
+              )
+            )
+              selections.skillRefs.push({ sourceId, skillName });
+          } else {
+            const { marketplaceId, pluginName } = selection;
+            if (
+              !selections.pluginRefs.some(
+                (ref) =>
+                  ref.marketplaceId === marketplaceId &&
+                  ref.pluginName === pluginName,
+              )
+            )
+              selections.pluginRefs.push({ marketplaceId, pluginName });
+          }
+        }
+        selections.collectionIds.sort();
+        selections.skillRefs.sort((a, b) =>
+          `${a.sourceId}/${a.skillName}`.localeCompare(
+            `${b.sourceId}/${b.skillName}`,
+          ),
+        );
+        selections.pluginRefs.sort((a, b) =>
+          `${a.marketplaceId}/${a.pluginName}`.localeCompare(
+            `${b.marketplaceId}/${b.pluginName}`,
+          ),
+        );
+        const stored = document.recommendedPluginOptOutKeys;
+        const keys = new Set<string>(
+          Array.isArray(stored)
+            ? stored
+                .filter((key): key is string => typeof key === 'string')
+                .map((key) => key.trim())
+                .filter(Boolean)
+            : [],
+        );
+        for (const key of change.optOutKeys) keys.add(key);
+        for (const key of change.clearOptOutKeys) keys.delete(key);
+        const recommendedPluginOptOutKeys = [...keys].sort();
+        const defaultPluginSelections = { ...EMPTY_DEFAULTS, ...selections };
+        const next = { ...document, defaultPluginSelections };
+        // Main's write maps the exclusions' legacy account refs as well, so
+        // they keep matching the defaults they turn off.
+        const exclusions = normalizePluginSelectionTombstones(
+          document.disabledGlobalPluginSelections,
+        );
+        if (
+          exclusions &&
+          mapper !== null &&
+          hasLegacyAccountMcpRef(exclusions)
+        ) {
+          const mapped = withMappedAccountMcpRefs(exclusions, mapper);
+          if (mapped.mcpServerRefs?.length === 0) delete mapped.mcpServerRefs;
+          if (hasAnyTombstones(mapped))
+            Object.assign(next, { disabledGlobalPluginSelections: mapped });
+          else Reflect.deleteProperty(next, 'disabledGlobalPluginSelections');
+        }
+        if (keys.size) Object.assign(next, { recommendedPluginOptOutKeys });
+        else Reflect.deleteProperty(next, 'recommendedPluginOptOutKeys');
+        return {
+          document: next,
+          result: {
+            workspaceId,
+            written: true,
+            defaultPluginSelections,
+            recommendedPluginOptOutKeys,
+          },
+        };
+      },
     );
   };
 }

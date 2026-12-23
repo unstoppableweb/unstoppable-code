@@ -119,8 +119,8 @@ export const ActivityActionCardButton = forwardRef<
       type="button"
       aria-label={label}
       {...(hasDescription ? { 'aria-describedby': descriptionId } : {})}
-      presentation="activity-action-card"
-      appearance={{ attached }}
+      presentation="capability-trigger"
+      appearance={{ layout: 'inline', attached }}
       data-activity-action-card-button="true"
     >
       <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center fg-secondary [&_svg]:h-4 [&_svg]:w-4">

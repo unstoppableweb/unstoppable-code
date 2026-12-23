@@ -25,6 +25,7 @@ import {
   isHostAbsolute,
   nonInteractiveEnvironment,
   validateEnvironment,
+  withoutAskpass,
   windowsChildEnvironment,
   windowsEnvironmentValue,
   type GitReadEnvironment,
@@ -49,7 +50,7 @@ export interface GitWritePlan {
 }
 
 // desktop git.ts SHARED_CONTAINER_GIT_REMOTE_TIMEOUT_MS and runGit's maxBuffer.
-const FETCH_TIMEOUT_MS = 10_000;
+export const FETCH_TIMEOUT_MS = 10_000;
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 // Only the tail is classified; Git's verdict lines come last.
 const MAX_STDERR_TAIL = 16 * 1024;
@@ -491,6 +492,9 @@ export function gitWriteCommandFor(
   let args: readonly string[];
   let timeoutMs: number | undefined;
   let stdin: string | undefined;
+  let locale: Readonly<Record<string, string>> | undefined;
+  /** CAN-10863: no askpass variable or `core.askPass` helper runs. */
+  let askpassOff = false;
   switch (kind) {
     case 'head-sha':
       args = ['rev-parse', '--verify', 'HEAD'];
@@ -587,13 +591,25 @@ export function gitWriteCommandFor(
       break;
     }
     // CAN-10303: main's repair fetch, bounded as the branch fetch is.
-    case 'fetch-origin-bounded':
-      args =
-        field('prune') === true
-          ? ['fetch', '--prune', 'origin']
-          : ['fetch', 'origin'];
+    // CAN-10863: `askpass: 'off'`, set by the admission's existing-branch
+    // check and an origin base's resolution (CAN-10904), runs no askpass
+    // helper, configured or inherited, as main's same fetches and the review
+    // reads run: the empty `core.askPass` also stops Git's fallback to
+    // `SSH_ASKPASS`. Credential helpers and the SSH agent still answer. Every
+    // other caller keeps the helpers.
+    case 'fetch-origin-bounded': {
+      const askpass = field('askpass');
+      if (askpass !== undefined && askpass !== 'off') throw invalid();
+      askpassOff = askpass === 'off';
+      args = [
+        ...(askpassOff ? ['-c', 'core.askPass='] : []),
+        'fetch',
+        ...(field('prune') === true ? ['--prune'] : []),
+        'origin',
+      ];
       timeoutMs = FETCH_TIMEOUT_MS;
       break;
+    }
     case 'check-branch-name':
       args = ['check-ref-format', '--branch', refValue(field('name'))];
       break;
@@ -642,6 +658,32 @@ export function gitWriteCommandFor(
       break;
     case 'force-delete-branch':
       args = ['branch', '-D', refValue(field('branch'))];
+      break;
+    // CAN-10710: a `forceAtTip` delete reads the commit Git deleted from its
+    // `Deleted branch <b> (was <id>).` line, so that one command runs in the
+    // C locale with full-length ids.
+    case 'force-delete-branch-reporting': {
+      const hashLength = field('hashLength');
+      if (hashLength !== 40 && hashLength !== 64) throw invalid();
+      args = [
+        '-c',
+        `core.abbrev=${hashLength}`,
+        'branch',
+        '-D',
+        refValue(field('branch')),
+      ];
+      locale = { LC_ALL: 'C', LANGUAGE: 'C' };
+      break;
+    }
+    // CAN-10710: recreates a branch `forceAtTip` deleted after it moved; Git
+    // refuses it when the branch exists again.
+    case 'create-branch-at':
+      args = [
+        'branch',
+        '--no-track',
+        refValue(field('branch')),
+        objectId(field('commit')),
+      ];
       break;
     case 'delete-branch-ref':
       args = [
@@ -964,11 +1006,24 @@ export function gitWriteCommandFor(
   }
   if (!SUPPORTED.has(os))
     throw new GitRepositoryWriteError('unsupported_command');
+  const base = askpassOff
+    ? withoutAskpass(environment)
+    : signIn && os === 'win32' && timeoutMs === undefined
+      ? credentialSignInEnvironment(environment)
+      : nonInteractiveEnvironment(environment);
   const env = childEnvironmentFor(
     os,
-    signIn && os === 'win32' && timeoutMs === undefined
-      ? credentialSignInEnvironment(environment)
-      : nonInteractiveEnvironment(environment),
+    locale === undefined
+      ? base
+      : {
+          // Any spelling of the locale keys gives way to the C locale.
+          ...Object.fromEntries(
+            Object.entries(base).filter(
+              ([key]) => !/^(?:LC_ALL|LANGUAGE)$/i.test(key),
+            ),
+          ),
+          ...locale,
+        },
   );
   return (executable) => {
     if (typeof executable !== 'string' || !isHostAbsolute(os, executable))

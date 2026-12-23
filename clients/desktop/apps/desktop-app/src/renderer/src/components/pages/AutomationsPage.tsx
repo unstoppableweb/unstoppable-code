@@ -1400,6 +1400,15 @@ function PreviouslyTriggeredSection({
   );
 }
 
+/** The pill's fill beside each dot. */
+const STATUS_PILL_TONES = {
+  working: 'info',
+  attention: 'warning',
+  danger: 'danger',
+  success: 'success',
+  filter: 'neutral',
+} as const;
+
 interface StatusBadgeDropdownProps {
   activity: ScheduledActivity;
   isRunning: boolean;
@@ -1417,7 +1426,7 @@ function StatusBadgeDropdown({
 
   const failed = activity.lastResult?.status === 'failure' && !activity.enabled;
   const label = isRunning ? 'Running' : triggeredActivityStatusLabel(activity);
-  let statusTone: 'working' | 'attention' | 'danger' | 'success' | 'filter';
+  let statusTone: keyof typeof STATUS_PILL_TONES;
   if (isRunning) {
     statusTone = 'working';
   } else if (activity.sharedPipelineReview) {
@@ -1445,8 +1454,8 @@ function StatusBadgeDropdown({
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
         data-testid={`automations-toggle-${activity.id}`}
-        presentation="automation-status-picker"
-        appearance={statusTone}
+        presentation="ledger-status-trigger"
+        appearance={{ tone: STATUS_PILL_TONES[statusTone], tinted: true }}
       >
         <Dot tone={statusTone} />
         <span>{label}</span>

@@ -68,6 +68,8 @@ import { DaemonRepositoryPortRefusalError } from './chat-repository-port';
 import {
   chatTurnLaunchRefused,
   readChatTurnLaunchReceipt,
+  retryStillOwnsChat,
+  type DaemonChatRetryProof,
   type DaemonChatTurnAttempts,
   type DaemonChatTurnAttemptsOptions,
   type DaemonChatTurnLaunchReceipt,
@@ -175,6 +177,8 @@ const TITLE_MAX_LENGTH = 40;
 type SendParams = CanopyInstructionParams<'core.chat.message.send'>;
 type SendResult = CanopyInstructionResult<'core.chat.message.send'>;
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
+/** A `core.chat.message.send` answer, as the internal send returns it. */
+export type DaemonChatSendResult = SendResult;
 type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 type PersistedTab = ChatState['tabsFile']['tabs'][number];
 type PersistedMessage = PersistedTab['messages'][number];
@@ -230,6 +234,19 @@ export interface DaemonChatMessagingModuleOptions {
    * this chat's own store; absent, such a send is refused.
    */
   readonly liveShareQuotes?: DaemonLiveShareQuotes;
+  /**
+   * CAN-9908: wraps the served module outermost, outside the scope
+   * admission: the chat host passes the transient retries' person-send hold
+   * (`withDaemonRetryUserSends`) here, so the hold is taken before the send
+   * is admitted, released once it settles, and an accepted send ends the
+   * chat's retry.
+   */
+  readonly holdUserSends?: (module: RuntimeModule) => RuntimeModule;
+  /**
+   * CAN-9908: receives the daemon-internal standard send (the transient
+   * retries' {@link DaemonChatInternalSend}) once the module is composed.
+   */
+  readonly bindInternalSend?: (send: DaemonChatInternalSend) => void;
 }
 
 function admittedSinceChanged(): CanopyOperationError {
@@ -272,6 +289,67 @@ function agentSenderUnverifiable(): CanopyOperationError {
     'agent_sender_unverifiable',
     'An agent-sent message is accepted only from the desktop app that checks its sender.',
   );
+}
+
+/**
+ * CAN-9908: a delegate's request to a chat whose turn runs. Main rechecks a
+ * delegate's delivery against its live delegation just before the turn runs;
+ * a queue drain here cannot, so such a request is never queued by this core.
+ */
+function delegateRequestQueueUnserved(): CanopyOperationError {
+  return unavailable(
+    'delegate_request_queue_unserved',
+    "A delegate's request to a chat whose turn is running is not queued by this core yet.",
+  );
+}
+
+/**
+ * CAN-9908: main's own send's facts from a caller that is not the launching
+ * desktop's proven peer: refused typed, never stripped or run without them.
+ */
+function hostSendUntrusted(): CanopyOperationError {
+  return unavailable(
+    'host_send_untrusted',
+    'Only the desktop app can send this message on its own behalf.',
+  );
+}
+
+type HostSend = NonNullable<SendParams['hostSend']>;
+
+/** The stored-prompt facts a host send carries, as main's send stores them. */
+function hostSendPromptFacts(hostSend: HostSend | undefined): {
+  readonly autoResume?: HostSend['autoResume'];
+  readonly agentSent?: HostSend['agentSent'];
+  readonly watcherFired?: HostSend['watcherFired'];
+  readonly initiationSource?: 'automation';
+} {
+  if (!hostSend) return {};
+  return {
+    ...(hostSend.autoResume && { autoResume: hostSend.autoResume }),
+    ...(hostSend.agentSent && { agentSent: hostSend.agentSent }),
+    ...(hostSend.watcherFired && { watcherFired: hostSend.watcherFired }),
+    ...(hostSend.initiationSource && {
+      initiationSource: hostSend.initiationSource,
+    }),
+  };
+}
+
+/** What a queued host send's row keeps for its drain, as main's queue row does. */
+function hostSendQueueFacts(hostSend: HostSend | undefined): {
+  readonly resumesInterruptedTurn?: true;
+  readonly hiddenContext?: HostSend['hiddenContext'];
+  readonly internalRow?: HostSend['internalRow'];
+  readonly managedDelegationDeliveryId?: string;
+} {
+  if (!hostSend) return {};
+  return {
+    ...(hostSend.resumesInterruptedTurn && { resumesInterruptedTurn: true }),
+    ...(hostSend.hiddenContext && { hiddenContext: hostSend.hiddenContext }),
+    ...(hostSend.internalRow && { internalRow: hostSend.internalRow }),
+    ...(hostSend.managedDelegationDeliveryId !== undefined && {
+      managedDelegationDeliveryId: hostSend.managedDelegationDeliveryId,
+    }),
+  };
 }
 
 type AgentSend = NonNullable<SendParams['agentSend']>;
@@ -769,8 +847,26 @@ interface CommandBinding {
 }
 
 /**
+ * CAN-9908: one daemon-internal standard send, the transient-retry
+ * scheduler's. It is no wire operation and reaches no caller: it commits the
+ * retry's message with a minted attempt that stores `launchIntent`, through
+ * the same scope, ownership, storage and receipt checks as a peer's send,
+ * and starts no turn (`DaemonChatTurnAttempts.launchRetry` does). It needs
+ * composed turn attempts.
+ */
+export type DaemonChatInternalSend = (request: {
+  readonly scope: ScopeKey;
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly commandId: string;
+  readonly text: string;
+  readonly retry: DaemonChatRetryProof;
+}) => Promise<SendResult>;
+
+/**
  * Registers `core.chat.message.send` on the daemon chat host over its
- * composed `ChatStateV2Repository` and `CoreChatTurnRuns`.
+ * composed `ChatStateV2Repository` and `CoreChatTurnRuns`, and binds its
+ * daemon-internal send (CAN-9908) through `bindInternalSend`.
  */
 export function createDaemonChatMessagingModule(
   options: DaemonChatMessagingModuleOptions,
@@ -1237,7 +1333,8 @@ export function createDaemonChatMessagingModule(
     scope: ScopeKey,
     params: SendParams,
     fingerprint: string,
-    context: CanopyHandlerContext,
+    context: CanopyHandlerContext | undefined,
+    retry?: DaemonChatRetryProof,
   ): Promise<SendResult> => {
     const ids = { entityId: params.chatId, messageId: params.messageId };
     const state = await repository.getState(scope, {
@@ -1311,11 +1408,35 @@ export function createDaemonChatMessagingModule(
         !attempts.foregroundFree(attemptKey))
     )
       throw agentSendQueueUnserved();
+    // CAN-9908: a delegate's request likewise starts only on a free chat; a
+    // parked one would launch from a drain with no delivery recheck.
+    const delegateRequest =
+      params.hostSend?.agentSent !== undefined ||
+      params.hostSend?.managedDelegationDeliveryId !== undefined;
+    if (
+      delegateRequest &&
+      attempts &&
+      (!(await attempts.foregroundKnown(attemptKey)) ||
+        !attempts.foregroundFree(attemptKey))
+    )
+      throw delegateRequestQueueUnserved();
+    // A retry never carries delegate input: only sendInternal passes a retry
+    // proof, and it builds params with no hostSend, so the delegate guard
+    // above never sees a retry. Keep that split if either caller changes.
+    if (retry && !(await attempts?.foregroundKnown(attemptKey)))
+      return receipt(params, await repository.getRevision(scope), 'conflict', {
+        reason: REASON_CHAT_CHANGED,
+      });
     if (!attempts && runtime && UNFINISHED_RUNTIME_STATUSES.has(runtime.status))
       throw unavailable(
         'execution_uncomposed',
         'Sending while a turn runs requires live turn execution, which is not composed on this daemon.',
       );
+    // CAN-10760: read here, because the commit below can't wait for it. A
+    // retry takes the failed attempt's owner in the commit instead.
+    const ownerNow = retry
+      ? undefined
+      : await attempts?.ownerAtSend?.(scope.projectId);
     if (!admittedSinceHolds(params)) throw admittedSinceChanged();
     // With turn attempts composed (CAN-9909 8-C D2) the send commits its
     // message with a minted launch receipt and core.chat.turn.launch starts
@@ -1326,15 +1447,22 @@ export function createDaemonChatMessagingModule(
       | NonNullable<NonNullable<ChatRuntime>['queuedMessages']>[number]
       | undefined;
     let launchReceipt: DaemonChatTurnLaunchReceipt | undefined;
-    const reason = attempts
-      ? undefined
-      : await launchPort.launch({
-          scope,
-          chatId: params.chatId,
-          messageId: params.messageId,
-          tab,
-          context,
-        });
+    // CAN-9908: an internal send (no caller) never starts an unattached turn.
+    if (!attempts && !context)
+      throw unavailable(
+        'execution_uncomposed',
+        'An internal send needs turn launches, which are not composed on this daemon.',
+      );
+    const reason =
+      attempts || !context
+        ? undefined
+        : await launchPort.launch({
+            scope,
+            chatId: params.chatId,
+            messageId: params.messageId,
+            tab,
+            context,
+          });
     if (reason === null)
       throw new CanopyOperationError({
         kind: 'internal',
@@ -1365,6 +1493,7 @@ export function createDaemonChatMessagingModule(
       | 'conflict'
       | 'admitted_since'
       | 'agent_queued'
+      | 'delegate_queued'
       | undefined;
     const commit = await repository.transactWith(
       scope,
@@ -1403,9 +1532,33 @@ export function createDaemonChatMessagingModule(
           precommit = 'not_found';
           return [];
         }
+        // Automatic retries never enter the ordinary queue. Refuse before
+        // minting a receipt or appending the message, under the writer lock.
+        if (
+          retry &&
+          (!attempts?.foregroundFree(attemptKey) ||
+            !retryStillOwnsChat(
+              current,
+              transaction.turnLaunchAttempts,
+              params.chatId,
+              retry.messageId,
+              retry,
+            ))
+        ) {
+          precommit = 'conflict';
+          return [];
+        }
         // SO-1: rechecked with the commit, against the live foreground too.
         if (agentSent && !attempts?.foregroundFree(attemptKey)) {
           precommit = 'agent_queued';
+          return [];
+        }
+        if (
+          delegateRequest &&
+          attempts &&
+          !attempts.foregroundFree(attemptKey)
+        ) {
+          precommit = 'delegate_queued';
           return [];
         }
         // A turn started meanwhile: this send would now queue behind it.
@@ -1413,13 +1566,19 @@ export function createDaemonChatMessagingModule(
           latestRuntime &&
           UNFINISHED_RUNTIME_STATUSES.has(latestRuntime.status)
         ) {
-          if (!attempts) {
+          if (!attempts || retry) {
             precommit = 'conflict';
             return [];
           }
           // SO-1: a queue drain would launch it with no sender check.
           if (agentSent) {
             precommit = 'agent_queued';
+            return [];
+          }
+          // CAN-9908: nor a delegate's request: main rechecks its delivery
+          // against the live delegation before it runs, and a drain cannot.
+          if (delegateRequest) {
+            precommit = 'delegate_queued';
             return [];
           }
           // AQ-6: queue behind it, with its attempt bound to the row.
@@ -1435,6 +1594,8 @@ export function createDaemonChatMessagingModule(
               ...(params.initiationSource === 'hook' && {
                 initiationSource: 'hook' as const,
               }),
+              ...hostSendPromptFacts(params.hostSend),
+              ...hostSendQueueFacts(params.hostSend),
             },
             origin: 'desktop',
             enqueuedAtMs: timestamp,
@@ -1449,6 +1610,10 @@ export function createDaemonChatMessagingModule(
             },
             queueEntryId: queuedRow.id,
             ...(params.launchIntent && { intent: params.launchIntent }),
+            ...(params.hostSend?.hiddenContext && {
+              hiddenContext: params.hostSend.hiddenContext,
+            }),
+            ...(ownerNow && { sentOwner: ownerNow }),
           });
           return [
             {
@@ -1493,6 +1658,7 @@ export function createDaemonChatMessagingModule(
                 ...(params.initiationSource === 'hook' && {
                   initiationSource: 'hook' as const,
                 }),
+                ...hostSendPromptFacts(params.hostSend),
               },
               timestamp,
             ),
@@ -1509,10 +1675,23 @@ export function createDaemonChatMessagingModule(
         );
         const agentSend =
           params.agentSend && pendingSenderFacts(params.agentSend);
+        // CAN-9908: a retry is still the failed message's work, whoever owns
+        // the workspace now. An owner that was not known stays unknown, and
+        // `daemon` custody refuses that launch.
+        const sentOwner = retry
+          ? transaction.turnLaunchAttempts?.forMessage(
+              params.chatId,
+              retry.messageId,
+            )?.sentOwner
+          : ownerNow;
         launchReceipt = attempts?.mint(transaction, {
           key: attemptKey,
           ...(params.launchIntent && { intent: params.launchIntent }),
           ...(agentSend && { agentSend }),
+          ...(params.hostSend?.hiddenContext && {
+            hiddenContext: params.hostSend.hiddenContext,
+          }),
+          ...(sentOwner && { sentOwner }),
         });
         // The repository snapshots commandResult after this callback, in the
         // same commit as the message and attempt. Never expose the facts on the wire.
@@ -1523,7 +1702,8 @@ export function createDaemonChatMessagingModule(
         return mutations;
       },
       {
-        source: 'renderer-command',
+        // CAN-9908: the daemon's own transient retry is no person's send.
+        source: retry ? 'automation' : 'renderer-command',
         mutationId: params.commandId,
         commandResult,
         chatIds: [params.chatId],
@@ -1534,6 +1714,7 @@ export function createDaemonChatMessagingModule(
     );
     if (precommit === 'admitted_since') throw admittedSinceChanged();
     if (precommit === 'agent_queued') throw agentSendQueueUnserved();
+    if (precommit === 'delegate_queued') throw delegateRequestQueueUnserved();
     if (precommit === 'rejected')
       return receipt(params, commit.revision, 'rejected', {
         ...ids,
@@ -1573,7 +1754,8 @@ export function createDaemonChatMessagingModule(
   const execute = async (
     params: SendParams,
     fingerprint: string,
-    context: CanopyHandlerContext,
+    context: CanopyHandlerContext | undefined,
+    retry?: DaemonChatRetryProof,
   ): Promise<SendResult> => {
     const scope: ScopeKey = {
       projectId: params.scope.workspaceId,
@@ -1605,7 +1787,14 @@ export function createDaemonChatMessagingModule(
             },
             fingerprint,
           )
-        : await sendStandard(repository, scope, params, fingerprint, context);
+        : await sendStandard(
+            repository,
+            scope,
+            params,
+            fingerprint,
+            context,
+            retry,
+          );
     } catch (error) {
       if (error instanceof ChatStateRevisionConflictError) {
         const revision = await repository.getRevision(scope).catch(() => 0);
@@ -1656,6 +1845,12 @@ export function createDaemonChatMessagingModule(
             !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
           )
             throw agentSenderUnverifiable();
+          // CAN-9908: main's own send's facts, from its proven peer only.
+          if (
+            params.hostSend &&
+            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
+          )
+            throw hostSendUntrusted();
           refuseUnserved(params);
           if (params.agentSend)
             readAgentSent(params.agentSend, params.messageId);
@@ -1689,7 +1884,40 @@ export function createDaemonChatMessagingModule(
         options.commandFingerprints,
       )
     : module;
-  return refuseUnprovenAgentSends(options.admit ? options.admit(keyed) : keyed);
+  const sendInternal: DaemonChatInternalSend = async (request) => {
+    requireDaemonWriter();
+    if (!options.turnAttempts)
+      throw unavailable(
+        'execution_uncomposed',
+        'An internal send needs turn launches, which are not composed on this daemon.',
+      );
+    const params: SendParams = {
+      scope: {
+        workspaceId: request.scope.projectId,
+        worktreeId: request.scope.worktreeId,
+      },
+      chatId: request.chatId,
+      commandId: request.commandId,
+      messageId: request.messageId,
+      text: request.text,
+      launchIntent: request.retry.intent,
+      _meta: { idempotencyKey: request.commandId },
+    };
+    readId(params.commandId, 'commandId');
+    readId(params.chatId, 'chatId');
+    readId(params.messageId, 'messageId');
+    if (params.text.length > MAX_TEXT_LENGTH)
+      throw invalid('text must be a bounded string.');
+    const fingerprint = sendRequestFingerprint(params);
+    return once(params, fingerprint, () =>
+      execute(params, fingerprint, undefined, request.retry),
+    );
+  };
+  options.bindInternalSend?.(sendInternal);
+  const served = refuseUnprovenAgentSends(
+    options.admit ? options.admit(keyed) : keyed,
+  );
+  return options.holdUserSends ? options.holdUserSends(served) : served;
 }
 
 /**
@@ -1722,6 +1950,16 @@ function refuseUnprovenAgentSends(module: RuntimeModule): RuntimeModule {
             !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
           )
             throw agentSenderUnverifiable();
+          // CAN-9908: main's own send's facts, even malformed, from any
+          // caller but the proven peer, before the schema reads them.
+          if (
+            typeof params === 'object' &&
+            params !== null &&
+            'hostSend' in params &&
+            params.hostSend !== undefined &&
+            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
+          )
+            throw hostSendUntrusted();
           return await send(params, context);
         },
       },

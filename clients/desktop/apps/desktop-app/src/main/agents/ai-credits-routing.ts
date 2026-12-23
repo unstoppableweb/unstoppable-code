@@ -1,4 +1,5 @@
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
+import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import {
   MODEL_LIBRARY_PROTOCOL_HEADER,
   MODEL_LIBRARY_PROTOCOL_VERSION,
@@ -90,6 +91,13 @@ import {
   loadModelGatewayCredential,
   markModelGatewayCredentialRejected,
 } from '../lib/model-gateway-credential-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import { PIPELINE_GATEWAY_SURVIVAL } from '../lib/pipeline-gateway-survival';
+import {
+  createModelGatewayLeaseLedger,
+  leaseModelGatewayCredential,
+  rejectLeasedModelGatewayCredential,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import {
   checkModelGatewayRoute,
   getModelGatewayRequirementForOwner,
@@ -143,6 +151,20 @@ export type PipelineNativeRoutingInspection =
       readonly runtimeModel: string;
       readonly governed?: true;
     }
+  /**
+   * CAN-10602, only while `PIPELINE_GATEWAY_SURVIVAL` is on: every attempt
+   * of this selection routes to this organization's or Personal AI gateway,
+   * which the daemon can serve. `account` needs a managed inspection.
+   */
+  | {
+      readonly kind: 'gateway';
+      /** The gateway's slug, as the route forwards it. */
+      readonly runtimeModel: string;
+      readonly variant: 'account' | 'device';
+      readonly organizationId: string;
+      readonly gatewayId?: string;
+      readonly governed?: true;
+    }
   | {
       readonly kind: 'app-dependent';
       readonly reason:
@@ -152,6 +174,11 @@ export type PipelineNativeRoutingInspection =
         | 'ai-credits'
         | 'ai-credits-on-quota'
         | 'unknown';
+      /**
+       * CAN-10602: an account gateway model, refused only because this
+       * inspection lacks the daemon's account; a managed one may admit it.
+       */
+      readonly accountGateway?: true;
     };
 
 interface RoutingInspector {
@@ -204,6 +231,41 @@ export async function inspectPipelineNativeRouting(
     return { kind: 'app-dependent', reason: 'unknown' };
   }
   return decision;
+}
+
+/**
+ * CAN-10602: the gateway a pipeline admission records for a gateway model:
+ * this computer's while the account names no Personal organization and the
+ * model is the device gateway's, else the account's, which only a managed
+ * inspection (the daemon holds the account) records: `needs-account` without
+ * one. No URL, key or version.
+ */
+async function inspectGatewayRoute(
+  entry: GatewayModelEntry,
+  managed: boolean,
+): Promise<
+  | Extract<PipelineNativeRoutingInspection, { kind: 'gateway' }>
+  | 'needs-account'
+  | undefined
+> {
+  const organizationId = entry.organizationId?.toLowerCase();
+  if (!organizationId || !entry.baseUrl) return undefined;
+  const account = await loadCanopyCloudAccount();
+  const local = account?.personalOrganizationId
+    ? null
+    : await readLocalModelGatewayProjection();
+  const variant =
+    local?.organizationId.toLowerCase() === organizationId
+      ? 'device'
+      : 'account';
+  if (variant === 'account' && !managed) return 'needs-account';
+  return {
+    kind: 'gateway',
+    runtimeModel: entry.gatewayId,
+    variant,
+    organizationId,
+    ...(entry.aiGatewayId ? { gatewayId: entry.aiGatewayId } : {}),
+  };
 }
 
 /** Stable Codex provider id used for the AI Credits gateway provider block. */
@@ -543,40 +605,16 @@ export async function buildBrokeredOrgGatewayClaudeEnv(
   ) {
     throw new Error('The AI gateway route is incomplete.');
   }
-  const organizationId = entry.organizationId;
-  const gatewayId = entry.aiGatewayId;
   const route = await getCodexGatewayProxyService().registerRoute({
     sessionId,
     upstreamUrl: requestBaseUrl,
     trackGatewayTurn,
     allowedPaths: CLAUDE_BROKER_ALLOWED_PATHS,
     allowedQueries: CLAUDE_BROKER_ALLOWED_QUERIES,
-    resolveToken: async () => {
-      const refreshed = await loadModelGatewayCredential(
-        organizationId,
-        undefined,
-        gatewayId,
-      );
-      return refreshed &&
-        refreshed.baseUrlAtSave === entry.baseUrl &&
-        !refreshed.lastError
-        ? {
-            token: refreshed.apiKey,
-            credentialVersion: refreshed.updatedAt,
-          }
-        : null;
-    },
+    ...orgGatewayBrokerCredential(entry.organizationId, entry),
     forwardHeaders: CLAUDE_BROKER_FORWARD_HEADERS,
     stripCacheControl: entry.promptCachePassthrough === false,
     ...orgGatewayInferenceAdapterOption(entry),
-    onCredentialRejected: (status, credentialVersion) =>
-      markOrgGatewayCredentialRejected(
-        organizationId,
-        status,
-        credentialVersion,
-        undefined,
-        gatewayId,
-      ),
   });
   return {
     ...buildClaudeProxyEnvForBaseUrl(
@@ -1465,6 +1503,21 @@ export async function resolveOrgGatewayCredential(
   }
   // The key of the gateway this model belongs to, never another gateway's
   // at the same URL.
+  if (MODEL_GATEWAY_OWNED_CUSTODY) {
+    // The custody's lease rule decides the URL, normalizing it once.
+    const leased = await leaseOrgGatewayToken(
+      entry.organizationId,
+      entry.baseUrl,
+      entry.aiGatewayId,
+    );
+    if (!leased)
+      throw new Error('Add your AI gateway key in Providers before sending.');
+    return {
+      baseUrl: entry.baseUrl,
+      apiKey: leased.token,
+      credentialVersion: leased.credentialVersion,
+    };
+  }
   const credential = await loadModelGatewayCredential(
     entry.organizationId,
     undefined,
@@ -1486,6 +1539,84 @@ export async function resolveOrgGatewayCredential(
 }
 
 /**
+ * CAN-10598 (G-2c): the rejection identity of each key the custody leased,
+ * by the lease reference its request carries, so a later 401 rejects
+ * exactly that key.
+ */
+const leasedGatewayKeys = createModelGatewayLeaseLedger(64);
+
+/**
+ * One request's key from the custody (q-10 a): leased per request, never
+ * cached, its identity kept for a 401. The version it hands out is the
+ * lease's reference, which only that 401 hands back. Null without a usable
+ * key.
+ */
+async function leaseOrgGatewayToken(
+  organizationId: string,
+  baseUrl: string | undefined,
+  gatewayId: string | undefined,
+): Promise<{ token: string; credentialVersion: string } | null> {
+  if (!organizationId || !baseUrl) return null;
+  const leased = await leaseModelGatewayCredential(
+    organizationId,
+    baseUrl,
+    gatewayId,
+  );
+  if (!leased) return null;
+  return {
+    token: leased.token,
+    credentialVersion: leasedGatewayKeys.remember(leased),
+  };
+}
+
+/**
+ * The Claude and Codex org-gateway brokers' key for each request, and the
+ * 401 bookkeeping bound to the version that request sent.
+ */
+function orgGatewayBrokerCredential(
+  organizationId: string,
+  entry: Pick<GatewayModelEntry, 'baseUrl' | 'aiGatewayId'>,
+): {
+  resolveToken: () => Promise<{
+    token: string;
+    credentialVersion: string;
+  } | null>;
+  onCredentialRejected: (
+    status: 401 | 403,
+    credentialVersion?: string,
+  ) => Promise<void>;
+} {
+  const gatewayId = entry.aiGatewayId;
+  return {
+    resolveToken: async () => {
+      if (MODEL_GATEWAY_OWNED_CUSTODY)
+        return leaseOrgGatewayToken(organizationId, entry.baseUrl, gatewayId);
+      const refreshed = await loadModelGatewayCredential(
+        organizationId,
+        undefined,
+        gatewayId,
+      );
+      return refreshed &&
+        refreshed.baseUrlAtSave === entry.baseUrl &&
+        !refreshed.lastError
+        ? {
+            token: refreshed.apiKey,
+            credentialVersion: refreshed.updatedAt,
+          }
+        : null;
+    },
+    onCredentialRejected: (status, credentialVersion) =>
+      markOrgGatewayCredentialRejected(
+        organizationId,
+        status,
+        credentialVersion,
+        undefined,
+        gatewayId,
+      ),
+  };
+}
+
+/**
  * Record a gateway-issued auth rejection and refresh every mounted key banner.
  *
  * Only a 401 means the key is bad. A gateway answers 403 for a plan, model or
@@ -1503,15 +1634,29 @@ export async function markOrgGatewayCredentialRejected(
 ): Promise<void> {
   if (status !== 401) return;
   let updated = false;
+  let changedOrganizationId = organizationId;
   try {
-    const rejection: Parameters<typeof markModelGatewayCredentialRejected> = [
-      organizationId,
-      `Gateway returned HTTP ${String(status)}.`,
-      credentialVersion,
-    ];
-    if (expectedAccountId !== undefined) rejection[3] = expectedAccountId;
-    if (gatewayId !== undefined) rejection[4] = gatewayId;
-    updated = await markModelGatewayCredentialRejected(...rejection);
+    if (MODEL_GATEWAY_OWNED_CUSTODY) {
+      // Only the key a lease handed out: without its identity, nothing.
+      const rejection = leasedGatewayKeys.identityFor(
+        organizationId,
+        credentialVersion,
+      );
+      // The banners are told the leased id, not the report's casing of it.
+      if (rejection) changedOrganizationId = rejection.organizationId;
+      updated =
+        rejection !== undefined &&
+        (await rejectLeasedModelGatewayCredential(rejection, status));
+    } else {
+      const rejection: Parameters<typeof markModelGatewayCredentialRejected> = [
+        organizationId,
+        `Gateway returned HTTP ${String(status)}.`,
+        credentialVersion,
+      ];
+      if (expectedAccountId !== undefined) rejection[3] = expectedAccountId;
+      if (gatewayId !== undefined) rejection[4] = gatewayId;
+      updated = await markModelGatewayCredentialRejected(...rejection);
+    }
   } catch {
     // Rejection bookkeeping is best-effort and must not replace the provider's
     // actionable HTTP error when secure storage is unavailable or unwritable.
@@ -1522,7 +1667,10 @@ export async function markOrgGatewayCredentialRejected(
   // host (a composition bug) is not swallowed.
   const hooks = agentHostHooks();
   try {
-    hooks.publishModelGatewayCredentialChanged(organizationId, gatewayId);
+    hooks.publishModelGatewayCredentialChanged(
+      changedOrganizationId,
+      gatewayId,
+    );
   } catch {
     // The banner refresh is best-effort too: a failed push must not replace
     // the provider's actionable HTTP error either.
@@ -1580,7 +1728,14 @@ async function resolveRoutingOverride(
     'resolveAiCreditsRoutingOverride',
   );
   const gatewayEnforced = gatewayRequirement.kind !== 'unrestricted';
-  if (inspect && gatewayEnforced) {
+  // With gateway survival, only the gateway's own models are judged below;
+  // any other model under an enforced gateway still needs the app.
+  if (
+    inspect &&
+    gatewayEnforced &&
+    (!PIPELINE_GATEWAY_SURVIVAL ||
+      resolveGatewayModelEntry(model)?.origin !== 'org-gateway')
+  ) {
     inspect({ kind: 'app-dependent', reason: 'gateway' });
     return null;
   }
@@ -1649,7 +1804,7 @@ async function resolveRoutingOverride(
       governed = true;
     }
     if (
-      gatewayEnforced ||
+      (gatewayEnforced && !PIPELINE_GATEWAY_SURVIVAL) ||
       isCanopyCloudAccountReadDegraded() ||
       !(await readLocalModelGatewayProjectionStatus()).ok
     ) {
@@ -1802,6 +1957,31 @@ async function resolveRoutingOverride(
   if (!routeCheck.ok) throw new Error(routeCheck.message);
   const gatewayOnly = entry?.gatewayOnly === true;
   const enforcedOrgRoute = gatewayEnforced && entry?.origin === 'org-gateway';
+  if (inspect && PIPELINE_GATEWAY_SURVIVAL) {
+    // CAN-10602: a gateway model routes every attempt to its gateway (as the
+    // route below does), which the daemon serves from its own custody; any
+    // other model under an enforced gateway still needs the app.
+    const gateway =
+      entry?.origin === 'org-gateway' && (gatewayOnly || enforcedOrgRoute)
+        ? await inspectGatewayRoute(entry, managed)
+        : undefined;
+    if (gateway === 'needs-account') {
+      inspect({
+        kind: 'app-dependent',
+        reason: 'gateway',
+        accountGateway: true,
+      });
+      return null;
+    }
+    if (gateway) {
+      inspect(governed ? { ...gateway, governed } : gateway);
+      return null;
+    }
+    if (gatewayEnforced || entry?.origin === 'org-gateway') {
+      inspect({ kind: 'app-dependent', reason: 'gateway' });
+      return null;
+    }
+  }
   if (inspect) {
     // Managed: AI Credits the user turned on for every attempt is a route the
     // daemon broker serves. A gateway, a gateway-only model or a fallback for
@@ -1893,31 +2073,9 @@ async function resolveRoutingOverride(
       sessionId: routeSessionId ?? `ephemeral:${randomUUID()}`,
       upstreamUrl: buildOrgGatewayCodexBaseUrl(requestBaseUrl),
       allowedPaths: CODEX_BROKER_ALLOWED_PATHS,
-      resolveToken: async () => {
-        const refreshed = await loadModelGatewayCredential(
-          entry.organizationId ?? '',
-          undefined,
-          entry.aiGatewayId,
-        );
-        return refreshed &&
-          refreshed.baseUrlAtSave === entry.baseUrl &&
-          !refreshed.lastError
-          ? {
-              token: refreshed.apiKey,
-              credentialVersion: refreshed.updatedAt,
-            }
-          : null;
-      },
+      ...orgGatewayBrokerCredential(entry.organizationId ?? '', entry),
       stripCacheControl: entry.promptCachePassthrough === false,
       ...orgGatewayInferenceAdapterOption(entry),
-      onCredentialRejected: (status, credentialVersion) =>
-        markOrgGatewayCredentialRejected(
-          entry.organizationId ?? '',
-          status,
-          credentialVersion,
-          undefined,
-          entry.aiGatewayId,
-        ),
     });
     return {
       provider,
@@ -1938,7 +2096,16 @@ async function resolveRoutingOverride(
   });
   if (!context || !context.creditsEligible) {
     if (gatewayOnly) {
-      throw new Error(buildAiCreditsRequiredError(BRAND.displayName));
+      const message = buildAiCreditsRequiredError(BRAND.displayName);
+      // CAN-5727: a settled empty balance is a credits refusal a schedule
+      // holds on; a failed or inconclusive read is an ordinary failure.
+      if (context !== null && context.creditsEligibilityKnown)
+        throw new PipelineCreditsRefusalError(message, {
+          billing_owner: attribution.workOwner
+            ? serializeWorkspaceContext(attribution.workOwner)
+            : '',
+        });
+      throw new Error(message);
     }
     return null;
   }

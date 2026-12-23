@@ -163,7 +163,17 @@ export interface CloudAccountAuthority {
   connectVerified(input: {
     readonly commandId: string;
     readonly credentialDigest: string;
+    /**
+     * The caller's effective `replace`, bound to the command with the key: a
+     * command id reused with either changed answers `superseded`.
+     */
+    readonly replace: boolean;
     readonly signal: AbortSignal;
+    /**
+     * Checked under the fence after a completed receipt replays and before a
+     * receipt is written: false answers `refused` and changes nothing.
+     */
+    readonly admit?: (previous: CloudAccountRecord | null) => boolean;
     readonly verify: (
       previous: CloudAccountRecord | null,
       credentialGeneration: number,
@@ -175,6 +185,8 @@ export interface CloudAccountAuthority {
     | { readonly kind: 'guest-protected' }
     /** A newer committed result refused the key; nothing was installed. */
     | { readonly kind: 'credential-rejected' }
+    /** `admit` declined the held account; nothing was written. */
+    | { readonly kind: 'refused' }
   >;
   /** Refresh: persists only while the probed account is still current. */
   saveIfUnchanged(
@@ -617,6 +629,8 @@ export function createCloudAccountAuthority(options: {
   interface VerifiedConnect {
     readonly commandId: string;
     readonly credentialDigest: string;
+    /** What its receipt binds: connectRequestDigest. */
+    readonly requestDigest: string;
     readonly generation: number;
     readonly probe: CloudAccountSessionProbe;
     readonly order: number;
@@ -727,7 +741,7 @@ export function createCloudAccountAuthority(options: {
             held.document.connectReceipts,
             verified.commandId,
             {
-              credentialDigest: verified.credentialDigest,
+              credentialDigest: verified.requestDigest,
               credentialGeneration: verified.generation,
               completed: true,
             },
@@ -851,7 +865,7 @@ export function createCloudAccountAuthority(options: {
               held?.document.connectReceipts,
               verified.commandId,
               {
-                credentialDigest: verified.credentialDigest,
+                credentialDigest: verified.requestDigest,
                 credentialGeneration: verified.generation,
                 completed: true,
               },
@@ -910,6 +924,19 @@ export function createCloudAccountAuthority(options: {
     readonly generation: number;
   }
   type ConnectInput = Parameters<CloudAccountAuthority['connectVerified']>[0];
+  /**
+   * What a command id binds (CAN-10811): the key's digest, bound with
+   * `replace: false` when the caller did not replace. A replacing request
+   * keeps the plain digest, so receipts from before CAN-10811, which only
+   * the trusted connection (always replace) wrote, still replay; the custody
+   * format is unchanged.
+   */
+  const connectRequestDigest = (input: ConnectInput): string =>
+    input.replace
+      ? input.credentialDigest
+      : createHash('sha256')
+          .update(JSON.stringify(['keep-held', input.credentialDigest]))
+          .digest('hex');
   type ConnectOutcome = Awaited<
     ReturnType<CloudAccountAuthority['connectVerified']>
   >;
@@ -927,7 +954,7 @@ export function createCloudAccountAuthority(options: {
       const previous = document?.record ?? null;
       const receipt = document?.connectReceipts?.[input.commandId];
       if (receipt) {
-        if (receipt.credentialDigest !== input.credentialDigest)
+        if (receipt.credentialDigest !== connectRequestDigest(input))
           return { kind: 'superseded' };
         if (receipt.completed)
           return { kind: 'unchanged', credentialGeneration: generation };
@@ -937,6 +964,7 @@ export function createCloudAccountAuthority(options: {
       // Refused before its receipt, so a refusal leaves custody untouched.
       if (previous && isGuestCloudAccount(previous))
         return { kind: 'guest-protected' };
+      if (input.admit && !input.admit(previous)) return { kind: 'refused' };
       // Persist before probing: a retained interrupted command cannot retry
       // against a newer account state. A retry is rewritten as the newest
       // receipt, so pruning cannot drop the fence of a command still in use.
@@ -952,7 +980,7 @@ export function createCloudAccountAuthority(options: {
             document?.connectReceipts,
             input.commandId,
             {
-              credentialDigest: input.credentialDigest,
+              credentialDigest: connectRequestDigest(input),
               credentialGeneration: generation,
               completed: false,
             },
@@ -966,6 +994,7 @@ export function createCloudAccountAuthority(options: {
     });
 
   interface ConnectCommand {
+    /** connectRequestDigest of the input that started it. */
     readonly digest: string;
     /** The command's own lifetime: aborted only when no caller still waits. */
     readonly lifetime: AbortController;
@@ -1001,6 +1030,7 @@ export function createCloudAccountAuthority(options: {
         {
           commandId: input.commandId,
           credentialDigest: input.credentialDigest,
+          requestDigest: connectRequestDigest(input),
           generation,
           probe,
           order,
@@ -1015,7 +1045,7 @@ export function createCloudAccountAuthority(options: {
   function startConnect(input: ConnectInput): ConnectCommand {
     const lifetime = new AbortController();
     const command: ConnectCommand = {
-      digest: input.credentialDigest,
+      digest: connectRequestDigest(input),
       lifetime,
       waiters: 0,
       promise: runConnect(input, lifetime.signal),
@@ -1084,7 +1114,7 @@ export function createCloudAccountAuthority(options: {
 
   function connect(input: ConnectInput): Promise<ConnectOutcome> {
     const pending = commands.get(input.commandId);
-    if (pending && pending.digest !== input.credentialDigest)
+    if (pending && pending.digest !== connectRequestDigest(input))
       return Promise.resolve({ kind: 'superseded' });
     if (input.signal.aborted)
       return Promise.reject(

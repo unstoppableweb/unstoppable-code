@@ -26,6 +26,16 @@ interface ClaudeToolCheckResult extends ClaudeToolApprovalRequirement {
   failClosedReason?: string;
 }
 
+export interface ClaudeToolCheckOptions {
+  /**
+   * Every MCP server the session can call, by the name it was registered
+   * under: the app's own configs plus the servers Claude reports. Omit it
+   * when the caller has no complete list; a name with more than one possible
+   * server/tool split then stays denied.
+   */
+  readonly mcpServers?: Iterable<string>;
+}
+
 function toolFallback(toolName: string): ClaudeToolCheckResult {
   return {
     check: { kind: 'tool', toolName },
@@ -440,6 +450,7 @@ export function approvalCheckForClaudeTool(
   toolName: string,
   input: Record<string, unknown>,
   cwd?: string,
+  options: ClaudeToolCheckOptions = {},
 ): ClaudeToolCheckResult {
   if (toolName === CANOPY_INJECTED_TOOL_REGISTRY.watch_command.claudeToolName)
     return checkForCommand(toolName, input, cwd);
@@ -482,27 +493,154 @@ export function approvalCheckForClaudeTool(
   if (toolName === 'Glob' || toolName === 'Grep') {
     return checkForFileRead(toolName, input.path ?? cwd, input, cwd);
   }
-  if (toolName.startsWith('mcp__')) {
-    const remainder = toolName.slice('mcp__'.length);
-    const separatorIndex = remainder.indexOf('__');
-    if (separatorIndex > 0 && separatorIndex < remainder.length - 2) {
-      const server = remainder.slice(0, separatorIndex);
-      const tool = remainder.slice(separatorIndex + 2);
-      if (tool.includes('__')) {
-        // The SDK permission callback exposes only the flattened qualified
-        // name, not separate MCP server/tool fields. A second separator is
-        // therefore ambiguous (server `a` + tool `b__c` and server `a__b` +
-        // tool `c` both become `mcp__a__b__c`). Deny instead of persisting an
-        // approval identity that could later authorize the other pair.
-        const fallback = toolFallback(toolName);
-        return {
-          ...fallback,
-          failClosedReason:
-            'Ambiguous MCP server/tool identity; denied by default.',
-        };
-      }
-      return checkForMcp(toolName, server, tool);
-    }
-  }
+  const mcp = resolveClaudeMcpToolName(toolName, options.mcpServers);
+  if (mcp?.kind === 'resolved')
+    return checkForMcp(toolName, mcp.server, mcp.tool);
+  if (mcp)
+    return {
+      ...toolFallback(toolName),
+      failClosedReason: unresolvedMcpToolReason(toolName, mcp),
+    };
   return toolFallback(toolName);
+}
+
+/** One way to read a flattened `mcp__<server>__<tool>` name. */
+export interface ClaudeMcpToolSplit {
+  readonly server: string;
+  readonly tool: string;
+}
+
+/**
+ * The identity of a flattened Claude MCP tool name. Claude joins the server
+ * and tool with `__`, and either may contain `__` itself, so a name such as
+ * `mcp__a__b__c` can be server `a` with tool `b__c` or server `a__b` with
+ * tool `c`. Only a name with one possible split, or one whose splits match
+ * exactly one registered server, is `resolved`.
+ */
+export type ClaudeMcpToolIdentity =
+  | ({ readonly kind: 'resolved' } & ClaudeMcpToolSplit)
+  /** More than one registered server explains the name. */
+  | {
+      readonly kind: 'ambiguous';
+      readonly candidates: readonly ClaudeMcpToolSplit[];
+    }
+  /**
+   * The name fits one split, but more than one registered server has that
+   * server name in tool calls (`my.api` and `my_api` both become `my_api`).
+   */
+  | {
+      readonly kind: 'collision';
+      readonly split: ClaudeMcpToolSplit;
+      readonly servers: readonly string[];
+    }
+  /**
+   * No registered server explains the name. `registered` is false when the
+   * caller had no complete server list to check it against.
+   */
+  | {
+      readonly kind: 'unknown';
+      readonly splits: readonly ClaudeMcpToolSplit[];
+      readonly registered: boolean;
+    };
+
+/**
+ * The tool-name segment Claude makes from an MCP server name: every character
+ * outside `[A-Za-z0-9_-]` becomes `_`, and a `claude.ai <name>` connector also
+ * collapses runs of `_` and trims them from the ends, so a registered
+ * `claude.ai Gmail` matches `mcp__claude_ai_Gmail__…`. Copied from Claude Code
+ * 2.1.325, the CLI the pinned Agent SDK names in its `claudeCodeVersion`;
+ * recheck it when that pin moves. A drift only denies more calls: a name
+ * whose server no registered name matches stays denied.
+ */
+export function claudeMcpServerSegment(name: string): string {
+  const segment = name.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return name.startsWith('claude.ai ')
+    ? segment.replace(/_+/g, '_').replace(/^_|_$/g, '')
+    : segment;
+}
+
+/**
+ * Splits a flattened Claude MCP tool name into its exact server and tool.
+ *
+ * The SDK permission callback and hooks see only the flattened name, so a
+ * name with more than one `__` boundary can't be split by itself. It
+ * resolves only when exactly one candidate server is in `registeredServers`,
+ * which must be every server the session can call: the app's own configs and
+ * the servers Claude reports. Ambiguous and unknown names stay unresolved, so
+ * no approval is ever asked or saved under an identity the session doesn't
+ * have, and an approval for one pair can never answer for the other.
+ * `undefined` means the name isn't an MCP tool name.
+ */
+export function resolveClaudeMcpToolName(
+  toolName: string,
+  registeredServers: Iterable<string> | undefined,
+): ClaudeMcpToolIdentity | undefined {
+  if (!toolName.startsWith('mcp__')) return undefined;
+  const remainder = toolName.slice('mcp__'.length);
+  const splits: ClaudeMcpToolSplit[] = [];
+  for (
+    let index = remainder.indexOf('__', 1);
+    index > 0 && index < remainder.length - 2;
+    index = remainder.indexOf('__', index + 1)
+  )
+    splits.push({
+      server: remainder.slice(0, index),
+      tool: remainder.slice(index + 2),
+    });
+  const [only] = splits;
+  if (!only) return undefined;
+  if (splits.length === 1) return { kind: 'resolved', ...only };
+  if (registeredServers === undefined)
+    return { kind: 'unknown', splits, registered: false };
+  const bySegment = new Map<string, Set<string>>();
+  for (const server of registeredServers) {
+    const segment = claudeMcpServerSegment(server);
+    bySegment.set(segment, (bySegment.get(segment) ?? new Set()).add(server));
+  }
+  const candidates = splits.filter((split) => bySegment.has(split.server));
+  const [match] = candidates;
+  if (candidates.length > 1) return { kind: 'ambiguous', candidates };
+  if (!match) return { kind: 'unknown', splits, registered: true };
+  const servers = [...(bySegment.get(match.server) ?? [])];
+  return servers.length > 1
+    ? { kind: 'collision', split: match, servers }
+    : { kind: 'resolved', ...match };
+}
+
+/** `a`, `a or b`, or `a, b, or c` (with `and` in place of `or` on request). */
+function joinList(items: readonly string[], conjunction = 'or'): string {
+  const last = items[items.length - 1] ?? '';
+  return items.length > 2
+    ? `${items.slice(0, -1).join(', ')}, ${conjunction} ${last}`
+    : items.join(` ${conjunction} `);
+}
+
+function describeMcpSplits(splits: readonly ClaudeMcpToolSplit[]): string {
+  return joinList(
+    splits.map(({ server, tool }) => `server "${server}" with tool "${tool}"`),
+  );
+}
+
+/**
+ * Model- and person-facing reason a call stays denied. It names the readings
+ * of the name and the way out (the support article "Fix common error
+ * messages" quotes the opening words).
+ */
+export function unresolvedMcpToolReason(
+  toolName: string,
+  identity: Exclude<ClaudeMcpToolIdentity, { kind: 'resolved' }>,
+): string {
+  const opening = `Couldn't tell which MCP server runs ${toolName}`;
+  if (identity.kind === 'collision')
+    return `${opening}: servers ${joinList(
+      identity.servers.map((server) => `"${server}"`),
+      'and',
+    )} ${identity.servers.length > 2 ? 'all' : 'both'} appear as "${identity.split.server}" in tool calls. Rename one of these servers.`;
+  if (identity.kind === 'ambiguous')
+    return `${opening}: it could be ${describeMcpSplits(identity.candidates)}, and ${identity.candidates.length > 2 ? 'all of these servers are' : 'both servers are'} connected. Rename a server so no server's name starts with another's followed by "__".`;
+  if (identity.registered)
+    return `${opening}: no connected server is named ${joinList(
+      identity.splits.map(({ server }) => `"${server}"`),
+    )}. Check that the server is connected, then try again.`;
+  return `${opening}: it could be ${describeMcpSplits(identity.splits)}, and this chat couldn't list its connected servers to check. Rename the server or tool so its name has no "__".`;
 }

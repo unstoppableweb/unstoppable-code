@@ -18,9 +18,12 @@
  * Delay (ms) before each chat retry attempt: `[30s, 30s, 60s, 60s, 120s]` — 5
  * attempts, then give up.
  */
-export const CHAT_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [
-  30_000, 30_000, 60_000, 60_000, 120_000,
-];
+// One source with core-daemon's scheduler (CAN-9908): the chat cadence
+// lives in core-runtime, beside the scheduler both hosts compose.
+export {
+  CHAT_TRANSIENT_RETRY_DELAYS_MS,
+  CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS,
+} from '@canopy/core-runtime/node/chat/transient-retry/policy';
 
 /**
  * Delay (ms) before each pipeline retry attempt — the same "2 tries per delay
@@ -31,10 +34,6 @@ export const PIPELINE_TRANSIENT_RETRY_DELAYS_MS: readonly number[] = [
   30_000, 30_000, 60_000, 60_000, 120_000, 120_000, 240_000, 240_000, 480_000,
   480_000,
 ];
-
-/** Number of chat retry attempts before giving up (= 5). */
-export const CHAT_TRANSIENT_RETRY_MAX_ATTEMPTS =
-  CHAT_TRANSIENT_RETRY_DELAYS_MS.length;
 
 /** Number of pipeline retry attempts before giving up (= 10). */
 export const PIPELINE_TRANSIENT_RETRY_MAX_ATTEMPTS =

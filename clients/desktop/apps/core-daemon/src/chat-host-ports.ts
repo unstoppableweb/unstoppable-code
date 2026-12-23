@@ -31,7 +31,10 @@ import {
 import {
   ChatScopeRootResolverConflictError,
   installChatScopeRootResolver,
+  setChatScopeSealedStorageProvider,
+  type ChatScopeSealedStorage,
 } from '@canopy/core-runtime/node/chat/storage/chat-scope-file-codec';
+import type { DaemonWorkflowRecordSealerFactory } from '@canopy/core-runtime/node/vault/workflow-vault-keys';
 import {
   readChatArchiveIndexFromPaths,
   readChatArchivedEntryOfDirectory,
@@ -162,6 +165,7 @@ export class DaemonToolsNamespaceError extends Error {
 const TOOLS_NAMESPACE = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$/;
 
 export interface DaemonChatHostPortsOptions {
+  readonly markChatApprovalStateChanged?: RepositoryPort['markChatApprovalStateChanged'];
   /** The daemon's canonical data root. */
   readonly dataRoot: string;
   /** The build brand's tool namespace; without one, no delegation ports. */
@@ -297,7 +301,11 @@ function createDaemonWorkspacePort(dataRoot: string): WorkspacePort {
   };
 }
 
-function createDaemonRepositoryPort(dataRoot: string): RepositoryPort {
+function createDaemonRepositoryPort(
+  dataRoot: string,
+  markChatApprovalStateChanged: RepositoryPort['markChatApprovalStateChanged'] = () =>
+    undefined,
+): RepositoryPort {
   // CAN-9909 8a-H SC-1: Bot storage answers from the daemon's own registry.
   const s4 = createDaemonRepositoryPortS4Members({
     bots: daemonBotStorageAuthority(dataRoot),
@@ -317,8 +325,7 @@ function createDaemonRepositoryPort(dataRoot: string): RepositoryPort {
           ),
       }),
     LocalSandboxStateError,
-    // Recorded no-op until Lane 3 moves approvals into core-daemon (S6b §3.2).
-    markChatApprovalStateChanged: () => undefined,
+    markChatApprovalStateChanged,
   };
 }
 
@@ -345,6 +352,7 @@ let activeBundle: DaemonChatPortBundle | undefined;
 function buildBundle(
   canonicalDataRoot: string,
   toolsNamespace: string | undefined,
+  markChatApprovalStateChanged: DaemonChatHostPortsOptions['markChatApprovalStateChanged'],
 ): DaemonChatPortBundle {
   const scopeRoot = join(canonicalDataRoot, WORKFLOW_ASSISTANT_CHAT_ROOT_NAME);
   const delegations = createDaemonDelegationActivity();
@@ -354,7 +362,10 @@ function buildBundle(
     resolveScopeRoot: () => scopeRoot,
     transcriptProjection: createDaemonTranscriptProjection(toolsNamespace),
     workspacePort: createDaemonWorkspacePort(canonicalDataRoot),
-    repositoryPort: createDaemonRepositoryPort(canonicalDataRoot),
+    repositoryPort: createDaemonRepositoryPort(
+      canonicalDataRoot,
+      markChatApprovalStateChanged,
+    ),
     diagnosticsPort: createDaemonChatHostDiagnosticsPort({ delegations }),
     delegations,
     holders: 0,
@@ -405,7 +416,11 @@ export function installDaemonChatHostPorts(
     activeBundle.dataRoot === canonicalDataRoot &&
     activeBundle.toolsNamespace === toolsNamespace
       ? activeBundle
-      : buildBundle(canonicalDataRoot, toolsNamespace);
+      : buildBundle(
+          canonicalDataRoot,
+          toolsNamespace,
+          options.markChatApprovalStateChanged,
+        );
 
   const handles: (() => void)[] = [];
   const releaseSlots = (): void => {
@@ -434,15 +449,33 @@ export function installDaemonChatHostPorts(
   activeBundle = bundle;
   bundle.holders += 1;
   let released = false;
-  return (): void => {
+  const release = (): void => {
     if (released) return;
     released = true;
+    outstandingReleases.delete(release);
     releaseSlots();
     if (activeBundle === bundle) {
       bundle.holders -= 1;
       if (bundle.holders <= 0) activeBundle = undefined;
     }
   };
+  outstandingReleases.add(release);
+  return release;
+}
+
+/** Every install's release that has not run yet. */
+const outstandingReleases = new Set<() => void>();
+
+/**
+ * Test seam: releases every chat host port install still outstanding, so a
+ * chat host a timed-out test never stopped can't hold the process-global
+ * ports and refuse every later host with `DaemonChatPortsInUseError`. The
+ * number released.
+ */
+export function releaseDaemonChatHostPortsForTests(): number {
+  const pending = [...outstandingReleases];
+  for (const release of pending) release();
+  return pending.length;
 }
 
 /** Whether `error` is a cross-process chat scope writer lock refusal. */
@@ -620,3 +653,64 @@ export {
  * the launching desktop's proven peer (`peer && window === null`) holds it.
  */
 export const DAEMON_CHAT_AGENT_SEND_GRANT = 'core.chat.agentSend';
+
+// CAN-6995: the bundle, scope and catalog hosts reach the bundle staging,
+// import staging, portable transfer and scope deletion record stores (and the
+// chat document types) through this installer, never around the moved
+// store's host ports.
+export {
+  bundleStagingFolder,
+  isBundleStagingId,
+  openBundleStaging,
+  removeBundleStaging,
+  sweepBundleStaging,
+} from '@canopy/core-runtime/node/chat/storage/bundle-staging';
+export {
+  assertChatStagingWriter,
+  chatImportStaging,
+  confineDaemonChatStagingParent,
+} from '@canopy/core-runtime/node/chat/storage/import-staging';
+export {
+  assertBundleTreeHasNoLinks,
+  assertRawBundleStorageFormats,
+  captureScopeForBundle,
+  copyPortableHistory,
+  installPreparedHistory,
+  openStagedPortableScope,
+  stageRawBundleScope,
+  UnsafeBundleError,
+  type PortableTransferAdmission,
+} from '@canopy/core-runtime/node/chat/storage/portable-chat-transfer';
+export {
+  readChatScopeDeletionRecord,
+  readChatScopeDeletionRecords,
+  removeChatScopeDeletionRecord,
+  writeChatScopeDeletionRecord,
+  type ChatScopeDeletionRecord,
+} from '@canopy/core-runtime/node/chat/storage/scope-deletion-records';
+export type { PersistedChatTab } from '@canopy/core-runtime/node/chat/storage/documents';
+
+/**
+ * CAN-6995: the daemon's sealed storage for workflow assistant chat records,
+ * over its vault copy of the workflow data keys (CAN-10549), so it opens what
+ * Electron main sealed and the reverse. Only the transcript key is used, as
+ * main's chat storage uses it; the keys stay in this process and never cross
+ * the wire. Trusted composition only (daemon.ts); the release removes it.
+ */
+export function installDaemonWorkflowChatSealing(
+  sealer: DaemonWorkflowRecordSealerFactory,
+): () => void {
+  const storage: ChatScopeSealedStorage = Object.freeze({
+    seal: async (purpose, aad, plaintext) =>
+      (await sealer()).seal(purpose, aad, plaintext),
+    open: async (purpose, aad, envelope) =>
+      (await sealer()).open(purpose, aad, envelope),
+  } satisfies ChatScopeSealedStorage);
+  setChatScopeSealedStorageProvider(() => storage);
+  let installed = true;
+  return (): void => {
+    if (!installed) return;
+    installed = false;
+    setChatScopeSealedStorageProvider(null);
+  };
+}

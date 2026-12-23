@@ -33,6 +33,7 @@ import {
 } from '../lib/e2e-mock-control-plane';
 import { readClaudeOauthPlanMetadata } from './claude-oauth-credentials';
 import { peekCursorRuntimeAvailability } from '../cursor/runtime-availability';
+import { peekCursorSignInRequired } from '../cursor/sign-in-state';
 import {
   peekRemoteControlProviderSetup,
   providerSetupForDestination,
@@ -418,6 +419,36 @@ function flushBaselineReport(provider: AuthObservedProvider): void {
 }
 
 /**
+ * What a pending transition disagrees on, without the account itself: each
+ * fingerprint's account kind and whether both name the same account. Probe
+ * paths that disagree (CAN-10866) show here as a kind or account change.
+ */
+function describePendingFingerprints(
+  confirmed: string | null,
+  pending: string | null,
+): string {
+  const parts = (
+    fingerprint: string | null,
+  ): { kind: string; account: string | null } => {
+    if (fingerprint === null) return { kind: 'none', account: null };
+    // `auth:<kind>:<account>[:<suffix>]`: a suffix such as Codex's API key
+    // revision is not the account, so only the third segment is compared.
+    const [scheme, kind, account] = fingerprint.split(':');
+    return scheme === 'auth' && kind !== undefined
+      ? { kind: `auth:${kind}`, account: account ?? null }
+      : {
+          kind: fingerprint === 'unauthenticated' ? fingerprint : 'other',
+          account: null,
+        };
+  };
+  const from = parts(confirmed);
+  const to = parts(pending);
+  const sameAccount =
+    from.account !== null && from.account === to.account ? 'yes' : 'no';
+  return `confirmed ${from.kind}, observed ${to.kind}, same account ${sameAccount}`;
+}
+
+/**
  * Apply one provider's effects in revision order. A state read can overtake
  * both deliveries of a transition, so the owner also projects the last
  * session decision. Only successful work advances the session watermark.
@@ -433,7 +464,7 @@ async function applySnapshot(
   const initial = follower.epoch === undefined;
   if (transition?.outcome === 'pending')
     logMainProcessWarn(
-      `provider-auth: observed possible ${provider} auth transition; awaiting confirmation (${transition.reason})`,
+      `provider-auth: observed possible ${provider} auth transition; awaiting confirmation (${transition.reason}; ${describePendingFingerprints(now, state.pendingFingerprint)})`,
     );
   else if (transition?.outcome === 'passive')
     logMainProcessInfo(
@@ -2023,8 +2054,11 @@ export function peekRemoteControlProviderAvailability(
   if (opencode !== undefined) availability.opencode = opencode;
   const copilot = peekCopilotRuntimeAvailability();
   if (copilot !== undefined) availability.copilot = copilot;
+  // A connected runtime whose login needs a sign-in can't run a turn, so it
+  // reads unavailable here; the setup reason below then says signed out.
   const cursor = peekCursorRuntimeAvailability();
-  if (cursor !== undefined) availability.cursor = cursor;
+  if (cursor !== undefined)
+    availability.cursor = cursor && !peekCursorSignInRequired();
   // Why a managed provider without rows is missing, so pickers can say so.
   const setup = providerSetupForDestination(
     peekRemoteControlProviderSetup(availability),

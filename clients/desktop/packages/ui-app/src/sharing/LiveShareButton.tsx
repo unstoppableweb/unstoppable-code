@@ -1,13 +1,15 @@
 'use client';
 
 import {
+  ActivityActionRow,
+  useInActivityCard,
   AvatarStack,
   Button,
   HoverCard,
   MenuLabel,
   TitlebarIconButton,
 } from '@canopy/ui-shared/components';
-import { ShareIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { UserGroupIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
@@ -18,6 +20,7 @@ import {
   liveSharePersonDetail,
   type LiveSharePersonIdentity,
 } from './live-share-people';
+import { LIVE_COLLABORATION_TITLE } from './live-collaboration-copy';
 
 export interface LiveShareButtonViewer {
   readonly id: string;
@@ -62,9 +65,10 @@ export function liveShareFollowingLabel(
 }
 
 /**
- * The top bar's Share control for a worktree or Cowork entry (CAN-10120,
- * CAN-10561, CAN-10560): the share icon, with the people here now as one
- * avatar stack in the same button. Anywhere on it opens the Share dialog.
+ * The top bar's Collaborate live control for a worktree or Cowork entry
+ * (CAN-10120, CAN-10561, CAN-10560, CAN-10741): the people icon, with the
+ * people here now as one avatar stack in the same button. Anywhere on it
+ * opens the owner's dialog.
  * Hover or focus opens a card listing each person here, where they are and
  * whether they follow. Host-neutral; the host decides when to show it.
  *
@@ -93,15 +97,48 @@ export function LiveShareButton({
   // until the pointer leaves or focus moves, so it never sits over the
   // dialog and takes the Escape that should close it.
   const [pressed, setPressed] = useState(false);
+  const card = useInActivityCard();
+  if (card && presence === null)
+    return (
+      <ActivityActionRow
+        icon={<UserGroupIcon />}
+        label={LIVE_COLLABORATION_TITLE}
+        testId="live-share-header-button"
+        onClick={onClick}
+      />
+    );
   if (presence === null)
     return (
       <TitlebarIconButton
-        icon={ShareIcon}
-        aria-label="Share"
+        icon={UserGroupIcon}
+        aria-label={LIVE_COLLABORATION_TITLE}
         data-testid="live-share-header-button"
         onClick={onClick}
       />
     );
+  const handleClick = (): void => {
+    setPressed(true);
+    onClick();
+  };
+  const release = (): void => setPressed(false);
+  // Keep the names inside the replay-blocked element in both presentations.
+  const avatars = (
+    <span
+      className={`flex ${REPLAY_BLOCK_CLASS}`}
+      data-testid="live-share-header-viewing"
+      data-count={viewing.length}
+    >
+      <span className="sr-only">{presence}</span>
+      <AvatarStack
+        size="sm"
+        people={viewing.map((viewer) => ({
+          id: viewer.id,
+          name: viewer.identity.displayName,
+          image: viewer.identity.image,
+        }))}
+      />
+    </span>
+  );
   return (
     <HoverCard
       suppressed={pressed}
@@ -130,38 +167,31 @@ export function LiveShareButton({
         </div>
       }
     >
-      <Button
-        variant="ghost"
-        size="compact"
-        className="electron-no-drag"
-        data-testid="live-share-header-button"
-        onClick={(): void => {
-          setPressed(true);
-          onClick();
-        }}
-        onMouseLeave={(): void => setPressed(false)}
-        onBlur={(): void => setPressed(false)}
-      >
-        {/* The name reads "Share, Sergii is here": the names stay inside
-            the replay-blocked span, out of the button's own attributes. */}
-        <span className="sr-only">Share, </span>
-        <span
-          className={`flex ${REPLAY_BLOCK_CLASS}`}
-          data-testid="live-share-header-viewing"
-          data-count={viewing.length}
+      {card ? (
+        <ActivityActionRow
+          icon={<UserGroupIcon />}
+          label={LIVE_COLLABORATION_TITLE}
+          testId="live-share-header-button"
+          onClick={handleClick}
+          buttonProps={{ onMouseLeave: release, onBlur: release }}
         >
-          <span className="sr-only">{presence}</span>
-          <AvatarStack
-            size="sm"
-            people={viewing.map((viewer) => ({
-              id: viewer.id,
-              name: viewer.identity.displayName,
-              image: viewer.identity.image,
-            }))}
-          />
-        </span>
-        <ShareIcon size="sm" aria-hidden="true" />
-      </Button>
+          {avatars}
+        </ActivityActionRow>
+      ) : (
+        <Button
+          variant="ghost"
+          size="compact"
+          className="electron-no-drag"
+          data-testid="live-share-header-button"
+          onClick={handleClick}
+          onMouseLeave={release}
+          onBlur={release}
+        >
+          <span className="sr-only">{`${LIVE_COLLABORATION_TITLE}, `}</span>
+          {avatars}
+          <UserGroupIcon size="sm" aria-hidden="true" />
+        </Button>
+      )}
     </HoverCard>
   );
 }

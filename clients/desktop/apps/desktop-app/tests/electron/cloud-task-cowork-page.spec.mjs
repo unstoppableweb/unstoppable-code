@@ -311,7 +311,9 @@ test("a cloud task never hands its ids to this computer's worktree or file tree 
       )
       .click();
     // A File explorer tab watches nothing on this computer.
-    await window.getByTestId('panel-add-tab-group-chat').click();
+    await window
+      .getByTestId('panel-add-tab-group-chat')
+      .click({ button: 'right' });
     await window.getByTestId('panel-add-menu-item-file-explorer').click();
     await expect(window.getByText('README.md').first()).toBeVisible({
       timeout: 15_000,
@@ -332,7 +334,9 @@ test("a sleeping cloud sandbox's File explorer says so, lists once a turn wakes 
     cloud.world.state.sandboxAsleep = true;
     await openSeededTask(window);
     await expectBothChats(window);
-    await window.getByTestId('panel-add-tab-group-chat').click();
+    await window
+      .getByTestId('panel-add-tab-group-chat')
+      .click({ button: 'right' });
     await window.getByTestId('panel-add-menu-item-file-explorer').click();
     // The web core's reason crosses main's relay and the preload.
     await expect(window.getByTestId('files-tree-sandbox-sleeping')).toHaveText(
@@ -589,7 +593,10 @@ test("a cloud chat's background work shows in the tray and follows the web core'
 
     // The task's Activity offers the background work it has data for, and
     // nothing that reads this computer (CAN-6430, CAN-6431).
-    await window.locator('[data-testid^="panel-add-tab-"]').first().click();
+    await window
+      .locator('[data-testid^="panel-add-tab-"]')
+      .first()
+      .click({ button: 'right' });
     await expect(
       window.getByTestId(
         'panel-add-menu-item-activity-card-background-processes',
@@ -876,7 +883,10 @@ test("a cloud task's Activity lists its project's workspace files, adds and remo
     ).toBeVisible({ timeout: 15_000 });
     await expect(activity.getByTestId('activity-card-empty')).toHaveCount(0);
     await window.getByTestId('worktree-activity-card-toggle').click();
-    await window.locator('[data-testid^="panel-add-tab-"]').first().click();
+    await window
+      .locator('[data-testid^="panel-add-tab-"]')
+      .first()
+      .click({ button: 'right' });
     await expect(
       window.getByTestId('panel-add-menu-item-activity-card-summary'),
     ).toHaveCount(0);
@@ -956,7 +966,10 @@ test('a cloud task with no workspace files adds its first one from Add, and agai
   await withSeededCoworkPage(async (window, cloud) => {
     await openSeededTask(window);
     await expectBothChats(window);
-    await window.locator('[data-testid^="panel-add-tab-"]').first().click();
+    await window
+      .locator('[data-testid^="panel-add-tab-"]')
+      .first()
+      .click({ button: 'right' });
     await window
       .getByTestId('panel-add-menu-item-activity-card-workspace-files')
       .click();
@@ -1097,7 +1110,9 @@ test("a cloud chat's file link opens in the viewer, one outside the task folder 
 
     // The Files panel browses the task folder, renames a file there, and
     // opens it under its new name.
-    await window.getByTestId('panel-add-tab-group-chat').click();
+    await window
+      .getByTestId('panel-add-tab-group-chat')
+      .click({ button: 'right' });
     await window.getByTestId('panel-add-menu-item-file-explorer').click();
     const readme = window.getByText('README.md', { exact: true }).first();
     await expect(readme).toBeVisible({ timeout: 15_000 });

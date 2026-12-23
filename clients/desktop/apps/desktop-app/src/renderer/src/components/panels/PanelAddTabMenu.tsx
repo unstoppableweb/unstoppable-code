@@ -88,6 +88,7 @@ import {
 import { earlyAccessTitle } from '@/lib/earlyAccessTitles';
 
 export interface PanelAddTabMenuProps {
+  opensChatPanel?: boolean;
   /** The group the menu adds a tab to (menu items report it for context). */
   groupId: string;
   /** Worktree layout key the addable catalog is resolved against. */
@@ -111,6 +112,12 @@ export interface PanelAddTabMenuProps {
    * until main-process browser host ownership lands).
    */
   excludeKinds?: readonly PanelKind[];
+  /**
+   * Starts New chat's chat instead of adding it to this group's scope, for
+   * a host that starts new chats elsewhere (the docked Bot page starts each
+   * beside its Primary chat). Omitted, New chat adds to this group.
+   */
+  onNewChat?: (groupId: string) => void;
 }
 
 /**
@@ -153,11 +160,13 @@ function subagentPanelScopeForLayoutKey(
 }
 
 export function PanelAddTabMenu({
+  opensChatPanel,
   groupId,
   worktreeKey,
   onSelect,
   onClose,
   excludeKinds,
+  onNewChat,
 }: PanelAddTabMenuProps): JSX.Element {
   const terminalPresetColorMode = useTerminalPresetColorMode();
   const anchorRef = useRef<HTMLSpanElement | null>(null);
@@ -167,13 +176,12 @@ export function PanelAddTabMenu({
     setAnchor(anchorRef.current?.parentElement ?? null);
   }, []);
 
-  // "New Chat" creates a fresh chatStore tab AND immediately materializes its
-  // bound panel in THIS group, so placement lands where the user clicked `+`.
-  // The chat ⇄ panel sync bridge reconciles on a microtask and skips instance
-  // keys that already have a panel, so adding the panel synchronously here
-  // (same task as `createTab`) wins over the bridge's MRU placement; the
-  // bridge's active-tab sweep then just focuses the panel we placed.
+  // Reuse the same creation path as the Chat tab strip.
   const handleNewChat = (): void => {
+    if (onNewChat !== undefined) {
+      onNewChat(groupId);
+      return;
+    }
     addChatPanelToGroup(worktreeKey, groupId);
   };
 
@@ -436,7 +444,9 @@ export function PanelAddTabMenu({
               ? [
                   {
                     testId: 'panel-add-menu-item-new-chat',
-                    label: `New ${CHAT_UNIT_LABEL}`,
+                    label: opensChatPanel
+                      ? 'Open chat panel'
+                      : `New ${CHAT_UNIT_LABEL}`,
                     icon: <ChatIcon />,
                     onActivate: handleNewChat,
                   },

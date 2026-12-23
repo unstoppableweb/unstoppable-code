@@ -35,6 +35,10 @@ import { staleCoworkChatQueue } from '../services/cowork-chat-queue-stale';
 import { refuseUnservedChatReader } from './daemon-routable-caller';
 import { daemonLegacyChatEvent } from './daemon-chat-view';
 import {
+  createChatRetryBannerRelay,
+  type ChatRetryBannerEvent,
+} from './daemon-chat-retry-banner';
+import {
   chatHostPlatform,
   openDaemonChatSession,
   typedChatDaemonError,
@@ -107,6 +111,8 @@ export interface ChatEventsRouteOptions {
   readonly daemon?: DaemonChatEventsSession;
   /** CAN-9199 CQ-2a: the queue push's daemon read and window send; tests inject one. */
   readonly queueRefresh?: ChatQueueRefreshOptions;
+  /** CAN-9908: the retry banner push's window send; tests inject one. */
+  readonly retryBanner?: (event: ChatRetryBannerEvent) => void;
 }
 
 type QueueScope = { readonly projectId: string; readonly worktreeId: string };
@@ -322,6 +328,7 @@ export function createChatEventsRoute(
   const refreshQueues = createChatQueueRefresh(
     options.queueRefresh ?? electronQueueRefresh,
   );
+  const relayRetryBanners = createChatRetryBannerRelay(options.retryBanner);
   return {
     selected: (): boolean => {
       if (route() !== 'daemon') return false;
@@ -361,7 +368,10 @@ export function createChatEventsRoute(
           return;
         }
         const settle = capture(legacy);
-        if (pushesQueues) refreshQueues(legacy);
+        if (pushesQueues) {
+          refreshQueues(legacy);
+          relayRetryBanners(legacy);
+        }
         // Null is not an end: main's workflow filter skips a hidden batch
         // without ending the stream. A real end runs the cleanup below.
         // Direct subscribers have no legacy capture but still receive each item.

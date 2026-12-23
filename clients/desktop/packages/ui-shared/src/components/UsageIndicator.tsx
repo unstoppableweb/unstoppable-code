@@ -1083,55 +1083,71 @@ export function UsageIndicator({
   const wideTrigger = responseUsage !== undefined || balance !== undefined;
   // The % shows beside the ring only where the ring stands alone.
   const weeklyRing = capsule && !wideTrigger && weeklyPercent !== undefined;
+  const triggerProps = {
+    ref: triggerRef,
+    onClick: handleClick,
+    // The name carries the visible balance, so voice control can say it.
+    'aria-label': [
+      'Usage indicator',
+      weeklyPercent !== undefined
+        ? `${formatUsagePercent(weeklyPercent)} of weekly limit used`
+        : null,
+      balanceText,
+    ]
+      .filter((part) => part !== null)
+      .join(', '),
+    'aria-haspopup': 'dialog',
+    'aria-expanded': open,
+    'data-testid': 'usage-indicator',
+  } as const;
 
   return (
     <div ref={containerRef} className="relative">
-      <ControlButton
-        type="button"
-        ref={triggerRef}
-        onClick={handleClick}
-        presentation="usage-indicator-trigger"
-        appearance={{
-          weeklyRing: !!weeklyRing,
-          capsule: !!capsule,
-          wideTrigger,
-        }}
-        data-weekly-trigger={weeklyRing ? true : undefined}
-        // The name carries the visible balance, so voice control can say it.
-        aria-label={[
-          'Usage indicator',
-          weeklyPercent !== undefined
-            ? `${formatUsagePercent(weeklyPercent)} of weekly limit used`
-            : null,
-          balanceText,
-        ]
-          .filter((part) => part !== null)
-          .join(', ')}
-        aria-busy={balancePending ? true : undefined}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        data-testid="usage-indicator"
-      >
-        {responseUsage ? (
-          balance ? null : (
-            'Usage'
-          )
-        ) : weeklyRing ? (
-          <WeeklyRing
-            value={ringPercent}
-            tone={ringTone}
-            text={formatUsagePercent(weeklyPercent ?? 0)}
-          />
-        ) : (
-          <ProgressRing value={ringPercent} tone={ringTone} />
-        )}
-        {balance && (
-          <CreditBalanceFigure
-            testId="usage-indicator-credit-balance"
-            text={balanceText}
-          />
-        )}
-      </ControlButton>
+      {wideTrigger ? (
+        <ControlButton
+          {...triggerProps}
+          presentation="composer-toolbar-chip"
+          appearance={{ variant: capsule ? 'capsule' : 'chip', shrinks: true }}
+          aria-busy={balancePending ? true : undefined}
+        >
+          {responseUsage ? (
+            balance ? null : (
+              'Usage'
+            )
+          ) : (
+            <ProgressRing value={ringPercent} tone={ringTone} />
+          )}
+          {balance && (
+            <CreditBalanceFigure
+              testId="usage-indicator-credit-balance"
+              text={balanceText}
+            />
+          )}
+        </ControlButton>
+      ) : (
+        <Button
+          {...triggerProps}
+          variant="ghost"
+          size="md"
+          iconOnly
+          // The weekly fill is the hover state; the round hover fill would
+          // sit under it.
+          ink={weeklyRing ? 'static' : 'default'}
+          touchArea="grown"
+          className={weeklyRing ? 'group/weekly' : ''}
+          data-weekly-trigger={weeklyRing ? true : undefined}
+        >
+          {weeklyRing ? (
+            <WeeklyRing
+              value={ringPercent}
+              tone={ringTone}
+              text={formatUsagePercent(weeklyPercent ?? 0)}
+            />
+          ) : (
+            <ProgressRing value={ringPercent} tone={ringTone} />
+          )}
+        </Button>
+      )}
 
       {open && (
         // The details load on first open; the shared menu surface places

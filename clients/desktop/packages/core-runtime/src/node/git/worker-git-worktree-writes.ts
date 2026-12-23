@@ -16,6 +16,9 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
+/** A full Git object id: the only `commit` revision 5 answers. */
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
 /** A revision 2 create mode of `worker.git.worktree.add` (CAN-4097 L5-1). */
 export type WorkerGitWorktreeAddMode =
   | {
@@ -28,13 +31,24 @@ export type WorkerGitWorktreeAddMode =
       readonly namespace?: 'local' | 'origin';
     };
 
+/** What an add checked out, and whether it made that branch (CAN-10536). */
+export interface WorkerGitWorktreeAdded {
+  readonly branch: string;
+  /** True only for a branch this add created; false for one it checked out. */
+  readonly created: boolean;
+  /**
+   * CAN-10710: with `created`, the commit the add made the branch at, read
+   * just before the add; absent when the host could not read it.
+   */
+  readonly commit?: string;
+}
 export interface WorkerGitWorktreeWritePort {
   /** No `mode` is revision 1's add. */
   add(
     branch: string,
     backgroundPriority?: boolean,
     mode?: WorkerGitWorktreeAddMode,
-  ): Promise<string>;
+  ): Promise<WorkerGitWorktreeAdded>;
   remove(): Promise<void>;
   prune(): Promise<void>;
   /** The checkout folder name an add runs in, from the host's own records (CAN-9221). */
@@ -96,7 +110,10 @@ function admitAddMode(
       });
     return undefined;
   }
-  if (params.expectedCheckoutName !== undefined && params.revision !== 3)
+  if (
+    params.expectedCheckoutName !== undefined &&
+    (params.revision === undefined || params.revision < 3)
+  )
     throw invalidAddMode('An expected checkout name needs revision 3.');
   const { startPoint, trackingRef, existingBranch } = params;
   if (
@@ -197,11 +214,23 @@ export function createWorkerGitWorktreeWriteHandlers(
         const expected = params.expectedCheckoutName;
         return async (port) => {
           if (expected !== undefined) assertExpectedCheckout(port, expected);
-          return {
-            branch: await (mode === undefined
-              ? port.add(params.branch, params.backgroundPriority)
-              : port.add(params.branch, params.backgroundPriority, mode)),
-          };
+          const added = await (mode === undefined
+            ? port.add(params.branch, params.backgroundPriority)
+            : port.add(params.branch, params.backgroundPriority, mode));
+          // Revision 4 (CAN-10536): `created` only to a caller that asked for
+          // it; an earlier revision's result schema is closed. Revision 5
+          // (CAN-10710) adds a made branch's commit, when the host read one.
+          if (params.revision === 5)
+            return {
+              branch: added.branch,
+              created: added.created,
+              ...(added.created &&
+                added.commit !== undefined &&
+                OBJECT_ID.test(added.commit) && { commit: added.commit }),
+            };
+          return params.revision === 4
+            ? { branch: added.branch, created: added.created }
+            : { branch: added.branch };
         };
       }),
     'worker.git.worktree.remove': (params, context) =>

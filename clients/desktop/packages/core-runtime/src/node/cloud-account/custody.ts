@@ -15,6 +15,7 @@ export const CLOUD_ACCOUNT_VAULT_FAMILY = 'cloud-account';
 export type CloudAccountCustodyState = 'active';
 
 export interface CloudAccountConnectReceipt {
+  /** The request the command id binds: the authority's connectRequestDigest. */
   readonly credentialDigest: string;
   /** The credential state observed before the command's first probe. */
   readonly credentialGeneration: number;

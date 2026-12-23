@@ -189,34 +189,31 @@ function ModelAliasItem({
   const summary = buildAliasSummary(alias);
 
   return (
-    <Surface variant="subtle" corner="8">
+    <Surface variant="subtle" corner="12">
       {/* The remove action sits beside the toggle, not inside it. */}
-      <div className="flex items-start">
+      <div className="flex items-center">
         <ControlButton
           type="button"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          presentation="workflow-setting-toggle"
+          presentation="disclosure-box"
         >
-          <span className="flex h-5 shrink-0 items-center">
-            <AppCatalogChevronRightMediumIcon
-              size="sm"
-              className={`shrink-0 fg-secondary transition-transform ${
-                expanded ? 'rotate-90' : ''
-              }`}
-              aria-hidden="true"
-            />
-          </span>
+          <AppCatalogChevronRightMediumIcon
+            size="sm"
+            className={`shrink-0 fg-secondary transition-transform ${
+              expanded ? 'rotate-90' : ''
+            }`}
+            aria-hidden="true"
+          />
           <div className="min-w-0 flex-1">
-            <div className="truncate text-s font-medium fg-primary">
-              {alias.name || alias.id}
+            <div className="truncate">{alias.name || alias.id}</div>
+            <div className="truncate text-xs font-normal fg-secondary">
+              {summary}
             </div>
-            <div className="truncate text-xs fg-secondary">{summary}</div>
           </div>
         </ControlButton>
-        {/* The padding centers the 28px action on the title line. */}
         {!readonly && (
-          <span className="flex shrink-0 p-1.5">
+          <span className="flex shrink-0 pr-1.5">
             <Tooltip label="Remove model alias">
               <Button
                 variant="ghost"

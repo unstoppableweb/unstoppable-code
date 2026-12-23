@@ -68,7 +68,6 @@ const OVERLOAD_KINDS: readonly CanopyOverloadShape['kind'][] = [
 ];
 
 function overloadFor(
-  name: string,
   errorSchema: CanopyInstructionDefinition['error'],
   idempotency: CanopyInstructionDefinition['idempotency'] | undefined,
   declaresNotAdmitted: boolean,
@@ -80,15 +79,6 @@ function overloadFor(
       retry: shape.retry,
       ...(declaresNotAdmitted ? { code: CANOPY_NOT_ADMITTED_CODE } : {}),
     }).success;
-  // A legacy keyed write keeps the exact pre-admission refusal its clients
-  // pin, even where the operation's own schema has no `same_request`: those
-  // clients accept that one payload explicitly and read it as "nothing was
-  // admitted", never as "may have been saved".
-  if (
-    idempotency === 'keyed' &&
-    CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS.has(name)
-  )
-    return OVERLOAD_LEGACY;
   const retries: readonly CanopyRetryDirective[] =
     idempotency === 'keyed'
       ? [OVERLOAD_SAME_KEY, OVERLOAD_NEVER]
@@ -167,6 +157,34 @@ export function createOperationRegistry(
   ];
   const operations: RuntimeOperation[] = [];
   const seen = new Set<string>();
+  const overloads = new Map<
+    CanopyInstructionDefinition['error'],
+    Map<string, CanopyOverloadShape>
+  >();
+  const cachedOverload = (
+    name: string,
+    error: CanopyInstructionDefinition['error'],
+    idempotency: CanopyInstructionDefinition['idempotency'] | undefined,
+    declaresNotAdmitted: boolean,
+  ): CanopyOverloadShape => {
+    // Legacy clients pin a same-request refusal before admission.
+    if (
+      idempotency === 'keyed' &&
+      CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS.has(name)
+    )
+      return OVERLOAD_LEGACY;
+    let byPolicy = overloads.get(error);
+    if (!byPolicy) {
+      byPolicy = new Map();
+      overloads.set(error, byPolicy);
+    }
+    const key = `${idempotency}:${declaresNotAdmitted}`;
+    const cached = byPolicy.get(key);
+    if (cached) return cached;
+    const overload = overloadFor(error, idempotency, declaresNotAdmitted);
+    byPolicy.set(key, overload);
+    return overload;
+  };
   for (const [kind, map] of groups) {
     for (const [name, definition] of Object.entries(map)) {
       if (seen.has(name)) throw new Error(`Duplicate operation name ${name}`);
@@ -202,7 +220,7 @@ export function createOperationRegistry(
           declaresMeta: paramsDeclareMeta(definition.params),
           declaresNotAdmitted,
           declaresOutcomeUnknown,
-          overload: overloadFor(
+          overload: cachedOverload(
             name,
             definition.error,
             idempotency,

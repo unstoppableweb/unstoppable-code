@@ -39,6 +39,11 @@ export interface DaemonChatTurnOwnership {
   publish(scope: ChatTurnStateScope, state: TurnState): void;
   /** Hydrates the scope; true once its ownership is known. Never throws. */
   known(scope: ChatTurnStateScope): Promise<boolean>;
+  /** The scopes where a published live turn of this user message runs now. */
+  runningScopes(
+    chatId: string,
+    userMessageId: string,
+  ): { readonly projectId: string; readonly worktreeId: string }[];
   dispose(): void;
 }
 
@@ -49,7 +54,10 @@ export function createDaemonChatTurnOwnership(options: {
   readonly getRepository: () => ChatStateV2Repository | undefined;
 }): DaemonChatTurnOwnership {
   const aggregate = createChatTurnOwnershipSource();
-  const live = new Map<string, { state: TurnState; generation: number }>();
+  const live = new Map<
+    string,
+    { scope: ChatTurnStateScope; state: TurnState; generation: number }
+  >();
   const listeners = new Set<(change: ChatTurnStateChange) => void>();
   const source: ChatTurnStateSource = {
     getTurnState: (scope) => live.get(keyOf(scope))?.state,
@@ -81,7 +89,7 @@ export function createDaemonChatTurnOwnership(options: {
     publish: (scope, state): void => {
       const key = keyOf(scope);
       const generation = (live.get(key)?.generation ?? 0) + 1;
-      live.set(key, { state, generation });
+      live.set(key, { scope, state, generation });
       for (const listener of listeners)
         listener({ scope, state, effects: [], generation, cause: 'lifecycle' });
     },
@@ -93,6 +101,17 @@ export function createDaemonChatTurnOwnership(options: {
       }
       return aggregate.getSnapshot(scope).knowledge === 'known';
     },
+    runningScopes: (chatId, userMessageId) =>
+      [...live.values()]
+        .filter(
+          ({ scope, state }) =>
+            scope.chatId === chatId &&
+            state.current?.userMessageId === userMessageId,
+        )
+        .map(({ scope: { projectId, worktreeId } }) => ({
+          projectId,
+          worktreeId,
+        })),
     dispose: (): void => {
       unbind();
       aggregate.dispose();

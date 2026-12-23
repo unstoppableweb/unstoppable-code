@@ -249,7 +249,8 @@ export const SelectionContextChips = memo(function SelectionContextChips({
                     onRemove(selection.id);
                   }
                 }}
-                presentation="attachment-preview"
+                presentation="message-attachment-tile"
+                appearance={{ kind: 'card' }}
               >
                 <AttachmentCardTile
                   kind="selection"

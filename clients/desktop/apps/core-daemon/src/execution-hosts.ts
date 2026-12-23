@@ -13,6 +13,7 @@ import {
   type ExecutionHostShellCommand,
   type ExecutionHostShellEntries,
 } from '@canopy/core-platform/execution-host';
+import type { CanopyAgentCustodyMode } from '@canopy/protocol/canopy-core';
 import type { InProcessExecutionHostLauncher } from '@canopy/core-platform/execution-host/in-process-channel';
 import {
   launchInProcessDaemonAgentHost,
@@ -397,10 +398,14 @@ class InProcessAgentHost extends ReportedExecutionHost {
 export function createDaemonAgentHostPort(
   options: Omit<DaemonExecutionHostPortOptions, 'environment'> & {
     readonly os: PlatformOperatingSystem;
+    /** The daemon's resolved secure data root, for the hosts' Codex denies. */
+    readonly secureDataRoot?: string;
     /** How turns resolve their worker root; absent, no turn harness. */
     readonly resolveCwd?: Parameters<
       typeof launchInProcessDaemonAgentHost
     >[0]['resolveCwd'];
+    /** Whose login the helpers run on; missing, they are held to `daemon`'s. */
+    readonly agentCustody?: CanopyAgentCustodyMode;
     /** What Claude turns need; absent, no Claude turn harness. */
     readonly claude?: DaemonClaudeTurnInputs;
   },
@@ -414,9 +419,13 @@ export function createDaemonAgentHostPort(
       const host = new InProcessAgentHost(() =>
         launchInProcessDaemonAgentHost({
           dataRoot: options.cwd,
+          ...(options.secureDataRoot !== undefined && {
+            secureDataRoot: options.secureDataRoot,
+          }),
           os: options.os,
           environment,
           ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
+          ...(options.agentCustody && { agentCustody: options.agentCustody }),
           ...(options.claude && { claude: options.claude }),
           ...(composition && { composition }),
         }),

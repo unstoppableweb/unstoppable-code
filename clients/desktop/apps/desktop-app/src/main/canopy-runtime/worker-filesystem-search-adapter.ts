@@ -1,6 +1,7 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import {
+  FILESYSTEM_SEARCH_REMOTE_DEVICE_MAX_WALKS,
   filesystemSearchError,
   type FilesystemSearchEngine,
   type FilesystemSearchPage,
@@ -42,9 +43,6 @@ export interface WorkerFilesystemSearchServices {
   /** Desktop Git's `ls-files --others --ignored` listing, as today's index. */
   listIgnoredPathEntries(root: string, signal?: AbortSignal): Promise<string[]>;
 }
-
-/** Paused search walks one paired controller keeps; its oldest goes first. */
-export const REMOTE_DEVICE_MAX_SEARCH_WALKS = 4;
 
 /** Searches one paired controller may run at once; past it, retry. */
 export const REMOTE_SEARCHES_IN_FLIGHT = 2;
@@ -191,7 +189,9 @@ export function createWorkerFilesystemSearchAdapter(
           signal: context.signal,
           ...(deadlineAt !== undefined && { deadlineAt }),
           owner,
-          ...(remote && { maxOwnerWalks: REMOTE_DEVICE_MAX_SEARCH_WALKS }),
+          ...(remote && {
+            maxOwnerWalks: FILESYSTEM_SEARCH_REMOTE_DEVICE_MAX_WALKS,
+          }),
         });
         options.projection?.capture(page);
         return page.result;

@@ -16,6 +16,24 @@ import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { GUEST_SIGN_IN_CTA_LABEL } from '@/lib/guest-cta-copy';
 import { openAuthenticatedCloudPageReported } from '@/lib/openAuthenticatedCloudPage';
 import { useAccountProxyStatus } from '@/stores/accountProxyStore';
+import { AuthLoginModal } from '@/components/settings/AuthLoginModal';
+import {
+  invalidateClaudeAuthStatusCache,
+  useClaudeAuthStatus,
+} from '@/hooks/useClaudeAuthStatus';
+import {
+  invalidateCodexAuthStatusCache,
+  useCodexAuthStatus,
+} from '@/hooks/useCodexAuthStatus';
+import {
+  resolveProviderAccountSource,
+  type AccountProxyHarness,
+} from '@canopy/desktop-shared/lib/account-proxy';
+import {
+  buildSidebarUsageSnapshot,
+  readSidebarPoolUsage,
+} from './sidebar-account-usage';
+import { useUsageRefresh } from '@/components/pages/usage/useUsageRefresh';
 import { useAiCreditsBannerStore } from '@/stores/aiCreditsBannerStore';
 import {
   getRendererBillingLaneFactsVersion,
@@ -27,7 +45,10 @@ import {
   subscribeRendererModelFacts,
 } from '@/stores/modelPolicyRuntime';
 import { openAccountScreen } from '@/lib/account-screen';
-import type { NavigationPage } from '@/stores/navigationStore';
+import {
+  useNavigationStore,
+  type NavigationPage,
+} from '@/stores/navigationStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
 import {
@@ -272,6 +293,52 @@ export function SidebarAccountMenu({
   // survives the menu's rows unmounting.
   const aiCreditsChecking =
     useAiCreditsSettingsCloseChecking(aiCreditsReadVersion);
+  const openSettings = useNavigationStore((state) => state.openSettings);
+  const refreshProviderUsage = useObservabilityStore(
+    (state) => state.refreshProviderUsage,
+  );
+  // The provider whose sign-in Reconnect opened from the usage card.
+  const [reconnectProvider, setReconnectProvider] =
+    useState<AccountProxyHarness | null>(null);
+  // The card's refresh reads what the Usage page's refresh reads, AI Credits
+  // included; the card shows no AI Credits, so it doesn't wait for that read.
+  const usageRefresh = useUsageRefresh({ includeAiCredits: false });
+  // The sign-in status the Usage page's account rows read; the menu starts
+  // no read of its own, it shows a fresh cached one and later updates.
+  const claudeAuth = useClaudeAuthStatus(0, { enabled: false });
+  const codexAuth = useCodexAuthStatus(0, { enabled: false });
+  const claudeAuthenticated = claudeAuth?.authenticated ?? null;
+  const codexAuthenticated = codexAuth?.authenticated ?? null;
+  const usageSnapshot = useMemo(() => {
+    const proxied = new Set<AccountProxyHarness>(
+      (['claude', 'codex'] as const).filter(
+        (harness) =>
+          resolveProviderAccountSource({
+            status: accountProxy,
+            harness,
+            aiCreditsRoutingMode,
+          }) === 'account-proxy',
+      ),
+    );
+    return buildSidebarUsageSnapshot(usage, proxied, accountProxy, {
+      claude: claudeAuthenticated,
+      codex: codexAuthenticated,
+    });
+  }, [
+    usage,
+    accountProxy,
+    aiCreditsRoutingMode,
+    claudeAuthenticated,
+    codexAuthenticated,
+  ]);
+  const closeReconnect = (): void => {
+    const provider = reconnectProvider;
+    setReconnectProvider(null);
+    if (provider === null) return;
+    if (provider === 'claude') invalidateClaudeAuthStatusCache();
+    else invalidateCodexAuthStatusCache();
+    void refreshProviderUsage(provider);
+  };
   const providerUsageAlertLevel = useMemo(
     () =>
       computeUsageAlertLevel(usage, {
@@ -463,6 +530,30 @@ export function SidebarAccountMenu({
         // Not an action label here: nothing in this menu signs in.
         signedOutLabel={cloudAccountAvailable ? undefined : 'Local-only build'}
         attention={accountAttention}
+        // Connected agent accounts under the name (CAN-10774). Reconnect
+        // opens the same sign-in as the Usage page: the terminal login for
+        // Claude and Codex, the connection settings for the others.
+        usage={{
+          accounts: usageSnapshot.accounts,
+          updatedAt: usageSnapshot.updatedAt,
+          onReconnect: (accountKey) => {
+            if (accountKey === 'claude' || accountKey === 'codex') {
+              setReconnectProvider(accountKey);
+            } else {
+              openSettings('account');
+            }
+          },
+          onManage: () => openSettings('account'),
+          onRefresh: usageRefresh.refresh,
+          refreshing: usageRefresh.refreshing,
+          // A proxy pool's usage is read only on request (CAN-10871).
+          ...(usageSnapshot.accounts.some((entry) => entry.pool)
+            ? {
+                onOpen: () => readSidebarPoolUsage('card-open'),
+                onPoolUsageMissing: () => readSidebarPoolUsage('missing'),
+              }
+            : {}),
+        }}
         rowAttributes={{ 'data-onboarding-anchor': 'sidebar-account-row' }}
         menuWidth="compact"
         menuInstantInteractions
@@ -685,6 +776,9 @@ export function SidebarAccountMenu({
           );
         }}
       />
+      {reconnectProvider !== null && (
+        <AuthLoginModal provider={reconnectProvider} onClose={closeReconnect} />
+      )}
       {feedbackModalOpen && (
         <FeedbackModal onClose={() => setFeedbackModalOpen(false)} />
       )}

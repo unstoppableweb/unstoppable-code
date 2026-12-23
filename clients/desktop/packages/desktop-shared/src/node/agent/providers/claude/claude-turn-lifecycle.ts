@@ -135,6 +135,7 @@ export function readClaudeWakeCause(data: unknown): SpawnedBy | undefined {
     event.subtype !== 'task_notification' ||
     event.parent_tool_use_id != null ||
     event.ambient === true ||
+    event.reason === 'unfinished_at_resume' ||
     (event.status !== 'completed' &&
       event.status !== 'failed' &&
       event.status !== 'stopped') ||

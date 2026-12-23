@@ -46,8 +46,6 @@ import {
   ProjectRepositoryPicker,
   projectRepositoryKey,
   type ProjectRepository,
-  ProjectSources,
-  type ProjectSource,
   RepositoryCloneError,
   Stack,
   Surface,
@@ -95,7 +93,7 @@ import { BlueprintPicker } from './BlueprintPicker';
 import { GitHubRepoPicker } from '../shared';
 import { DesktopRepositoryImage } from '../shared/GitHubRepoPicker';
 import {} from '@canopy/ui-shared/icons/AppIcons';
-import { CloudBackendIcon, FolderIcon } from '@canopy/ui-shared/icons';
+import { FolderIcon } from '@canopy/ui-shared/icons';
 import { WorkspaceMultiSelectPicker } from './WorkspaceMultiSelectPicker';
 import { AddOrgProjectCatalog } from './AddOrgProjectCatalog';
 import { AddCloudProjectSetup } from './AddCloudProjectSetup';
@@ -167,8 +165,46 @@ import {
 } from './OrgFolderConflictNotice';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
+function usePersonalProjectsEnabled(enabled: boolean): boolean {
+  const [sharing, setSharing] = useState(false);
+  useEffect(() => {
+    if (!enabled) {
+      setSharing(false);
+      return;
+    }
+    let generation = 0;
+    const refresh = (): void => {
+      const current = ++generation;
+      void window.api
+        .loadPreferences()
+        .then((preferences): void => {
+          if (current !== generation) return;
+          setSharing(
+            !preferences.__error &&
+              !preferences.__preferencesUnconfirmed &&
+              preferences.personalWorkspaceCatalogSync === 'private',
+          );
+        })
+        .catch((cause: unknown): void => {
+          if (current !== generation) return;
+          setSharing(false);
+          reportClientAppError(cause, { surface: 'inline' });
+        });
+    };
+    refresh();
+    const unsubscribe = window.api.onPreferencesChanged(refresh);
+    const unsubscribeSynced = window.api.onPreferencesSynced(refresh);
+    return (): void => {
+      generation++;
+      unsubscribe();
+      unsubscribeSynced();
+    };
+  }, [enabled]);
+  return enabled && sharing;
+}
+
 /** `catalog` is the organization's own option; Personal never offers it. */
-type AddWorkspaceMode = 'catalog' | 'cloud' | 'existing' | 'remote' | 'create';
+type AddWorkspaceMode = 'catalog' | 'existing' | 'remote' | 'create';
 type GitSetup = 'none' | 'initialize' | 'configure';
 type RemoteSource = 'github' | 'url';
 type RepoFetchState = 'idle' | 'loading' | 'loaded' | 'error';
@@ -918,8 +954,9 @@ function AddRepoModalDraft({
   });
   // CAN-5192: a Personal project from the user's other computers.
   const projectIdentityAvailable = useCanopyProjectIdentityAvailable();
-  const cloudSetupAvailable =
-    !inOrganization && projectIdentityAvailable === true;
+  const cloudSetupAvailable = usePersonalProjectsEnabled(
+    isOpen && !inOrganization && projectIdentityAvailable === true,
+  );
   const orgModeAvailable = (candidate: AddWorkspaceMode): boolean =>
     candidate === 'catalog'
       ? !catalogWithheld
@@ -937,8 +974,7 @@ function AddRepoModalDraft({
       : catalogWithheld
         ? 'create'
         : 'catalog'
-    : selectedMode === 'catalog' ||
-        (selectedMode === 'cloud' && !cloudSetupAvailable)
+    : selectedMode === 'catalog'
       ? 'create'
       : selectedMode;
   // Another option invalidates the folder conflict and any answer in flight.
@@ -1526,6 +1562,15 @@ function AddRepoModalDraft({
     failedUrl,
   ]);
 
+  const browseProjects =
+    cloudSetupAvailable &&
+    showAttachments &&
+    !orgRetrying &&
+    !hasSources &&
+    !remoteUrl;
+  useEffect(() => {
+    if (!canListRepos && !browseProjects) setPicking(false);
+  }, [canListRepos, browseProjects]);
   // Wait for the scoped form choice before mounting either dialog body.
   if (!isOpen || eligibilityPending) {
     return null;
@@ -3542,17 +3587,6 @@ function AddRepoModalDraft({
       </OrgProjectChooser>
     );
   }
-  const sources: ProjectSource[] = [];
-  if (projectForm && !orgRetrying && cloudSetupAvailable) {
-    sources.push({
-      testId: 'add-workspace-mode-cloud',
-      label: 'Set up a cloud project',
-      description: 'Clone selected repositories to this computer.',
-      icon: CloudBackendIcon,
-      onSelect: () => selectMode('cloud'),
-    });
-  }
-
   const stepTitle = temporary
     ? 'Combine projects'
     : emptyMultiRepo
@@ -3567,9 +3601,7 @@ function AddRepoModalDraft({
             ? 'Use a folder'
             : mode === 'remote'
               ? 'Clone a repository'
-              : mode === 'cloud'
-                ? 'Set up a cloud project'
-                : undefined;
+              : undefined;
   const canCreate =
     !formLocked &&
     (!inOrganization || orgCreateAvailable) &&
@@ -3716,15 +3748,6 @@ function AddRepoModalDraft({
             {`You're now in ${scopeName}, so this form was cleared.`}
           </Notice>
         )}
-        {!inOrganization && mode === 'cloud' && (
-          <AddCloudProjectSetup
-            onClose={onClose}
-            onWorkspaceCreated={(workspaceId): void =>
-              onWorkspaceCreated?.(workspaceId)
-            }
-          />
-        )}
-
         {inOrganization && (
           <OrgProjectOwnershipNotice
             organizationName={organizationName}
@@ -4003,7 +4026,7 @@ function AddRepoModalDraft({
                           onAdd={() => addUrl(remoteUrl)}
                           browseTestId="add-workspace-browse-repositories"
                           onBrowse={
-                            canListRepos
+                            canListRepos || browseProjects
                               ? (): void => {
                                   setPicking(true);
                                 }
@@ -4073,10 +4096,6 @@ function AddRepoModalDraft({
           existingNudgeFolder &&
           ownerNudgeNotice}
         {projectForm && cloneNotice}
-        {sources.length > 0 && !hasSources && !remoteUrl && (
-          <ProjectSources sources={sources} autoFocus={false} />
-        )}
-
         {/* A failure can name folders and quote git output. A background
             service refusal (CAN-7137) takes the desktop banner on every
             option, for its Restart app action. */}
@@ -4123,27 +4142,40 @@ function AddRepoModalDraft({
           />
         </div>
       )}
-      {picking && (
-        <RepositoryImageContext.Provider value={DesktopRepositoryImage}>
-          <ProjectRepositoryPicker
-            attached={repositories}
-            repositories={(repos ?? []).map((repo) => ({
-              url: repo.cloneUrl,
-              fullName: repo.fullName,
-              name: repo.name,
-              github: true,
-              isPrivate: repo.isPrivate,
-            }))}
-            loading={repoFetchState === 'loading' || repoFetchState === 'idle'}
-            failed={repoFetchState === 'error'}
-            retry={loadGitHubRepos}
-            cancel={() => setPicking(false)}
-            confirm={(next) => {
-              changeSources(folder, next);
-              setPicking(false);
-            }}
-          />
-        </RepositoryImageContext.Provider>
+      {picking && (canListRepos || browseProjects) && (
+        <AddCloudProjectSetup
+          enabled={browseProjects}
+          onClose={onClose}
+          onWorkspaceCreated={(workspaceId): void =>
+            onWorkspaceCreated?.(workspaceId)
+          }
+          cancel={() => setPicking(false)}
+        >
+          {(otherComputers) => (
+            <ProjectRepositoryPicker
+              githubAvailable={canListRepos}
+              otherComputers={otherComputers}
+              attached={repositories}
+              repositories={(repos ?? []).map((repo) => ({
+                url: repo.cloneUrl,
+                fullName: repo.fullName,
+                name: repo.name,
+                github: true,
+                isPrivate: repo.isPrivate,
+              }))}
+              loading={
+                repoFetchState === 'loading' || repoFetchState === 'idle'
+              }
+              failed={repoFetchState === 'error'}
+              retry={loadGitHubRepos}
+              cancel={() => setPicking(false)}
+              confirm={(next) => {
+                changeSources(folder, next);
+                setPicking(false);
+              }}
+            />
+          )}
+        </AddCloudProjectSetup>
       )}
     </>
   );
@@ -4172,7 +4204,9 @@ function AddRepoModalDraft({
       }
       footer={naming || temporary ? createFooter : undefined}
     >
-      {form}
+      <RepositoryImageContext.Provider value={DesktopRepositoryImage}>
+        {form}
+      </RepositoryImageContext.Provider>
     </AddProjectDialog>
   );
 }

@@ -6,11 +6,12 @@
  * and that repository's generation-store readiness. With no transcript port
  * (Electron main owns chat storage, or there is no chat host), no actor is
  * built, so the daemon never becomes a second delegation writer. Child runs
- * (B4) and parent tools (B5) consume it; until then its brokers keep
- * admission closed.
+ * (B4, `attachChildRuns` with `./delegation-child-runs`) open admission;
+ * parent tools (B5) are what will send it delegate requests.
  */
 import {
   DelegationActorHost,
+  type DelegationActorChildRuns,
   type DelegationActorHostOptions,
 } from '@canopy/core-runtime/node/agent/delegation-actor/actor-host';
 import { ManagedDelegationLifetimeService } from '@canopy/core-runtime/node/agent/delegation-actor/actor-policy';
@@ -23,7 +24,30 @@ import {
   readLifetimeLimitPreference,
 } from './delegation-control';
 
-export type DaemonDelegationBrokerHost = DelegationActorHost;
+/**
+ * CAN-9909 B4: the broker actors, with their child runs attached late. The
+ * agent worker that runs children is composed after this host, so its actors
+ * keep admission closed until `attachChildRuns`, which they read at admission
+ * time. One attachment at a time; its release closes admission again.
+ */
+export class DaemonDelegationBrokerHost extends DelegationActorHost {
+  private childRuns: DelegationActorChildRuns | undefined;
+
+  constructor(options: Omit<DelegationActorHostOptions, 'childRuns'>) {
+    const self: { host?: DaemonDelegationBrokerHost } = {};
+    super({ ...options, childRuns: () => self.host?.childRuns });
+    self.host = this;
+  }
+
+  attachChildRuns(childRuns: DelegationActorChildRuns): () => void {
+    if (this.childRuns)
+      throw new Error('Delegation child runs are already attached.');
+    this.childRuns = childRuns;
+    return (): void => {
+      if (this.childRuns === childRuns) this.childRuns = undefined;
+    };
+  }
+}
 
 export function createDaemonDelegationBrokerHost(options: {
   readonly dataRoot: string;
@@ -41,7 +65,7 @@ export function createDaemonDelegationBrokerHost(options: {
       ? {}
       : { measuredCap: options.lifetimeCap },
   );
-  return new DelegationActorHost({
+  return new DaemonDelegationBrokerHost({
     directory: createDaemonDelegationDirectory(dataRoot),
     // Custom Bots stay behind Electron main's Bot entry guard.
     refuseScope: ({ projectId }) => isCustomBotWorkspace(projectId),

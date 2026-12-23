@@ -8,6 +8,7 @@ import {
   type CoreWorktreeCreateResult,
   type CoreWorktreeCreateUnservedDetails,
 } from '@canopy/protocol/canopy-core';
+import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import { makeDefaultWorktreeBranchName } from '@canopy/protocol/worktree-branch-names';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
@@ -19,6 +20,8 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import { GitBranchWriteInterrupted } from '../../git/branch-writes';
 import type { RecordedWorkerGitHosts } from '../../git/recorded-worker-git-hosts';
+import { WorkerGitScopeError } from '../../git/worker-git-branch-list';
+import { sameRepositoryPath } from '../../workspace/member-checkouts';
 import { IdentifierValidationError, validateId } from '../../identifiers';
 import {
   CoreWorkspaceAddressRefusedError,
@@ -30,12 +33,17 @@ import {
   worktreeCreationWireRefusal,
 } from '../../workspace/lifecycle-wire-errors';
 import type { WorkspaceConfigNormalizer } from '../../workspace/workspace-config-normalizer';
+import type { WorkspaceConfigFile } from '../../workspace/workspace-config-types';
 import {
   isWorktreeCreationPreEffectRefusal,
+  multiRepoCreateScope,
   reserveWorktreeCreation,
+  runMultiRepoCreation,
+  type MultiRepoCreateScopeCheck,
   runSingleRepoCreation,
   WorktreeCreationRefusedError,
   type WorktreeCreateBase,
+  type WorktreeCreateDecisions,
   type WorktreeCreateTarget,
   type WorktreeCreateTypes,
   type WorktreeReservation,
@@ -45,6 +53,7 @@ import {
   applySetupToReservedRow,
   applyWorktreeCreationReservationTo,
   removesReservedWorktree,
+  type CreatedWorktreeIncarnation,
   type CreatedWorktreeRow,
 } from '../../worktree/create-record-apply';
 import {
@@ -55,7 +64,21 @@ import {
 import {
   createDaemonWorktreeLifecycleHost,
   type DaemonWorktreeLifecycleHostOptions,
+  type DaemonWorktreeLifecyclePorts,
+  type DaemonWorktreeRootIssue,
 } from '../../worktree/daemon-lifecycle-host';
+import {
+  cancelledCreateBranches,
+  multiRepoMemberCheckouts,
+  nameFreeInEveryRepository,
+  prepareMultiRepoCreate,
+  reservationCheckouts,
+  sharedAvailableBranchName,
+  type IncludedCheckoutGroup,
+  type MultiRepoMember,
+  type MultiRepoPhaseAGit,
+  type PreparedMultiRepoCreate,
+} from '../../worktree/daemon-multi-repo-create';
 import {
   claimWorktreeMetadataDirectory,
   type WorktreeMetadataIdentity,
@@ -63,6 +86,7 @@ import {
 import {
   requestedBranchNames,
   resolveWorktreeCreationSelection,
+  type WorktreeSelectionFields,
 } from '../../worktree/worktree-creation-selection';
 import {
   W5CommitRefusedError,
@@ -84,6 +108,10 @@ import {
 } from './daemon-binding';
 import { admitW5Workspace } from './branch-rename-module';
 import { w5DaemonReceiptCaller } from './receipt-caller';
+import {
+  daemonMultiRepoPhaseAGit,
+  servesEveryMemberId,
+} from './worktree-create-multi-repo';
 import {
   createW5WorktreeSidebarGroups,
   type W5WorktreeSidebarGroupHost,
@@ -180,6 +208,7 @@ export interface W5HostedWorktreeCreateModuleOptions extends W5DaemonMetadataBin
     RecordedWorkerGitHosts,
     | 'isBranchNameAvailable'
     | 'isValidBranchName'
+    | 'repositoryKey'
     | 'existingBranchFacts'
     | 'resolveBase'
     | 'checkoutRegistered'
@@ -202,6 +231,8 @@ export interface W5HostedWorktreeCreateModuleOptions extends W5DaemonMetadataBin
     /**
      * Names reserved outside the list; with `probe`, Git's placements in its
      * repositories too, and with `reserveBranchNames` every local branch.
+     * The probe's Git runs with the request's environment, as the admission
+     * and the add do (CAN-10537).
      */
     collectReservedNames(
       workspaceId: string,
@@ -212,6 +243,7 @@ export interface W5HostedWorktreeCreateModuleOptions extends W5DaemonMetadataBin
             readonly reserveBranchNames: boolean;
           }
         | undefined,
+      context: CanopyHandlerContext,
     ): Promise<Iterable<string>>;
     /** Whether a claimed id's owned storage is clean. */
     isStorageClean(workspaceId: string, worktreeId: string): Promise<boolean>;
@@ -247,8 +279,142 @@ type CreateRow = W5WorktreeLifecycleRow &
       }[];
     };
     trackedBaseBranch?: string;
+    includedRepoIds?: string[];
     healthIssue?: unknown;
   };
+
+/** A single-repository create's admission: everything refused before the key is used. */
+interface SingleRepoAdmitted {
+  readonly kind: 'single-repo';
+  /** The `workspace.json` document admission read. */
+  readonly manifest: Record<string, unknown>;
+  readonly referenceRepoPath: string;
+  readonly explicitBranch: string | null;
+  readonly existingBranch: string | null;
+  readonly base: WorktreeCreateBase | null;
+}
+
+/** A multi-repository create's admission (CAN-10304 C1b): phase A's checks, all passed. */
+interface MultiRepoAdmitted {
+  readonly kind: 'multi-repo';
+  /** The `workspace.json` document admission read. */
+  readonly manifest: Record<string, unknown>;
+  /** Quoted when no shared branch name is free. */
+  readonly projectName: string;
+  /** The request's member selection, as given; recorded on the row. */
+  readonly includedRepoIds?: readonly string[];
+  readonly prepared: PreparedMultiRepoCreate<MultiRepoMember>;
+  /** CAN-10719: the scope checked again before the reservation and promotion. */
+  readonly scopeCheck: MultiRepoCreateScopeCheck;
+}
+
+type Admitted = SingleRepoAdmitted | MultiRepoAdmitted;
+
+/** A reserved checkout: the repository its add runs in and its folder. */
+interface CreateCheckout {
+  readonly repositoryPath: string;
+  readonly checkoutPath: string;
+}
+
+/** What a create call carries into its kind's parts. */
+interface CreateCall {
+  readonly workspaceId: string;
+  readonly operationId: string;
+  readonly context: CanopyHandlerContext;
+  readonly requestedBranch: string | null;
+  scope(worktreeId: string): WorktreeCreateTarget;
+  defaultBranch(displayName: string): string;
+}
+
+/** What setup records as it runs, and what the answer reads. */
+interface CreateState {
+  added: WorktreeCreateAddedCheckout[];
+  addFailed?: Error;
+  cancelled?: CancelKind;
+  /** Answer `core.worktree.recoveryRequired` with this cause. */
+  recovery?: Error;
+  /** A recovery write that failed without a W5 refusal: the outcome is unknown. */
+  recoveryWriteFailed?: unknown;
+}
+
+/** The shared core's reservation and setup ports, given to a kind's runner. */
+interface SharedCreate {
+  readonly call: CreateCall;
+  readonly claim: MetadataWorktreeClaim;
+  readonly worktree: CreateRow;
+  readonly target: WorktreeCreateTarget;
+  /** The root checkout's reserved folder. */
+  readonly checkoutPath: string;
+  readonly ports: DaemonWorktreeLifecyclePorts;
+  readonly state: CreateState;
+  readonly shouldContinue: () => Promise<boolean>;
+  readonly cancelled: (
+    createdBranchName: string | null,
+    createdRepoBranches?: ReadonlyMap<string, string>,
+  ) => Promise<void>;
+}
+
+/**
+ * A branch a cancelled create deletes, in its target's repository, only
+ * while it still points at `tip`, the commit its add made it at (CAN-10710).
+ */
+interface CreatedBranch {
+  readonly scope: { readonly workspaceId: string; readonly repoId?: string };
+  readonly branch: string;
+  readonly tip: string;
+  /** The add's target, whose repository the delete checks first (review G1). */
+  readonly target: WorktreeCreateTarget;
+}
+
+/** What one kind of project supplies to a create (CAN-10304 C1b). */
+interface CreateKind {
+  /** The repositories the name probe lists. */
+  readonly probeRepositoryPaths: readonly string[];
+  /** The reserved row's checkouts. */
+  checkouts(displayName: string): CreateCheckout[];
+  /** The reserved row's fields beyond the shared ones. */
+  readonly rowFields: {
+    readonly trackedBaseBranch?: string;
+    readonly includedRepoIds?: string[];
+    readonly trackedRepoBaseBranches?: Record<string, string>;
+  };
+  /**
+   * The worktree's own folder a cancel removes once every added checkout is
+   * gone: a multi-repository root (an empty root, `repos/`); none for a
+   * single-repository create, whose root is its checkout.
+   */
+  worktreeFolder(rootCheckoutPath: string): string | undefined;
+  /** The scope an add in `repositoryPath` runs under, beyond the worktree's. */
+  repositoryScope(repositoryPath: string): { readonly repoId?: string };
+  /** Whether a default name's branch is free, when no branch was requested. */
+  readonly isCandidateUsable?: (displayName: string) => Promise<boolean>;
+  /** The repository each add must run in (heron B1). */
+  readonly expectedRepository:
+    | string
+    | ((target: WorktreeCreateTarget) => string | undefined);
+  /** The worktree's root folder, as reserved. */
+  rootCheckoutPath(worktree: CreateRow, displayName: string): string;
+  /**
+   * The checkouts a failed add may have left once its row is gone: this
+   * call's reserved paths, removed best effort (osprey I1).
+   */
+  reservedCheckouts(
+    target: WorktreeCreateTarget,
+    rootCheckoutPath: string,
+  ): WorktreeCreateAddedCheckout[];
+  /**
+   * The branches a cancel or deadline deletes: only ones this call's adds
+   * created (`createdTargets`, by target id with the commit each add made its
+   * branch at), each in its own repository.
+   */
+  createdBranches(
+    target: WorktreeCreateTarget,
+    createdBranchName: string | null,
+    createdRepoBranches: ReadonlyMap<string, string> | undefined,
+    createdTargets: ReadonlyMap<string, string>,
+  ): CreatedBranch[];
+  run(shared: SharedCreate): Promise<CreateRunResult>;
+}
 
 interface DaemonCreateTypes extends WorktreeCreateTypes {
   readonly worktree: CreateRow;
@@ -258,10 +424,11 @@ interface DaemonCreateTypes extends WorktreeCreateTypes {
 /** A cancel's answer, saved for the key. */
 type CancelKind = 'cancelled' | 'deadline_exceeded';
 
+/** What a kind's setup answers. */
+type CreateRunResult = { readonly created: CoreWorktreeCreateResult };
+
 /** What a keyed attempt saves: the created worktree or its cancel. */
-type CreateOutcome =
-  | { readonly created: CoreWorktreeCreateResult }
-  | { readonly cancelled: CancelKind };
+type CreateOutcome = CreateRunResult | { readonly cancelled: CancelKind };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -336,6 +503,11 @@ function unserved(
 }
 
 const unservedErrors = new WeakSet<object>();
+/** D25: a project record the recorded hosts' stricter checks reject. */
+const isUnreadableRecord = (error: unknown): boolean =>
+  error instanceof WorkerGitScopeError && error.reason === 'unsupported';
+const UNREADABLE_RECORD_MESSAGE =
+  "Couldn't create this worktree in the background service. It can't read this project's repositories.";
 function refuseUnserved(
   details: CoreWorktreeCreateUnservedDetails,
   message: string,
@@ -345,16 +517,18 @@ function refuseUnserved(
   throw error;
 }
 
-/** The request fields C1a refuses before any effect (C1a.2 and later). */
+/** The request fields no create here serves yet, refused before any effect. */
 const UNSERVED_FIELDS = [
   'suggestedBranch',
   'sidebarItemGroupId',
-  'includedRepositoryIds',
   'baseHeadSha',
   'targetId',
   'firstChat',
   'firstMessage',
 ] as const;
+
+/** The fields only a multi-repository create serves (CAN-10304 C1b). */
+const MULTI_REPO_ONLY_FIELDS = ['includedRepositoryIds'] as const;
 
 function deadlinePassed(context: CanopyHandlerContext): boolean {
   const { deadlineAt } = context.metadata;
@@ -516,8 +690,9 @@ export function createW5HostedWorktreeCreateModule(
     getReceiptStore: (store) => options.getReceiptStore?.(store) ?? store,
     updateRow: () =>
       Promise.reject(new Error('A create decides its rows itself.')),
+    // A served multi-repository root is an empty folder, never validated.
     rootFiles: () => {
-      throw new Error('A single-repository create has no root files.');
+      throw new Error('A create here has no root files.');
     },
   });
   const listLockPath = (workspaceId: string): string =>
@@ -581,23 +756,15 @@ export function createW5HostedWorktreeCreateModule(
     workspaceId: string,
     worktreeId: string,
   ): Promise<W5WorktreeLifecycleRow | undefined> => {
-    if ((await binding.worktreeList.read(workspaceId)).authority === 'absent')
-      throw new W5CommitRefusedError(
-        'recovery-required',
-        `Worktree list for ${workspaceId} is missing.`,
-      );
-    return binding.worktreeRows.read(workspaceId, worktreeId);
+    // One read (osprey, heron): an absent or unreadable list, or a missing
+    // row in a list with rows it couldn't read, is the list's own refusal.
+    const list = await binding.worktreeList.read(workspaceId);
+    if (list.authority !== 'ok') throw new WorktreeRegistryUnreadableError();
+    const row = list.worktrees.find((entry) => entry.uuid === worktreeId);
+    if (row === undefined && !list.complete)
+      throw new WorktreeRegistryUnreadableError();
+    return row;
   };
-
-  /** Admission: everything refused before the key is used. */
-  interface Admitted {
-    /** The `workspace.json` document admission read. */
-    readonly manifest: Record<string, unknown>;
-    readonly referenceRepoPath: string;
-    readonly explicitBranch: string | null;
-    readonly existingBranch: string | null;
-    readonly base: WorktreeCreateBase | null;
-  }
 
   const admit = async (
     params: CoreWorktreeCreateParams,
@@ -630,18 +797,26 @@ export function createW5HostedWorktreeCreateModule(
         { reason: 'base-worktree-unserved' },
         'Starting a worktree from another worktree is unavailable here.',
       );
-    const selection = resolveWorktreeCreationSelection(
-      {
-        ...(params.branch !== undefined && { branchName: params.branch }),
-        ...(params.existingBranch !== undefined && {
-          existingBranch: params.existingBranch,
-        }),
-        ...(params.baseBranch !== undefined && {
-          baseBranch: params.baseBranch,
-        }),
-      },
-      'single-repo',
+    const selectionFields = {
+      ...(params.branch !== undefined && { branchName: params.branch }),
+      ...(params.existingBranch !== undefined && {
+        existingBranch: params.existingBranch,
+      }),
+      ...(params.suggestedBranch !== undefined && {
+        suggestedBranch: params.suggestedBranch,
+      }),
+      ...(params.baseBranch !== undefined && {
+        baseBranch: params.baseBranch,
+      }),
+    };
+    // Without a multi-repository field, the selection is refused before the
+    // project is read, as before C1b; with one, the project's kind decides.
+    const multiRepoFields = MULTI_REPO_ONLY_FIELDS.some(
+      (field) => params[field] != null,
     );
+    const earlySelection = multiRepoFields
+      ? undefined
+      : resolveWorktreeCreationSelection(selectionFields, 'single-repo');
 
     await admitW5Workspace(binding, workspaceId);
     const manifestRead = await binding.readManifest(workspaceId);
@@ -652,6 +827,29 @@ export function createW5HostedWorktreeCreateModule(
         "Couldn't create this worktree because this project's settings couldn't be read.",
       );
     const { config } = detail;
+    if (config.type === 'multi-repo') {
+      if (manifestRead.authority !== 'ok')
+        throw new WorktreeCreationRefusedError(
+          'configuration-unavailable',
+          "Couldn't create this worktree because this project's settings couldn't be read.",
+        );
+      return admitMultiRepo(
+        params,
+        context,
+        manifestRead.document,
+        config,
+        selectionFields,
+      );
+    }
+    for (const field of MULTI_REPO_ONLY_FIELDS)
+      if (params[field] != null)
+        refuseUnserved(
+          { reason: 'field-unserved', field },
+          'This option is unavailable for a worktree created here.',
+        );
+    const selection =
+      earlySelection ??
+      resolveWorktreeCreationSelection(selectionFields, 'single-repo');
     if (config.type !== 'single-repo')
       refuseUnserved(
         { reason: 'workspace-kind-unserved' },
@@ -743,11 +941,173 @@ export function createW5HostedWorktreeCreateModule(
       base = resolved;
     }
     return {
+      kind: 'single-repo',
       manifest: manifestRead.document,
       referenceRepoPath,
       explicitBranch,
       existingBranch,
       base,
+    };
+  };
+
+  /** Phase A's Git checks for `workspaceId`, as the call's caller. */
+  const phaseAGit = (
+    workspaceId: string,
+    context: CanopyHandlerContext,
+  ): MultiRepoPhaseAGit =>
+    daemonMultiRepoPhaseAGit({
+      workspaceId,
+      context,
+      git: options.git,
+      refuseBaseUnserved: () =>
+        refuseUnserved(
+          { reason: 'base-ref-unserved' },
+          'Starting a worktree from this base is unavailable here.',
+        ),
+    });
+
+  /**
+   * A multi-repository create's admission (CAN-10304 C1b): phase A, read-only,
+   * in the desktop's order. Members come from the project's own record (M1).
+   */
+  const admitMultiRepo = async (
+    params: CoreWorktreeCreateParams,
+    context: CanopyHandlerContext,
+    manifest: Record<string, unknown>,
+    config: WorkspaceConfigFile,
+    selectionFields: WorktreeSelectionFields,
+  ): Promise<MultiRepoAdmitted> => {
+    const { workspaceId } = params;
+    // The recorded hosts read the project with the scope reader's checks,
+    // stricter than the create's own read (a member whose name isn't a
+    // string): unserved, so the desktop keeps creating it in process.
+    const refuseUnreadableRecord = (error: unknown): never => {
+      if (isUnreadableRecord(error))
+        refuseUnserved(
+          { reason: 'workspace-kind-unserved' },
+          UNREADABLE_RECORD_MESSAGE,
+        );
+      throw error;
+    };
+    // Review H1: an organization's shared project (any `owner`, a malformed
+    // one too) needs the desktop's use and readiness checks against the org
+    // catalog (assertSharedMultiRepoWorkReady), which the daemon can't make.
+    if (manifest.owner !== undefined)
+      refuseUnserved(
+        { reason: 'workspace-kind-unserved' },
+        'Creating a worktree in a shared project is unavailable here.',
+      );
+    // heron, after review P2: an entry the create's reader dropped (not an
+    // object, or a non-string id, name or path), or a `repos` that isn't a
+    // list, is one the stricter reader rejects. Refused whatever the
+    // selection, so an empty one can't carry it past the key.
+    const rawRepos = manifest.repos;
+    if (
+      rawRepos !== undefined &&
+      (!Array.isArray(rawRepos) || rawRepos.length !== config.repos.length)
+    )
+      refuseUnserved(
+        { reason: 'workspace-kind-unserved' },
+        UNREADABLE_RECORD_MESSAGE,
+      );
+    // Before the owner fence, whose scope read can't resolve such a project
+    // and would fail untyped; the desktop keeps creating it in process.
+    if (!servesEveryMemberId(config.repos))
+      refuseUnserved(
+        { reason: 'workspace-kind-unserved' },
+        "Couldn't create this worktree in the background service. A repository in this project has an ID it can't use.",
+      );
+    // The daemon serves an unsourced project; the desktop keeps creating the
+    // rest in process (a source's root checkout and its repair, or an
+    // archive restore).
+    if (config.sourceRepoPath !== undefined)
+      refuseUnserved(
+        { reason: 'workspace-kind-unserved' },
+        'Creating a worktree in a project with a source repository is unavailable here.',
+      );
+    // CAN-10707: with a tracked base, the shared root setup names the branch
+    // over every checkout target, so a root-only create fails after its
+    // reservation on the desktop. The daemon leaves that shape to it.
+    if (
+      params.includedRepositoryIds?.length === 0 &&
+      params.baseBranch !== undefined
+    )
+      refuseUnserved(
+        { reason: 'workspace-kind-unserved' },
+        'Creating a worktree with no repositories from a base branch is unavailable here.',
+      );
+    const selection = resolveWorktreeCreationSelection(
+      selectionFields,
+      'multi-repo',
+    );
+    // A root-only worktree on an existing branch has no repository to check
+    // the branch in; the desktop keeps it.
+    if (
+      selection.branch.kind === 'existing' &&
+      params.includedRepositoryIds?.length === 0
+    )
+      refuseUnserved(
+        { reason: 'workspace-kind-unserved' },
+        'Creating a worktree with no repositories on an existing branch is unavailable here.',
+      );
+    await refuseSandbox();
+    const prepared = await prepareMultiRepoCreate(
+      {
+        workspaceId,
+        configuredRepos: config.repos,
+        ...(params.includedRepositoryIds !== undefined && {
+          includedRepoIds: params.includedRepositoryIds,
+        }),
+        explicitBranch:
+          selection.branch.kind === 'new' ? selection.branch.branchName : null,
+        // Archive restore's repositories and bases are in-process only.
+        existingBranch:
+          selection.branch.kind === 'existing'
+            ? selection.branch.branchName
+            : null,
+        // A base worktree is refused before the project is read (D24), and
+        // the wire carries no per-repository map.
+        baseBranch:
+          selection.base.kind === 'branch' ? selection.base.baseBranch : null,
+      },
+      phaseAGit(workspaceId, context),
+    ).catch(refuseUnreadableRecord);
+    // D25, pre-key: a default name makes no Git read in phase A, and its
+    // name probes run only after the claim.
+    await Promise.all(
+      prepared.probes.map((probe) =>
+        options.git.repositoryKey({ workspaceId, repoId: probe.repoId }),
+      ),
+    ).catch(refuseUnreadableRecord);
+    const { entries } = await binding.index.read();
+    const projectName =
+      entries.find((entry) => entry.id === workspaceId)?.name ?? workspaceId;
+    return {
+      kind: 'multi-repo',
+      manifest,
+      projectName,
+      ...(params.includedRepositoryIds !== undefined && {
+        includedRepoIds: params.includedRepositoryIds,
+      }),
+      prepared,
+      scopeCheck: {
+        // Admission refused an owned project, so the owner admitted is none.
+        admitted: multiRepoCreateScope(
+          null,
+          config.repos,
+          params.includedRepositoryIds,
+        ),
+        read: async () => {
+          const read = await binding.readManifest(workspaceId);
+          const detail = options.normalizeWorkspaceConfig(read);
+          if (read.authority !== 'ok' || detail.authority === 'unreadable')
+            throw new Error("This project's settings couldn't be read.");
+          return {
+            owner: read.document.owner === undefined ? null : 'organization',
+            repos: detail.config.repos,
+          };
+        },
+      },
     };
   };
 
@@ -770,6 +1130,500 @@ export function createW5HostedWorktreeCreateModule(
       );
   };
 
+  /**
+   * The record decisions both kinds' setup writes through the list writer:
+   * a recovery write that fails without a W5 refusal marks the outcome
+   * unknown (osprey B2).
+   */
+  const runnerDecisions = (
+    workspaceId: string,
+    state: CreateState,
+    incarnation: CreatedWorktreeIncarnation,
+  ): Pick<
+    WorktreeCreateDecisions<DaemonCreateTypes>,
+    'applyReservedWorktreeRecord' | 'applyWorktreeSetupRecord'
+  > => ({
+    applyReservedWorktreeRecord: (reserved, decision) => {
+      const write = writeList(workspaceId, (rows) => {
+        const next = applyReservedWorktreeRecordTo(
+          rows,
+          {
+            uuid: reserved.worktreeId,
+            createdAt: reserved.createdAt,
+          },
+          decision,
+        );
+        if ('refusal' in next)
+          throw new WorktreeCreationRefusedError(
+            next.refusal.reason,
+            'This branch is already in use.',
+          );
+        return {
+          rows: next.updated ? next.worktrees : null,
+          result: next.updated,
+        };
+      });
+      // osprey B2: a recovery write that fails without a W5 refusal
+      // leaves the outcome unknown (the row may still read pending).
+      return decision.kind === 'worktree.create.phase' &&
+        decision.recoveryRequired
+        ? write.catch((error: unknown) => {
+            if (!isW5Refusal(error)) state.recoveryWriteFailed = error;
+            throw error;
+          })
+        : write;
+    },
+    // S1: the reserved incarnation only, for both kinds; a row restored
+    // under the same id is left as a missing one is.
+    applyWorktreeSetupRecord: (_recordTarget, decision) =>
+      writeList(workspaceId, (rows) =>
+        applySetupToReservedRow(rows, incarnation, decision),
+      ),
+  });
+
+  /**
+   * A single-repository create's own parts (CAN-10304 C1b split them out,
+   * unchanged): its one checkout, its probe, its default branch check and
+   * its runner.
+   */
+  const singleRepoKind = (
+    call: CreateCall,
+    admitted: SingleRepoAdmitted,
+  ): CreateKind => {
+    const { workspaceId, operationId, context, requestedBranch } = call;
+    const { referenceRepoPath, existingBranch, base } = admitted;
+    return {
+      probeRepositoryPaths: [referenceRepoPath],
+      checkouts: (displayName) => [
+        {
+          repositoryPath: referenceRepoPath,
+          checkoutPath: options.checkoutPath(
+            workspaceId,
+            admitted.manifest,
+            displayName,
+          ),
+        },
+      ],
+      rowFields: { ...(base && { trackedBaseBranch: base.trackedBranch }) },
+      repositoryScope: () => ({}),
+      worktreeFolder: () => undefined,
+      ...(requestedBranch === null && {
+        isCandidateUsable: (displayName: string): Promise<boolean> =>
+          options.git.isBranchNameAvailable(
+            call.scope(randomUUID()),
+            call.defaultBranch(displayName),
+            context,
+          ),
+      }),
+      expectedRepository: referenceRepoPath,
+      rootCheckoutPath: (worktree, displayName) =>
+        worktree.creation?.checkouts[0]?.checkoutPath ??
+        options.checkoutPath(workspaceId, admitted.manifest, displayName),
+      reservedCheckouts: (target, rootCheckoutPath) => [
+        {
+          target,
+          repositoryPath: referenceRepoPath,
+          checkoutPath: rootCheckoutPath,
+        },
+      ],
+      createdBranches: (
+        target,
+        createdBranchName,
+        _createdRepoBranches,
+        createdTargets,
+      ) => {
+        // The single add's target is the worktree's own: no repoId.
+        const tip = createdTargets.get(WORKSPACE_ROOT_REPO_ID);
+        return createdBranchName !== null && tip !== undefined
+          ? [{ scope: { workspaceId }, branch: createdBranchName, tip, target }]
+          : [];
+      },
+      run: ({
+        claim,
+        worktree,
+        target,
+        checkoutPath,
+        ports,
+        state,
+        shouldContinue,
+        cancelled,
+      }) =>
+        runSingleRepoCreation<DaemonCreateTypes, CreateRunResult>(
+          {
+            decisions: runnerDecisions(workspaceId, state, {
+              uuid: claim.worktreeId,
+              createdAt: worktree.createdAt,
+            }),
+            git: {
+              add: async (addTarget, branch, mode) => {
+                try {
+                  const added = await ports.git.add(addTarget, branch, mode);
+                  // The paths reserved for this checkout, which the add's scope
+                  // resolved from the same reserved row; recorded, not recomputed.
+                  state.added.push({
+                    target: addTarget,
+                    repositoryPath: referenceRepoPath,
+                    checkoutPath,
+                  });
+                  return added;
+                } catch (error) {
+                  state.addFailed =
+                    error instanceof Error ? error : new Error(String(error));
+                  throw error;
+                }
+              },
+            },
+            branchFacts: {
+              suggestedExists: () =>
+                Promise.reject(new Error('A suggested branch is not served.')),
+              assertCreatable: () =>
+                Promise.reject(new Error('A suggested branch is not served.')),
+              reresolveExactBase: () =>
+                Promise.reject(new Error('An exact base is not served.')),
+            },
+            dirs: {
+              // heron (review #5): the daemon locates the parent through the
+              // row, so a row deleted first fails here, where the desktop's
+              // captured path reaches shouldContinue's cancel. Cancel the same
+              // way, then rethrow. A read that throws is logged and the original
+              // error rethrown, so the root cause stays (recovery-required).
+              prepareParent: async (dirTarget) => {
+                try {
+                  await ports.dirs.prepareParent(dirTarget);
+                } catch (error) {
+                  const row = await readRow(
+                    workspaceId,
+                    claim.worktreeId,
+                  ).catch((readError: unknown) => {
+                    options.warn?.('worktree_create_parent_reread_failed', {
+                      error: errorMessage(readError),
+                    });
+                    throw error;
+                  });
+                  if (row === undefined || row.createdAt !== worktree.createdAt)
+                    await cancelled(null);
+                  throw error;
+                }
+              },
+            },
+            lifecycle: {
+              shouldContinue,
+              cancelled,
+              // shortcut: no eager code graph seed, git-ready event or usage event on the daemon yet (divergence rows); add them with C1b's lifecycle.
+              afterCheckout: () => Promise.resolve(),
+              deferCodeGraphRefresh: () => undefined,
+              beforeGitReady: () => Promise.resolve(),
+              beginReadyProjection: () => undefined,
+              ready: () => Promise.resolve({ started: false }),
+              failed: ({ error }) =>
+                options.warn?.('worktree_create_setup_failed', {
+                  error: error.message,
+                }),
+              failureHealthIssue: (error) =>
+                setupFailureHealthIssue(checkoutPath, error),
+              storageFailure: (error) =>
+                error instanceof WorktreeRegistryUnreadableError
+                  ? 'unreadable'
+                  : undefined,
+              isStorageUnavailable: (error) =>
+                error instanceof WorktreeRegistryUnreadableError,
+              schedule: () => {
+                throw new Error('A daemon create runs its setup inline.');
+              },
+              respond: ({ branchName }) =>
+                Promise.resolve({
+                  created: {
+                    operationId: operationId,
+                    kind: CREATE,
+                    status: 'completed',
+                    workspaceId,
+                    worktreeId: claim.worktreeId,
+                    branchName,
+                    setupPhase: 'git-ready',
+                  },
+                }),
+            },
+          },
+          {
+            target,
+            createdAt: worktree.createdAt,
+            reservedBranchName: worktree.branchName,
+            existingBranch,
+            suggestedBranch: null,
+            requestedBranch,
+            base,
+            reresolveExactBase: false,
+            deferred: false,
+          },
+        ),
+    };
+  };
+
+  /**
+   * A multi-repository create's own parts (CAN-10304 C1b): an empty root
+   * folder (the project has no source repository) and one checkout per group
+   * under it (`repos/<dirName>`); each add checked against its own repository
+   * (heron B1); and
+   * `runMultiRepoCreation` as its setup. The shared core keeps the keyed
+   * attempt, the reservation, the recovery and the cancel.
+   */
+  const multiRepoKind = (
+    call: CreateCall,
+    admitted: MultiRepoAdmitted,
+  ): CreateKind => {
+    const { workspaceId, operationId, context, requestedBranch } = call;
+    const { prepared } = admitted;
+    const pathApi = path[options.pathFlavor];
+    const join = (...parts: string[]): string => pathApi.join(...parts);
+    const rootPath = (displayName: string): string =>
+      options.checkoutPath(workspaceId, admitted.manifest, displayName);
+    const groupOf = (
+      target: WorktreeCreateTarget,
+    ): IncludedCheckoutGroup<MultiRepoMember> | undefined =>
+      prepared.groups.find((group) => group.dirName === target.repoId);
+    // R1: the group's configured repository; the root has none.
+    const repositoryOf = (target: WorktreeCreateTarget): string | undefined =>
+      groupOf(target)?.repoPath;
+    const isNameFree = (
+      target: WorktreeCreateTarget,
+      branch: string,
+    ): Promise<boolean> =>
+      options.git.isBranchNameAvailable(target, branch, context);
+    return {
+      probeRepositoryPaths: [
+        ...new Set(prepared.probes.map((probe) => probe.repoPath)),
+      ],
+      checkouts: (displayName) =>
+        reservationCheckouts(prepared, displayName, {
+          root: rootPath,
+          group: (name, dirName) => join(rootPath(name), 'repos', dirName),
+        }),
+      // As the desktop's reservation: the request's selection, when it names
+      // one, and the resolved bases, which a recovery-required row never
+      // reaches promote to record (review H2).
+      rowFields: {
+        ...(admitted.includedRepoIds && {
+          includedRepoIds: [...admitted.includedRepoIds],
+        }),
+        ...(prepared.trackedRepoBaseBranches && {
+          trackedRepoBaseBranches: { ...prepared.trackedRepoBaseBranches },
+        }),
+      },
+      // As the desktop's cancel cleanup: the root folder goes with its checkouts.
+      worktreeFolder: (rootCheckoutPath) => rootCheckoutPath,
+      // R1: a group's checkout is registered in that group's repository.
+      repositoryScope: (repositoryPath) => {
+        const group = prepared.groups.find((candidate) =>
+          sameRepositoryPath(candidate.repoPath, repositoryPath),
+        );
+        return group ? { repoId: group.dirName } : {};
+      },
+      ...(requestedBranch === null && {
+        isCandidateUsable: (displayName: string): Promise<boolean> =>
+          nameFreeInEveryRepository(
+            phaseAGit(workspaceId, context),
+            prepared.probes,
+            call.defaultBranch(displayName),
+          ),
+      }),
+      expectedRepository: repositoryOf,
+      rootCheckoutPath: (_worktree, displayName) => rootPath(displayName),
+      // Groups first: each lives under the root's folder.
+      reservedCheckouts: (target, rootCheckoutPath) =>
+        prepared.groups.map((group) => ({
+          target: { ...target, repoId: group.dirName },
+          repositoryPath: group.repoPath,
+          checkoutPath: join(rootCheckoutPath, 'repos', group.dirName),
+        })),
+      createdBranches: (
+        target,
+        _rootBranch,
+        createdRepoBranches,
+        createdTargets,
+      ) =>
+        cancelledCreateBranches(
+          prepared,
+          createdRepoBranches ?? new Map<string, string>(),
+          createdTargets,
+        ).map(({ repoId, branchName, tip }) => ({
+          scope: { workspaceId, repoId },
+          branch: branchName,
+          tip,
+          target: { ...target, repoId },
+        })),
+      run: async ({
+        claim,
+        worktree,
+        target,
+        checkoutPath,
+        ports,
+        state,
+        shouldContinue,
+        cancelled,
+      }) => {
+        // osprey I2: C0's synchronous path runs the root setup outside its
+        // setup frame, so a stop or a deleted row isn't seen there. Check
+        // before it, and cancel a root setup that throws once the row is
+        // gone. The desktop's wire create keeps the gap.
+        const cancelIfGone = async (): Promise<boolean> => {
+          // Review G2: a cancel that recorded recovery already decided; a
+          // second cleanup would remove the row its answer names.
+          if (
+            state.cancelled !== undefined ||
+            state.recovery !== undefined ||
+            (await shouldContinue())
+          )
+            return false;
+          await cancelled(null, new Map<string, string>());
+          return true;
+        };
+        if (await cancelIfGone())
+          throw new Error('Worktree setup was cancelled');
+        // The paths reserved for an add's checkout; recorded, not recomputed.
+        const addedAt = (
+          addTarget: WorktreeCreateTarget,
+        ): WorktreeCreateAddedCheckout => {
+          const group = groupOf(addTarget);
+          if (!group)
+            throw new Error('This checkout is not part of the reservation.');
+          return {
+            target: addTarget,
+            repositoryPath: group.repoPath,
+            checkoutPath: join(checkoutPath, 'repos', group.dirName),
+          };
+        };
+        const decisions = runnerDecisions(workspaceId, state, {
+          uuid: claim.worktreeId,
+          createdAt: worktree.createdAt,
+        });
+        try {
+          return await runMultiRepoCreation<
+            DaemonCreateTypes,
+            CreateRunResult,
+            DaemonWorktreeRootIssue
+          >(
+            {
+              decisions,
+              git: {
+                add: async (addTarget, branch, mode) => {
+                  try {
+                    const added = await ports.git.add(addTarget, branch, mode);
+                    state.added.push(addedAt(addTarget));
+                    return added;
+                  } catch (error) {
+                    state.addFailed =
+                      error instanceof Error ? error : new Error(String(error));
+                    throw error;
+                  }
+                },
+              },
+              branchFacts: {
+                // The suggested facts are never read (refused at admission).
+                suggestedExists: () =>
+                  Promise.reject(
+                    new Error('A create here names no suggested branch.'),
+                  ),
+                assertCreatable: () =>
+                  Promise.reject(
+                    new Error('A create here names no suggested branch.'),
+                  ),
+                existsAfterFetch: (factTarget, branch) =>
+                  ports.branchFacts.existsAfterFetch(factTarget, branch),
+                sharedAvailableName: (targets, name) =>
+                  sharedAvailableBranchName(targets, name, isNameFree),
+              },
+              dirs: ports.dirs,
+              rootFiles: ports.rootFiles,
+              lifecycle: {
+                shouldContinue,
+                cancelled,
+                // shortcut: no eager code graph seed, git-ready event or usage event on the daemon yet (divergence rows), as single-repo.
+                afterCheckout: () => Promise.resolve(),
+                deferCodeGraphRefresh: () => undefined,
+                beforeGitReady: () => Promise.resolve(),
+                beginReadyProjection: () => undefined,
+                ready: () => Promise.resolve({ started: false }),
+                failed: ({ error }) =>
+                  options.warn?.('worktree_create_setup_failed', {
+                    error: error.message,
+                  }),
+                failureHealthIssue: (error) =>
+                  setupFailureHealthIssue(checkoutPath, error),
+                rootFailureHealthIssue: (error) =>
+                  setupFailureHealthIssue(checkoutPath, error),
+                storageFailure: (error) =>
+                  error instanceof WorktreeRegistryUnreadableError
+                    ? 'unreadable'
+                    : undefined,
+                isStorageUnavailable: (error) =>
+                  error instanceof WorktreeRegistryUnreadableError,
+                schedule: () => {
+                  throw new Error('A daemon create runs its setup inline.');
+                },
+                // An empty root never needs repair.
+                respond: ({ branchName }) =>
+                  Promise.resolve({
+                    created: {
+                      operationId,
+                      kind: CREATE,
+                      status: 'completed',
+                      workspaceId,
+                      worktreeId: claim.worktreeId,
+                      branchName,
+                      setupPhase: 'git-ready',
+                    },
+                  }),
+              },
+            },
+            {
+              ref: {
+                workspaceId,
+                worktreeId: claim.worktreeId,
+                createdAt: worktree.createdAt,
+              },
+              reservedBranchName: worktree.branchName,
+              existingBranch: prepared.existingBranch,
+              suggestedBranch: null,
+              requestedBranch,
+              explicitBranch: prepared.explicitBranch,
+              // A base worktree is refused at admission (D24).
+              baseWorktreeName: null,
+              projectName: admitted.projectName,
+              members: multiRepoMemberCheckouts(
+                prepared,
+                workspaceId,
+                claim.worktreeId,
+              ),
+              root: { target },
+              trackedBase: prepared.trackedRepoBaseBranches !== undefined,
+              // As the desktop's wire create: no repairWorkspaceRoot, and
+              // restoreClaudeMd defaulting to true (an empty root has no files).
+              repairRoot: false,
+              restoreClaudeMd: true,
+              sourceFailure: () => undefined,
+              snapshotRefusalCode: () => undefined,
+              ...(prepared.trackedRepoBaseBranches && {
+                trackedRepoBaseBranches: prepared.trackedRepoBaseBranches,
+              }),
+              deferred: false,
+              scope: admitted.scopeCheck,
+            },
+          );
+        } catch (error) {
+          // A lost list makes the check throw in place of the root's own
+          // failure (still recovery-required): keep that failure in the log.
+          await cancelIfGone().catch((checkError: unknown) => {
+            options.warn?.('worktree_create_root_cancel_check_failed', {
+              error: errorMessage(error),
+            });
+            throw checkError;
+          });
+          throw error;
+        }
+      },
+    };
+  };
+
   /** After admission: the reservation, the checkout and the answer. */
   const create = async (
     params: CoreWorktreeCreateParams,
@@ -779,9 +1633,10 @@ export function createW5HostedWorktreeCreateModule(
     attempt: W5KeyedAttempt,
   ): Promise<CreateOutcome> => {
     const { workspaceId } = params;
-    const { referenceRepoPath, explicitBranch, existingBranch, base } =
-      admitted;
-    const requestedBranch = existingBranch ?? explicitBranch;
+    const requestedBranch =
+      admitted.kind === 'multi-repo'
+        ? (admitted.prepared.existingBranch ?? admitted.prepared.explicitBranch)
+        : (admitted.existingBranch ?? admitted.explicitBranch);
     const timestamp = Date.now();
     const defaultBranch = (displayName: string): string =>
       makeDefaultWorktreeBranchName(displayName, timestamp);
@@ -816,6 +1671,19 @@ export function createW5HostedWorktreeCreateModule(
         return attempt.confirmEffectsAbsent(error);
       },
     };
+
+    const call: CreateCall = {
+      workspaceId,
+      operationId,
+      context,
+      requestedBranch,
+      scope,
+      defaultBranch,
+    };
+    const kind =
+      admitted.kind === 'multi-repo'
+        ? multiRepoKind(call, admitted)
+        : singleRepoKind(call, admitted);
 
     const reservationPorts =
       createWorktreeCreateReservationPorts<DaemonCreateTypes>({
@@ -859,7 +1727,7 @@ export function createW5HostedWorktreeCreateModule(
             rows,
             probe
               ? {
-                  repositoryPaths: [referenceRepoPath],
+                  repositoryPaths: kind.probeRepositoryPaths,
                   // As the desktop's wire create (worktree-service.ts): branch
                   // names are reserved only for `defaultBranchNaming:
                   // 'worktree-id'`, which the wire never sets; a default branch
@@ -867,6 +1735,7 @@ export function createW5HostedWorktreeCreateModule(
                   reserveBranchNames: false,
                 }
               : undefined,
+            context,
           ),
         nameOf: (row) => worktreeNameOf(row),
         isClaimableName: (name) => options.naming.isClaimableName(name),
@@ -883,31 +1752,21 @@ export function createW5HostedWorktreeCreateModule(
             operationId,
             state: 'pending',
             phase: 'reserved',
-            checkouts: [
-              {
-                repositoryPath: referenceRepoPath,
-                checkoutPath: options.checkoutPath(
-                  workspaceId,
-                  admitted.manifest,
-                  displayName,
-                ),
-              },
-            ],
+            checkouts: kind.checkouts(displayName),
           },
-          ...(base && { trackedBaseBranch: base.trackedBranch }),
+          ...kind.rowFields,
         }),
         withCapturedKeys: (_worktreeId, _displayName, body) => body(),
-        ...(requestedBranch === null && {
-          isCandidateUsable: (displayName: string): Promise<boolean> =>
-            options.git.isBranchNameAvailable(
-              scope(randomUUID()),
-              defaultBranch(displayName),
-              context,
-            ),
+        ...(kind.isCandidateUsable && {
+          isCandidateUsable: kind.isCandidateUsable,
         }),
-        isRegisteredCheckoutPath: (_repositoryPath, checkoutPath) =>
+        // Each reserved checkout in its own repository (a group's, for C1b).
+        isRegisteredCheckoutPath: (repositoryPath, checkoutPath) =>
           options.git.checkoutRegistered(
-            scope(randomUUID()),
+            {
+              ...scope(randomUUID()),
+              ...kind.repositoryScope(repositoryPath),
+            },
             checkoutPath,
             context,
           ),
@@ -957,6 +1816,7 @@ export function createW5HostedWorktreeCreateModule(
           claimedWorktreeId: params.worktreeId,
         }),
         keyed,
+        ...(admitted.kind === 'multi-repo' && { scope: admitted.scopeCheck }),
       });
     } catch (error) {
       // As the desktop's failure accounting (worktree-service.ts `if
@@ -969,7 +1829,8 @@ export function createW5HostedWorktreeCreateModule(
       // A removed claim took the branch above, its key freed. Here the key
       // is kept, so a failure (an interrupted probe, an unserved refusal, a
       // stale list or a reserved branch or checkout whose claim C0 couldn't
-      // remove) answers recovery, as the key's replays do (osprey's S2
+      // remove, or a record the recorded hosts turned to reject: heron)
+      // answers recovery, as the key's replays do (osprey's S2
       // trace; review #5). The store's refusals about the key itself
       // (reused, expired, in progress, recovery required, abandoned, or a
       // bug) keep the store's answer for the key: C0's isW5CommitRefusal
@@ -982,21 +1843,11 @@ export function createW5HostedWorktreeCreateModule(
     const target = scope(claim.worktreeId);
     // The reserved incarnation, as the record applies name it.
     const ref = { uuid: claim.worktreeId, createdAt: worktree.createdAt };
-    const checkoutPath =
-      worktree.creation?.checkouts[0]?.checkoutPath ??
-      options.checkoutPath(workspaceId, admitted.manifest, claim.displayName);
+    const checkoutPath = kind.rootCheckoutPath(worktree, claim.displayName);
 
     // heron B1: every add runs only in the repository admission resolved.
-    const ports = lifecycleHost.forCall(context, referenceRepoPath);
-    const state: {
-      added: WorktreeCreateAddedCheckout[];
-      addFailed?: Error;
-      cancelled?: CancelKind;
-      /** Answer `core.worktree.recoveryRequired` with this cause. */
-      recovery?: Error;
-      /** A recovery write that failed without a W5 refusal: the outcome is unknown. */
-      recoveryWriteFailed?: unknown;
-    } = { added: [] };
+    const ports = lifecycleHost.forCall(context, kind.expectedRepository);
+    const state: CreateState = { added: [] };
 
     /**
      * Records the reserved row recovery-required, so repair finds it. A W5
@@ -1043,6 +1894,7 @@ export function createW5HostedWorktreeCreateModule(
 
     const cancelled = async (
       createdBranchName: string | null,
+      createdRepoBranches?: ReadonlyMap<string, string>,
     ): Promise<void> => {
       const stopped = stopKind(context);
       const quiet = detached(context);
@@ -1058,20 +1910,22 @@ export function createW5HostedWorktreeCreateModule(
         // heron W3: while the row stands, a failed add is repair's to clean.
         if (current !== undefined) return recordRecovery(state.addFailed);
         // osprey I1: the row was deleted mid-add. Remove this call's own
-        // reserved checkout path, best effort, and its metadata.
-        await options.lifecycle
-          .removeAddedCheckout(
-            {
-              target,
-              repositoryPath: referenceRepoPath,
-              checkoutPath,
-            },
-            quiet,
-          )
-          .catch((error: unknown) =>
-            options.warn?.('worktree_create_cancel_remove_failed', {
-              error: errorMessage(error),
-            }),
+        // reserved checkout paths, best effort, and its metadata.
+        for (const reserved of kind.reservedCheckouts(target, checkoutPath))
+          await options.lifecycle
+            .removeAddedCheckout(reserved, quiet)
+            .catch((error: unknown) =>
+              options.warn?.('worktree_create_cancel_remove_failed', {
+                error: errorMessage(error),
+              }),
+            );
+        const folder = kind.worktreeFolder(checkoutPath);
+        if (folder !== undefined)
+          await rm(folder, { recursive: true, force: true }).catch(
+            (error: unknown) =>
+              options.warn?.('worktree_create_cancel_remove_failed', {
+                error: errorMessage(error),
+              }),
           );
         await removeMetadata();
         state.cancelled = stopped ?? 'cancelled';
@@ -1079,7 +1933,8 @@ export function createW5HostedWorktreeCreateModule(
       }
       // osprey B1 (D19, stricter than the desktop): stop at the first
       // failure that would strand state, and leave the row for repair.
-      for (const added of state.added) {
+      // Last added first: a group's checkout lives under its root's folder.
+      for (const added of [...state.added].reverse()) {
         try {
           await options.lifecycle.removeAddedCheckout(added, quiet);
         } catch (error) {
@@ -1088,36 +1943,77 @@ export function createW5HostedWorktreeCreateModule(
           );
         }
       }
+      const folder = kind.worktreeFolder(checkoutPath);
+      if (folder !== undefined)
+        try {
+          await rm(folder, { recursive: true, force: true });
+        } catch (error) {
+          return recordRecovery(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        }
       // Only a branch this create's add made, and only for a cancel or a
       // deadline while its row stands: an archive that removed the row
-      // decided the branch, even if a deadline passed too (review #5b). A
-      // safe delete when the archive preference reads on (D13: no tip check).
-      if (
-        current !== undefined &&
-        stopped !== undefined &&
-        createdBranchName !== null &&
-        ports.createdTargets.size > 0
-      ) {
+      // decided the branch, even if a deadline passed too (review #5b). When
+      // the archive preference reads on, `branch -D` only while the branch
+      // still points at the commit the add made it at (`forceAtTip`,
+      // CAN-10710): a branch moved or replaced since is no longer the
+      // create's and is kept, and Git's own refusal keeps one any worktree
+      // uses. Unlike `branch -d`, no merged check: a branch still at its
+      // start commit holds no work.
+      const createdBranches =
+        current !== undefined && stopped !== undefined
+          ? kind.createdBranches(
+              target,
+              createdBranchName,
+              createdRepoBranches,
+              ports.createdTargets,
+            )
+          : [];
+      if (createdBranches.length > 0) {
         const preference = await options
           .deleteBranchOnArchive()
           .catch((): WorktreeCreateBranchDeletePreference => 'unknown');
+        // D10: a refused delete (a branch moved since the add, or one Git
+        // finds in use) is kept and logged.
         if (preference === 'on')
-          await options.lifecycle
-            .workerInstruction(
-              'worker.git.branch.delete',
-              {
-                scope: { workspaceId },
-                branch: createdBranchName,
-                deletion: { kind: 'merged' },
-              },
-              quiet,
-              WORKER_GIT_GRANTS.write,
-            )
-            .catch((error: unknown) =>
+          for (const created of createdBranches) {
+            // Review G1: as the desktop deletes in the repository it
+            // captured, a target now naming another repository keeps its
+            // branch. Limit: a reassignment inside the worker's own resolve
+            // (CAN-10393).
+            const expected =
+              typeof kind.expectedRepository === 'string'
+                ? kind.expectedRepository
+                : kind.expectedRepository(created.target);
+            const same =
+              expected !== undefined &&
+              (await ports
+                .isRepository(created.target, expected)
+                .catch(() => false));
+            if (!same) {
               options.warn?.('worktree_create_cancel_branch_kept', {
-                error: errorMessage(error),
-              }),
-            );
+                error: 'The repository changed since the add.',
+              });
+              continue;
+            }
+            await options.lifecycle
+              .workerInstruction(
+                'worker.git.branch.delete',
+                {
+                  scope: created.scope,
+                  branch: created.branch,
+                  deletion: { kind: 'forceAtTip', tip: created.tip },
+                },
+                quiet,
+                WORKER_GIT_GRANTS.write,
+              )
+              .catch((error: unknown) =>
+                options.warn?.('worktree_create_cancel_branch_kept', {
+                  error: errorMessage(error),
+                }),
+              );
+          }
       }
       try {
         await writeList(workspaceId, (rows) => {
@@ -1136,149 +2032,19 @@ export function createW5HostedWorktreeCreateModule(
       state.cancelled = stopped ?? 'cancelled';
     };
 
-    let response: CoreWorktreeCreateResult | undefined;
+    let response: CreateRunResult | undefined;
     try {
-      response = await runSingleRepoCreation<
-        DaemonCreateTypes,
-        CoreWorktreeCreateResult
-      >(
-        {
-          decisions: {
-            applyReservedWorktreeRecord: (reserved, decision) => {
-              const write = writeList(workspaceId, (rows) => {
-                const next = applyReservedWorktreeRecordTo(
-                  rows,
-                  { uuid: reserved.worktreeId, createdAt: reserved.createdAt },
-                  decision,
-                );
-                if ('refusal' in next)
-                  throw new WorktreeCreationRefusedError(
-                    next.refusal.reason,
-                    'This branch is already in use.',
-                  );
-                return {
-                  rows: next.updated ? next.worktrees : null,
-                  result: next.updated,
-                };
-              });
-              // osprey B2: a recovery write that fails without a W5 refusal
-              // leaves the outcome unknown (the row may still read pending).
-              return decision.kind === 'worktree.create.phase' &&
-                decision.recoveryRequired
-                ? write.catch((error: unknown) => {
-                    if (!isW5Refusal(error)) state.recoveryWriteFailed = error;
-                    throw error;
-                  })
-                : write;
-            },
-            applyWorktreeSetupRecord: (recordTarget, decision) =>
-              writeList(workspaceId, (rows) =>
-                applySetupToReservedRow(
-                  rows,
-                  { uuid: recordTarget.worktreeId, createdAt: ref.createdAt },
-                  decision,
-                ),
-              ),
-          },
-          git: {
-            add: async (addTarget, branch, mode) => {
-              try {
-                const added = await ports.git.add(addTarget, branch, mode);
-                // The paths reserved for this checkout, which the add's scope
-                // resolved from the same reserved row; recorded, not recomputed.
-                state.added.push({
-                  target: addTarget,
-                  repositoryPath: referenceRepoPath,
-                  checkoutPath,
-                });
-                return added;
-              } catch (error) {
-                state.addFailed =
-                  error instanceof Error ? error : new Error(String(error));
-                throw error;
-              }
-            },
-          },
-          branchFacts: {
-            suggestedExists: () =>
-              Promise.reject(new Error('A suggested branch is not served.')),
-            assertCreatable: () =>
-              Promise.reject(new Error('A suggested branch is not served.')),
-            reresolveExactBase: () =>
-              Promise.reject(new Error('An exact base is not served.')),
-          },
-          dirs: {
-            // heron (review #5): the daemon locates the parent through the
-            // row, so a row deleted first fails here, where the desktop's
-            // captured path reaches shouldContinue's cancel. Cancel the same
-            // way, then rethrow. A read that throws is logged and the original
-            // error rethrown, so the root cause stays (recovery-required).
-            prepareParent: async (dirTarget) => {
-              try {
-                await ports.dirs.prepareParent(dirTarget);
-              } catch (error) {
-                const row = await readRow(workspaceId, claim.worktreeId).catch(
-                  (readError: unknown) => {
-                    options.warn?.('worktree_create_parent_reread_failed', {
-                      error: errorMessage(readError),
-                    });
-                    throw error;
-                  },
-                );
-                if (row === undefined || row.createdAt !== worktree.createdAt)
-                  await cancelled(null);
-                throw error;
-              }
-            },
-          },
-          lifecycle: {
-            shouldContinue,
-            cancelled,
-            // shortcut: no eager code graph seed, git-ready event or usage event on the daemon yet (divergence rows); add them with C1b's lifecycle.
-            afterCheckout: () => Promise.resolve(),
-            deferCodeGraphRefresh: () => undefined,
-            beforeGitReady: () => Promise.resolve(),
-            beginReadyProjection: () => undefined,
-            ready: () => Promise.resolve({ started: false }),
-            failed: ({ error }) =>
-              options.warn?.('worktree_create_setup_failed', {
-                error: error.message,
-              }),
-            failureHealthIssue: (error) =>
-              setupFailureHealthIssue(checkoutPath, error),
-            storageFailure: (error) =>
-              error instanceof WorktreeRegistryUnreadableError
-                ? 'unreadable'
-                : undefined,
-            isStorageUnavailable: (error) =>
-              error instanceof WorktreeRegistryUnreadableError,
-            schedule: () => {
-              throw new Error('A daemon create runs its setup inline.');
-            },
-            respond: ({ branchName }) =>
-              Promise.resolve({
-                operationId: operationId,
-                kind: CREATE,
-                status: 'completed',
-                workspaceId,
-                worktreeId: claim.worktreeId,
-                branchName,
-                setupPhase: 'git-ready',
-              }),
-          },
-        },
-        {
-          target,
-          createdAt: worktree.createdAt,
-          reservedBranchName: worktree.branchName,
-          existingBranch,
-          suggestedBranch: null,
-          requestedBranch,
-          base,
-          reresolveExactBase: false,
-          deferred: false,
-        },
-      );
+      response = await kind.run({
+        call,
+        claim,
+        worktree,
+        target,
+        checkoutPath,
+        ports,
+        state,
+        shouldContinue,
+        cancelled,
+      });
     } catch (error) {
       if (state.recoveryWriteFailed !== undefined)
         throw recoveryOutcomeUnknown(state.recoveryWriteFailed);
@@ -1287,10 +2053,9 @@ export function createW5HostedWorktreeCreateModule(
       if (error instanceof WorktreeCreationRefusedError) throw error;
       if (state.cancelled === undefined) throw recoveryRequired(error);
     }
-    const outcome: CreateOutcome =
-      response !== undefined
-        ? { created: response }
-        : { cancelled: state.cancelled ?? 'cancelled' };
+    const outcome: CreateOutcome = response ?? {
+      cancelled: state.cancelled ?? 'cancelled',
+    };
     return receiptCommit(
       {
         ...commitOptions,
@@ -1469,6 +2234,14 @@ export function createW5HostedWorktreeCreateModule(
             // typed, never internal.
             if (error instanceof GitBranchWriteInterrupted)
               throw interruptedBeforeEffects(error, context);
+            // A backstop for D25's refusal at admission: a record that turns
+            // unreadable later answers typed, never internal. Only with the
+            // key free: the reservation answers a kept key's as recovery.
+            if (isUnreadableRecord(error))
+              throw unserved(
+                { reason: 'workspace-kind-unserved' },
+                UNREADABLE_RECORD_MESSAGE,
+              );
             // A CanopyOperationError (an unknown completion, a cancel) passes as is.
             throw toWire(error);
           } finally {

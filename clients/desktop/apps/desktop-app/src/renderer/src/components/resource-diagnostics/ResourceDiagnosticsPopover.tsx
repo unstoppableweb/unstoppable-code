@@ -644,7 +644,6 @@ export function ResourceDiagnosticsPopover({
         )}
         <RailIconButton
           icon={SettingsIcon}
-          hoverSurface
           aria-label="Open performance settings"
           tooltipLabel="Performance settings"
           data-testid="resource-diagnostics-popover-settings"

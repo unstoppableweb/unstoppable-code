@@ -94,6 +94,8 @@ import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import type { AgentSenderRuntimeSource } from './sender-context';
 import type { HeldMessage } from '../bots/bot-held-starts';
 import { BackgroundExecutionRefusedError } from '../services/background-execution-refusal';
+import { noteSenderContentShared } from './sender-lineage';
+import { ContentLineageUnavailableError } from '../agent-secrets/content-lineage';
 import { WatcherRegistrationRollbackError } from '../app-advisor/watcher-registration-errors';
 import {
   isBotPrimaryScopeTask,
@@ -441,10 +443,13 @@ export async function dispatchAgentChatSend(
   context: AgentChatSendContext,
 ): Promise<AcceptedInputReceipt | HeldInputReceipt> {
   try {
-    return await send(action, context);
+    await noteSenderContentShared(context.caller);
+    return await sendReadingChangedApprovals(action, context);
   } catch (error) {
     if (error instanceof CoworkFolderMissingError)
       throw new AgentChatSendError(error.code, error.message, error);
+    if (error instanceof ContentLineageUnavailableError)
+      throw new AgentChatSendError('policy_blocked', error.message, error);
     if (isAgentSenderContextError(error)) {
       const hidden =
         error.code === 'owner_boundary' ||
@@ -468,6 +473,64 @@ export async function dispatchAgentChatSend(
         error,
       );
     throw error;
+  }
+}
+
+/** The most send attempts while approvals keep changing during the check. */
+const CHANGED_APPROVALS_ATTEMPTS = 3;
+
+/**
+ * The refusals a message's approval admission raised, at its read or at its
+ * commit: the only errors the retry below may act on.
+ */
+const admissionRefusals = new WeakSet<AgentChatSendError>();
+
+function admissionRefusal(error: AgentChatSendError): AgentChatSendError {
+  admissionRefusals.add(error);
+  return error;
+}
+
+/**
+ * CAN-10315: a message admission refuses as `stale_ui_state` when any
+ * approval setting changed between its read and its commit, which in a busy
+ * app is often an "always allow" saved in another chat. The commit refused
+ * and rolled the message back, so nothing was accepted. The send runs again,
+ * reading the approvals as they are now under new IDs and reserving its
+ * inline watchers again (a refused attempt's reservation is cancelled). Each
+ * attempt is the whole admission, never a weaker one: a stricter policy
+ * refuses it as `authorization_conflict`, and approvals that keep changing
+ * still refuse it as stale. A host-step replay (`fixedIds`) is not repeated
+ * here, as its journal decides, and neither is a started chat's first
+ * message, which this admission does not check.
+ *
+ * Only a refusal `send()` took from that admission (`admissionRefusals`) is
+ * retried, so a `stale_ui_state` raised anywhere else, after dispatch
+ * included, is never sent twice. The read marks its refusals too, although
+ * today it refuses only as `authorization_conflict` or `invalid_target`.
+ */
+async function sendReadingChangedApprovals(
+  action: ChatSendAction,
+  context: AgentChatSendContext,
+): Promise<AcceptedInputReceipt | HeldInputReceipt> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await send(action, context);
+    } catch (error) {
+      if (
+        attempt >= CHANGED_APPROVALS_ATTEMPTS ||
+        action.type !== 'projects.send_message' ||
+        !context.admission ||
+        context.startedChat ||
+        context.fixedIds ||
+        !(error instanceof AgentChatSendError) ||
+        !admissionRefusals.has(error) ||
+        error.code !== 'stale_ui_state'
+      )
+        throw error;
+      logMainProcessWarn(
+        `[agent-send] ${error.message} Reading the approvals again (attempt ${attempt + 1} of ${CHANGED_APPROVALS_ATTEMPTS}).`,
+      );
+    }
   }
 }
 
@@ -695,7 +758,11 @@ async function send(
     action.type !== 'projects.send_message'
       ? undefined
       : context.admission && !context.startedChat
-        ? await context.admission(target.scope)
+        ? await context.admission(target.scope).catch((error: unknown) => {
+            throw error instanceof AgentChatSendError
+              ? admissionRefusal(error)
+              : error;
+          })
         : context.heldStartCommit
           ? heldStartAdmission(context.heldStartCommit)
           : undefined;
@@ -846,12 +913,13 @@ async function send(
         result.outcome !== 'already_applied'
       ) {
         definitelyRefused = true;
-        throw (
-          admission?.refusal() ??
-          new AgentChatSendError(
-            result.outcome === 'not_found' ? 'not_found' : 'target_not_ready',
-            result.reason ?? 'The target refused this input.',
-          )
+        // The admission's refusal may come from an earlier check of this
+        // message (its turn start or a steer); nothing was committed either way.
+        const refusal = admission?.refusal();
+        if (refusal) throw admissionRefusal(refusal);
+        throw new AgentChatSendError(
+          result.outcome === 'not_found' ? 'not_found' : 'target_not_ready',
+          result.reason ?? 'The target refused this input.',
         );
       }
     } else {

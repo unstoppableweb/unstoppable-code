@@ -433,10 +433,12 @@ async function readRoots(
   const scopedReader = reader ? await reader.openScope(params) : undefined;
   const directory = host.delegationDirectory(params);
   const storage = new FileDelegationStorage(path.join(directory, 'runs'));
-  if (!(await storage.validateDirectoryReadOnly())) {
+  const { records, missing } = await storage.loadReadOnly({
+    skipInvalid: true,
+  });
+  if (missing) {
     return { entries: [] };
   }
-  const records = await storage.load();
   const grouped = new Map<
     string,
     { readonly records: StoredDelegation[]; lastActivityAt: number }
@@ -511,10 +513,12 @@ async function readTree(
   const storage = new FileDelegationStorage(
     path.join(host.delegationDirectory(params), 'runs'),
   );
-  if (!(await storage.validateDirectoryReadOnly())) {
+  const { records, missing } = await storage.loadReadOnly({
+    skipInvalid: true,
+  });
+  if (missing) {
     return { entries: [] };
   }
-  const records = await storage.load();
   const retained = records.filter(
     (record) =>
       record.parent.projectId === params.projectId &&
@@ -545,7 +549,15 @@ async function readTree(
       : (legacyPrefixView(record).history?.[0]?.createdAt ?? record.createdAt);
   };
   const selected = [...retained]
-    .sort((left, right) => createdAtOf(left) - createdAtOf(right))
+    .sort(
+      (left, right) =>
+        createdAtOf(left) - createdAtOf(right) ||
+        (left.state.delegationId < right.state.delegationId
+          ? -1
+          : left.state.delegationId > right.state.delegationId
+            ? 1
+            : 0),
+    )
     .slice(-1000);
   const streamRuns = new Map<
     StoredDelegation,

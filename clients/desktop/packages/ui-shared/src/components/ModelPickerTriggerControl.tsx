@@ -12,6 +12,10 @@ import { FoldReveal } from './FoldReveal';
 
 import { ChevronDownMediumIcon } from '../icons/AppIcons';
 
+// The fold threshold and rendered slot must agree at every browser font size.
+const TRIGGER_ICON_GAP_PX = 6;
+export const TRIGGER_ICON_SLOT_PX = 16 + TRIGGER_ICON_GAP_PX;
+
 export interface ModelPickerTriggerControlProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   icon: ReactNode;
   label: string;
@@ -57,20 +61,32 @@ export const ModelPickerTriggerControl = forwardRef<
       ref={ref}
       type="button"
       data-unavailable={unavailable ? 'true' : undefined}
-      presentation="model-picker-trigger"
+      presentation="composer-toolbar-chip"
       appearance={{
-        unavailable: !!unavailable,
-        variant,
-        compact: !!compact,
-        hideChevron: !!hideChevron,
+        variant: variant === 'capsule' ? 'capsule' : 'chip',
+        tight: compact,
+        shrinks: true,
+        ink: unavailable ? 'warning' : 'primary',
       }}
       {...props}
     >
       {foldIcon ? (
-        // `pr-1.5` plus the capsule's 4px gap, less the fold's `-mr-1`, keeps
-        // the icon's usual 6px inset; folded, the margin takes the gap back.
-        <FoldReveal open={!iconFolded} className="-mr-1">
-          <span className="flex pr-1.5">{icon}</span>
+        // Center smaller glyphs in the provider icon's 16px slot so they
+        // line up with the composer +. The fold cancels the button gap and
+        // takes the 6px gap with it when it closes.
+        <FoldReveal
+          open={!iconFolded}
+          className={variant === 'capsule' && !compact ? '-mr-1.5' : '-mr-1'}
+        >
+          <span
+            className="flex shrink-0 justify-center"
+            style={{
+              width: TRIGGER_ICON_SLOT_PX,
+              paddingRight: TRIGGER_ICON_GAP_PX,
+            }}
+          >
+            {icon}
+          </span>
         </FoldReveal>
       ) : (
         icon

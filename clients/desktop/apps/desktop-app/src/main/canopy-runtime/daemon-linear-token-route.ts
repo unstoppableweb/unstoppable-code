@@ -2,17 +2,41 @@ import { randomUUID } from 'node:crypto';
 import type { ExecutionSecretRead } from '@canopy/core-runtime/node/execution-secrets';
 import type { CoreIntegrationLinearCredentialPresenceResult } from '@canopy/protocol/canopy-core';
 import {
-  runLinearPeerQuery,
+  runLinearPeerOperation,
   type LinearIssueSearchRoute,
 } from './daemon-linear-issue-search-route';
 
 /*
- * CAN-10593 (L-3): main's daemon reads of the Linear key under owned
- * custody, used only while `LINEAR_TOKEN_OWNED_CUSTODY` is on. Presence,
- * including main's pipeline binding decision, reads the daemon; the raw key
- * reaches main only through the q-10 execution read, for the pipeline run it
- * is bound to. The owned save is L-3b's own peer-only instruction.
+ * CAN-10593 (L-3): main's daemon calls of the Linear key, which the daemon's
+ * vault owns. Presence, including main's pipeline binding decision, reads the
+ * daemon; the raw key reaches main only through the q-10 execution read, for
+ * the pipeline run it is bound to. Explicit saves use a separate peer-only
+ * instruction.
  */
+
+const SAVE = 'core.integration.linear.credential.save';
+
+/** One attempt. A lost acknowledgement must never replay over a newer key. */
+export async function saveLinearTokenOnDaemon(
+  token: string,
+  route: LinearIssueSearchRoute = {},
+): Promise<void> {
+  const secret = token.trim();
+  await runLinearPeerOperation(SAVE, route, 15_000, async (client, options) => {
+    if (!client.instruction)
+      throw new Error('Linear credential storage unavailable.');
+    const reply = await client.instruction(
+      SAVE,
+      { secret },
+      {
+        signal: options.signal,
+        metadata: { ...options.metadata, idempotencyKey: randomUUID() },
+      },
+    );
+    if (reply.configured !== Boolean(secret))
+      throw new Error('Linear credential storage did not confirm the change.');
+  });
+}
 
 const PRESENCE_QUERY = 'core.integration.linear.credential.presence';
 const EXECUTION_READ_QUERY = 'core.vault.executionSecret.read';
@@ -32,7 +56,7 @@ export async function readLinearCredentialPresenceOnDaemon(
   route: LinearIssueSearchRoute = {},
 ): Promise<CoreIntegrationLinearCredentialPresenceResult['state']> {
   try {
-    const { state, custody } = await runLinearPeerQuery(
+    const { state, custody } = await runLinearPeerOperation(
       PRESENCE_QUERY,
       route,
       DAEMON_LINEAR_PRESENCE_DEADLINE_MS,
@@ -54,7 +78,7 @@ export async function readLinearTokenForExecutionOnDaemon(
   signal?: AbortSignal,
   route: LinearIssueSearchRoute = {},
 ): Promise<ExecutionSecretRead> {
-  const { reads } = await runLinearPeerQuery(
+  const { reads } = await runLinearPeerOperation(
     EXECUTION_READ_QUERY,
     route,
     DAEMON_LINEAR_EXECUTION_READ_DEADLINE_MS,

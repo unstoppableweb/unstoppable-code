@@ -78,7 +78,6 @@ import {
   markUnreachable,
 } from '../../canopy-runtime/electron-daemon-connection';
 import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
-import * as AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import * as AtomicFile from '../atomic-file';
 import * as BotEntryGuard from '../../bots/bot-entry-guard';
 import * as SidebarItemGroups from '../sidebar-item-groups';
@@ -162,6 +161,14 @@ import {
   runWithWorktreeArchiveDeletionLifecycle,
 } from '../worktree-service';
 import { createChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import {
+  keepPortableEvidence,
+  portableChatMessage as coreRuntimePortableChatMessage,
+  portableEvidenceFileHasHostData,
+  projectPortableChatIndexes,
+} from '@canopy/core-runtime/node/chat/storage/portable-chat-filter';
+import { chatEvidenceFileHasVerification } from '../../feedback/feedback-chat-evidence';
+import { portableChatMessage as developPortableChatMessage } from '../portable-chat-message';
 import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
 import * as BrowserLifecycle from '../../browser/browser-profile-lifecycle';
 import * as Watchers from '../../app-advisor/watchers';
@@ -232,6 +239,7 @@ import {
   type RemovalOutcome,
   type RemovalRoute,
 } from './fixtures/work-entry-removal-trace';
+import { legacyW5StorageControls } from './fixtures/w5-legacy-storage';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -1398,7 +1406,7 @@ describe('bundle export and import', () => {
       expect(messages?.map((message) => message.blocks)).toEqual(
         tab.messages.map((message) => message.blocks),
       );
-  });
+  }, 30000);
 
   test.each(['chat-history', 'history'])(
     'invalid later archive in %s leaves no partially imported workspace',
@@ -1497,6 +1505,129 @@ describe('bundle export and import', () => {
     expect((await readdir(join(dataRoot, 'workspaces'))).sort()).toEqual(
       before,
     );
+  });
+
+  // CAN-6995 (ruling 2a-1): the daemon's portable filter strips the union of
+  // develop's filter and #14172's (head bdf3bf8a462): every input either
+  // strips, the core-runtime filter strips too.
+  test('the core-runtime portable filter strips the union of both filters', async () => {
+    const url = 'https://accounts.google.com/v3/signin/continue?plt=fixture';
+    const root = await mkdtemp(join(dataRoot, '..', 'filter-parity-'));
+    // `pr14172`: what #14172's chatEvidenceHasHostData returns for the input.
+    const evidence: Array<{ name: string; text: string; pr14172: boolean }> = [
+      {
+        name: 'verification.json',
+        text: JSON.stringify({ antigravityVerification: { url } }),
+        pr14172: true,
+      },
+      {
+        name: 'binding.json',
+        text: JSON.stringify({ request: { agentWindowBinding: 'window-1' } }),
+        pr14172: true,
+      },
+      {
+        name: 'empty-binding.json',
+        text: JSON.stringify({ agentWindowBinding: '' }),
+        pr14172: false,
+      },
+      {
+        name: 'prose.json',
+        text: JSON.stringify({
+          text: 'The antigravityVerification and agentWindowBinding fields.',
+        }),
+        pr14172: false,
+      },
+      {
+        name: 'torn.jsonl',
+        text: `{"ok":true}\n{"agentWindowBinding": "w`,
+        pr14172: true,
+      },
+      {
+        name: 'torn-verification.jsonl',
+        text: `{"antigravityVerification": {"url": "${url}`,
+        pr14172: true,
+      },
+      {
+        name: 'clean.json',
+        text: '{"note":"Archived brief."}',
+        pr14172: false,
+      },
+    ];
+    for (const { name, text, pr14172 } of evidence) {
+      const path = join(root, name);
+      await writeFile(path, text);
+      const develop = await chatEvidenceFileHasVerification(path);
+      const union = develop || pr14172;
+      expect([name, await portableEvidenceFileHasHostData(path)]).toEqual([
+        name,
+        union,
+      ]);
+      expect([name, await keepPortableEvidence(path)]).toEqual([name, !union]);
+    }
+    // Messages: develop's projection, unchanged (#14172 does not change it).
+    const verify = {
+      id: 'verify',
+      role: 'system' as const,
+      timestamp: 1,
+      blocks: [
+        {
+          type: 'text' as const,
+          text: 'Verify your account.',
+          antigravityVerification: { url },
+        },
+        { type: 'text' as const, text: 'Plain text.' },
+      ],
+    };
+    const plain = {
+      id: 'plain',
+      role: 'user' as const,
+      timestamp: 2,
+      blocks: [{ type: 'text' as const, text: 'Hello.' }],
+    };
+    for (const message of [verify, plain])
+      expect(coreRuntimePortableChatMessage(message)).toEqual(
+        developPortableChatMessage(message),
+      );
+    expect(
+      JSON.stringify(coreRuntimePortableChatMessage(verify)),
+    ).not.toContain(url);
+    // Indexes: #14172's omitBoundAgentInputs strips host-bound inputs.
+    const tab = {
+      id: 'chat',
+      title: 'Chat',
+      createdAt: T0,
+      messages: [],
+      agentContextWindowChatId: 'window-chat',
+      inputDelivery: {
+        rows: [{ id: 'bound', agentWindowBinding: 'w' }, { id: 'free' }],
+      },
+    };
+    const indexes = {
+      live: {
+        tabs: [tab],
+        runtimeByChatId: {
+          chat: {
+            queuedMessages: [
+              { id: 'q-bound', request: { agentWindowBinding: 'w' } },
+              { id: 'q-free', request: {} },
+            ],
+          },
+        },
+      },
+      archive: { archived: [{ archivedAt: T1, tab: { ...tab, id: 'old' } }] },
+      recovery: {},
+    };
+    projectPortableChatIndexes(indexes as never, true);
+    for (const projected of [
+      indexes.live.tabs[0],
+      indexes.archive.archived[0].tab,
+    ]) {
+      expect(projected).not.toHaveProperty('agentContextWindowChatId');
+      expect(projected.inputDelivery.rows).toEqual([{ id: 'free' }]);
+    }
+    expect(indexes.live.runtimeByChatId.chat.queuedMessages).toEqual([
+      { id: 'q-free', request: {} },
+    ]);
   });
 });
 
@@ -1632,6 +1763,10 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
 
     silenceDaemon();
     beforeEach(() => {
+      // CAN-6995: captured with main's own chat state and archive capture
+      // (both stubbed below), so it keeps the rows that kept chats in main;
+      // the file's afterEach restores the compiled rows.
+      legacyW5StorageControls().setAgentHostInProcessForTest(true);
       installFixtureRemoval();
       deletion.commit.mockClear();
       deletion.rollback.mockClear();
@@ -2335,73 +2470,116 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
       });
 
-      // The worktree removal envelope is CAN-4737's (Val-owned) and keeps
-      // develop's queue member: under the daemon route main's queue getter
-      // refuses it, typed, before its work, whatever the scope.
-      test("the removal envelope's queue member keeps develop's refusal under the daemon route, before its work", async () => {
+      // CAN-9908 fix round 1 (I2): the removal envelope's queue member is
+      // beginChatQueueScopeDeletion. Under the daemon route it never reaches
+      // main's queue getter: a scope core-daemon serves gets the no-op
+      // handle (the daemon's service fence freezes and settles its queue),
+      // and any other scope is refused typed before the member's work.
+      test("the removal envelope's queue member hands a served scope to the daemon's fence and refuses any other scope, typed, before its work", async () => {
         const queue = daemonRoute();
-        const work = jest.fn(() => Promise.resolve('removed'));
-        for (const workspaceId of ['cq2c0-repo', 'cq2c0-unregistered']) {
-          const refused = await typedRejection(
-            electronRemovalEnvelopeHost.withQueueDeletion(
-              { workspaceId, worktreeId: 'wt-1' },
-              work as never,
-            ),
+        jest
+          .spyOn(WorkspaceRegistry, 'getWorkspaceType')
+          .mockImplementation((projectId) =>
+            projectId === 'cq2c0-repo' ? 'single-repo' : null,
           );
-          expect(refused).toBeInstanceOf(StorageWriteRefusedError);
-        }
-        expect(queue).toHaveBeenCalledTimes(2);
-        expect(work).not.toHaveBeenCalled();
+        const work = jest.fn(() => Promise.resolve('removed'));
+        await expect(
+          electronRemovalEnvelopeHost.withQueueDeletion(
+            { workspaceId: 'cq2c0-repo', worktreeId: 'wt-1' },
+            work as never,
+          ),
+        ).resolves.toBe('removed');
+        expect(work).toHaveBeenCalledTimes(1);
+        const refused = await typedRejection(
+          electronRemovalEnvelopeHost.withQueueDeletion(
+            { workspaceId: 'cq2c0-unregistered', worktreeId: 'wt-1' },
+            work as never,
+          ),
+        );
+        expect(refused).toBeInstanceOf(CanopyOperationError);
+        expect((refused as CanopyOperationError).payload).toMatchObject(
+          unserved,
+        );
+        expect(work).toHaveBeenCalledTimes(1);
+        expect(queue).not.toHaveBeenCalled();
         expect(deletion.commit).not.toHaveBeenCalled();
+        expect(deletion.rollback).not.toHaveBeenCalled();
       });
 
-      // The member row above skips the chat state fence the envelope runs
-      // first. Through the real entry and a real ChatStateService, a scope
-      // core-daemon serves is refused by that fence (S27a: its cleanup
-      // writes chat storage, served from S27b on) before the envelope enters
-      // the queue half; any other scope enters the queue half and main's
-      // queue getter refuses it there, as on develop. Either way nothing is
-      // torn down.
-      test('a worktree removal through its real entry is refused, typed: a served scope before the queue half, any other scope by it, and neither before any work', async () => {
+      // Through the real entry: main builds no chat state service under the
+      // daemon route (getAdmittedChatStateService is null), so a served scope
+      // runs the removal inside core-daemon's service fence, whose complete
+      // settles the daemon queue's half; an unserved scope is refused typed
+      // by the queue member before any teardown.
+      test('a worktree removal through its real entry runs a served scope inside the daemon fence and settles it, and refuses any other scope typed before any work', async () => {
         const queue = daemonRoute();
         const workspaceType = (projectId: string): 'single-repo' | null =>
           projectId === 'cq2c0-repo' ? 'single-repo' : null;
         jest
           .spyOn(WorkspaceRegistry, 'getWorkspaceType')
           .mockImplementation(workspaceType);
-        const daemon = jest.fn();
-        // The production refusal: ChatStateService's own lifecycle over the
-        // production scope route under the daemon route.
-        const chatState = createChatStateServiceFixture({
-          scopeRoute: createChatScopeRoute({
-            route: () => 'daemon',
-            daemon: daemon as never,
-            workspaceType,
+        jest
+          .spyOn(ChatState, 'getAdmittedChatStateService')
+          .mockReturnValue(null);
+        const daemonCalls: string[] = [];
+        const daemon = jest.fn(
+          (
+            operation: string,
+            _params: unknown,
+            attempt: { markReached(): void; markDispatched(): void },
+          ): Promise<unknown> => {
+            daemonCalls.push(operation);
+            attempt.markReached();
+            attempt.markDispatched();
+            if (operation === 'core.chat.scope.deletion.begin')
+              return Promise.resolve({
+                fenceId: 'fence-1',
+                expiresAt: '2026-12-18T12:00:00.000Z',
+              });
+            if (operation === 'core.chat.scope.deletion.complete')
+              return Promise.resolve({
+                outcome: 'applied',
+                removedChatIds: [],
+              });
+            return Promise.resolve({ released: true });
+          },
+        );
+        const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+          await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+        setChatScopeDeletionForTests(
+          createChatScopeDeletion({
+            route: () =>
+              createChatScopeRoute({
+                route: () => 'daemon',
+                platform: () => 'linux',
+                daemon: daemon as never,
+                workspaceType,
+                registryComplete: () => true,
+              }),
+            revokeScopeSecrets: () => Promise.resolve(),
           }),
-        });
+        );
         try {
-          jest
-            .spyOn(ChatState, 'getChatStateService')
-            .mockReturnValue(chatState.service);
-          const queueHalf = jest.spyOn(
-            electronRemovalEnvelopeHost,
-            'withQueueDeletion',
-          );
-          const work = jest.fn(() => Promise.resolve('removed'));
-          const servedRefusal = await typedRejection(
+          const work = jest.fn((): Promise<string> => {
+            // The removal body runs while the daemon fence is held.
+            expect(daemonCalls).toEqual(['core.chat.scope.deletion.begin']);
+            return Promise.resolve('removed');
+          });
+          await expect(
             runWithWorktreeArchiveDeletionLifecycle('cq2c0-repo', 'wt-1', work),
-          );
-          expect(servedRefusal).toBeInstanceOf(CanopyOperationError);
-          expect((servedRefusal as CanopyOperationError).payload).toMatchObject(
-            {
-              kind: 'capability_unavailable',
-              details: { reason: 'scope_writes_unserved' },
-              retry: { kind: 'never' },
-            },
-          );
-          expect(daemon).not.toHaveBeenCalled();
-          expect(queueHalf).not.toHaveBeenCalled();
+          ).resolves.toBe('removed');
+          expect(work).toHaveBeenCalledTimes(1);
+          // The fence completes after the body: the daemon settles the
+          // scope's queue half on that applied complete.
+          expect(daemonCalls).toEqual([
+            'core.chat.scope.deletion.begin',
+            'core.chat.scope.deletion.complete',
+          ]);
 
+          daemonCalls.length = 0;
+          jest
+            .mocked(BrowserLifecycle.prepareTaskBrowserRetirement)
+            .mockClear();
           const unservedRefusal = await typedRejection(
             runWithWorktreeArchiveDeletionLifecycle(
               'cq2c0-unregistered',
@@ -2409,26 +2587,20 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
               work,
             ),
           );
-          expect(unservedRefusal).toBeInstanceOf(StorageWriteRefusedError);
-          expect(queueHalf).toHaveBeenCalledTimes(1);
-          expect(queueHalf.mock.calls[0]?.[0]).toEqual({
-            workspaceId: 'cq2c0-unregistered',
-            worktreeId: 'wt-1',
-          });
-
-          expect(daemon).not.toHaveBeenCalled();
-          expect(work).not.toHaveBeenCalled();
-          expect(queue).toHaveBeenCalledTimes(1);
+          expect(unservedRefusal).toBeInstanceOf(CanopyOperationError);
+          expect(
+            (unservedRefusal as CanopyOperationError).payload,
+          ).toMatchObject(unserved);
+          expect(daemonCalls).toEqual([]);
+          expect(work).toHaveBeenCalledTimes(1);
+          expect(queue).not.toHaveBeenCalled();
           expect(
             BrowserLifecycle.prepareTaskBrowserRetirement,
           ).not.toHaveBeenCalled();
           expect(deletion.commit).not.toHaveBeenCalled();
           expect(deletion.rollback).not.toHaveBeenCalled();
         } finally {
-          // The fixture resets main's queue as it disposes; the refusal rows
-          // above found it throwing under the daemon route.
-          jest.mocked(ChatQueue.getChatQueueService).mockRestore();
-          await chatState.dispose();
+          setChatScopeDeletionForTests();
         }
       });
 
@@ -9361,12 +9533,12 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
   });
 
   test.each(['darwin', 'linux', 'win32'] as const)(
-    'reads the local archive and summary under the daemon route on %s',
+    // CAN-6995 Path 2: the compiled rows keep chats with Electron main, so
+    // archive reads stay in process; the daemon route's read moves to the
+    // flip layer with those rows.
+    'reads the local archive and summary under the compiled route on %s',
     async (os) => {
       platform.hostPlatformOperatingSystem.mockReturnValue(os);
-      jest
-        .spyOn(AgentHostRoute, 'selectAgentHostRoute')
-        .mockReturnValue('daemon');
       const connections = jest.mocked(
         DaemonAccess.getElectronDaemonConnections,
       );

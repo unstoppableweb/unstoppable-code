@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { daemonAnswersForItself } from './daemon-agent-custody';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
@@ -144,7 +145,21 @@ export interface DaemonClaudeWorkerRunnerRoute {
 export type DaemonClaudeWorkerRunnerClient = Pick<
   ElectronDaemonOwnerClient,
   'instruction' | 'query' | 'openStream'
->;
+> & {
+  readonly runtime?: Pick<ElectronDaemonOwnerClient['runtime'], 'agentCustody'>;
+};
+
+// The v1 worker error has a fixed settings message. Explain custody here,
+// before sending a prompt or leaving a staged run the service cannot start.
+function requireWorkerCustody(client: DaemonClaudeWorkerRunnerClient): void {
+  if (daemonAnswersForItself(client))
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        'The background service cannot start workers with its own login.',
+      retry: { kind: 'never' },
+    });
+}
 
 export interface DaemonClaudeWorkerRunnerRouteOptions {
   readonly platform?: PlatformOperatingSystem | null;
@@ -211,6 +226,7 @@ export function createDaemonClaudeWorkerRunnerRoute(
     ): Promise<CoreAgentClaudeWorkerStageResult> {
       const parsed = CoreAgentClaudeWorkerStageParamsSchema.parse(params);
       const client = await connect();
+      requireWorkerCustody(client);
       const raw = await client.instruction(STAGE, parsed, {
         metadata: {
           idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),
@@ -226,6 +242,7 @@ export function createDaemonClaudeWorkerRunnerRoute(
     ): Promise<{ readonly workerRunId: string; readonly workerId: string }> {
       const parsed = WorkerAgentClaudeWorkerRunParamsSchema.parse(params);
       const client = await connect();
+      requireWorkerCustody(client);
       const raw = await client.instruction(RUN, parsed, {
         metadata: {
           idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),
@@ -306,6 +323,7 @@ export function createDaemonClaudeWorkerRunnerRoute(
     ): Promise<CoreAgentClaudeWorkerRetryResult> {
       const parsed = CoreAgentClaudeWorkerRetryParamsSchema.parse(params);
       const client = await connect();
+      requireWorkerCustody(client);
       const raw = await client.instruction(RETRY, parsed, {
         metadata: {
           idempotencyKey: callOptions?.idempotencyKey ?? randomUUID(),

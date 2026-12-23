@@ -129,7 +129,9 @@ function PipelineRunsStackBody({
     <div
       ref={bodyRef}
       className={
-        frameless ? 'flex min-h-0 flex-1 flex-col gap-2' : 'flex flex-col gap-2'
+        frameless
+          ? 'focus-rings-inset flex min-h-0 flex-1 flex-col gap-2'
+          : 'focus-rings-inset flex flex-col gap-2'
       }
     >
       {actionFeedback}

@@ -312,6 +312,10 @@ export interface FilesystemScopeSearchOptions {
   /** The JSON-encoded page budget of the binding that carries the result. */
   readonly maxResultBytes?: number;
   readonly signal?: AbortSignal;
+  /** The caller a new walk belongs to: only it resumes the cursor. */
+  readonly owner?: string;
+  /** Paused walks kept per owner; past it, the owner's own oldest goes. */
+  readonly maxOwnerWalks?: number;
 }
 
 /**
@@ -350,6 +354,10 @@ export async function searchFilesystemScope(
             maxResultBytes: options.maxResultBytes,
           }),
           ...(options.signal && { signal: options.signal }),
+          ...(options.owner !== undefined && { owner: options.owner }),
+          ...(options.maxOwnerWalks !== undefined && {
+            maxOwnerWalks: options.maxOwnerWalks,
+          }),
         });
       } catch (error) {
         if (error instanceof CanopyOperationError) throw error;

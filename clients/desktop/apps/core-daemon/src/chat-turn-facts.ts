@@ -7,11 +7,13 @@ import {
 } from '@canopy/core-runtime/node/agent/secrets';
 import type {
   CoreProviderAuthSnapshot,
+  WorkerAgentTurnCredentialRoute,
   WorkerAgentTurnLaunch,
   WorkerAgentTurnRunParams,
 } from '@canopy/protocol/canopy-core';
 import type { HostedClaudeFacts } from './agent-claude-turn-admission';
 import type { DaemonChatTurnAttemptFacts } from './chat-turn-launch';
+import type { DaemonTurnCredentials } from './chat-turn-credentials';
 
 /*
  * The daemon's turn-start facts (CAN-9909 G0-1, §3.5 gates 5-7): each is
@@ -19,6 +21,12 @@ import type { DaemonChatTurnAttemptFacts } from './chat-turn-launch';
  * Main's or a peer's assertion is never one of them. Secrets are read from
  * main's files as a presence reader only (M1): main stays their single
  * writer. Every fact fails closed: what can't be read refuses the launch.
+ *
+ * The one exception is D4-cred (CAN-6995 native_auth option A): main is the
+ * credential custodian, so where the daemon has an owner channel the fact is
+ * main's single-use attestation for this attempt, bound to the attempt, its
+ * admission generation, chat scope, provider and the route the daemon read
+ * here, and accepted only on an exact match (`chat-turn-credentials.ts`).
  */
 
 /** The preferences the credential fact reads; the daemon owns them. */
@@ -44,6 +52,13 @@ export interface DaemonChatTurnFactsOptions {
   /** The daemon's native provider auth state (#13287). */
   readonly providerAuth: () => CoreProviderAuthSnapshot | undefined;
   readonly readers?: ChatSecretPresenceReaders;
+  /**
+   * Main's per-attempt credential attestations (native_auth option A).
+   * Composed wherever the daemon has an owner channel; there the credential
+   * fact is the attestation alone, and no owner refuses the launch. Absent
+   * (no owner channel), the daemon's own native-profile read stands.
+   */
+  readonly credentials?: () => DaemonTurnCredentials | undefined;
 }
 
 type Attempt = Parameters<
@@ -75,6 +90,8 @@ interface ChatTab {
   readonly aiCreditsRouting: boolean;
   readonly executionContext: unknown;
   readonly sdkSessionId: string | null;
+  /** The chat's stored model, which a send naming none runs on. */
+  readonly model: unknown;
 }
 
 /** The chat's provider, owner and billing route, read as the launch builder does. */
@@ -94,6 +111,7 @@ async function readTab(
     aiCreditsRouting: tab.aiCreditsRouting?.active === true,
     executionContext: tab.executionContext,
     sdkSessionId: tab.sdkSessionId ?? null,
+    model: tab.model,
   };
 }
 
@@ -111,6 +129,29 @@ function proxyOff(
     preferences.accountProxyEnabled !== false &&
     routeFlag !== false
   );
+}
+
+/**
+ * The route the daemon reads for the chat, from its own preferences, the
+ * chat's tab and its auth state. Main vouches only when its own view is the
+ * same route (a model gateway the daemon can't see refuses there).
+ */
+function readRoute(
+  options: DaemonChatTurnFactsOptions,
+  tab: ChatTab,
+  preferences: DaemonChatTurnFactPreferences,
+  provider: NativeProvider,
+): WorkerAgentTurnCredentialRoute {
+  if (
+    tab.aiCreditsRouting ||
+    preferences.lastChatBillingFramework === 'ai-credits'
+  )
+    return 'aiCredits';
+  if (!proxyOff(preferences, provider)) return 'accountProxy';
+  if (preferences.aiCreditsRoutingMode === 'on') return 'aiCredits';
+  const status =
+    options.providerAuth()?.providers[provider].lastConfirmedStatus;
+  return status?.userSuppliedCredential === true ? 'apiKey' : 'native';
 }
 
 /** D4-cred: the default profile, signed in natively, on the native route only. */
@@ -204,17 +245,50 @@ export function createDaemonChatTurnFacts(
       };
     },
 
-    // D4-cred: the default profile, signed in natively (no user-supplied
-    // key), and no route but the native one.
-    credential: async (attempt) => {
-      const { defaultProfile, equivalentCredentials } = await readCredential(
-        options,
-        attempt,
+    // D4-cred. With an owner channel: main's attestation for this attempt
+    // (option A), nothing the daemon reads of its own profile. Without one:
+    // the default profile, signed in natively (no user-supplied key), and no
+    // route but the native one.
+    credential: async (attempt, intent) => {
+      const read = await readCredential(options, attempt);
+      const credentials = options.credentials?.();
+      if (!options.credentials)
+        return {
+          attemptRef: attempt.attemptRef,
+          defaultProfile: read.defaultProfile,
+          equivalentCredentials: read.equivalentCredentials,
+        };
+      const { tab, preferences } = read;
+      const provider = tab?.provider;
+      if (!credentials || !tab || !preferences || !isNativeProvider(provider))
+        return {
+          attemptRef: attempt.attemptRef,
+          defaultProfile: false,
+          equivalentCredentials: false,
+        };
+      // The model the launch's model policy resolves (the send's, else the
+      // chat's stored one), so main routes and leases what will run.
+      const raw = intent.model.selectedModelId ?? tab.model ?? null;
+      const resolved = typeof raw === 'string' ? raw.trim() : '';
+      const model = resolved === '' ? null : resolved;
+      const vouched = await credentials.attest(
+        {
+          attemptRef: attempt.attemptRef,
+          admissionGeneration: attempt.admissionGeneration,
+          scope: {
+            workspaceId: attempt.scope.projectId,
+            worktreeId: attempt.scope.worktreeId,
+            chatId: attempt.chatId,
+          },
+          provider,
+          route: readRoute(options, tab, preferences, provider),
+        },
+        model !== null ? { model } : {},
       );
       return {
         attemptRef: attempt.attemptRef,
-        defaultProfile,
-        equivalentCredentials,
+        defaultProfile: vouched.ok,
+        equivalentCredentials: vouched.ok,
       };
     },
   };
@@ -264,6 +338,17 @@ export function createDaemonHostedClaudeFacts(
         ? 'personal'
         : 'organization';
     const claude = tab?.provider === 'claude';
+    // Option A: the credential is the attestation bound to this run, for a
+    // Claude turn in this chat; nothing of the daemon's own profile counts.
+    const grant = options.credentials
+      ? options.credentials()?.forRun(params.turnRunId)
+      : undefined;
+    const vouched =
+      grant !== undefined &&
+      grant.binding.provider === 'claude' &&
+      grant.binding.scope.workspaceId === workspaceId &&
+      grant.binding.scope.worktreeId === worktreeId &&
+      grant.binding.scope.chatId === chatId;
     return {
       // Echoed from the run and its launch, not read: the gate's scope check
       // only binds these facts to the run they were read for. The reads
@@ -294,8 +379,10 @@ export function createDaemonHostedClaudeFacts(
           ambient: secrets.ambient,
         },
       }),
-      defaultProfile: credential.defaultProfile,
-      equivalentCredentials: credential.equivalentCredentials,
+      defaultProfile: options.credentials ? vouched : credential.defaultProfile,
+      equivalentCredentials: options.credentials
+        ? vouched
+        : credential.equivalentCredentials,
       // The chat's stored session, which a resume or fork must name. An
       // unread tab names none (and its owner and route refuse the turn).
       ...(tab?.sdkSessionId != null && {

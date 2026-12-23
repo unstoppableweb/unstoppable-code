@@ -5,6 +5,7 @@
  * chat state service is its only host so far; the core-daemon frame writer
  * composes it next (CAN-9199 I2).
  */
+import { AI_CREDITS_REFUSED_INPUTS_MAX } from '@canopy/agent-transcript/types';
 import {
   applyClaudeTranscriptEvent,
   applyCodexTranscriptEvent,
@@ -81,6 +82,7 @@ import {
   settleTurnEnds,
   terminalTranscriptTitle,
   transcriptState,
+  turnInputAllowsNoReply,
   unacceptedEndRowIds,
   UNFINISHED_RUNTIME_STATUSES,
   type ProviderEventRuntime,
@@ -154,6 +156,11 @@ export interface EmptyCompletionDiagnostic {
     | 'unknown';
   emptyCompletionTurnUserMessageId: string;
   emptyCompletionDurationMs?: number;
+  /**
+   * The empty end was recorded as a normal completion because background
+   * input started the turn (CAN-10314), so support can still count it.
+   */
+  emptyCompletionSuppressed?: 'background_input';
 }
 
 export interface ProviderEventInput extends ChatScopeKey {
@@ -296,6 +303,21 @@ function trailingEndedTurn(
     !port.rootTerminalReduced(scope, ended.id)
     ? ended
     : undefined;
+}
+
+/**
+ * The turn whose end the chat recorded last, by end time. On a tie the later
+ * entry wins: entries keep the order their ends were first recorded in.
+ */
+function lastEndedTurnId(
+  ends: PersistedChatTab['turnEnds'],
+): string | undefined {
+  let latest: { id: string; endedAt: number } | undefined;
+  for (const [id, end] of Object.entries(ends ?? {})) {
+    if (latest === undefined || end.endedAt >= latest.endedAt)
+      latest = { id, endedAt: end.endedAt };
+  }
+  return latest?.id;
 }
 
 function stopExecutionRecord(
@@ -647,9 +669,9 @@ export async function reduceProviderEvent(
           tab,
         )?.userMessageId === input.turnUserMessageId)
     );
-  if (
+  const settledAgainstTurn =
     !explicitStop &&
-    input.turnUserMessageId &&
+    input.turnUserMessageId !== undefined &&
     !startsOrAcknowledgesTurn &&
     !reconcilesEmptyCompletion &&
     !port.canFollowSettledProviderTurn(
@@ -659,8 +681,26 @@ export async function reduceProviderEvent(
       tab.sdkSessionId,
       false,
     ) &&
-    (staleOwner || providerTurnIsSettled)
-  ) {
+    (staleOwner || providerTurnIsSettled);
+  // A turn background input started can end without a reply (CAN-10314); its
+  // late output is still its reply, as empty-completion recovery takes it for
+  // a person's turn. Only for the turn that ended last, and only while it
+  // still shows nothing: once any reply follows its prompt, it takes no more.
+  const takesSilentTurnLateOutput =
+    settledAgainstTurn &&
+    !staleOwner &&
+    input.turnUserMessageId !== undefined &&
+    runtime?.status === 'completed' &&
+    runtime.error === undefined &&
+    recordedTurnEnd(tab.turnEnds, input.turnUserMessageId) === 'completed' &&
+    lastEndedTurnId(tab.turnEnds) === input.turnUserMessageId &&
+    !hasVisibleTurnOutput(
+      tab.messages,
+      input.turnUserMessageId,
+      tab.turnDiffs?.[input.turnUserMessageId],
+    ) &&
+    turnInputAllowsNoReply(tab.messages, input.turnUserMessageId);
+  if (settledAgainstTurn && !takesSilentTurnLateOutput) {
     canonicalAdmissionRejectionReason = staleOwner
       ? 'stale_turn_mismatch'
       : 'settled_turn_rejected';
@@ -803,6 +843,10 @@ export async function reduceProviderEvent(
       : data.type === 'codex' && isRecord(data.event)
         ? applyCodexTranscriptEvent(base, data.event, {
             now,
+            // CAN-5727: Codex names the turn's input on the wrapper.
+            ...(typeof data.canopy_turn_user_message_id === 'string'
+              ? { wrapperTurnUserMessageId: data.canopy_turn_user_message_id }
+              : {}),
             onToolBlock,
             toolBlockCaptureLimit: PROVIDER_EVENT_ADMISSION_MAX_TOOLS + 1,
             createMessageId,
@@ -878,6 +922,11 @@ export async function reduceProviderEvent(
         eventTab.turnDiffs?.[effectiveTurnUserMessageId],
       )
     : undefined;
+  // Read only when the turn shows nothing, the one case it decides.
+  const turnAllowsNoReply =
+    turnHasVisibleOutput === false &&
+    effectiveTurnUserMessageId !== undefined &&
+    turnInputAllowsNoReply(trustedReducedMessages, effectiveTurnUserMessageId);
   const clearPendingPlanExit =
     (port.isRootTerminalChatEventData(input.data, codexRootThreadId) &&
       !stickyPlanReview &&
@@ -921,6 +970,37 @@ export async function reduceProviderEvent(
       interruptedTurnId: effectiveTurnUserMessageId,
     };
   }
+  // CAN-5727: a refusal this event raised also joins the chat's refused
+  // inputs, which outlive the mark a later turn clears. A mark carried from
+  // an earlier event is not raised again.
+  const raisedRefusal = persistedMetadata.aiCreditsNoBillingSource;
+  const carriedRefusal = eventTab.aiCreditsNoBillingSource;
+  const refusedId = raisedRefusal?.userMessageId;
+  if (
+    raisedRefusal !== undefined &&
+    // Only main's own billing verdict holds a schedule, never error text.
+    raisedRefusal.stamped === true &&
+    refusedId !== undefined &&
+    (carriedRefusal?.detectedAt !== raisedRefusal.detectedAt ||
+      carriedRefusal.userMessageId !== refusedId)
+  ) {
+    metadataTab.aiCreditsRefusedInputs = [
+      ...(eventTab.aiCreditsRefusedInputs ?? []).filter(
+        (entry) => entry.userMessageId !== refusedId,
+      ),
+      {
+        userMessageId: refusedId,
+        provider: raisedRefusal.provider,
+        detectedAt: raisedRefusal.detectedAt,
+        ...(raisedRefusal.signInResolves === true
+          ? { signInResolves: true as const }
+          : {}),
+        ...(raisedRefusal.billingOwner === undefined
+          ? {}
+          : { billingOwner: raisedRefusal.billingOwner }),
+      },
+    ].slice(-AI_CREDITS_REFUSED_INPUTS_MAX);
+  }
   // The prompt that starts the chat turns off an Auto that would move it
   // to another provider (CAN-8186, CAN-8210). It has no pairing check of
   // its own: it rides this prompt commit. A remote send's pairing is
@@ -958,14 +1038,20 @@ export async function reduceProviderEvent(
     delete metadataTab.providerSessions;
   }
   const currentRuntime = current.runtimeByChatId[tab.id];
-  const reducedRuntime = port.runtimeForEvent(
-    currentRuntime,
-    input.data,
-    now,
-    input.turnUserMessageId,
-    codexRootThreadId,
-    turnHasVisibleOutput,
-  );
+  // That late output is content only: the turn it belongs to stays ended, so
+  // its status, error, active turn and session stay as its end left them.
+  const reducedRuntime =
+    takesSilentTurnLateOutput && currentRuntime !== undefined
+      ? { ...currentRuntime, lastActivityAt: now }
+      : port.runtimeForEvent(
+          currentRuntime,
+          input.data,
+          now,
+          input.turnUserMessageId,
+          codexRootThreadId,
+          turnHasVisibleOutput,
+          turnAllowsNoReply,
+        );
   const eventRuntime: ChatRuntimeState =
     reducedRuntime.turn === undefined && currentRuntime?.turn !== undefined
       ? { ...reducedRuntime, turn: currentRuntime.turn }
@@ -1312,7 +1398,31 @@ export async function reduceProviderEvent(
       });
     }
   }
-  if (
+  const suppressedEmptyCompletion =
+    turnAllowsNoReply &&
+    !takesSilentTurnLateOutput &&
+    effectiveTurnUserMessageId !== undefined &&
+    nextRuntime.status === 'completed' &&
+    runtime?.status !== 'completed' &&
+    port.isRootTerminalChatEventData(input.data, codexRootThreadId) &&
+    !(data.type === 'result' && typeof data.local_command === 'string');
+  if (suppressedEmptyCompletion) {
+    emptyCompletionDiagnostic = {
+      version: 1,
+      timestamp: new Date(now).toISOString(),
+      kind: 'empty_turn_completion',
+      sessionKey: `${input.projectId}/${input.worktreeId}/${input.chatId}`,
+      projectId: input.projectId,
+      worktreeId: input.worktreeId,
+      chatId: input.chatId,
+      providerType: provider ?? 'unknown',
+      emptyCompletionTurnUserMessageId: effectiveTurnUserMessageId,
+      ...(typeof data.duration_ms === 'number'
+        ? { emptyCompletionDurationMs: data.duration_ms }
+        : {}),
+      emptyCompletionSuppressed: 'background_input',
+    };
+  } else if (
     nextRuntime.error?.code === 'empty_completion' &&
     nextRuntime.emptyCompletionRecovery &&
     runtime?.error?.code !== 'empty_completion'

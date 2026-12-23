@@ -7,8 +7,10 @@ import {
   useLiveShareDialogStore,
 } from './live-share-dialog-store';
 import { useLiveShareTitleSync } from './live-share-entry-titles';
+import { showLiveSharePresenceNotice } from './live-share-presence-notices';
 import { startOwnerLayoutPublisher } from './owner-layout-publisher';
 import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
+import { useProjectsStore } from '@/stores/projectsStore';
 
 /** Keeps shared entries' titles current; renders nothing (CAN-10561). */
 function LiveShareTitleSync(): null {
@@ -35,12 +37,21 @@ export function DesktopLiveShareDialog(): JSX.Element {
   const presenceRevision = useLiveShareDialogStore(
     (state) => state.presenceRevision,
   );
+  // A Cowork entry's people see its whole project's files (CAN-10742).
+  const coworkProjectName = useProjectsStore((state) =>
+    target?.kind === 'coworkEntry'
+      ? (state.projects.find((project) => project.id === target.projectId)
+          ?.name ?? null)
+      : undefined,
+  );
 
   useEffect(
     () =>
       window.api.liveShare.onEvent((event) => {
         if (event.type === 'ownerPresenceChanged')
           noteLiveSharePresenceChanged();
+        else if (event.type === 'ownerPresenceNotice')
+          showLiveSharePresenceNotice(event);
       }),
     [],
   );
@@ -83,6 +94,7 @@ export function DesktopLiveShareDialog(): JSX.Element {
         <LiveShareDialog
           key={`${target.projectId}/${target.entryId}`}
           entryTitle={target.title}
+          sharedProjectName={coworkProjectName}
           load={load}
           add={add}
           remove={remove}

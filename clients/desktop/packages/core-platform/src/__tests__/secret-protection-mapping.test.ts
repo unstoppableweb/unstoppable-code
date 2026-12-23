@@ -12,6 +12,42 @@ import {
 } from '../secret-protection/linux';
 import { createNativeProtectionLifetime } from '../secret-protection/lifetime';
 import { createWindowsClosureWitness } from '../supervision/windows-closure';
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { runSecretProtectionConformance } from '@canopy/core-runtime/platform/testing';
+import { createSecureFileServices } from '../secure-files';
+import {
+  createKeyFileSecretProtection,
+  serverKeyFileFolder,
+} from '../secret-protection/key-file';
+import {
+  createSecretProtectionOwner,
+  type NativeSecretProtectionOwner,
+} from '../secret-protection/owner';
+import {
+  readSecretProtectionSelection,
+  secretProtectionSelectionPath,
+  writeSecretProtectionSelection,
+} from '../secret-protection/selection';
+import {
+  hasServerSecretProtection,
+  serverSecretProtectionSandboxDeniedReadPaths,
+} from '../secret-protection/server';
 
 const namespace = {
   service: 'canopy.stable.vault',
@@ -1366,3 +1402,488 @@ it('refuses local native closure after cross-context use, even without a Windows
   expect(await drainOutside()).toBe(false);
   expect(witness.accepts(witness.finalize())).toBe(false);
 });
+
+// CAN-10781: the server key-file backend, its install-time selection and
+// owner composition. Desktop composition is unchanged; the key file itself
+// is POSIX only.
+function nativeOwnerSeam(): {
+  native: jest.Mock<NativeSecretProtectionOwner, [unknown]>;
+  owner: NativeSecretProtectionOwner;
+  drain: jest.Mock<Promise<boolean>, [AbortSignal]>;
+} {
+  const drain = jest.fn<Promise<boolean>, [AbortSignal]>(() =>
+    Promise.resolve(true),
+  );
+  const owner: NativeSecretProtectionOwner = {
+    services: Promise.resolve(null),
+    failure: Promise.resolve(null),
+    closeAdmission: jest.fn(),
+    drain,
+  };
+  return {
+    native: jest.fn<NativeSecretProtectionOwner, [unknown]>(() => owner),
+    owner,
+    drain,
+  };
+}
+
+const serverIdentity = {
+  brandId: 'canopy',
+  build: 'stable' as const,
+  authorityId: namespace.authorityId,
+  canonicalDataRoot: '/data',
+  supervision: { inspectProcess: jest.fn() },
+};
+
+describe('server key file: selection and desktop composition', () => {
+  const neverUsed = {
+    permissions: jest.fn(),
+    syncDirectory: jest.fn(),
+  };
+
+  test.each(['darwin', 'win32'])(
+    '%s is exactly the native owner, reads nothing, and never writes a selection',
+    async (os) => {
+      expect(hasServerSecretProtection(os)).toBe(false);
+      const { native, owner } = nativeOwnerSeam();
+      const options = {
+        ...serverIdentity,
+        os,
+        secureFiles: neverUsed,
+        secureDataRoot: '/no/such/secure',
+      };
+      expect(createSecretProtectionOwner(options, { native })).toBe(owner);
+      const { secureDataRoot, ...expected } = options;
+      expect(secureDataRoot).toBe('/no/such/secure');
+      expect(native).toHaveBeenCalledWith(expected);
+      expect(
+        await readSecretProtectionSelection({
+          os,
+          secureDataRoot: '/no/such/secure',
+          secureFiles: neverUsed,
+        }),
+      ).toEqual({ kind: 'default' });
+      for (const choice of ['native', 'server_file'] as const)
+        expect(
+          await writeSecretProtectionSelection({
+            os,
+            secureDataRoot: '/no/such/secure',
+            secureFiles: neverUsed,
+            choice,
+          }),
+        ).toEqual({ kind: 'unsupported' });
+      expect(neverUsed.permissions).not.toHaveBeenCalled();
+      expect(neverUsed.syncDirectory).not.toHaveBeenCalled();
+      const secureRoot = jest.fn(() => '/no/such/secure');
+      expect(
+        serverSecretProtectionSandboxDeniedReadPaths({
+          os,
+          secureDataRoot: secureRoot,
+        }),
+      ).toEqual([]);
+      expect(secureRoot).not.toHaveBeenCalled();
+    },
+  );
+});
+
+if (process.platform !== 'win32')
+  describe('server key file: POSIX storage', () => {
+    let root = '';
+    let secure = '';
+    const files = (
+      options: Parameters<typeof createSecureFileServices>[1] = {},
+    ): ReturnType<typeof createSecureFileServices> =>
+      createSecureFileServices('linux', options);
+    const keyFile = (
+      overrides: Partial<
+        Parameters<typeof createKeyFileSecretProtection>[0]
+      > = {},
+    ): PlatformSecretProtectionServices =>
+      createKeyFileSecretProtection({
+        secureDataRoot: secure,
+        namespace,
+        secureFiles: files(),
+        ...overrides,
+      });
+    const keyPath = (): string =>
+      join(serverKeyFileFolder(secure), `${slot.name}.key`);
+    const kek = new Uint8Array(32).fill(7);
+    const blocked = { kind: 'blocked', reason: 'unavailable' };
+
+    beforeEach(async () => {
+      root = await realpath(await mkdtemp(join(tmpdir(), 'can10781-')));
+      secure = join(root, 'secure-storage');
+      await mkdir(secure, { mode: 0o700 });
+    });
+    afterEach(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+
+    runSecretProtectionConformance(
+      { describe, it: (name, body) => test(name, body, 30_000) },
+      () => ({ port: keyFile(), prompts: (): number => 0 }),
+      { withFaults: false, slotPrefix: 'server-file' },
+    );
+
+    test('creates a 0700 folder and a 0600 file under a narrow umask, bound to its namespace', async () => {
+      const umask = process.umask(0o277);
+      try {
+        expect(
+          await keyFile().writeKeySlot(slot, kek, {
+            ...call(),
+            mode: 'create',
+          }),
+        ).toEqual({ kind: 'written' });
+      } finally {
+        process.umask(umask);
+      }
+      expect((await stat(serverKeyFileFolder(secure))).mode & 0o7777).toBe(
+        0o700,
+      );
+      expect((await stat(keyPath())).mode & 0o7777).toBe(0o600);
+      expect(await keyFile().readKeySlot(slot, call())).toEqual({
+        kind: 'present',
+        material: kek,
+      });
+      for (const other of [
+        { ...namespace, authorityId: 'b'.repeat(64) },
+        { ...namespace, service: 'canopy.dev.vault' },
+      ])
+        expect(
+          await keyFile({ namespace: other }).readKeySlot(slot, call()),
+        ).toEqual({ kind: 'corrupt' });
+    });
+
+    test('malformed files read corrupt, never present or absent', async () => {
+      await keyFile().writeKeySlot(slot, kek, { ...call(), mode: 'create' });
+      const good = await readFile(keyPath());
+      const flipped = Buffer.from(good);
+      flipped[60] = 255 - (flipped[60] ?? 0);
+      for (const bytes of [
+        good.subarray(0, good.byteLength - 1),
+        flipped,
+        Buffer.alloc(0),
+        Buffer.alloc(4096, 1),
+      ]) {
+        await rm(keyPath());
+        await writeFile(keyPath(), bytes, { mode: 0o600 });
+        expect(await keyFile().readKeySlot(slot, call())).toEqual({
+          kind: 'corrupt',
+        });
+      }
+    });
+
+    test('refuses a broad folder or file, links and a foreign owner without repair', async () => {
+      await keyFile().writeKeySlot(slot, kek, { ...call(), mode: 'create' });
+      const folder = serverKeyFileFolder(secure);
+      await chmod(keyPath(), 0o644);
+      expect(await keyFile().readKeySlot(slot, call())).toEqual(blocked);
+      expect((await stat(keyPath())).mode & 0o777).toBe(0o644);
+      // Unreadable to its owner: a wrong mode, not a backend denial.
+      await chmod(keyPath(), 0o000);
+      expect(await keyFile().readKeySlot(slot, call())).toEqual(blocked);
+      await chmod(keyPath(), 0o600);
+      await chmod(folder, 0o755);
+      expect(await keyFile().readKeySlot(slot, call())).toEqual(blocked);
+      expect(await keyFile().status(call())).toEqual({
+        state: 'unavailable',
+        reason: 'backend_failed',
+      });
+      expect((await stat(folder)).mode & 0o777).toBe(0o755);
+      await chmod(folder, 0o700);
+      await link(keyPath(), join(root, 'second'));
+      expect(await keyFile().readKeySlot(slot, call())).toEqual(blocked);
+      await rm(join(root, 'second'));
+      // A foreign owner on the file alone: the folder check must pass.
+      const real = files();
+      const foreign = files({ getuid: () => (process.getuid?.() ?? 0) + 1 });
+      const checked: [string, string][] = [];
+      const ownedFolder = {
+        ...real,
+        permissions: async (
+          request: Parameters<typeof real.permissions>[0],
+        ): ReturnType<typeof real.permissions> => {
+          const result = await (
+            request.kind === 'file' ? foreign : real
+          ).permissions(request);
+          checked.push([request.kind, result.state]);
+          return result;
+        },
+      };
+      expect(
+        await keyFile({ secureFiles: ownedFolder }).readKeySlot(slot, call()),
+      ).toEqual(blocked);
+      expect(checked).toEqual([
+        ['directory', 'private'],
+        ['file', expect.not.stringMatching(/^private$/)],
+      ]);
+      const planted = join(root, 'planted.key');
+      await writeFile(planted, await readFile(keyPath()), { mode: 0o600 });
+      await rm(keyPath());
+      await symlink(planted, keyPath());
+      expect(await keyFile().readKeySlot(slot, call())).toEqual(blocked);
+    });
+
+    test('a failure after the exclusive create removes the file and reports failed', async () => {
+      const real = files();
+      let syncs = 0;
+      const secureFiles = {
+        permissions: (
+          request: Parameters<typeof real.permissions>[0],
+        ): ReturnType<typeof real.permissions> => real.permissions(request),
+        syncDirectory: async (
+          target: string,
+        ): ReturnType<typeof real.syncDirectory> => {
+          // The first sync publishes the new folder, the second the key.
+          if (++syncs === 2) throw new Error('sync failed');
+          return real.syncDirectory(target);
+        },
+      };
+      expect(
+        await keyFile({ secureFiles }).writeKeySlot(slot, kek, {
+          ...call(),
+          mode: 'create',
+        }),
+      ).toEqual({ kind: 'failed' });
+      expect(await readdir(serverKeyFileFolder(secure))).toEqual([]);
+      // The retry finds the folder; it still syncs its entry, then the key.
+      const synced: string[] = [];
+      const recording = {
+        ...real,
+        syncDirectory: (
+          target: string,
+        ): ReturnType<typeof real.syncDirectory> => {
+          synced.push(target);
+          return real.syncDirectory(target);
+        },
+      };
+      expect(
+        await keyFile({ secureFiles: recording }).writeKeySlot(slot, kek, {
+          ...call(),
+          mode: 'create',
+        }),
+      ).toEqual({ kind: 'written' });
+      expect(synced).toEqual([secure, serverKeyFileFolder(secure)]);
+    });
+
+    test('a key left behind by a failed sync never reads present on that port', async () => {
+      const real = files();
+      const aside = join(serverKeyFileFolder(secure), 'aside');
+      let syncs = 0;
+      const secureFiles = {
+        permissions: (
+          request: Parameters<typeof real.permissions>[0],
+        ): ReturnType<typeof real.permissions> => real.permissions(request),
+        syncDirectory: async (
+          target: string,
+        ): ReturnType<typeof real.syncDirectory> => {
+          syncs += 1;
+          if (syncs === 2) {
+            // The key's sync fails; a folder in its place fails the unlink,
+            // even as root.
+            await rename(keyPath(), aside);
+            await mkdir(keyPath());
+            throw new Error('sync failed');
+          }
+          if (syncs === 3) {
+            await rm(keyPath(), { recursive: true });
+            await rename(aside, keyPath());
+          }
+          return real.syncDirectory(target);
+        },
+      };
+      const port = keyFile({ secureFiles });
+      expect(
+        await port.writeKeySlot(slot, kek, { ...call(), mode: 'create' }),
+      ).toEqual({ kind: 'uncertain' });
+      // store-init's confirm read: blocked, so no header is committed.
+      expect(await port.readKeySlot(slot, call())).toEqual(blocked);
+      expect(await port.readKeySlot(slot, call())).toEqual(blocked);
+      // A new process reads whatever survived.
+      expect(await keyFile().readKeySlot(slot, call())).toEqual({
+        kind: 'present',
+        material: kek,
+      });
+      expect(
+        await port.writeKeySlot(slot, kek, { ...call(), mode: 'replace' }),
+      ).toEqual({ kind: 'written' });
+      expect(await port.readKeySlot(slot, call())).toEqual({
+        kind: 'present',
+        material: kek,
+      });
+    });
+
+    test('without an authority it touches no file', async () => {
+      const port = keyFile({ namespace: undefined });
+      expect(await port.status(call())).toEqual({
+        state: 'unavailable',
+        reason: 'authority_unavailable',
+      });
+      expect(await port.readKeySlot(slot, call())).toEqual(blocked);
+      expect(
+        await port.writeKeySlot(slot, kek, { ...call(), mode: 'create' }),
+      ).toEqual(blocked);
+      await expect(lstat(serverKeyFileFolder(secure))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    });
+
+    test('the selection is write-once, published whole, and anything unexpected is invalid', async () => {
+      const options = {
+        os: 'linux',
+        secureDataRoot: secure,
+        secureFiles: files(),
+      };
+      const path = secretProtectionSelectionPath(secure);
+      const write = (
+        choice: 'native' | 'server_file' = 'server_file',
+        secureFiles = options.secureFiles,
+      ): ReturnType<typeof writeSecretProtectionSelection> =>
+        writeSecretProtectionSelection({ ...options, secureFiles, choice });
+      const plant = async (content: string): Promise<void> => {
+        await writeFile(path, content, { mode: 0o600 });
+        await chmod(path, 0o600);
+      };
+      expect(await readSecretProtectionSelection(options)).toEqual({
+        kind: 'default',
+      });
+      // A selection this build does not know, perhaps a newer build's, is
+      // never replaced.
+      for (const content of [
+        '[]',
+        '{"version":1,"protection":"server_tpm2"}',
+        '{"version":2,"protection":"server_file"}',
+        '{"version":1,"protection":"server_file","extra":1}',
+      ]) {
+        await plant(content);
+        expect(await readSecretProtectionSelection(options)).toEqual({
+          kind: 'invalid',
+        });
+        expect(await write()).toEqual({ kind: 'conflict' });
+        expect(await readFile(path, 'utf8')).toBe(content);
+        await rm(path);
+      }
+      // A file an interrupted write cut short still reads invalid (the
+      // daemon fails closed), and a retry of the install replaces it. A
+      // crashed attempt's temporary file does not block it either.
+      const stray = join(secure, '.vault-protection.json.0123456789abcdef.tmp');
+      await writeFile(stray, '{"ver', { mode: 0o600 });
+      for (const content of [
+        '',
+        '{',
+        '{"version":1,"protection":"serv',
+        '\0\0',
+      ]) {
+        await plant(content);
+        expect(await readSecretProtectionSelection(options)).toEqual({
+          kind: 'invalid',
+        });
+        expect(await write()).toEqual({ kind: 'written' });
+        expect(await readSecretProtectionSelection(options)).toEqual({
+          kind: 'selected',
+          choice: 'server_file',
+        });
+        await rm(path);
+      }
+      // A publish whose folder sync fails rejects. A retry finds the renamed
+      // file and answers unchanged only once both folders are synced.
+      const real = files();
+      let fail = true;
+      const synced: string[] = [];
+      const failing = {
+        ...real,
+        syncDirectory: async (
+          directory: string,
+        ): ReturnType<typeof real.syncDirectory> => {
+          synced.push(directory);
+          if (fail && directory === secure) throw new Error('EIO');
+          return real.syncDirectory(directory);
+        },
+      };
+      await expect(write('server_file', failing)).rejects.toThrow();
+      expect(await readFile(path, 'utf8')).toContain('server_file');
+      synced.length = 0;
+      await expect(write('server_file', failing)).rejects.toThrow();
+      expect(synced).toEqual([dirname(secure), secure]);
+      fail = false;
+      synced.length = 0;
+      expect(await write('server_file', failing)).toEqual({
+        kind: 'unchanged',
+      });
+      expect(synced).toEqual([dirname(secure), secure]);
+      await rm(path);
+
+      expect(await write()).toEqual({ kind: 'written' });
+      expect((await stat(path)).mode & 0o7777).toBe(0o600);
+      expect((await stat(path)).nlink).toBe(1);
+      expect(await write()).toEqual({ kind: 'unchanged' });
+      expect(await write('native')).toEqual({ kind: 'conflict' });
+      expect(
+        (await readdir(secure)).filter(
+          (name) =>
+            name.startsWith('.vault-protection.json.') &&
+            name !== basename(stray),
+        ),
+      ).toEqual([]);
+      // Not private or linked twice: refused, and never replaced.
+      await chmod(path, 0o644);
+      expect(await readSecretProtectionSelection(options)).toEqual({
+        kind: 'invalid',
+      });
+      expect(await write()).toEqual({ kind: 'conflict' });
+      await chmod(path, 0o600);
+      await rm(path);
+      await plant('{');
+      await link(path, join(root, 'second-link'));
+      expect(await write()).toEqual({ kind: 'conflict' });
+      expect(await readFile(path, 'utf8')).toBe('{');
+    });
+
+    test('Linux composes the identical native call without a selection, and the key file with one', async () => {
+      expect(hasServerSecretProtection('linux')).toBe(true);
+      const { native, drain } = nativeOwnerSeam();
+      const options = {
+        ...serverIdentity,
+        os: 'linux',
+        secureFiles: files(),
+        secureDataRoot: secure,
+      };
+      const desktop = createSecretProtectionOwner(options, { native });
+      expect(await desktop.services).toBeNull();
+      const { secureDataRoot, ...expected } = options;
+      expect(secureDataRoot).toBe(secure);
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(native.mock.calls[0]?.[0]).toEqual(expected);
+      expect(await desktop.drain(new AbortController().signal)).toBe(true);
+      expect(drain).toHaveBeenCalledTimes(1);
+
+      await writeSecretProtectionSelection({
+        os: 'linux',
+        secureDataRoot: secure,
+        secureFiles: files(),
+        choice: 'server_file',
+      });
+      const server = createSecretProtectionOwner(options, { native });
+      const services = await server.services;
+      expect(await server.failure).toBeNull();
+      expect(services?.backend).toBe('server_file');
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(await server.drain(new AbortController().signal)).toBe(true);
+      await expect(services?.status(call())).rejects.toThrow();
+
+      await rm(secretProtectionSelectionPath(secure));
+      await writeFile(secretProtectionSelectionPath(secure), '[]', {
+        mode: 0o600,
+      });
+      const invalid = createSecretProtectionOwner(options, { native });
+      expect(await invalid.services).toBeNull();
+      expect(await invalid.failure).toBe('owner_failed');
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(
+        serverSecretProtectionSandboxDeniedReadPaths({
+          os: 'linux',
+          secureDataRoot: () => secure,
+        }),
+      ).toEqual([serverKeyFileFolder(secure)]);
+    });
+  });

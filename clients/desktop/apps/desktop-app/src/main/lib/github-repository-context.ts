@@ -1,7 +1,5 @@
-import { getRemoteUrl, getRemoteUrlStrict, isGitRepo } from './git';
+import { getRemoteUrl, isGitRepo } from './git';
 import { getWorktreeDir } from './paths';
-import { readWorkspaceConfigDetailed } from './workspace-persistence';
-import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/workspace-manifest-repository';
 import { isCoworkWorkspace } from './workspace-registry';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 
@@ -70,27 +68,4 @@ export async function resolveGitHubRepositoryCandidates(options: {
   return Array.from(
     new Set(repositories.filter((entry): entry is string => entry !== null)),
   ).sort();
-}
-
-/**
- * The one GitHub repository a bare `#N` in this worktree's transcript may
- * name, or `null`. Strict where {@link resolveGitHubRepositoryCandidates} is
- * best-effort: only a single-repository workspace qualifies, so a partial
- * scan of a multi-repository worktree can never look unambiguous, and a read
- * failure throws instead of shrinking the answer.
- */
-export async function resolveUnambiguousGitHubRepository(options: {
-  projectId: string;
-  worktreeId: string;
-}): Promise<string | null> {
-  if (isCoworkWorkspace(options.projectId)) return null;
-  const read = await readWorkspaceConfigDetailed(options.projectId);
-  if (read.authority === 'absent') return null;
-  if (read.authority !== 'ok')
-    throw new WorkspaceConfigUnreadableError(read.unserved, 'read');
-  if (read.config.type !== 'single-repo') return null;
-  const remote = await getRemoteUrlStrict(
-    getWorktreeDir(options.projectId, options.worktreeId),
-  );
-  return remote ? repositoryFromRemote(remote) : null;
 }

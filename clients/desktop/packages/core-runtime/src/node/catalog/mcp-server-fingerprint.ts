@@ -2,6 +2,7 @@
 export {
   computeMcpAccountConnectionRevision,
   computeMcpToolsSourceFingerprint,
+  withoutLegacyMcpToolsCacheEntries,
   type ComputeMcpToolsSourceFingerprintInput,
   type FindMcpAccountConnection,
   type McpAccountConnectionLookupTarget,

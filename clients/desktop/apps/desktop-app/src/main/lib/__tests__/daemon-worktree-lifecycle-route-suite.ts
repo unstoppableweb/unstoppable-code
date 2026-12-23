@@ -1612,6 +1612,34 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         worktrees: [],
       });
 
+      // CAN-6995: the compiled rows hand chats to core-daemon, so the
+      // cancelling archive's chat queue half needs main's registry to name
+      // this workspace's type, and its chat fence and wipe go to the daemon.
+      // No daemon runs here, so the route names it and the stub daemon
+      // answers, as worktree-creation.integration.test.ts's own suite does.
+      const { registerWorkspaceTypes } = await import('../workspace-registry');
+      const { createChatScopeDeletion, setChatScopeDeletionForTests } =
+        await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
+      const { createChatScopeRoute } =
+        await import('../../canopy-runtime/daemon-chat-scope-route');
+      const { stubDaemonChatScopeWrite } =
+        await import('../../__tests__/helpers/chat-state-service-fixture');
+      registerWorkspaceTypes(new Map([[workspaceId, 'single-repo']]));
+      setChatScopeDeletionForTests(
+        createChatScopeDeletion({
+          route: () =>
+            createChatScopeRoute({
+              route: () => 'daemon',
+              workspaceType: (id) =>
+                id === workspaceId ? 'single-repo' : null,
+              registryComplete: () => true,
+              hasCodeReviewRow: () => false,
+              daemon: stubDaemonChatScopeWrite,
+            }),
+          revokeScopeSecrets: () => Promise.resolve(),
+        }),
+      );
+
       const uninstallRowSource = installDesktopWorktreeRowSource();
       const runtime = createDesktopRuntime();
       // Register a LATCHED route (reachable: () => false) to prove deferGitSetup
@@ -1791,6 +1819,8 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         unregister();
         await runtime.shutdown().catch(() => undefined);
         uninstallRowSource();
+        setChatScopeDeletionForTests();
+        registerWorkspaceTypes(new Map());
         await closeStoreSide().catch(() => undefined);
         __setDesktopW5FileStoreForTests(undefined);
         await w5Host.shutdown().catch(() => undefined);

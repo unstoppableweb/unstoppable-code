@@ -90,19 +90,25 @@ claudePorts.setClaudeRuntimeTestResolver(() => {
   return createClaudeRuntime();
 });
 
-let cachedProviderHostPorts:
-  | ReturnType<typeof DesktopProvidersHost.createDesktopAgentProviderHostPorts>
-  | undefined;
+type ProviderHostFactory =
+  typeof DesktopProvidersHost.createDesktopAgentProviderHostPorts;
 
-function desktopProviderHostPorts(): ReturnType<
-  typeof DesktopProvidersHost.createDesktopAgentProviderHostPorts
-> {
-  if (!cachedProviderHostPorts) {
-    const { createDesktopAgentProviderHostPorts } =
-      require('../main/agent-host-adapters/desktop-agent-providers-host') as typeof DesktopProvidersHost;
-    cachedProviderHostPorts = createDesktopAgentProviderHostPorts();
+// Jest's lazy resolvers outlive isolated registries. Cache the ports only as
+// long as the factory from their own registry is reachable.
+const providerHostPorts = new WeakMap<
+  ProviderHostFactory,
+  ReturnType<ProviderHostFactory>
+>();
+
+function desktopProviderHostPorts(): ReturnType<ProviderHostFactory> {
+  const { createDesktopAgentProviderHostPorts } =
+    require('../main/agent-host-adapters/desktop-agent-providers-host') as typeof DesktopProvidersHost;
+  let ports = providerHostPorts.get(createDesktopAgentProviderHostPorts);
+  if (!ports) {
+    ports = createDesktopAgentProviderHostPorts();
+    providerHostPorts.set(createDesktopAgentProviderHostPorts, ports);
   }
-  return cachedProviderHostPorts;
+  return ports;
 }
 
 const antigravityPort = jest.requireActual<typeof AntigravityPort>(

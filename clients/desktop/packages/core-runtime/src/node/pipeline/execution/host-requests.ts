@@ -115,9 +115,11 @@ export interface PipelineOwnerSettlement {
    * A detached run pauses instead of turning a refreshed policy denial into
    * an error. `ai-credits` marks a daemon decline for lack of AI Credits
    * consent (CAN-7730): a connected app routes the step, otherwise the run
-   * checkpoints for AI Credits.
+   * checkpoints for AI Credits. `gateway` marks a daemon AI gateway route
+   * that refused (CAN-10602): likewise, a connected app routes the step,
+   * otherwise the run checkpoints on its gateway.
    */
-  readonly checkpoint?: 'policy' | 'ai-credits';
+  readonly checkpoint?: 'policy' | 'ai-credits' | 'gateway';
 }
 
 /** A host step's answer and its host-local values (CAN-5771). */

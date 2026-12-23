@@ -648,6 +648,12 @@ export interface PlatformExecutionOutcome {
   readonly output: 'complete' | 'discarded';
 }
 
+/** The root's own end, apart from the delivery of its output. */
+export type PlatformExecutionRootExit = Pick<
+  PlatformExecutionOutcome,
+  'kind' | 'code' | 'signal'
+>;
+
 export interface PlatformExecutionRequest {
   /** Fully qualified for the host; never resolved through PATH. */
   readonly executable: string;
@@ -684,6 +690,14 @@ export interface PlatformExecutionProcess {
    * discard of every output stream. Never rejects.
    */
   readonly outcome: Promise<PlatformExecutionOutcome>;
+  /**
+   * Resolves exactly once, when the root's exit is observed, even while
+   * survivors still hold its output; or, when the outcome settles without
+   * one (`lost`), with the outcome's. Never rejects, and never after the
+   * outcome. Once it resolves, `pid` may name another process. Optional:
+   * a host that cannot observe the root apart from its output omits it.
+   */
+  readonly exited?: Promise<PlatformExecutionRootExit>;
   /**
    * Discards output and stops every tree member, survivors of an exited root
    * included. `graceful` sends TERM first on POSIX; Windows always forces.

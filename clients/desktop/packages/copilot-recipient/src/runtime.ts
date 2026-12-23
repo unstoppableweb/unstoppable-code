@@ -25,6 +25,11 @@ import { CopilotRecipientFailure } from './failure';
 export interface CopilotProcess {
   /** Undefined until the child has started. */
   readonly pid: number | undefined;
+  /**
+   * Settles once the start does, with `pid` set if the child started. A
+   * spawner that sets `pid` later supplies it, so ownership is probed then.
+   */
+  readonly spawned?: Promise<void>;
   /** Null when the request ignored stdin. */
   readonly stdin: Writable | null;
   readonly stdout: Readable;
@@ -200,7 +205,8 @@ export async function startCopilotRuntime(
   // Once the CLI has exited its pid may be reused; survivors are reaped by identity.
   const stopChild = (): Promise<void> =>
     childIsRunning() ? child.stop() : Promise.resolve();
-  const observeDescendants = (): Promise<void> => {
+  /** `confirm: false` records the tree without confirming the root's receipt. */
+  const observeDescendants = (confirm = true): Promise<void> => {
     if (observation) return observation;
     if (!child.pid || !childIsRunning()) return Promise.resolve();
     observation = snapshotCopilotDescendants(child.pid, !!receipt)
@@ -223,7 +229,7 @@ export async function startCopilotRuntime(
           }
           try {
             await receipt?.save(Array.from(observedDescendants.values()));
-            if (descendants.some((row) => row.pid === child.pid))
+            if (confirm && descendants.some((row) => row.pid === child.pid))
               receiptConfirmed = true;
           } catch (error) {
             ownershipLimitReached = true;
@@ -373,9 +379,16 @@ export async function startCopilotRuntime(
       if (options.signal.aborted) onAbort();
       if (childErrored || childClosed) onExit();
     });
+    // Receipt the CLI as soon as its pid is known: a host killed during port
+    // discovery or the handshake leaves the next boot something to reap.
+    // Only the probe after the handshake confirms it, so a root that exited
+    // while a survivor answered for it still fails startup, as before.
+    const firstObservation = child.spawned
+      ? child.spawned.then(() => observeDescendants(false))
+      : observeDescendants();
     const [port] = await Promise.all([
       portReady,
-      observeDescendants().catch((error: unknown) => {
+      firstObservation.catch((error: unknown) => {
         if (ownershipLost()) throw error;
       }),
     ]);

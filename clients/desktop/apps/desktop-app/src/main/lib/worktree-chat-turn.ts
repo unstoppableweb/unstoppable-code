@@ -2759,9 +2759,10 @@ async function dispatchHeldWorktreeChatTurn<
       // A provider may flush the final assistant/tool event just after its
       // root terminal event. Offer only an explicitly tagged event for the
       // same turn to canonical state: ChatStateService accepts it when that
-      // turn is in `empty_completion` recovery and rejects it for every other
-      // settled runtime. This keeps the canonical verdict authoritative while
-      // allowing genuinely late output to repair an empty turn.
+      // turn is in `empty_completion` recovery, or ended silently after
+      // background input started it (CAN-10314), and rejects it for every
+      // other settled runtime. This keeps the canonical verdict authoritative
+      // while allowing genuinely late output to repair an empty turn.
       const canReconcileSettledTurn =
         turnSettled &&
         eventTurnUserMessageId === expectedTurnUserMessageId &&

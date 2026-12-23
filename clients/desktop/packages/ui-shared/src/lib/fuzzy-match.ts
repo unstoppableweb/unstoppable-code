@@ -2,7 +2,9 @@
  * Fuzzy subsequence matching for search fields: every query character must
  * appear in order. Consecutive runs, segment starts (after `/`, `.`, `-` and
  * `_`), prefixes and exact matches score higher; longer targets score lower.
- * Shared by the desktop file search and both hosts' search palette.
+ * Used by both hosts' search palette. The desktop file search scores with a
+ * copy over pre-lowercased names (`scoreMatch` in the desktop renderer's
+ * `lib/fuzzySearch.ts`); change the two together.
  */
 
 export interface FuzzyMatch {

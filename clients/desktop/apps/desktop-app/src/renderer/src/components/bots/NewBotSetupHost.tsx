@@ -54,7 +54,6 @@ import type {
 } from '@canopy/protocol/bots/bot-templates';
 import type { BotJobSuggestion } from '@canopy/protocol/bots/job-suggestion';
 import {
-  BOT_DESCRIPTION_MAX_LENGTH,
   botProposalSetUpCreateKey,
   type BotRecord,
 } from '@canopy/protocol/canopy-core/core';
@@ -122,6 +121,7 @@ import {
   createNewBotDraftSandbox,
   NEW_BOT_DRAFT_PROJECT_ID,
 } from './newBotDraftSandbox';
+import { fullJob, jobDescription, oneLine } from './newBotJobText';
 import { NewBotStartSteps } from './NewBotStartSteps';
 import { useNewBotIdentity } from './useNewBotIdentity';
 
@@ -135,14 +135,6 @@ const NO_PENDING_QUESTIONS: PendingQuestion[] = [];
 interface CreateAttempt {
   readonly draft: NewBotDraft;
   readonly request: BotsNewBotRequest;
-}
-
-/** A typed job as the Bot's one-line description. */
-function jobDescription(text: string): string {
-  const line = text.replace(/\s+/g, ' ').trim();
-  return line.length > BOT_DESCRIPTION_MAX_LENGTH
-    ? `${line.slice(0, BOT_DESCRIPTION_MAX_LENGTH - 1).trimEnd()}…`
-    : line;
 }
 
 function lowerFirst(text: string): string {
@@ -976,7 +968,7 @@ function NewBotSetupPage({
                 'assistant',
                 NEW_BOT_SETUP_COPY.done(
                   shownName,
-                  lowerFirst(shownJob ?? setup.answer ?? ''),
+                  lowerFirst(oneLine(fullJob(shownJob, setup.answer))),
                 ),
                 3,
               )
@@ -989,7 +981,7 @@ function NewBotSetupPage({
           botId={setup.botId}
           bot={createdBot}
           botName={shownName}
-          job={shownJob ?? setup.answer ?? ''}
+          job={fullJob(shownJob, setup.answer)}
           renderLine={(id, text, at): JSX.Element =>
             message(id, 'assistant', text, at)
           }

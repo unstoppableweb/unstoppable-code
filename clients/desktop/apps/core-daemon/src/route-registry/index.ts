@@ -15,6 +15,7 @@ import { MODELS_ROUTE_REGISTRY } from './models';
 import { OBSERVABILITY_ROUTE_REGISTRY } from './observability';
 import { PIPELINES_ROUTE_REGISTRY } from './pipelines';
 import { PLAN_ROUTE_REGISTRY } from './plan';
+import { REMOTE_CONTROL_ROUTE_REGISTRY } from './remote-control';
 import { REVIEW_ROUTE_REGISTRY } from './review';
 import { RUNTIME_ROUTE_REGISTRY } from './runtime';
 import type { DaemonRouteRegistryDomain } from './types';
@@ -38,6 +39,7 @@ const DAEMON_ROUTE_REGISTRY_DOMAINS: readonly DaemonRouteRegistryDomain[] = [
   OBSERVABILITY_ROUTE_REGISTRY,
   PIPELINES_ROUTE_REGISTRY,
   PLAN_ROUTE_REGISTRY,
+  REMOTE_CONTROL_ROUTE_REGISTRY,
   REVIEW_ROUTE_REGISTRY,
   RUNTIME_ROUTE_REGISTRY,
   WORKSPACE_ROUTE_REGISTRY,

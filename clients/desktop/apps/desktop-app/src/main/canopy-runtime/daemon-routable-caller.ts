@@ -158,6 +158,24 @@ export function isDaemonRoutableChatWriteCaller(
 }
 
 /**
+ * CAN-9908: whether `caller` is exactly the `desktop-main:<feature>` caller
+ * main mints for one of its own chat sends (a usage-limit Resume, a watcher
+ * delivery, a delegate's request), on this computer, with no remote device.
+ */
+export function isMainFeatureChatCaller(
+  caller: CanopyCallerDescriptor | undefined,
+  feature: string,
+): caller is CanopyCallerDescriptor {
+  return (
+    caller !== undefined &&
+    isLocalDesktopShape(caller) &&
+    caller.principalId === 'local-desktop-user' &&
+    caller.clientInstanceId ===
+      `${MAIN_FEATURE_CLIENT_INSTANCE_PREFIX}${feature}`
+  );
+}
+
+/**
  * CAN-9199 CQ-2a: who may take a daemon chat read route: a chat writer, or a
  * reader of this computer (Portal or a read-only profile), always on a
  * read-only session. A remote device (Remote Control bridge or paired

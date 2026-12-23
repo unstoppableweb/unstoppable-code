@@ -4686,6 +4686,11 @@ async function readTurnReplyText(
   chatId: string,
   userMessageId: string | null,
 ): Promise<string | null> {
+  // The reply goes into the watching chat, so a loss in this chat's scope
+  // must reach every chat (CAN-10777). Recorded before it is read.
+  const { noteContentShared } =
+    await import('../agent-secrets/content-lineage');
+  await noteContentShared({ projectId, worktreeId, chatId });
   const { getChatStateService } =
     await import('../services/chat-state-service');
   const turn = await getChatStateService().turnReplyMessages({
@@ -8400,6 +8405,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             wait.phase('enrichment');
             if (!access.context)
               throw new Error('Authorized transcript context unavailable');
+            // The report goes into the watching chat (CAN-10777).
+            const { noteContentShared } =
+              await import('../agent-secrets/content-lineage');
+            await noteContentShared({
+              projectId: access.context.scope.workspaceId,
+              worktreeId: access.context.scope.worktreeId,
+              chatId: access.context.scope.chatId,
+            });
             const reader = new TranscriptReader(access.context);
             const page = await reader.readPage({
               view: 'turns',
@@ -15454,7 +15467,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<boolean> {
     try {
       if (watcher.destination.delegationId) {
-        const records = await new FileDelegationStorage(
+        const record = await new FileDelegationStorage(
           join(
             getWorktreeDataDir(
               watcher.destination.projectId,
@@ -15463,11 +15476,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             'delegation',
             'runs',
           ),
-        ).load();
-        const record = records.find(
-          (entry) =>
-            entry.state.delegationId === watcher.destination.delegationId,
-        );
+        ).loadOne(watcher.destination.delegationId);
         const hash = createHash('sha256')
           .update(watcher.pendingLocalDelivery?.hiddenContextText ?? '')
           .digest('hex');

@@ -10,6 +10,7 @@ import type {
   RuntimeHealthCheck,
   RuntimeModule,
 } from '@canopy/core-runtime';
+
 import {
   CORE_AGENT_SUBAGENT_RUN_KIND,
   CORE_CHAT_TURN_RUN_KIND,
@@ -87,10 +88,23 @@ import {
 import { createDaemonChatSteer } from './chat-host-steer';
 import { DelegationChatRoots } from '@canopy/core-runtime/node/agent/delegation-actor/chat-root';
 import type { DaemonChatResetCheckoutsSeam } from './chat-host-reset';
+import { createMcpRefRewriteModule } from './chat-host-mcp-refs';
 import {
   createDaemonChatBotDecisionModule,
   DAEMON_CHAT_BOT_DECISION_OPERATIONS,
 } from './chat-host-bot-decision';
+import {
+  createDaemonChatIngestModule,
+  DAEMON_CHAT_INGEST_OPERATIONS,
+} from './chat-host-ingest';
+import {
+  createDaemonChatTerminalTranscriptModule,
+  DAEMON_CHAT_TERMINAL_TRANSCRIPT_OPERATIONS,
+} from './chat-host-terminal-transcript';
+import {
+  createDaemonChatClaudeTerminalLaunchModule,
+  DAEMON_CHAT_CLAUDE_TERMINAL_LAUNCH_OPERATIONS,
+} from './chat-host-claude-terminal-launch';
 import {
   createDaemonChatQuestionWaits,
   type DaemonChatQuestionWaitsAdapter,
@@ -104,7 +118,14 @@ import {
 import {
   createDaemonChatMessagingModule,
   DAEMON_CHAT_MESSAGING_OPERATIONS,
+  type DaemonChatInternalSend,
 } from './chat-host-messaging';
+import {
+  createDaemonChatTransientRetries,
+  withDaemonRetryUserSends,
+  type DaemonChatTransientRetryHost,
+  type DaemonChatTransientRetryHostOptions,
+} from './chat-host-transient-retry';
 import {
   createDaemonChatCommandFingerprints,
   createDaemonChatQueueModule,
@@ -188,6 +209,16 @@ export interface DaemonChatHostSeams {
    * until then every run refuses with `worker.agent.runLaunchUnavailable`.
    */
   readonly agentRuns: CreateDaemonAgentRunWorkers;
+  readonly suspendDelegation?: Parameters<
+    typeof createDaemonChatLiveSessions
+  >[0]['suspendDelegation'];
+  readonly approvalRevision?: Parameters<
+    typeof createDaemonChatLiveSessions
+  >[0]['approvalRevision'];
+  /** The mode a live run has now, from the worker that applies it. */
+  readonly liveApprovalMode?: Parameters<
+    typeof createDaemonChatLiveSessions
+  >[0]['liveApprovalMode'];
   /**
    * Where a quit records the chats it interrupted.
    * `DAEMON_CHAT_REPOSITORY_INTERRUPTIONS` records them in the host's own
@@ -249,10 +280,31 @@ export interface DaemonChatHostSeams {
    */
   readonly liveSessions?: DaemonChatLiveSessions;
   /**
-   * Transient-error retries of daemon-hosted turns. Production composes
-   * none: no daemon turn schedules a retry, so the snapshot is empty.
+   * Transient-error retries of daemon-hosted turns. Absent, a host with turn
+   * attempts composes its own scheduler (CAN-9908,
+   * `chat-host-transient-retry.ts`); otherwise the snapshot is empty.
    */
   readonly transientRetry?: DaemonChatTransientRetries;
+  /**
+   * CAN-9908: the person's `autoRetryTransientErrorsChats` preference, as
+   * the composed retries read it before each retry. Absent, none runs.
+   */
+  readonly autoRetryTransientErrors?: () => Promise<boolean>;
+  /**
+   * CAN-9908: subscribes to the daemon session-event hub's admitted retry
+   * signals (its own turns'), which the composed retries ingest.
+   */
+  readonly retrySignals?: (
+    listener: Pick<
+      DaemonChatTransientRetryHost,
+      'ingest' | 'stopForwarded' | 'idle'
+    >,
+  ) => () => void;
+  /** CAN-9908: the composed retries' timers and delays; tests inject them. */
+  readonly transientRetryTiming?: Pick<
+    DaemonChatTransientRetryHostOptions,
+    'clock' | 'policy' | 'newUserMessageId'
+  >;
   /**
    * The worktree checkouts and Git steps a chat reset restores through
    * (CAN-9199 B3-E). The default seams compose none: a reset refuses
@@ -284,6 +336,10 @@ export interface DaemonChatHostSeams {
     readonly ownership: DaemonChatTurnOwnership;
     /** CAN-9909: this host's turn runs, where a handed-off run is steered. */
     readonly getTurns: () => CoreChatTurnRuns | undefined;
+    /** This host's live sessions, which compose over these attempts. */
+    readonly getLiveSessions: () => DaemonChatLiveSessions | undefined;
+    /** Counts and logs a failure the host recovers from; never throws. */
+    readonly onError: (error: unknown, context: string) => void;
   }) => DaemonChatTurnAttempts;
   /**
    * Bot archive states (CAN-9909 8-C D5a, Ruling 09:03 OQ-10): `daemon.ts`
@@ -401,6 +457,10 @@ export const DAEMON_CHAT_HOST_SERVED: readonly string[] = [
   ...DAEMON_CHAT_SCOPE_OPERATIONS,
   ...DAEMON_CHAT_SESSION_OPERATIONS,
   ...DAEMON_CHAT_BOT_DECISION_OPERATIONS,
+  'core.catalog.mcpServer.refs.rewriteScope',
+  ...DAEMON_CHAT_INGEST_OPERATIONS,
+  ...DAEMON_CHAT_TERMINAL_TRANSCRIPT_OPERATIONS,
+  ...DAEMON_CHAT_CLAUDE_TERMINAL_LAUNCH_OPERATIONS,
   ...DAEMON_CHAT_TURN_CANCEL_OPERATIONS,
   ...DAEMON_CHAT_TURN_LAUNCH_OPERATIONS,
   ...DAEMON_CHAT_EVENTS_OPERATIONS,
@@ -452,6 +512,7 @@ function compose(
   execution?: DaemonChatQueueExecutionSeam,
   steer?: DaemonChatQueueServiceOptions['steer'],
   isDelegationDeliveryActive?: DaemonChatQueueServiceOptions['isDelegationDeliveryActive'],
+  retries?: DaemonChatTransientRetryHost,
 ): ComposedChatHost {
   const { operations } = options;
   if (composedOn.has(operations))
@@ -485,6 +546,17 @@ function compose(
     writerPrincipal: 'daemon',
     ownershipRows: options.ownership,
     onCommit: (commit): void => {
+      // Close, archive and delete all remove the live tab. Cancel on the
+      // committed removal, including signals still reading the old chat.
+      if (retries)
+        for (const mutation of commit.record.mutations)
+          if (mutation.type === 'tab.removed')
+            retries.cancel({
+              projectId: commit.projectId,
+              worktreeId: commit.worktreeId,
+              chatId: mutation.tabId,
+              reason: 'tab-removed',
+            });
       void searchRef.current?.indexCommit(commit);
       events.publish(commit);
     },
@@ -573,7 +645,15 @@ function compose(
         queue.service.beginWorktreeDeletion(scope.projectId, worktreeId),
       );
       const deletion = {
-        commit: (): void => deletions.forEach((each) => each.commit()),
+        commit: (): void => {
+          retries?.cancelMatching(
+            (target) =>
+              target.projectId === scope.projectId &&
+              aliases.has(target.worktreeId),
+            'scope-deleted',
+          );
+          deletions.forEach((each) => each.commit());
+        },
         rollback: (): void => deletions.forEach((each) => each.rollback()),
       };
       return {
@@ -646,8 +726,11 @@ function compose(
       onError,
     });
     // CAN-9199 S27a: a fenced scope starts no turn, and a fence's begin
-    // refuses while one of the scope's turns is live.
+    // refuses while one of the scope's turns is live, unless it asks for
+    // the owner-side teardown (CAN-9908: a worktree removal), which
+    // interrupts the scope's live turns through their own control.
     const beginTurn = turns.begin.bind(turns);
+    const engine = turns;
     turns.begin = (request, runOptions): ReturnType<typeof beginTurn> =>
       fences.admitTurn(
         {
@@ -655,6 +738,12 @@ function compose(
           worktreeId: request.params.scope.worktreeId,
         },
         () => beginTurn(request, runOptions),
+        (run) =>
+          engine.control(
+            run.ref.turnRunId,
+            { kind: 'interrupt' },
+            `chat-scope-teardown:${run.ref.turnRunId}`,
+          ),
       );
     runs.current = turns;
     subagents = new CoreSubagentRuns({
@@ -745,6 +834,10 @@ export function composeDaemonChatHost(
   let quit: AgentHostQuitResult | undefined;
   // This process's stopped-turn resume offers; none survive a restart.
   const resumes = new StoppedTurnResumeService();
+  const onError = (error: unknown, context: string): void => {
+    failures += 1;
+    seams.onError?.(error, context);
+  };
   // D3 wiring: only a host that composes its own turn attempts owns turns.
   const ownership =
     seams.turnAttempts || !seams.turnAttemptsFrom
@@ -759,6 +852,8 @@ export function composeDaemonChatHost(
         getRepository: () => (stopped ? undefined : host?.repository),
         ownership,
         getTurns: () => (stopped ? undefined : host?.turns),
+        getLiveSessions: () => (stopped ? undefined : liveSessions),
+        onError,
       }));
   // CAN-9199 L2-1': the live-turn bindings over the host's own attempts.
   const liveRepository = (): ChatStateV2Repository | undefined =>
@@ -768,6 +863,7 @@ export function composeDaemonChatHost(
     withDaemonChatResumeOffers(composedAttempts, {
       getRepository: liveRepository,
       resumes,
+      onError,
     });
   const queueExecution =
     turnAttempts &&
@@ -789,10 +885,6 @@ export function composeDaemonChatHost(
           ownership: options.ownership,
         })
       : seams.interruptions;
-  const onError = (error: unknown, context: string): void => {
-    failures += 1;
-    seams.onError?.(error, context);
-  };
   // CAN-9908 L2-A2a: a queued row steers into the chat's running daemon turn.
   const queueSteer =
     turnAttempts &&
@@ -846,6 +938,9 @@ export function composeDaemonChatHost(
         getRepository: () => (stopped ? undefined : host?.repository),
         getFences: () => getFences(),
         onError,
+        // CAN-9908: a retry state an earlier daemon run left is dropped.
+        clearStaleRetries: (repository, scope) =>
+          retries?.clearStale(repository, scope) ?? Promise.resolve(),
       }),
   });
   const contentReadsModule = createDaemonChatContentReadsModule({
@@ -907,13 +1002,50 @@ export function composeDaemonChatHost(
   };
   // CAN-9909 8-C D5c-L: live sessions over the turn attempt store, only
   // where turn attempts compose; default seams compose neither.
-  const liveSessions =
+  const liveSessions: DaemonChatLiveSessions | undefined =
     seams.liveSessions ??
     (turnAttempts &&
       createDaemonChatLiveSessions({
         attempts: turnAttempts,
+        worker: () => (stopped ? undefined : host?.workers.turns),
+        ...(seams.approvalRevision && {
+          approvalRevision: seams.approvalRevision,
+        }),
+        ...(seams.suspendDelegation && {
+          suspendDelegation: seams.suspendDelegation,
+        }),
+        ...(seams.liveApprovalMode && {
+          liveApprovalMode: seams.liveApprovalMode,
+        }),
         getRepository: () => (stopped ? undefined : host?.repository),
       }));
+  // CAN-9908: the messaging module's daemon-internal send, bound once the
+  // module below composes; the retries send through it.
+  let internalSend: DaemonChatInternalSend | undefined;
+  // CAN-9908: the daemon's own transient-error retries of its turns, only
+  // where turn attempts compose (behind every agent namespace row).
+  const retries: DaemonChatTransientRetryHost | undefined =
+    seams.transientRetry || !turnAttempts
+      ? undefined
+      : createDaemonChatTransientRetries({
+          getRepository: liveRepository,
+          getQueue: () => (stopped ? undefined : host?.queue.service),
+          attempts: turnAttempts,
+          sendInternal: (request) => {
+            if (!internalSend)
+              throw new Error(
+                'The daemon chat messaging module is not composed.',
+              );
+            return internalSend(request);
+          },
+          autoRetry: () =>
+            seams.autoRetryTransientErrors?.() ?? Promise.resolve(false),
+          admit: (scope, run) => admitFoundScope(scope, run),
+          onError,
+          ...seams.transientRetryTiming,
+        });
+  const unsubscribeRetrySignals = retries && seams.retrySignals?.(retries);
+  const transientRetry = seams.transientRetry ?? retries;
   // CAN-9199 S20: chat create and update writes, gated by the same rows.
   // CAN-9199 S27a: admitted through the scope deletion fences.
   const lifecycleModule = createDaemonChatLifecycleModule({
@@ -937,7 +1069,7 @@ export function composeDaemonChatHost(
     ownership: options.ownership,
     getQueue: () => (stopped ? undefined : host?.queue.service),
     ...(liveSessions && { liveSessions }),
-    ...(seams.transientRetry && { transientRetry: seams.transientRetry }),
+    ...(transientRetry && { transientRetry }),
     // CAN-9199 B3-E: core.chat.resetToPoint reads and commits here.
     getRepository: () => (stopped ? undefined : host?.repository),
     ...(seams.resetCheckouts && { resetCheckouts: seams.resetCheckouts }),
@@ -954,12 +1086,52 @@ export function composeDaemonChatHost(
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     admit: admitLiveScope,
   });
+  // CAN-6995 / CAN-9909 Z-ING-a2: Electron main's host turn pauses, admitted
+  // through the scope deletion fences, which refuse them with
+  // core.chat.scope.deleting while one holds the scope.
+  const ingestModule = createDaemonChatIngestModule({
+    dataRoot: options.canonicalDataRoot,
+    ownership: options.ownership,
+    getRepository: () => (stopped ? undefined : host?.repository),
+    ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
+    admit: admitScope,
+  });
+  // CAN-6995 (push 12 item 4c): Claude Code terminal transcript imports, read
+  // and merged here for the desktop peer, admitted through the scope deletion
+  // fences like every other chat write, so a service fence drains and
+  // excludes them.
+  const terminalTranscriptModule = createDaemonChatTerminalTranscriptModule({
+    getRepository: () => (stopped ? undefined : host?.repository),
+    ...(seams.fileRoots && { fileRoots: seams.fileRoots }),
+    admit: admitScope,
+  });
+  // CAN-9905: Claude Code terminal launch read/seed and
+  // settlement commit here, admitted like the session and Bot decision writes.
+  const claudeTerminalLaunchModule = createDaemonChatClaudeTerminalLaunchModule(
+    {
+      dataRoot: options.canonicalDataRoot,
+      ownership: options.ownership,
+      getRepository: () => (stopped ? undefined : host?.repository),
+      ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
+      admit: admitLiveScope,
+    },
+  );
   // CAN-9199 S27a: scope flush and the deletion fence.
   const scopeModule = createDaemonChatScopeModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     getFences,
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
+    // CAN-6995: the workflow Library archive's per-call repository over the
+    // workflow chat root, composed here with the host's own.
+    createWorkflowArchiveRepository: ({ ownershipRows, resolvePaths }) =>
+      new ChatStateV2Repository({
+        writerPrincipal: 'daemon',
+        ownershipRows,
+        enableFormat4: true,
+        format4Promotion: (): boolean => false,
+        resolvePaths,
+      }),
   });
   // CAN-9199 S29a: chat queue cancel and update (edit/move/lock/steer), gated by the same rows.
   // CAN-9199 S27a: admitted through the scope deletion fences, as lifecycle is.
@@ -1022,6 +1194,15 @@ export function composeDaemonChatHost(
     },
     admittedUserMessageIds: (target) =>
       stopped ? undefined : host?.queue.service.admittedUserMessageIds(target),
+    // CAN-9908: a person's send holds the chat's retry while it is admitted
+    // and ends it once accepted.
+    ...(retries && {
+      holdUserSends: (module: RuntimeModule): RuntimeModule =>
+        withDaemonRetryUserSends(module, retries),
+    }),
+    bindInternalSend: (send) => {
+      internalSend = send;
+    },
   });
   // CAN-9909 8-C S31b: the turn launch, the only path that starts a daemon
   // chat turn; refuses execution_uncomposed until D5a composes attempts.
@@ -1069,6 +1250,7 @@ export function composeDaemonChatHost(
     admit: admitLiveScope,
   });
   const turnCancelModule = createDaemonChatTurnCancelModule({
+    retries,
     getRepository: () => (stopped ? undefined : host?.repository),
     getSearch: () => (stopped ? undefined : host?.search),
     getTurns: () => (stopped ? undefined : host?.turns),
@@ -1078,6 +1260,13 @@ export function composeDaemonChatHost(
     onError,
     admitScope: admitFoundScope,
     admit: admitLiveScope,
+    launchedScopes: (chatId, turnId) =>
+      stopped
+        ? []
+        : [
+            ...(ownership?.runningScopes(chatId, turnId) ?? []),
+            ...(turnAttempts?.launchingScopes(chatId, turnId) ?? []),
+          ],
     ...(turnAttempts && { turnAttempts }),
   });
   const health = (): RuntimeHealthCheck => {
@@ -1138,6 +1327,15 @@ export function composeDaemonChatHost(
       liveTurnModule,
       sessionModule,
       botDecisionModule,
+      createMcpRefRewriteModule({
+        dataRoot: options.canonicalDataRoot,
+        ownership: options.ownership,
+        getRepository: () => (stopped ? undefined : host?.repository),
+        admit: admitLiveScope,
+      }),
+      ingestModule,
+      terminalTranscriptModule,
+      claudeTerminalLaunchModule,
       eventsModule,
       queueModule,
       messagingModule,
@@ -1172,6 +1370,20 @@ export function composeDaemonChatHost(
       ),
     clientLeaseEnded: (leaseId) => {
       getFences()?.leaseEnded(leaseId);
+    },
+    runWithScopeRollback: (scope, operation) => {
+      if (stopped || !host)
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The daemon chat host is not running.',
+          retry: { kind: 'same_request' },
+        });
+      const current = host;
+      return current.fences.runExclusiveRollback(
+        current.repository,
+        scope,
+        (pinned) => operation(current.repository, pinned),
+      );
     },
     service: {
       name: DAEMON_AGENT_HOST_SERVICE,
@@ -1231,6 +1443,7 @@ export function composeDaemonChatHost(
               queueSteer,
               (target, deliveryId) =>
                 delegationRoots.isDeliveryActive(target, deliveryId),
+              retries,
             );
           } catch (error) {
             releasePorts();
@@ -1247,7 +1460,16 @@ export function composeDaemonChatHost(
             }).catch((error: unknown) => {
               onError(error, 'chat host start reconciliation');
             });
+          // CAN-9908 fix round 2 (C): a scope wipe a previous host recorded
+          // and did not finish closes its storage before any chat write is
+          // admitted, and stays closed until its replay, started as the host
+          // serves, settles it; a new chat in it would be wiped with it.
+          await scopeModule.closeRecordedDeletions(composed.fences);
           host = composed;
+          void scopeModule.replayDeletionRecords(
+            composed.repository,
+            composed.fences,
+          );
           if (questionWaitsAdapter)
             unobserveWaits = composed.turns.observeWaits(
               questionWaitsAdapter.observer,
@@ -1290,6 +1512,9 @@ export function composeDaemonChatHost(
           await rootsClosing;
           stopped = true;
           ownership?.dispose();
+          // CAN-9908: no retry outlives the host (CAN-6995 Q4).
+          unsubscribeRetrySignals?.();
+          retries?.dispose();
           return stopComposed();
         },
       },

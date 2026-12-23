@@ -3,7 +3,7 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   buildAntigravityEnvironment,
   resolveAntigravityExecutablePolicy,
-} from '@canopy/core-runtime/node/agent/providers';
+} from '@canopy/core-runtime/node/agent/providers/antigravity-resolution';
 import { lstat } from 'node:fs/promises';
 import {
   getAntigravityRuntimeRootDir,

@@ -78,6 +78,8 @@ export const CLAUDE_LIFECYCLE = {
   terminalReasons: {
     // Each terminal reason describes why the query loop ended.
     blocking_limit: 'turn end',
+    conversation_ended: 'turn end',
+    five_hour_line_reached: 'turn end',
     rapid_refill_breaker: 'turn end',
     prompt_too_long: 'turn end',
     image_error: 'turn end',
@@ -127,6 +129,7 @@ export const CLAUDE_LIFECYCLE = {
     'peer-send-message': 'child',
     'projects-relay': 'child',
     'session-inbox': 'child',
+    'external-event': 'child',
   } satisfies Record<
     NonNullable<
       Extract<SDKMessageOrigin, { kind: 'task-notification' }>['subkind']

@@ -2,6 +2,7 @@ import {
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
   CoreRuntimeDescriptorSchema,
+  type CanopyAgentCustodyMode,
   defineCanopyQueryRegistry,
   defineCanopyStreamRegistry,
   type CanopyInstructionDefinitionMap,
@@ -69,6 +70,11 @@ export interface CanopyRuntimeIdentity {
   runtimeId: string;
   hostId: string;
   authorityId: string | null;
+  /**
+   * Who settles the agent worker's host requests (CAN-10760), as the runtime
+   * reports it in its manifest and health; absent where nothing reports it.
+   */
+  agentCustody?: CanopyAgentCustodyMode;
 }
 
 export type CanopyRuntimeDispatcherPort = Pick<
@@ -189,7 +195,7 @@ export function createCanopyRuntime<
 >(options: CreateCanopyRuntimeOptions<Q, I, S, D>): CanopyRuntime<D> {
   const { profile } = options;
   // Snapshot: later caller mutation must not change descriptors.
-  const { runtimeId, hostId, authorityId } = options.identity;
+  const { runtimeId, hostId, authorityId, agentCustody } = options.identity;
   const schemaRevisions = { ...options.schemaRevisions };
   const host = options.definitions;
   for (const name of [HEALTH, EVENTS, MANIFEST])
@@ -229,6 +235,7 @@ export function createCanopyRuntime<
     daemonEpoch: journal.epoch,
     protocolVersions: PROTOCOL_VERSIONS,
     state,
+    ...(agentCustody !== undefined && { agentCustody }),
   });
   CoreRuntimeDescriptorSchema.parse(descriptor('starting'));
   const container = createServiceContainer({

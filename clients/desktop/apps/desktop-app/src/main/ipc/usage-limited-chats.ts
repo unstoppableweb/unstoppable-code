@@ -6,9 +6,19 @@ import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   configureResumeQueue,
+  enqueueResumeQueueItems,
   getResumeQueue,
+  getResumeQueueSnapshot,
 } from '../services/resume-queue-host';
-import { resumeTargetKey } from '../services/resume-queue-service';
+import {
+  ResumeQueueEntryHeldError,
+  resumeTargetKey,
+} from '../services/resume-queue-service';
+import { resolveChatMessagingRoute } from '../canopy-runtime/daemon-chat-messaging-route';
+import {
+  daemonHostSendUnwired,
+  isDaemonHostSendRefusal,
+} from '../canopy-runtime/daemon-host-chat-send';
 import { getAccountProxyStatus } from '../account-proxy/service';
 import {
   readAccountProxyPipelineInterruptions,
@@ -111,6 +121,7 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
   buildExistingTabDispatchOptions,
   dispatchLocalWorktreeChatMessage,
+  sendHostChatThroughDaemon,
   sendWorktreeChatMessage,
 } from '../services/chat-service';
 import {
@@ -487,6 +498,7 @@ async function dispatchBotUsageResume(
     undefined,
     false,
     startNowOnly,
+    'usage-resume',
   );
   // Stop during its preparation, or a send the queue let go, keeps the record
   // and notice.
@@ -1089,6 +1101,11 @@ export interface ResumeUsageLimitedChatsResult extends ResumeUsageLimitedChatsRe
   refusal?: UsageResumeRefusal;
   /** The resume prompt a scheduled Bot resume sent or found admitted. */
   resumeMessageId?: string;
+  /**
+   * CAN-9908: failed targets the daemon chat route refused typed before any
+   * write (`isDaemonHostSendRefusal`); a later daemon may take them.
+   */
+  heldTargets?: UsageLimitedChatTarget[];
 }
 
 /**
@@ -1103,6 +1120,7 @@ export async function resumeUsageLimitedChatsWith(
 ): Promise<ResumeUsageLimitedChatsResult> {
   const failedTargets: UsageLimitedChatTarget[] = [];
   const busyTargets: UsageLimitedChatTarget[] = [];
+  const heldTargets: UsageLimitedChatTarget[] = [];
   let resumedCount = 0;
   let refusal: UsageResumeRefusal | undefined;
   for (const target of req.targets) {
@@ -1124,6 +1142,8 @@ export async function resumeUsageLimitedChatsWith(
     } catch (error) {
       const busy = error instanceof ChatTurnBusyError;
       (busy ? busyTargets : failedTargets).push(target);
+      if (!busy && !dispatched && isDaemonHostSendRefusal(error))
+        heldTargets.push(target);
       if (!busy && !dispatched && deps.refusalOf)
         refusal ??= deps.refusalOf(error);
     } finally {
@@ -1134,6 +1154,7 @@ export async function resumeUsageLimitedChatsWith(
     resumedCount,
     failedTargets,
     ...(busyTargets.length > 0 ? { busyTargets } : {}),
+    ...(heldTargets.length > 0 ? { heldTargets } : {}),
     ...(refusal ? { refusal } : {}),
   };
 }
@@ -1544,50 +1565,79 @@ export async function handleResumeUsageLimitedChats(
           );
           return;
         }
-        await sendWorktreeChatMessage(
-          {
-            projectId: dispatchTarget.projectId,
-            worktreeId: dispatchTarget.worktreeId,
-            chatId: target.chatId,
-            text: resumePrompt.text,
-            ...(resumePrompt.fileReferences?.length
-              ? { fileReferences: resumePrompt.fileReferences }
-              : {}),
-            ...(resumePrompt.attachmentPaths?.length
-              ? { attachmentPaths: resumePrompt.attachmentPaths }
-              : {}),
-            ...(resumePrompt.attachmentPromptContexts?.length
-              ? {
-                  attachmentPromptContexts:
-                    resumePrompt.attachmentPromptContexts,
-                }
-              : {}),
-            userMessageId: durableResumeMessageId ?? randomUUID(),
-            resumesInterruptedTurn: true,
-            autoResume: resumePrompt.autoResume,
-            initiationSource: 'automation',
-            ...(scheduled
-              ? {
-                  nativeAutomationRunInputId: scheduled.scheduledInputId,
-                  ...(scheduled.scheduleId !== undefined
-                    ? { nativeAutomationScheduleId: scheduled.scheduleId }
-                    : {}),
-                }
-              : {}),
-            ...(resumePrompt.resendsUserMessage && resumePrompt.inputMode
-              ? { inputMode: resumePrompt.inputMode }
-              : {}),
-            ...tabOptions,
-          },
-          {
+        const resumeRequest = {
+          projectId: dispatchTarget.projectId,
+          worktreeId: dispatchTarget.worktreeId,
+          chatId: target.chatId,
+          text: resumePrompt.text,
+          ...(resumePrompt.fileReferences?.length
+            ? { fileReferences: resumePrompt.fileReferences }
+            : {}),
+          ...(resumePrompt.attachmentPaths?.length
+            ? { attachmentPaths: resumePrompt.attachmentPaths }
+            : {}),
+          ...(resumePrompt.attachmentPromptContexts?.length
+            ? {
+                attachmentPromptContexts: resumePrompt.attachmentPromptContexts,
+              }
+            : {}),
+          // A queued Resume always has its entry's stable id; only a manual
+          // click, a new press each time, mints one (CAN-9908 review E).
+          userMessageId: durableResumeMessageId ?? randomUUID(),
+          resumesInterruptedTurn: true,
+          autoResume: resumePrompt.autoResume,
+          initiationSource: 'automation' as const,
+          ...(scheduled
+            ? {
+                nativeAutomationRunInputId: scheduled.scheduledInputId,
+                ...(scheduled.scheduleId !== undefined
+                  ? { nativeAutomationScheduleId: scheduled.scheduleId }
+                  : {}),
+              }
+            : {}),
+          ...(resumePrompt.resendsUserMessage && resumePrompt.inputMode
+            ? { inputMode: resumePrompt.inputMode }
+            : {}),
+          ...tabOptions,
+        };
+        // CAN-9908: under the daemon chat route the Resume goes to core-daemon
+        // as desktop-main:usage-resume and never runs in main. Its initiator
+        // comes from the real sender: a Remote Control click is `remote`,
+        // which the host send refuses typed so it never reaches the daemon as
+        // this computer's user. A local Resume is refused by main first when
+        // it is pinned to an account-proxy connection, or has a durable
+        // message id, which is every Resume of a recorded interruption
+        // (manual, queued, scheduled or restart): the pin and the usage-limit
+        // registry flag have no daemon form. These stay refused until the
+        // daemon send carries them; #15254's automation wire fields alone do
+        // not lift them. Only a Resume with no recorded interruption reaches
+        // the daemon route, which refuses its automation facts today. The
+        // queue keeps a refused entry.
+        const initiator = sender?.remote === true ? 'remote' : 'local';
+        if (
+          resolveChatMessagingRoute()() === 'daemon' &&
+          initiator === 'local' &&
+          (interrupted?.accountProxyConnectionId !== undefined ||
+            durableResumeMessageId !== undefined)
+        )
+          throw daemonHostSendUnwired(
+            'This resume cannot run on the background service yet.',
+          );
+        if (
+          !(await sendHostChatThroughDaemon(
+            resumeRequest,
+            'usage-resume',
+            initiator,
+          ))
+        )
+          await sendWorktreeChatMessage(resumeRequest, {
             getWindow,
             requiredAccountProxyConnectionId:
               interrupted?.accountProxyConnectionId,
             ...(durableResumeMessageId
               ? { preserveUsageLimitRegistry: true }
               : {}),
-          },
-        );
+          });
         if (
           durableResumeMessageId &&
           isTerminalBackedInterfaceMode(tabOptions.interfaceMode)
@@ -2213,6 +2263,12 @@ export async function dispatchResumeQueueEntry(
       getWindow,
       resumeMessageId,
     );
+    // CAN-9908: refused typed by the daemon chat route before any write; the
+    // entry stays queued for a daemon that accepts the Resume.
+    if (response.heldTargets?.length)
+      throw new ResumeQueueEntryHeldError(
+        'This resume waits for the background service to accept it.',
+      );
     if (response.failedTargets.length)
       throw new Error(
         'Could not resume the session. It remains available in interrupted sessions.',
@@ -2474,16 +2530,12 @@ export function registerUsageLimitedChatsHandlers(
   configureUsageLimitResumeQueue(getMainWindow, isRendererReady);
   registerIpcHandler<[], ResumeQueueSnapshot>(
     IPC_CHANNELS.getResumeQueue,
-    async () => {
-      const queue = getResumeQueue();
-      await queue.initialize().catch(() => undefined);
-      return queue.snapshot();
-    },
+    async () => getResumeQueueSnapshot(),
   );
   registerIpcHandler<[ResumeUsageLimitedSessionsRequest], ResumeQueueSnapshot>(
     IPC_CHANNELS.enqueueResumeQueue,
     async (_event, req) =>
-      getResumeQueue().enqueue(await resolveResumeQueueItems(req)),
+      enqueueResumeQueueItems(await resolveResumeQueueItems(req)),
   );
   registerIpcHandler<[ResumeQueueControl], ResumeQueueSnapshot>(
     IPC_CHANNELS.controlResumeQueue,

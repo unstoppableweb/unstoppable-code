@@ -1,5 +1,6 @@
 import type { ChatQueueTarget } from '@canopy/desktop-shared/types';
 import type { DelegationLifecycle as CoreDelegationLifecycle } from '@canopy/core-runtime/node/agent/session';
+import { ManagedDelegationScopeCloseResultSchema } from '@canopy/protocol/canopy-core';
 import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discovery';
 import {
   closeDelegationScopeInDaemon,
@@ -7,6 +8,7 @@ import {
   selectDaemonDelegationControl,
 } from '../../canopy-runtime/daemon-delegation-control-route';
 import {
+  DaemonControlNotOfferedError,
   isDelegationControlHarness,
   tryDaemonControl,
 } from '../../canopy-runtime/core-managed-delegation-adapter';
@@ -210,6 +212,21 @@ export async function revokeDelegationLifecycle(
   const { revokeManagedDelegations } = await import('./service');
   await revokeManagedDelegations(harnessId);
 }
+
+/**
+ * A manual daemon close can commit only after the daemon acknowledges the
+ * scope fence. Local teardown cannot confirm this, even with no local roots.
+ */
+export async function closeDelegationScopeForDaemonChat(
+  target: ChatQueueTarget,
+): Promise<void> {
+  if (!selectDaemonDelegationControl())
+    throw new DaemonControlNotOfferedError();
+  ManagedDelegationScopeCloseResultSchema.parse(
+    await closeDelegationScopeInDaemon(target),
+  );
+}
+
 export async function closeDelegationScope(
   target: Omit<ChatQueueTarget, 'chatId'> & { chatId?: string },
 ): Promise<void> {

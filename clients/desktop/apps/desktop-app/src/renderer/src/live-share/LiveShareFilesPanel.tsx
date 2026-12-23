@@ -2,7 +2,7 @@ import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import {
   LIVE_SHARE_HOST_ERROR_CODES,
   LiveShareHostDirectoryEntrySchema,
-  LiveShareHostFileRootSchema,
+  type LiveShareHostFileRootSchema,
   LiveShareHostFileWatchItemSchema,
   WorkerFilesystemFileReadResultSchema,
   type WorkerFilesystemFileReadResult,
@@ -19,12 +19,14 @@ import {
   Stack,
   Surface,
 } from '@canopy/ui-shared/components';
+import { ChevronRightIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { z } from 'zod';
 import { liveShareRangeFileKind } from '@canopy/protocol/live-share';
 import { LIVE_SHARE_HELLO_FEATURES } from '@canopy/protocol/remote-control';
 import { LiveShareRichFile } from './LiveShareRichFile';
+import { forgetLiveShareRoots, readLiveShareRoots } from './live-share-roots';
 import {
   onLiveShareFrames,
   useLiveShareViewerStore,
@@ -37,7 +39,6 @@ import {
  * and says so when the file is deleted or moved. HTML renders script-free.
  */
 
-const RootsSchema = z.object({ roots: z.array(LiveShareHostFileRootSchema) });
 const DirectorySchema = z.object({
   entries: z.array(LiveShareHostDirectoryEntrySchema),
 });
@@ -277,7 +278,7 @@ function Preview({
       </div>
     );
   if (file.state === 'withheld')
-    return <EmptyStateRow title="This file isn't shared." />;
+    return <EmptyStateRow title="This file isn't available here." />;
   if (file.state === 'failed')
     return <EmptyStateRow title="Couldn't load this file. Try again." />;
   const result = file.result;
@@ -326,6 +327,78 @@ function Preview({
   return <EmptyStateRow title="This file can't be previewed." />;
 }
 
+/** The name of the shared root a file lives under, once read. */
+function useLiveShareRootName(
+  grantId: string,
+  fileRootId: string,
+  live: boolean,
+): string | null {
+  const [name, setName] = useState<string | null>(null);
+  useEffect(() => {
+    if (!live) return undefined;
+    let cancelled = false;
+    readLiveShareRoots(grantId)
+      .then((roots) => {
+        if (cancelled) return;
+        setName(
+          roots.find((root) => root.fileRootId === fileRootId)?.name ?? null,
+        );
+      })
+      .catch((error: unknown) => {
+        reportClientAppError(error, { source: 'live-share-files' });
+      });
+    return (): void => {
+      cancelled = true;
+    };
+  }, [fileRootId, grantId, live]);
+  return name;
+}
+
+/**
+ * A file's path as the owner's file panel shows it (CAN-10739): its root's
+ * name, then each folder, then the file name, less muted. Read-only: the
+ * owner's segments open a folder menu, which a viewer reaches through Files.
+ */
+function LiveSharePathBreadcrumb({
+  rootName,
+  relativePath,
+}: {
+  readonly rootName: string | null;
+  readonly relativePath: string;
+}): JSX.Element {
+  const parts = relativePath.split('/').filter((part) => part.length > 0);
+  const fileName = parts[parts.length - 1] ?? relativePath;
+  const segments = [
+    ...(rootName !== null ? [rootName] : []),
+    ...parts.slice(0, -1),
+  ];
+  return (
+    <span
+      className={`flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-xs ${POSTHOG_REPLAY_BLOCK_CLASS}`}
+      data-testid="live-share-file-path"
+      aria-label={[...segments, fileName].join(' / ')}
+    >
+      {segments.map((segment, index) => (
+        <span
+          key={`${index}-${segment}`}
+          className="flex min-w-0 shrink items-center gap-1"
+          aria-hidden="true"
+        >
+          <span className="min-w-0 truncate fg-secondary">{segment}</span>
+          <ChevronRightIcon size="sm" className="shrink-0 fg-secondary/60" />
+        </span>
+      ))}
+      <span
+        className="min-w-0 shrink-0 truncate fg-primary"
+        title={fileName}
+        aria-hidden="true"
+      >
+        {fileName}
+      </span>
+    </span>
+  );
+}
+
 /** The shared roots and their folders, as the owner's computer serves them. */
 export function LiveShareFileTree({
   grantId,
@@ -344,9 +417,11 @@ export function LiveShareFileTree({
   useEffect(() => {
     if (!live) return undefined;
     let cancelled = false;
-    liveShareViewerCall(grantId, 'core.liveShareHost.files.roots', {})
+    // A fresh read on each connect, which file paths then name roots by.
+    forgetLiveShareRoots(grantId);
+    readLiveShareRoots(grantId)
       .then((value) => {
-        if (!cancelled) setRoots(RootsSchema.parse(value).roots);
+        if (!cancelled) setRoots(value);
       })
       .catch((error: unknown) => {
         reportClientAppError(error, { source: 'live-share-files' });
@@ -364,7 +439,7 @@ export function LiveShareFileTree({
       <p className="px-3 pb-1 text-xs font-medium fg-tertiary">Files</p>
       {roots === null && <CenteredLoadingSpinner spacing="section" />}
       {roots !== null && roots.length === 0 && (
-        <EmptyStateRow title="No files shared." />
+        <EmptyStateRow title="No files to show." />
       )}
       {roots?.map((root) => (
         <div key={root.fileRootId}>
@@ -410,6 +485,7 @@ export function LiveShareFileView({
   });
   const [watchEnded, setWatchEnded] = useState(false);
   const [revision, setRevision] = useState(0);
+  const rootName = useLiveShareRootName(grantId, fileRootId, live);
   // PDF, Office files and video are read in ranges when the owner's
   // computer serves that (CAN-10565); anything else is read whole.
   const servesRanges = useLiveShareViewerStore(
@@ -509,11 +585,10 @@ export function LiveShareFileView({
     >
       <Surface variant="section" boundary="bottom" padding="compact">
         <Inline gap="item">
-          <span
-            className={`truncate text-s fg-primary ${POSTHOG_REPLAY_BLOCK_CLASS}`}
-          >
-            {relativePath}
-          </span>
+          <LiveSharePathBreadcrumb
+            rootName={rootName}
+            relativePath={relativePath}
+          />
           {watchEnded && (
             <Badge data-testid="live-share-file-not-updating">
               Not updating

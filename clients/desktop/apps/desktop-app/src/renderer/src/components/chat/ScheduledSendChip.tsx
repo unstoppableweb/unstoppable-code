@@ -1,4 +1,4 @@
-import { ControlButton } from '@canopy/ui-shared/components';
+import { Button, ControlButton } from '@canopy/ui-shared/components';
 import { ScheduledSendCapsule } from '@canopy/ui-shared/components/chat';
 import type { JSX } from 'react';
 import {
@@ -68,7 +68,8 @@ export function ScheduledSendControl({
               ? `Scheduled send, ${formatScheduledSendFullLabel(date)}`
               : `Scheduled send failed: ${error}`
           }
-          presentation="scheduled-send-edit"
+          presentation="composer-toolbar-chip"
+          appearance={{ variant: 'capsule', ink: 'inherit' }}
         >
           <ScheduleIcon size="sm" className="shrink-0" />
           {error !== null
@@ -80,15 +81,20 @@ export function ScheduledSendControl({
               : formatScheduledSendLabel(date, now)}
         </ControlButton>
       </HoverCard>
-      <ControlButton
-        type="button"
+      <Button
+        variant="ghost"
+        size="md"
+        iconOnly
+        ink="inherit"
+        // The capsule's end, beside the time: a touch screen grows the button
+        // itself, as it grows the time.
+        touchArea="grown"
         onClick={onClear}
         aria-label="Clear scheduled send"
         data-testid="chat-input-scheduled-send-clear"
-        presentation="scheduled-send-clear"
       >
         <CloseMediumIcon size="sm" aria-hidden />
-      </ControlButton>
+      </Button>
     </ScheduledSendCapsule>
   );
 }

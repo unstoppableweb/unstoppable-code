@@ -585,8 +585,10 @@ export const CLOUD_NATIVE_MODEL_GATEWAY_IDS: Readonly<Record<string, string>> =
   {
     'claude-fable-5-2': 'anthropic/claude-fable-5.2',
     'claude-fable-5-1': 'anthropic/claude-fable-5.1',
-    'opus[1m]': 'anthropic/claude-opus-5.5',
-    sonnet: 'anthropic/claude-sonnet-5.5',
+    'opus[1m]': 'anthropic/claude-opus-5.6',
+    'claude-opus-5-5': 'anthropic/claude-opus-5.5',
+    sonnet: 'anthropic/claude-sonnet-5.6',
+    'claude-sonnet-5-5': 'anthropic/claude-sonnet-5.5',
     haiku: 'anthropic/claude-haiku-5.5',
     'claude-fable-5': 'anthropic/claude-fable-5',
     'claude-opus-5': 'anthropic/claude-opus-5',
@@ -614,6 +616,8 @@ export const CLOUD_NATIVE_MODEL_HARNESSES: Readonly<
   'claude-fable-5-1': 'claude',
   'opus[1m]': 'claude',
   sonnet: 'claude',
+  'claude-opus-5-5': 'claude',
+  'claude-sonnet-5-5': 'claude',
   haiku: 'claude',
   'claude-fable-5': 'claude',
   'claude-opus-5': 'claude',
@@ -633,9 +637,9 @@ export const CLOUD_NATIVE_MODEL_ALIASES: Readonly<Record<string, string>> = {
   fable: 'claude-fable-5-2',
   'fable[1m]': 'claude-fable-5-2',
   opus: 'opus[1m]',
-  'claude-opus-5-5': 'opus[1m]',
+  'claude-opus-5-6': 'opus[1m]',
   'sonnet[1m]': 'sonnet',
-  'claude-sonnet-5-5': 'sonnet',
+  'claude-sonnet-5-6': 'sonnet',
   'claude-sonnet-4-5': 'sonnet',
   'claude-sonnet-4-5-20250514': 'sonnet',
   'claude-sonnet-4-5-20250929': 'sonnet',
@@ -658,7 +662,7 @@ function ownValue(
 
 /**
  * The cloud catalog id a desktop model id or alias names: its pinned AI
- * Gateway id, or the id itself (a gateway id such as `anthropic/claude-opus-5.5`).
+ * Gateway id, or the id itself (a gateway id such as `anthropic/claude-opus-5.6`).
  * The web core routes a cloud run's model steps by it too (CP-68).
  */
 export function cloudModelGatewayIdOf(model: string): string {

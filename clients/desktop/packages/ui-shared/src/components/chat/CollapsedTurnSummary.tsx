@@ -313,7 +313,8 @@ export function TurnOutcomeControl({
     <ControlButton
       type="button"
       {...triggerProps}
-      presentation="collapsed-turn-outcomes"
+      presentation="agent-block-output"
+      appearance={{ layout: 'wrapped', touch: 'contained' }}
       aria-label={`${words}, show steps`}
       onClick={(event): void => {
         event.stopPropagation();
@@ -458,7 +459,7 @@ export const CollapsedTurnSummaryRow = forwardRef<
     <div
       ref={ref}
       data-turn-summary-row=""
-      className={`relative flex w-full items-center gap-3 px-3 py-2 ${CHAT_META_TEXT_CLASS} transition-colors hover:fg-primary${
+      className={`relative flex w-full items-center gap-3 px-3 py-2 pointer-coarse:py-0 ${CHAT_META_TEXT_CLASS} transition-colors hover:fg-primary${
         className === '' ? '' : ` ${className}`
       }${phoneTouchTarget && isPhone ? ' min-h-11' : ''}`}
     >
@@ -469,7 +470,13 @@ export const CollapsedTurnSummaryRow = forwardRef<
         aria-expanded={isExpanded}
         aria-label={ariaLabel}
         data-testid={dataTestId}
-        presentation="collapsed-turn-disclosure"
+        presentation="step-row-toggle"
+        appearance={{
+          hasIcon: false,
+          stretched: true,
+          extent: 'content',
+          quiet: true,
+        }}
       >
         {/* The step rows' one chevron: right when closed, turned down open. */}
         <span

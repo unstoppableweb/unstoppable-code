@@ -255,7 +255,12 @@ async function readContentPart(
   }
   // Every image extension has a media type, so only text kinds reach here.
   const textKind = contentKind === 'image' ? 'text' : contentKind;
-  const bytes = await readFromStart(handle, maxBytes, size);
+  // Bytes may be missing when the stat size exceeds what was read, or when
+  // the file grew past the cap after its stat: one byte past the cap tells
+  // (CAN-10849). Live share strips a cut secret on this flag.
+  const read = await readFromStart(handle, maxBytes + 1, size);
+  const bytes = read.subarray(0, maxBytes);
+  const truncated = read.length > maxBytes || size > bytes.length;
   // A NUL byte marks a binary file; an empty read of a non-empty file is
   // treated the same way, as the desktop reader always did.
   const binary = bytes.includes(0);
@@ -266,7 +271,7 @@ async function readContentPart(
     encoding: 'utf8',
     content,
     returnedBytes: binary ? 0 : bytes.length,
-    truncated: size > maxBytes,
+    truncated,
   };
 }
 

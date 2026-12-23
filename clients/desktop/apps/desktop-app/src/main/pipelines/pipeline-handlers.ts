@@ -1654,6 +1654,9 @@ export async function saveEditorPipeline(
           await getAutomationsService()
             .syncCloudSchedulesAfterPipelineSave(saved.id, name)
             .catch(() => undefined);
+          await getAutomationsService()
+            .endCreditsHoldsForPipeline(saved.id)
+            .catch(() => undefined);
         },
         withCrudTelemetry: (action, hasPipelineId, run) =>
           withPipelineCrudTelemetry(
@@ -1845,6 +1848,10 @@ export async function saveEditorPipeline(
       const { getAutomationsService } = await import('../automations/service');
       await getAutomationsService()
         .syncCloudSchedulesAfterPipelineSave(result.data.id, input.name)
+        .catch(() => undefined);
+      // CAN-5727: the saved workflow may no longer bill AI Credits.
+      await getAutomationsService()
+        .endCreditsHoldsForPipeline(result.data.id)
         .catch(() => undefined);
     }
   }

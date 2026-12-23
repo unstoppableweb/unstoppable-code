@@ -1,5 +1,5 @@
 import { mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { readDesktopLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
 import {
@@ -33,7 +33,6 @@ import {
   collectReservedWorktreeNames,
   type WorktreeNameGitProbe,
 } from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
-import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 import type { DesktopW5LifecycleTypes } from '@canopy/desktop-shared/node/worktree-record-decisions';
 import {
   WORKSPACE_ROOT_REPO_ID,
@@ -41,14 +40,16 @@ import {
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 import { addCreatedWorktree } from '../canopy-runtime/worker-git-worktree-adapter';
 import { generateUniqueAnimalName, isClaimableWorktreeId } from './animals';
 import {
+  isRegisteredWorktreePath,
+  listRegisteredWorktreePaths,
   doesLocalBranchExist,
   doesRemoteBranchExist,
   fetchOrigin,
-  isRegisteredWorktreePath,
-  listRegisteredWorktreePaths,
+  isOriginAbsent,
   resolveSharedAvailableBranchName,
 } from './git';
 import {
@@ -93,6 +94,31 @@ import { canonicalizePossiblyMissingPath } from './worktree-registration-removal
 export type DesktopWorktreeClaim = MetadataWorktreeClaim;
 
 /** Select a restore identity without confusing a legacy row's missing field with absence. */
+/**
+ * CAN-10906: whether `branchName` is local or on origin after a fetch of
+ * origin, and whether that fetch refreshed origin. A repository with no
+ * origin has nothing to refresh. `reportFailure` makes a failed fetch, or a
+ * failed in-flight one this call joins, reach this call instead of being
+ * awaited away, while the fetch stays shared and unbounded as before.
+ */
+export async function readBranchFactsAfterFetch(
+  repoPath: string,
+  branchName: string,
+  options: { backgroundPriority?: boolean } = {},
+): Promise<{ local: boolean; remote: boolean; originRefreshed: boolean }> {
+  let originRefreshed = true;
+  try {
+    await fetchOrigin(repoPath, { ...options, reportFailure: true });
+  } catch {
+    originRefreshed = await isOriginAbsent(repoPath);
+  }
+  const [local, remote] = await settleAll([
+    doesLocalBranchExist(repoPath, branchName),
+    doesRemoteBranchExist(repoPath, branchName),
+  ]);
+  return { local, remote, originRefreshed };
+}
+
 export function selectUnusedRestoredWorktreeUuid(
   workspaceId: string,
   offeredUuid: unknown,
@@ -291,12 +317,30 @@ function sameTarget(
 }
 
 /**
+ * The commits this create's adds made their branches at, keyed by
+ * repository and branch (`addedBranchCommitKey`): a cancel deletes a branch
+ * only while it still points at its add's commit (CAN-10710). `null` is a
+ * branch the add made without answering its commit, which a cancel keeps.
+ */
+export type AddedBranchCommits = Map<string, string | null>;
+
+/** The `AddedBranchCommits` key of `branchName` in `repoPath`. */
+export function addedBranchCommitKey(
+  repoPath: string,
+  branchName: string,
+): string {
+  return JSON.stringify([resolve(repoPath), branchName]);
+}
+
+/**
  * The create-scoped add of each bound checkout, at today's paths as its
- * trusted projection. Deferred setup adds at background priority.
+ * trusted projection. Deferred setup adds at background priority. A branch
+ * the add made is recorded in `addedCommits` with its commit (CAN-10710).
  */
 function worktreeCreateCheckouts(
   checkouts: readonly WorktreeCreateCheckoutPaths[],
   backgroundPriority: boolean,
+  addedCommits: AddedBranchCommits | undefined,
 ): {
   paths: (target: WorktreeCreateTarget) => WorktreeCreateCheckoutPaths;
   git: WorktreeCreateGitPort;
@@ -311,9 +355,9 @@ function worktreeCreateCheckouts(
   return {
     paths,
     git: {
-      add: (target, branch, mode) => {
+      add: async (target, branch, mode) => {
         const { repoPath, worktreePath } = paths(target);
-        return addCreatedWorktree(
+        const added = await addCreatedWorktree(
           {
             // A multi-repo root's checkout is the worktree's, with no repoId.
             scope: {
@@ -333,6 +377,12 @@ function worktreeCreateCheckouts(
             ...(mode === undefined ? {} : { mode }),
           },
         );
+        if (added.created === true)
+          addedCommits?.set(
+            addedBranchCommitKey(repoPath, added.branch),
+            added.commit ?? null,
+          );
+        return added.branch;
       },
     },
   };
@@ -347,6 +397,8 @@ export interface SingleRepoWorktreeCreateBinding<Response> {
     'suggestedExists' | 'assertCreatable' | 'reresolveExactBase'
   >;
   lifecycle: WorktreeCreateLifecyclePort<DesktopW5LifecycleTypes, Response>;
+  /** Where the add records the commit it made its branch at (CAN-10710). */
+  addedCommits?: AddedBranchCommits;
 }
 
 /** A single-repository create's setup ports. */
@@ -356,6 +408,7 @@ export function singleRepoWorktreeCreatePorts<Response>(
   const { paths, git } = worktreeCreateCheckouts(
     [binding.checkout],
     binding.deferred,
+    binding.addedCommits,
   );
   return {
     decisions: { applyReservedWorktreeRecord, applyWorktreeSetupRecord },
@@ -387,6 +440,8 @@ export interface MultiRepoWorktreeCreateBinding {
     WorktreeCreateBranchFacts,
     'suggestedExists' | 'assertCreatable'
   >;
+  /** Where each add records the commit it made its branch at (CAN-10710). */
+  addedCommits?: AddedBranchCommits;
 }
 
 /**
@@ -413,6 +468,7 @@ export function multiRepoWorktreeCreateHostPorts(
           ...binding.members,
         ],
     binding.deferred,
+    binding.addedCommits,
   );
   const worktreePath = (target: WorktreeCreateTarget): string =>
     sameTarget(target, root.target)
@@ -423,17 +479,12 @@ export function multiRepoWorktreeCreateHostPorts(
     git,
     branchFacts: {
       ...binding.branchFacts,
-      existsAfterFetch: async (target, branch) => {
-        const { repoPath } = paths(target);
-        await (binding.deferred
-          ? fetchOrigin(repoPath, { backgroundPriority: true })
-          : fetchOrigin(repoPath));
-        const [local, remote] = await settleAll([
-          doesLocalBranchExist(repoPath, branch),
-          doesRemoteBranchExist(repoPath, branch),
-        ]);
-        return { local, remote };
-      },
+      existsAfterFetch: (target, branch) =>
+        readBranchFactsAfterFetch(
+          paths(target).repoPath,
+          branch,
+          binding.deferred ? { backgroundPriority: true } : {},
+        ),
       sharedAvailableName: (targets, name) =>
         resolveSharedAvailableBranchName(
           targets.map((target) => {

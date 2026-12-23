@@ -1029,6 +1029,10 @@ describe('product and org-memory feedback as the desktop serves them (CAN-4171)'
   });
 
   it('files an error report only for a signed-in account', async () => {
+    await signIn(null);
+    const signedOutAt = Date.now();
+    // The account fence gives an error in the same millisecond to the earlier account.
+    await until(() => Date.now() > signedOutAt);
     const errorReport = {
       ...REPORT,
       submissionId: '44444444-4444-4444-8444-444444444444',
@@ -1036,7 +1040,7 @@ describe('product and org-memory feedback as the desktop serves them (CAN-4171)'
         referenceId: 'ERR-0123ABCD',
         code: 'renderer.crash',
         kind: 'defect',
-        occurredAt: 1_795_150_000_000,
+        occurredAt: Date.now(),
         copy: { title: 'Something went wrong' },
         detail: { message: 'Boom' },
       },

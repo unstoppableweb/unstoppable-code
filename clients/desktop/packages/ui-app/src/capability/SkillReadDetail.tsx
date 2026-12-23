@@ -806,8 +806,8 @@ export function SkillReadDetail({
 
   const rootClass =
     inset === 'dialog'
-      ? 'flex min-h-0 flex-1 flex-col overflow-hidden px-6 pb-6'
-      : 'flex min-h-0 flex-1 flex-col overflow-hidden px-5 pb-5';
+      ? 'flex min-h-0 flex-1 flex-col overflow-hidden px-6 pb-6 focus-rings-inset'
+      : 'flex min-h-0 flex-1 flex-col overflow-hidden px-5 pb-5 focus-rings-inset';
 
   if (!isMultiFile) {
     return (
@@ -883,7 +883,6 @@ export function SkillReadDetail({
         treeToggle={{
           open: showTree,
           onToggle: () => setShowTree((open) => !open),
-          presentation: 'detail',
         }}
       />
       <div className="flex min-h-0 flex-1 gap-3 overflow-hidden">

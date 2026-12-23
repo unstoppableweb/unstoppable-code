@@ -5,8 +5,8 @@ import {
   handleCloudRequest,
 } from '../mock-server/routes/cloud.mjs';
 import {
-  CLOUD_RUN_OPERATIONS,
   cloudRunManifestOperations,
+  loadCloudRunOperations,
 } from './cloudPipelinesManifest.js';
 import {
   HOST_OPERATIONS,
@@ -57,6 +57,7 @@ export async function startCloudPipelinesWebCore({
   workflowName,
   rawPipeline,
 }) {
+  const cloudRunOperations = await loadCloudRunOperations();
   const key = 'cloud-run-on';
   const hash = createHash('sha256').update(rawPipeline).digest('hex');
   const summary = {
@@ -106,7 +107,7 @@ export async function startCloudPipelinesWebCore({
   let held = null;
   // A cloud run's cost too (CAN-6881), for runs seeded with one.
   const cloudRuns = createFakeCloudRuns({
-    operations: [...CLOUD_RUN_OPERATIONS, 'core.cost.cloudRun.get'],
+    operations: [...cloudRunOperations, 'core.cost.cloudRun.get'],
   });
   /** connectionId -> { sse: ServerResponse | null, pending: object[], push } */
   const connections = new Map();
@@ -158,8 +159,8 @@ export async function startCloudPipelinesWebCore({
         harness: 'cursor',
         alternatives: [
           {
-            modelId: 'anthropic/claude-opus-5.5',
-            label: 'Opus 5.5',
+            modelId: 'anthropic/claude-opus-5.6',
+            label: 'Opus 5.6',
             harness: 'claude',
           },
         ],
@@ -193,7 +194,7 @@ export async function startCloudPipelinesWebCore({
               ...HOST_OPERATIONS,
               ...(state.cloudRuns
                 ? [
-                    ...CLOUD_RUN_OPERATIONS.filter(
+                    ...cloudRunOperations.filter(
                       (name) => !name.endsWith('.events'),
                     ),
                     // A cloud run's cost (CAN-6881).
@@ -224,7 +225,10 @@ export async function startCloudPipelinesWebCore({
             protocolVersions: [1],
             state: 'ready',
           },
-          operations: cloudRunManifestOperations(state.cloudRuns),
+          operations: cloudRunManifestOperations(
+            state.cloudRuns,
+            cloudRunOperations,
+          ),
           generatedAt: new Date().toISOString(),
         };
       case PREFLIGHT:

@@ -15,6 +15,7 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
+import type { McpServerSecretsStore } from '@canopy/core-runtime/node/vault';
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
@@ -113,10 +114,16 @@ export function createDaemonMcpServerRepository(
      * it (CAN-10242). Without it, only the cached copy is read.
      */
     curatedCatalog?: Pick<CoreMcpCuratedCatalogService, 'list'>;
+    /**
+     * The `mcp-server` vault document (CAN-10581 M-1b), composed only where
+     * the daemon's flag selects the family. Without it nothing is kept.
+     */
+    secrets?: McpServerSecretsStore;
   },
 ): McpServerDiskRepository {
   const secureFiles = options?.secureFiles;
   const curatedCatalog = options?.curatedCatalog;
+  const secrets = options?.secrets;
   const repository: McpServerDiskRepository = new McpServerDiskRepository(
     dataRoot,
     {
@@ -126,6 +133,7 @@ export function createDaemonMcpServerRepository(
       ...(curatedCatalog && {
         listCuratedCatalog: () => curatedCatalog.list(),
       }),
+      ...(secrets && { secrets }),
       ...(secureFiles && {
         removalEvidence: createMcpRemovalEvidenceDiskHost({
           dataRoot,
@@ -140,11 +148,12 @@ export function createDaemonMcpServerRepository(
 }
 
 /**
- * A device server as the daemon stores it, secret values included, read
- * strictly inside its server lease, for copying it to the cloud account
- * (CAN-10237). Null when it is not stored; a malformed file, another
- * server's identity or duplicate configuration ids throw, as main's reader
- * did. Never answered to any caller.
+ * A device server as the daemon stores it, secret values included (merged
+ * with the `mcp-server` vault document, CAN-10581 M-1c-1), read strictly
+ * inside its server lease, for copying it to the cloud account (CAN-10237).
+ * Null when it is not stored; a malformed file, another server's identity or
+ * duplicate configuration ids throw, as main's reader did. Never answered to
+ * any caller.
  */
 export function readDaemonMcpServerForCopy(
   repository: McpServerDiskRepository,
@@ -155,7 +164,7 @@ export function readDaemonMcpServerForCopy(
     return repository.withServerMutation(
       serverId,
       async () =>
-        (await repository.readServerForMutation(serverId))?.server ?? null,
+        (await repository.readServerWithSecrets(serverId))?.server ?? null,
     );
   };
 }
@@ -166,7 +175,7 @@ export function readDaemonMcpServerForCopy(
  * context revision, and the requested scope still current (a membership, or
  * scoping still off).
  */
-function fenceHolds(
+export function fenceHolds(
   current: DaemonWorkspaceContextHeld,
   fence: CatalogMcpServerDeleteScopeFence,
 ): boolean {
@@ -356,9 +365,11 @@ export function createDaemonMcpServers(options: {
       probe.discoverAccountTools(connectionId, expectedAccountId, signal),
     getTools: (serverId, configId, oauthRevision, signal) =>
       probe.getTools(serverId, configId, oauthRevision, signal),
-    listDetected: (selections) => probe.listDetected(selections),
+    listDetected: (selections, signal) =>
+      probe.listDetected(selections, signal),
   });
 
+  let secretsImport: Promise<void> = Promise.resolve();
   const module = defineRuntimeModule({
     name: 'core.catalog.mcpServer',
     plane: 'core',
@@ -390,6 +401,26 @@ export function createDaemonMcpServers(options: {
             daemonWarn('MCP publication recovery failed at startup', error);
           }
         },
+      },
+      {
+        // CAN-10581 M-1b: the first import into the `mcp-server` vault
+        // document, then each start's re-import. In the background: opening
+        // the vault can take seconds, and nothing at startup needs it.
+        // Shutdown aborts it, which stops it between file reads and before
+        // its write, and its stop waits for it (within the phase deadline)
+        // before the vault is disposed.
+        name: 'core.catalog.mcpServer.secretsImport',
+        plane: 'core',
+        required: false,
+        start: (signal: AbortSignal): Promise<void> => {
+          secretsImport = repository
+            .importSecrets(signal)
+            .catch((error: unknown) => {
+              daemonWarn('MCP server secrets import failed', error);
+            });
+          return Promise.resolve();
+        },
+        stop: { 3: (): Promise<void> => secretsImport },
       },
     ],
   });

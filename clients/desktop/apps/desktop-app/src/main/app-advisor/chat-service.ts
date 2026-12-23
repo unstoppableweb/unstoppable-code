@@ -116,10 +116,7 @@ import {
   readBotRecordRevision,
   readOrchestratorSessionFlags,
 } from './typed-steer-admission';
-import {
-  APP_ADVISOR_SYSTEM_PROMPT,
-  SLACK_AMBIENT_TURN_GUIDANCE,
-} from './system-prompt';
+import { orchestratorPrompts } from './system-prompt-lazy';
 import { SLACK_AMBIENT_UNAVAILABLE_REFUSAL } from '@canopy/protocol/remote-control/channels';
 import {
   isSlackAmbientMessageId,
@@ -131,8 +128,24 @@ import {
   APP_ADVISOR_TOOL_REGISTRY,
   isAppAdvisorBotChatToolKey,
   isAppAdvisorDecisionToolKey,
+  isAppAdvisorWorkToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { isBotModesEnabled } from '../bots/bot-modes-rollout';
+import { isBotWorkEnabled } from '../bots/bot-work-rollout';
+import {
+  readTabHoldsEgress,
+  requestHoldsEgress,
+} from '../bots/bot-mode-origins';
+import { BOT_WORK_PROMPT } from '../bots/work-prompt';
+import { stampQuietCheckIn } from '../bots/quiet-check-in';
+import { recordBotCheckInTurnEnd } from '../bots/work-telemetry';
+import { notifyBotWorkWritten } from '../bots/registry-change-events';
+import { BOT_CHECK_IN_NOTICE_KIND } from '@canopy/core-runtime/node/bots/work-check-ins';
+import {
+  readBotQuietTurnStamp,
+  readBotSilentTurnStamp,
+} from '@canopy/agent-transcript/lib/bot-silence';
+import { beginBotWorkTurn, takeBotWorkTurnReported } from '../bots/work-turns';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { botMemoryPromptFor } from '../bots/memory-prompt';
 import {
@@ -666,6 +679,23 @@ export async function dispatchAppAdvisorChatMessage(
       executionHarness: authoritativeExecutionHarness,
     });
     const botMemoryPrompt = botMemoryPromptFor(botMemorySession);
+    // Bot work: TrackWork, ListWork and Suggest, the work paragraph and the
+    // open work lines ride on the Bot chat session's tools and the Bot work
+    // switch, as RecordDecision does. A restricted Slack turn gets none: a
+    // teammate's words must not write to the person's list or read it. Nor
+    // does a turn in a tab a Gmail event reached (CAN-10502): anyone can send
+    // email, and the gate already holds the three tools there, so the
+    // paragraph and the person's open work stay out of it too.
+    const botWorkTools =
+      botMemorySession.tools &&
+      isBotWorkEnabled() &&
+      !ambientTurn &&
+      !requestHoldsEgress(request) &&
+      !(await readTabHoldsEgress({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+      }));
     // With the `bots` experiment on, every Bot (the default one included)
     // gets the shared Bot rules after the base prompt and a generated
     // identity block at the start of each turn's message (BOTS-05). Off, the
@@ -674,15 +704,17 @@ export async function dispatchAppAdvisorChatMessage(
     // guidance decides (CAN-10153).
     const botIdentity = await resolveBotTurnIdentity(turnBotId, {
       ambientTurn,
+      workTools: botWorkTools,
       ...(request.contextProjectId === undefined
         ? {}
         : { contextProjectId: request.contextProjectId }),
     });
     const appAdvisorSystemPrompt = [
-      APP_ADVISOR_SYSTEM_PROMPT,
+      orchestratorPrompts().APP_ADVISOR_SYSTEM_PROMPT,
       ...(botIdentity === null ? [] : [botIdentity.systemPrompt]),
       ...(slackTurnGuidance === null ? [] : [slackTurnGuidance]),
       ...(botMemoryPrompt === null ? [] : [botMemoryPrompt]),
+      ...(botWorkTools ? [BOT_WORK_PROMPT] : []),
       chatAddressPrompt({
         botId: turnBotId,
         taskId: request.worktreeId,
@@ -801,7 +833,7 @@ export async function dispatchAppAdvisorChatMessage(
     // message's note is the web's, and its text is someone else's.
     const hiddenContextText =
       [
-        ambientTurn ? SLACK_AMBIENT_TURN_GUIDANCE : null,
+        ambientTurn ? orchestratorPrompts().SLACK_AMBIENT_TURN_GUIDANCE : null,
         taskResultContext,
         request.hiddenContext?.text,
       ]
@@ -882,6 +914,7 @@ export async function dispatchAppAdvisorChatMessage(
           (tool) =>
             !isAppAdvisorBotChatToolKey(tool.canonicalKey) &&
             !isAppAdvisorDecisionToolKey(tool.canonicalKey) &&
+            !isAppAdvisorWorkToolKey(tool.canonicalKey) &&
             (tool.canonicalKey !== 'run_check' || isBotModesEnabled()),
         )
         .map((tool) => ({
@@ -1025,6 +1058,14 @@ export async function dispatchAppAdvisorChatMessage(
     if (!isDeferredToolsReloadContinuation && !namesAfterHandoff)
       scheduleSummary();
     let executionUserMessageId = request.userMessageId;
+    const botWorkChat = {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+    };
+    // The quiet rule reads whether this turn reported anything at its end.
+    if (botIdentity !== null)
+      beginBotWorkTurn(botWorkChat, executionUserMessageId);
     const rejectedTurnRoots = new Map<
       string,
       ChatQueueRevivalLease | undefined
@@ -1127,6 +1168,7 @@ export async function dispatchAppAdvisorChatMessage(
       ...(botMemorySession.tools && isBotModesEnabled()
         ? { appAdvisorDecisionTool: true }
         : {}),
+      ...(botWorkTools ? { appAdvisorWorkTools: true } : {}),
     };
     const turnRun = await beginChatTurnRun({
       scope: {
@@ -1362,27 +1404,51 @@ export async function dispatchAppAdvisorChatMessage(
                   }
 
                   // A Bot turn's end is checked for `[SILENCE]` on the turn's
-                  // committed messages (BOTS-05). A stamped copy keeps the
+                  // committed messages (BOTS-05), then a check-in turn that
+                  // reported nothing gets the separate quiet stamp. The turn's
+                  // messages are read once for both. A stamped copy keeps the
                   // event's provider-run provenance. Off, the event is unchanged.
-                  const turnEvent =
+                  let turnEvent = providerEvent;
+                  if (
                     botIdentity !== null &&
                     eventData !== null &&
                     isRootTerminalChatEventData(eventData, codexRootThreadId)
-                      ? copyProviderRunProvenance(
-                          eventData,
-                          await stampBotSilentTurn(
-                            eventData,
-                            {
-                              projectId: request.projectId,
-                              worktreeId: request.worktreeId,
-                              chatId: request.chatId,
-                              userMessageId: executionUserMessageId,
-                            },
-                            (target) =>
-                              chatStateService.turnOpeningAndReplies(target),
-                          ),
-                        )
-                      : providerEvent;
+                  ) {
+                    const target = {
+                      projectId: request.projectId,
+                      worktreeId: request.worktreeId,
+                      chatId: request.chatId,
+                      userMessageId: executionUserMessageId,
+                    };
+                    let turnMessages: ReturnType<
+                      typeof chatStateService.turnOpeningAndReplies
+                    > | null = null;
+                    const readTurnOnce = (
+                      turnTarget: typeof target,
+                    ): ReturnType<
+                      typeof chatStateService.turnOpeningAndReplies
+                    > =>
+                      (turnMessages ??=
+                        chatStateService.turnOpeningAndReplies(turnTarget));
+                    const silent = await stampBotSilentTurn(
+                      eventData,
+                      target,
+                      readTurnOnce,
+                    );
+                    const quiet = await stampQuietCheckIn(
+                      silent,
+                      target,
+                      readTurnOnce,
+                      takeBotWorkTurnReported(
+                        botWorkChat,
+                        executionUserMessageId,
+                      ),
+                    );
+                    turnEvent = copyProviderRunProvenance(eventData, quiet);
+                    void recordCheckInTurnEnd(turnBotId, quiet, () =>
+                      readTurnOnce(target),
+                    );
+                  }
                   const ingestResult =
                     await chatStateService.ingestProviderEventWithResult({
                       projectId: request.projectId,
@@ -1423,6 +1489,11 @@ export async function dispatchAppAdvisorChatMessage(
                       if (confirmed) {
                         if (!isCurrentExecutionRoot) {
                           executionUserMessageId = pickupRootId;
+                          if (botIdentity !== null)
+                            beginBotWorkTurn(
+                              botWorkChat,
+                              executionUserMessageId,
+                            );
                         }
                         rejectedTurnRoots.delete(pickupRootId);
                         observation = await pickupObservation;
@@ -2224,4 +2295,33 @@ export async function emitAppAdvisorSyntheticResultEvent(
         : {}),
     },
   );
+}
+
+/**
+ * A check-in turn ended (CAN-10696): open Work panels read the record again,
+ * and telemetry records whether it was quiet (it reported nothing). Other
+ * turns do nothing; a failed read records nothing.
+ */
+async function recordCheckInTurnEnd(
+  botId: string,
+  event: unknown,
+  readTurn: () => Promise<{
+    readonly opening: { readonly watcherFired?: { readonly kind: string } };
+  } | null>,
+): Promise<void> {
+  try {
+    const turn = await readTurn();
+    if (turn?.opening.watcherFired?.kind !== BOT_CHECK_IN_NOTICE_KIND) return;
+    // The delivery's record (next checks, a host pause) has landed by now:
+    // open Work panels read it again.
+    notifyBotWorkWritten();
+    // Quiet: the quiet stamp, or a [SILENCE] reply's silent stamp.
+    recordBotCheckInTurnEnd(
+      botId,
+      readBotQuietTurnStamp(event) !== null ||
+        readBotSilentTurnStamp(event) !== null,
+    );
+  } catch {
+    // Telemetry never affects the turn.
+  }
 }

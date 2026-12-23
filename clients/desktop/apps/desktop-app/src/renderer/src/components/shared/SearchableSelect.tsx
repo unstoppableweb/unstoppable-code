@@ -1,11 +1,11 @@
-import { ControlButton } from '@canopy/ui-shared/components';
 // Anchored, searchable single-select used by the Automations form surfaces.
 // Extracted from `pages/AutomationsPage.tsx` so
 // `components/automations/AutomationChatTargetPicker.tsx` can reuse the exact
 // same control without importing the page (which would be a module cycle).
 import { useRef, useState, type JSX, type ReactNode } from 'react';
-import { ChevronDownIcon } from '@canopy/ui-shared/icons';
 import {
+  FieldPickerChevron,
+  FieldPickerTrigger,
   Picker,
   PickerOptionCheck,
   PickerOptionContent,
@@ -89,37 +89,37 @@ export function SearchableSelect({
   return (
     <>
       <Tooltip label={disabledHint} suppressed={!disabled} className="w-full">
-        <ControlButton
-          ref={anchorRef}
-          id={id}
-          type="button"
-          onClick={(): void => {
-            if (disabled) return;
-            setOpen((prev) => !prev);
-          }}
-          disabled={disabled}
-          aria-haspopup="listbox"
-          aria-expanded={open}
-          data-testid={testId}
-          presentation="searchable-select-trigger"
-        >
-          <span className="flex min-w-0 flex-1 items-center gap-2">
-            {selected?.badge}
-            <span className="flex min-w-0 flex-1 flex-col">
-              <span
-                className={`truncate ${selected ? 'font-medium' : 'fg-secondary'}${selected?.maskInReplay ? ` ${REPLAY_MASK_CLASS}` : ''}`}
-              >
-                {triggerLabel}
-              </span>
-              {triggerSubtitle && (
-                <span className="truncate text-2xs fg-secondary">
-                  {triggerSubtitle}
+        <span className="relative flex w-full">
+          <FieldPickerTrigger
+            ref={anchorRef}
+            id={id}
+            onClick={(): void => {
+              if (disabled) return;
+              setOpen((prev) => !prev);
+            }}
+            disabled={disabled}
+            aria-haspopup="listbox"
+            aria-expanded={open}
+            data-testid={testId}
+          >
+            <span className="flex min-w-0 flex-1 items-center gap-2">
+              {selected?.badge}
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span
+                  className={`truncate ${selected ? '' : 'fg-tertiary'}${selected?.maskInReplay ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+                >
+                  {triggerLabel}
                 </span>
-              )}
+                {triggerSubtitle && (
+                  <span className="truncate text-2xs fg-secondary">
+                    {triggerSubtitle}
+                  </span>
+                )}
+              </span>
             </span>
-          </span>
-          <ChevronDownIcon size="sm" className="shrink-0 fg-secondary" />
-        </ControlButton>
+          </FieldPickerTrigger>
+          <FieldPickerChevron />
+        </span>
       </Tooltip>
       <Picker
         open={open}

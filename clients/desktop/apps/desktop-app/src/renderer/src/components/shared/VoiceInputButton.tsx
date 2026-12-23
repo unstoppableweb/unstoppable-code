@@ -14,8 +14,6 @@ interface VoiceInputButtonProps {
   onStart: () => void;
   onStop: () => void;
   disabled?: boolean;
-  /** Uses the 32px capsule geometry shared by the Home composer toolbar. */
-  capsule?: boolean;
   /** Its keyboard shortcut, shown in the tooltip while it can start. */
   shortcut?: string;
   /**
@@ -33,7 +31,6 @@ export function VoiceInputButton({
   onStart,
   onStop,
   disabled = false,
-  capsule = false,
   shortcut,
   preparing = false,
 }: VoiceInputButtonProps): JSX.Element {
@@ -93,7 +90,6 @@ export function VoiceInputButton({
       <ComposerIconButton
         tone={tone}
         active={state === 'listening'}
-        capsule={capsule}
         data-testid="voice-input-button"
         data-state={preparing ? 'preparing' : state}
         onClick={handleClick}

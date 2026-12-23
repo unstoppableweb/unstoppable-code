@@ -49,6 +49,7 @@ import {
   getGitExecutableDetectionMode,
   getGitExecutableRequirement,
 } from '@canopy/protocol/git-executable';
+import { isExplicitWorktreeBaseBranch } from '@canopy/protocol/remote-control/shell';
 import {
   WORKSPACE_ROOT_REPO_ID,
   WORKSPACE_ROOT_REPO_NAME,
@@ -242,13 +243,18 @@ export interface RecordedWorkerGitHosts {
   readonly worktreeWrite: WorkerGitWorktreeWriteHost;
   /**
    * CAN-10303: whether `branch` is local or on `origin` in the repository
-   * `worktreeWrite`'s add for `scope` runs in, after the add's fetch.
+   * `worktreeWrite`'s add for `scope` runs in, after the add's fetch, and
+   * whether that fetch refreshed origin (CAN-10906).
    */
   readonly addBranchFacts: (
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
-  ) => Promise<{ readonly local: boolean; readonly remote: boolean }>;
+  ) => Promise<{
+    readonly local: boolean;
+    readonly remote: boolean;
+    readonly originRefreshed: boolean;
+  }>;
   /**
    * CAN-10303: whether `path` is a registered worktree of the repository
    * `worktreeWrite`'s add for `scope` runs in.
@@ -297,7 +303,8 @@ export interface RecordedWorkerGitHosts {
    * create serves: a local branch, `origin/<name>`, or a branch only origin
    * has, fetching as the desktop does. `origin-missing` is an `origin/`
    * base origin lacks; `unsupported` is every other form (a commit ID, a
-   * `refs/` name, a tag), which the caller resolves in process.
+   * `refs/` name, a tag, an explicit `local:`/`remote:` base), which the
+   * caller resolves in process.
    */
   readonly resolveBase: (
     scope: WorkerGitWorktreeScope,
@@ -1055,9 +1062,12 @@ export function createRecordedWorkerGitHosts(
 
   /**
    * The write host's commands in `cwd`. A write host that is stopping or has
-   * no Git interrupts the change instead of answering. No write takes a
-   * signal, but after a cancel an effect that has not started does not start.
-   * Every command runs with the request's forwarded environment (CAN-5496).
+   * no Git interrupts the change instead of answering. After a cancel an
+   * effect that has not started does not start: `unlessCancelled` hands the
+   * request's signal to the write host, which checks it again just before
+   * Git spawns (CAN-10856). Every other write runs without it, so a read or a
+   * recovery runs to its end. Every command runs with the request's
+   * forwarded environment (CAN-5496).
    */
   function writeCommands(
     cwd: string,
@@ -1068,14 +1078,34 @@ export function createRecordedWorkerGitHosts(
     ) => Promise<GitRepositoryWriteOutput>;
     readonly succeeded: (write: GitRepositoryWrite) => Promise<string>;
     readonly unlessCancelled: (write: GitRepositoryWrite) => Promise<void>;
+    /** `unlessCancelled`, answering Git's output. */
+    readonly unlessCancelledOutput: (
+      write: GitRepositoryWrite,
+    ) => Promise<string>;
     readonly probe: (write: GitRepositoryWrite) => Promise<boolean>;
   } {
     const run = async (
       write: GitRepositoryWrite,
+      cancellable = false,
     ): Promise<GitRepositoryWriteOutput> => {
       try {
-        return await writes.run(write, cwd, environment);
+        return await writes.run(
+          write,
+          cwd,
+          environment,
+          cancellable ? signal : undefined,
+        );
       } catch (error) {
+        // The write host saw the cancel before it spawned Git.
+        if (
+          error instanceof GitRepositoryWriteError &&
+          error.code === 'cancelled'
+        )
+          throw new GitBranchWriteInterrupted(
+            'cancelled',
+            CANCELLED_MESSAGE,
+            error,
+          );
         if (
           error instanceof GitRepositoryWriteError &&
           UNAVAILABLE_WRITE_CODES.has(error.code)
@@ -1088,21 +1118,30 @@ export function createRecordedWorkerGitHosts(
         throw error;
       }
     };
-    const succeeded = async (write: GitRepositoryWrite): Promise<string> => {
-      const output = await run(write);
+    const succeeded = async (
+      write: GitRepositoryWrite,
+      cancellable = false,
+    ): Promise<string> => {
+      const output = await run(write, cancellable);
       if (output.exitCode !== 0) throw gitWriteExitError(output);
       return output.stdout;
     };
+    // The caller was already answered `cancelled`: a fetch or effect that
+    // has not started does not start. A started one still runs to its end.
+    const unlessCancelledOutput = async (
+      write: GitRepositoryWrite,
+    ): Promise<string> => {
+      if (signal.aborted)
+        throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+      return succeeded(write, true);
+    };
     return {
-      run,
-      succeeded,
-      // The caller was already answered `cancelled`: a fetch or effect that
-      // has not started does not start. A started one still runs to its end.
+      run: (write) => run(write),
+      succeeded: (write) => succeeded(write),
       unlessCancelled: async (write) => {
-        if (signal.aborted)
-          throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
-        await succeeded(write);
+        await unlessCancelledOutput(write);
       },
+      unlessCancelledOutput,
       probe: async (write) => {
         try {
           return (await run(write)).exitCode === 0;
@@ -1234,7 +1273,8 @@ export function createRecordedWorkerGitHosts(
     { path: repository, record }: RecordedBranchRepository,
     invocation: GitRepositoryReadInvocation,
   ): GitBranchDeletePort {
-    const { unlessCancelled } = writeCommands(repository, invocation);
+    const { run, succeeded, unlessCancelled, unlessCancelledOutput } =
+      writeCommands(repository, invocation);
     return {
       listCheckedOutBranches: () =>
         interruptibleListing(invocation.signal, async () =>
@@ -1305,6 +1345,33 @@ export function createRecordedWorkerGitHosts(
         }),
       deleteBranchRef: (branch, tip) =>
         unlessCancelled({ kind: 'delete-branch-ref', branch, tip }),
+      // CAN-10710: the branch's tip for a `forceAtTip` delete, read just
+      // before its `branch -D`.
+      branchTip: async (branch) => {
+        const { exitCode, stdout } = await run({
+          kind: 'catalog-branch-tip',
+          branch,
+          remote: false,
+        });
+        if (exitCode === 0) return firstLine(stdout);
+        if (exitCode !== 128) throw new GitRepositoryWriteError('exit_status');
+        return undefined;
+      },
+      // CAN-10710: the delete as an effect that a cancel stops only before
+      // it starts, up to Git's spawn (CAN-10856); the recreate always runs
+      // once its delete has.
+      forceDeleteBranchReporting: async (branch, hashLength) => {
+        if (hashLength !== 40 && hashLength !== 64)
+          throw new GitRepositoryWriteError('invalid_request');
+        return unlessCancelledOutput({
+          kind: 'force-delete-branch-reporting',
+          branch,
+          hashLength,
+        });
+      },
+      createBranchAt: async (branch, commit) => {
+        await succeeded({ kind: 'create-branch-at', branch, commit });
+      },
     };
   }
 
@@ -1459,11 +1526,34 @@ export function createRecordedWorkerGitHosts(
    * repository's chain across it; a failure leaves the probe on the refs it
    * has, and the add's own fetch keeps its sign-in rule (CAN-9905).
    */
+  /**
+   * CAN-10906: whether `repository` has no `origin` remote, from its remote
+   * names. An origin whose URL can't be read is still an origin, and names
+   * that can't be read answer false, so a failed fetch is never taken as a
+   * repository with nothing to refresh.
+   */
+  async function hasNoOrigin(
+    repository: string,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<boolean> {
+    try {
+      const names = await read('remote-names', repository, invocation);
+      return !names.split('\n').some((name) => name.trim() === 'origin');
+    } catch {
+      invocation.signal.throwIfAborted();
+      return false;
+    }
+  }
+
   async function addBranchFacts(
     scope: WorkerGitWorktreeScope,
     branch: string,
     context: CanopyHandlerContext,
-  ): Promise<{ readonly local: boolean; readonly remote: boolean }> {
+  ): Promise<{
+    readonly local: boolean;
+    readonly remote: boolean;
+    readonly originRefreshed: boolean;
+  }> {
     const invocation = {
       ...invocationOf(context),
       signal: new AbortController().signal,
@@ -1473,17 +1563,20 @@ export function createRecordedWorkerGitHosts(
     // As main's repair (`fetchOrigin`, whose failure it awaits away):
     // `git fetch origin` within the configured refspec, and a fetch that
     // fails or stops at the bound leaves the probe on the refs it has. Only
-    // a stopped or cancelled Git host is answered.
+    // a stopped or cancelled Git host is answered. CAN-10906: the answer says
+    // whether origin was refreshed; with no origin, nothing needed it.
+    let originRefreshed = true;
     try {
       await commands.succeeded({ kind: 'fetch-origin-bounded' });
     } catch (error) {
       if (error instanceof GitBranchWriteInterrupted) throw error;
+      originRefreshed = await hasNoOrigin(repository, invocation);
     }
     const [local, remote] = await Promise.all([
       commands.probe({ kind: 'local-branch', branch }),
       commands.probe({ kind: 'remote-branch', branch }),
     ]);
-    return { local, remote };
+    return { local, remote, originRefreshed };
   }
 
   async function isBranchNameAvailable(
@@ -1540,9 +1633,10 @@ export function createRecordedWorkerGitHosts(
     const repository = await addRepository(scope, invocation);
     const { succeeded, probe } = writeCommands(repository, invocation);
     let originRefreshed = options?.fetch !== false;
+    // CAN-10863: the admission's fetch runs no askpass helper, as main's.
     if (originRefreshed)
       try {
-        await succeeded({ kind: 'fetch-origin-bounded' });
+        await succeeded({ kind: 'fetch-origin-bounded', askpass: 'off' });
       } catch (error) {
         if (error instanceof GitBranchWriteInterrupted) throw error;
         originRefreshed = false;
@@ -1577,23 +1671,34 @@ export function createRecordedWorkerGitHosts(
     context: CanopyHandlerContext,
   ): Promise<RecordedCreateBase | 'origin-missing' | 'unsupported'> {
     // shortcut: a commit ID, a refs/ name or a tag resolve in process (C1a.2), until the hosts can read and peel a commit.
-    if (/^[a-fA-F0-9]{40}$/.test(baseBranch) || baseBranch.startsWith('refs/'))
+    // CAN-10925: so does an explicit local:/remote: base, before any probe or
+    // fetch: it's no branch name, so neither could serve it.
+    if (
+      /^[a-fA-F0-9]{40}$/.test(baseBranch) ||
+      baseBranch.startsWith('refs/') ||
+      isExplicitWorktreeBaseBranch(baseBranch)
+    )
       return 'unsupported';
     const invocation = invocationOf(context);
     const repository = await addRepository(scope, invocation);
     const { succeeded, probe } = writeCommands(repository, invocation);
     // As the desktop's `fetchOrigin`: a failed fetch leaves the refs it has
     // (heron E1). Only an interrupted call stops the create.
-    const fetchOrigin = async (): Promise<void> => {
+    const fetchOrigin = async (askpass?: 'off'): Promise<void> => {
       try {
-        await succeeded({ kind: 'fetch-origin-bounded' });
+        await succeeded({
+          kind: 'fetch-origin-bounded',
+          ...(askpass && { askpass }),
+        });
       } catch (error) {
         if (error instanceof GitBranchWriteInterrupted) throw error;
       }
     };
     if (baseBranch.startsWith('origin/')) {
       const trackedBranch = baseBranch.slice('origin/'.length);
-      await fetchOrigin();
+      // CAN-10904: an origin base's fetch runs no askpass helper, as main's:
+      // a failure leaves the ref as it is, or answers `origin-missing`.
+      await fetchOrigin('off');
       if (!(await probe({ kind: 'remote-branch', branch: trackedBranch })))
         return 'origin-missing';
       return {
@@ -1606,6 +1711,9 @@ export function createRecordedWorkerGitHosts(
         trackedBranch: baseBranch,
         startPoint: `refs/heads/${baseBranch}`,
       };
+    // A bare name keeps the askpass helpers, as main's: after a failed fetch
+    // the in-process resolution falls through to a same-named tag or commit
+    // (CAN-10904).
     await fetchOrigin();
     if (await probe({ kind: 'remote-branch', branch: baseBranch }))
       return {
@@ -1761,6 +1869,29 @@ export function createRecordedWorkerGitHosts(
         if (exitCode !== 128) throw new GitRepositoryWriteError('exit_status');
         return undefined;
       };
+      // CAN-10710: the commit a `-b` add makes its branch at, read before the
+      // add: the repository's HEAD, a branch's tip, or a pinned commit. No
+      // start point and a literal `HEAD` (CAN-10851) both read HEAD, as the
+      // desktop's add does, in the folder the add runs in. A short name, as
+      // a multi-repo create from a base worktree sends its start point, reads
+      // as the local branch `refs/heads/<name>`; if the add resolved it to
+      // another ref (a tag of that name), the commits differ and the cancel
+      // keeps the branch. A start point read no other way is unknown, and
+      // the cancel keeps the branch.
+      const startCommit = async (
+        startPoint: string | null,
+      ): Promise<string | undefined> => {
+        const pinned = (startPoint ?? 'HEAD').replace(/\^\{commit\}$/, '');
+        if (startPoint === null || pinned === 'HEAD') {
+          const { exitCode, stdout } = await commands.run({ kind: 'head-sha' });
+          return exitCode === 0 ? firstLine(stdout) : undefined;
+        }
+        if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(pinned)) return pinned;
+        if (catalogBranchOf(startPoint) !== null) return refTip(startPoint);
+        return startPoint.startsWith('refs/')
+          ? undefined
+          : refTip(`refs/heads/${startPoint}`);
+      };
       return {
         ...(added !== undefined && {
           checkoutName: worktreeCheckoutNameOfRow(added.row),
@@ -1779,6 +1910,7 @@ export function createRecordedWorkerGitHosts(
                   ).defaultBranch,
                 localBranchExists,
                 availableBranchName,
+                startCommit,
                 add: (name, startPoint, create) =>
                   worktreeAdd(name, startPoint, create),
               },
@@ -1798,6 +1930,7 @@ export function createRecordedWorkerGitHosts(
                 commands.probe({ kind: 'remote-branch', branch: name }),
               availableBranchName,
               refTip,
+              startCommit,
               readTargetHeadRef: async () => {
                 const { exitCode, stdout } = await writeCommands(
                   requireAddTarget(),

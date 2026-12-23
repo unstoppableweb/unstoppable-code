@@ -34,6 +34,16 @@ import {
   subscribeLocalModelGatewayChanges,
 } from '../lib/local-model-gateway-store';
 import { adoptLocalModelGatewayCredential } from '../lib/model-gateway-credential-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import {
+  adoptDeviceModelGatewayCredentialInDaemon,
+  recordDeviceModelGatewayChoiceInDaemon,
+} from '../canopy-runtime/electron-daemon-model-gateway-custody-access';
+import {
+  readModelGatewayDeviceSnapshot,
+  subscribeModelGatewayDeviceChanges,
+  withLegacyGatewayErrors,
+} from '../canopy-runtime/model-gateway-custody-callers';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
 import { refreshLocalModelGatewayPolicy } from './org-enforced-settings';
 
@@ -47,6 +57,112 @@ import { refreshLocalModelGatewayPolicy } from './org-enforced-settings';
  *   URL. When the account has a different URL, the user chooses which one
  *   to keep; windows hear about it once per device-config revision.
  */
+
+/*
+ * CAN-10598 (G-2c): the device gateway's reads and writes, on the daemon's
+ * custody once it holds the keys (`MODEL_GATEWAY_OWNED_CUSTODY`), else on
+ * main's device store as before.
+ */
+const readDeviceGateway = (): Promise<PersonalAiGatewayConfig | null> =>
+  MODEL_GATEWAY_OWNED_CUSTODY
+    ? readModelGatewayDeviceSnapshot().then((device) => device.gateway)
+    : readLocalModelGateway();
+
+const readDeviceGatewaySnapshot = (): Promise<{
+  gateway: PersonalAiGatewayConfig | null;
+  gatewayKind: Awaited<
+    ReturnType<typeof readLocalModelGatewaySnapshot>
+  >['gatewayKind'];
+}> =>
+  MODEL_GATEWAY_OWNED_CUSTODY
+    ? readModelGatewayDeviceSnapshot()
+    : readLocalModelGatewaySnapshot();
+
+const readKeptAccountChoice = async (
+  accountId: string,
+): Promise<string | null> =>
+  MODEL_GATEWAY_OWNED_CUSTODY
+    ? ((await readModelGatewayDeviceSnapshot(accountId)).keptAccountRevision ??
+      null)
+    : readLocalModelGatewayKeptAccountChoice(accountId);
+
+const recordConflictNotice = async (
+  accountId: string,
+  revision: string,
+): Promise<boolean> =>
+  MODEL_GATEWAY_OWNED_CUSTODY
+    ? (
+        await withLegacyGatewayErrors(() =>
+          recordDeviceModelGatewayChoiceInDaemon({
+            choice: 'conflictNotice',
+            accountId,
+            revision,
+          }),
+        )
+      ).recorded
+    : recordLocalModelGatewayConflictNotice(accountId, revision);
+
+const recordKeptAccountChoice = async (
+  accountId: string,
+  revision: string,
+): Promise<void> => {
+  if (!MODEL_GATEWAY_OWNED_CUSTODY)
+    return recordLocalModelGatewayKeptAccountChoice(accountId, revision);
+  await withLegacyGatewayErrors(() =>
+    recordDeviceModelGatewayChoiceInDaemon({
+      choice: 'keptAccount',
+      accountId,
+      revision,
+    }),
+  );
+};
+
+const subscribeDeviceGatewayChanges = (listener: () => void): (() => void) =>
+  MODEL_GATEWAY_OWNED_CUSTODY
+    ? subscribeModelGatewayDeviceChanges(listener)
+    : subscribeLocalModelGatewayChanges(listener);
+
+/**
+ * Moves the device key into the account's Personal default slot, then
+ * clears the device copy fenced by the revision this pass read. The custody
+ * does both under one queue; main's stores do them in turn. `deviceKept`:
+ * the key is on the account but the device copy stayed.
+ */
+async function adoptDeviceGateway(
+  account: { accountId: string; personalOrganizationId: string },
+  local: PersonalAiGatewayConfig,
+  baseUrl: string,
+): Promise<{
+  key: 'adopted' | 'exists' | 'no-key' | 'unauthorized';
+  deviceKept: boolean;
+}> {
+  if (MODEL_GATEWAY_OWNED_CUSTODY) {
+    const adopted = await withLegacyGatewayErrors(() =>
+      adoptDeviceModelGatewayCredentialInDaemon({
+        expectedAccountId: account.accountId,
+        accountId: account.accountId,
+        organizationId: account.personalOrganizationId,
+        baseUrl,
+        deviceRevision: local.revision,
+      }),
+    );
+    const key = adopted.key === 'noKey' ? 'no-key' : adopted.key;
+    return {
+      key,
+      deviceKept:
+        (key === 'adopted' || key === 'exists') && !adopted.deviceCleared,
+    };
+  }
+  const adopted = await adoptLocalModelGatewayCredential({
+    accountId: account.accountId,
+    organizationId: account.personalOrganizationId,
+    baseUrl,
+  });
+  if (adopted === 'unauthorized') return { key: adopted, deviceKept: false };
+  // A device edit since this pass read it stays; the next pass decides it.
+  await clearLocalModelGateway(local.revision);
+  return { key: adopted, deviceKept: false };
+}
 
 /** Policy sync waits; the last attempt gives up until the next change. */
 const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000, 120_000];
@@ -142,7 +258,7 @@ async function writeHostedGateway(
   // Sent only when set: a server that predates kinds refuses the field, and
   // a new URL without one clears the account's. Taken only from the snapshot
   // that holds this config, so a save in between can't pair them wrongly.
-  const snapshot = await readLocalModelGatewaySnapshot();
+  const snapshot = await readDeviceGatewaySnapshot();
   const kind =
     snapshot.gateway?.revision === local.revision ? snapshot.gatewayKind : null;
   const response = await service.write({
@@ -201,21 +317,13 @@ async function reportConflict(
   account: MigrationAccount,
   local: PersonalAiGatewayConfig,
 ): Promise<ReconcileOutcome> {
-  if (
-    (await readLocalModelGatewayKeptAccountChoice(account.accountId)) ===
-    local.revision
-  )
+  if ((await readKeptAccountChoice(account.accountId)) === local.revision)
     return 'done';
   const window =
     BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
   if (!window) return 'no_window';
   // One window shows the notice; every window mounts its listener.
-  if (
-    await recordLocalModelGatewayConflictNotice(
-      account.accountId,
-      local.revision,
-    )
-  )
+  if (await recordConflictNotice(account.accountId, local.revision))
     sendToWindow(window, IPC_CHANNELS.localModelGatewayMigrationConflict);
   return 'done';
 }
@@ -227,15 +335,9 @@ async function finishMove(
   baseUrl: string,
 ): Promise<ReconcileOutcome> {
   if (!sameAccount(await currentMigrationAccount(), account)) return 'idle';
-  const adopted = await adoptLocalModelGatewayCredential({
-    accountId: account.accountId,
-    organizationId: account.personalOrganizationId,
-    baseUrl,
-  });
-  if (adopted === 'unauthorized') return 'retry';
-  // A device edit since this pass read it stays; the next pass decides it.
-  await clearLocalModelGateway(local.revision);
-  if (adopted === 'adopted') {
+  const adopted = await adoptDeviceGateway(account, local, baseUrl);
+  if (adopted.key === 'unauthorized') return 'retry';
+  if (adopted.key === 'adopted') {
     const { afterModelGatewayCredentialChanged } =
       await import('../ipc/settings');
     await afterModelGatewayCredentialChanged(account.personalOrganizationId);
@@ -244,7 +346,9 @@ async function finishMove(
       account.personalOrganizationId,
     );
   }
-  return 'done';
+  // The device copy outlived the move: the backoff passes clear it at this
+  // revision (answering `exists`), or decide a newer one afresh.
+  return adopted.deviceKept ? 'retry' : 'done';
 }
 
 /**
@@ -291,7 +395,7 @@ async function reconcileOnce(
  * answered since sign-in only delays the move.
  */
 async function reconcileLocalModelGateway(): Promise<ReconcileOutcome> {
-  const local = await readLocalModelGateway();
+  const local = await readDeviceGateway();
   const baseUrl = local?.baseUrl;
   if (!local || !baseUrl) return 'idle';
   const account = await currentMigrationAccount();
@@ -381,15 +485,12 @@ export async function chooseLocalModelGatewayMigration(
   decision: LocalModelGatewayMigrationDecision,
   accountRevision: string,
 ): Promise<void> {
-  const local = await readLocalModelGateway();
+  const local = await readDeviceGateway();
   const account = await currentMigrationAccount();
   if (!local?.baseUrl || !account)
     throw new SettingsOperationError({ code: 'not_found' });
   if (decision === 'account') {
-    await recordLocalModelGatewayKeptAccountChoice(
-      account.accountId,
-      local.revision,
-    );
+    await recordKeptAccountChoice(account.accountId, local.revision);
     return;
   }
   await replaceAccountGatewayWithDevice(
@@ -415,7 +516,7 @@ export function startLocalModelGatewayPolicySync(): () => void {
     sendToAllWindows(IPC_CHANNELS.localModelGatewayChanged);
     // An unreadable device store kept the previous policy; nothing else
     // re-applies it while signed out, so try again with backoff.
-    const readable = await readLocalModelGateway().then(
+    const readable = await readDeviceGateway().then(
       () => true,
       () => false,
     );
@@ -432,7 +533,7 @@ export function startLocalModelGatewayPolicySync(): () => void {
     }, delay);
     timer.unref?.();
   };
-  const unsubscribe = subscribeLocalModelGatewayChanges(() => {
+  const unsubscribe = subscribeDeviceGatewayChanges(() => {
     attempt = 0;
     void apply();
   });
@@ -485,7 +586,7 @@ export function startLocalModelGatewayMigration(): () => void {
   const settledKey = async (): Promise<string | null> => {
     const [account, local] = await Promise.all([
       currentMigrationAccount(),
-      readLocalModelGateway(),
+      readDeviceGateway(),
     ]);
     return account && local?.baseUrl
       ? `${account.accountId}/${account.personalOrganizationId}/${local.revision}`
@@ -534,7 +635,7 @@ export function startLocalModelGatewayMigration(): () => void {
   };
   migrationRestarts.add(restartUnsettled);
   const stopAccount = subscribeCanopyCloudAccountChanges(restart);
-  const stopLocal = subscribeLocalModelGatewayChanges(restart);
+  const stopLocal = subscribeDeviceGatewayChanges(restart);
   const stopFlags = getFeatureFlagService().onSnapshotChanged(() => {
     if (attempt > 0) armRun(0);
   });

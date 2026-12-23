@@ -27,6 +27,7 @@ import {
 } from '@canopy/core-runtime/node/worktree/discard-module';
 import {
   evaluateStorageWrite,
+  evaluateDaemonStorageWrite,
   STORAGE_OWNERSHIP,
   type StorageHostPlatform,
   type StorageOwnershipRow,
@@ -48,14 +49,9 @@ import {
  *   `core.workspace.delete.discard.describe`) are always composed on
  *   core-daemon across macOS, Linux, and Windows (`win32: true`) and honor
  *   `context.signal` cancellation throughout inspection and Git probes.
- * - Mutating discard (`core.worktree.discard`) is composed ONLY when compiled
- *   `STORAGE_OWNERSHIP` assigns `archived_containers` and
- *   `w5_destructive_lifecycles` to `daemon`, AND fails closed with typed
- *   `unavailable` until authoritative W5 removal envelope, live-resource
- *   drain, session/split admission, watcher fence, persisted-data
- *   finalization, and W5 commit-log row removal ports (`executeDiscard`) are
- *   supplied. There is no parallel executor and no private `worktrees.json`
- *   rewriter.
+ * - The daemon directs the leased desktop's W5 effects. It never writes
+ *   either legacy store itself. A direct executor requires full daemon
+ *   ownership, independently of admission for a shared host.
  * - Snapshot ref cleanup uses the canonical `refs/app/archived-containers/`
  *   contract (including generation-qualified refs), enforces archive recovery
  *   holds and expected-commit compare-and-swap, and NEVER invokes
@@ -91,6 +87,16 @@ export function isDaemonWorktreeDiscardExecuteAdmitted(
   return DISCARD_OWNED_STORES.every(
     (rowId) =>
       evaluateStorageWrite(rowId, 'daemon', ownership, platform).allowed,
+  );
+}
+
+/** Both stores must admit the daemon. A legacy row still needs its W5 host. */
+export function isDaemonRemovalHostAdmitted(
+  platform: StorageHostPlatform,
+  ownership: readonly StorageOwnershipRow[],
+): boolean {
+  return DISCARD_OWNED_STORES.every(
+    (id) => evaluateDaemonStorageWrite(id, ownership, platform).allowed,
   );
 }
 
@@ -486,6 +492,7 @@ export function createDaemonWorktreeDiscardDescribeModule(
         ...(params.retainedArchives !== undefined
           ? { retainedArchives: params.retainedArchives }
           : {}),
+        ...(params.review ? { review: params.review } : {}),
         ...(params.ignoreInterruptedDeletion !== undefined
           ? { ignoreInterruptedDeletion: params.ignoreInterruptedDeletion }
           : {}),
@@ -515,12 +522,8 @@ export function createDaemonWorktreeDiscardDescribeModule(
   });
 }
 
-export interface DaemonWorktreeDiscardExecuteOptions {
-  readonly dataRoot: string;
-  readonly os: PlatformOperatingSystem;
+export interface DaemonWorktreeDiscardExecuteOptions extends DaemonWorktreeDiscardDescribeOptions {
   readonly ownership?: readonly StorageOwnershipRow[];
-  readonly selectGitExecutable?: (signal: AbortSignal) => Promise<string>;
-  readonly git?: WorktreeDiscardGitPort;
   readonly executeDiscard?: WorktreeDiscardExecutorPort;
 }
 
@@ -539,12 +542,15 @@ export function createDaemonWorktreeDiscardExecuteModule(
     dataRoot: options.dataRoot,
     os: options.os,
     git,
+    canopyJson: options.canopyJson,
+    resolveReferenceRepoPath:
+      options.resolveReferenceRepoPath ?? createReferenceRepoResolver(git),
     ...(options.executeDiscard
       ? { executeDiscard: options.executeDiscard }
       : {}),
   });
   return createCoreWorktreeDiscardExecuteModule({
-    discardWorktree: async (params, context) => {
+    discardWorktree: async (params, context, execute) => {
       assertDesktopPeerCaller(
         context,
         CORE_WORKTREE_DISCARD_GRANTS.execute,
@@ -553,7 +559,11 @@ export function createDaemonWorktreeDiscardExecuteModule(
       if (context.signal.aborted) {
         throw cancelledError();
       }
-      if (!isDaemonWorktreeDiscardExecuteAdmitted(options.os, ownership)) {
+      if (
+        !isDaemonRemovalHostAdmitted(options.os, ownership) ||
+        (options.executeDiscard &&
+          !isDaemonWorktreeDiscardExecuteAdmitted(options.os, ownership))
+      ) {
         throw new CanopyOperationError({
           kind: 'failed_precondition',
           message:
@@ -561,18 +571,21 @@ export function createDaemonWorktreeDiscardExecuteModule(
           retry: { kind: 'never' },
         });
       }
-      return service.discardWorktree({
-        workspaceId: params.workspaceId,
-        worktreeId: params.worktreeId,
-        confirmation: params.confirmation,
-        ...(params.retainedArchives !== undefined
-          ? { retainedArchives: params.retainedArchives }
-          : {}),
-        ...(params.inFlightOperationIds !== undefined
-          ? { inFlightOperationIds: params.inFlightOperationIds }
-          : {}),
-        signal: context.signal,
-      });
+      return service.discardWorktree(
+        {
+          workspaceId: params.workspaceId,
+          worktreeId: params.worktreeId,
+          confirmation: params.confirmation,
+          ...(params.retainedArchives !== undefined
+            ? { retainedArchives: params.retainedArchives }
+            : {}),
+          ...(params.inFlightOperationIds !== undefined
+            ? { inFlightOperationIds: params.inFlightOperationIds }
+            : {}),
+          signal: context.signal,
+        },
+        execute,
+      );
     },
   });
 }

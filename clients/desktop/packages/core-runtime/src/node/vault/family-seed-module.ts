@@ -9,7 +9,10 @@ import {
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
 import { servedVaultFamilySeed, type DaemonVaultFamilyRow } from './families';
-import type { IntegrationCredentialFamily } from './credential-module';
+import type {
+  IntegrationCredentialFamily,
+  VaultFamilyMergeSeedResult,
+} from './credential-module';
 import type {
   GitHubCredentialIdentity,
   GitHubCredentialMutation,
@@ -18,8 +21,9 @@ import type {
 /**
  * Whether `core.vault.family.seed` serves a row: active, written by the
  * family operation, labeled (the generic authority never writes an unlabeled
- * row), and with a seed mode its custody serves (`converge`, `create-only`
- * or `install-once`; `newest-wins` waits on CAN-10239).
+ * row), and with a seed mode its custody serves (`converge`, `create-only`,
+ * `install-once` or `newest-wins`). A `newest-wins` family is served only
+ * with its own merge (`IntegrationCredentialFamily.mergeSeed`).
  */
 export function vaultFamilySeedServed(row: DaemonVaultFamilyRow): boolean {
   return (
@@ -38,9 +42,13 @@ function refused(
 }
 
 async function outcomeOf(
-  mutation: GitHubCredentialMutation,
+  mutation: GitHubCredentialMutation | VaultFamilyMergeSeedResult,
   generationMoved: () => Promise<boolean>,
 ): Promise<'committed' | 'unchanged'> {
+  if (mutation.kind === 'merged') return mutation.outcome;
+  // The merge saw the move itself; a re-read could see main restore the file.
+  if (mutation.kind === 'staleGeneration')
+    refused('core.vault.family.staleGeneration');
   if (mutation.kind === 'committed' || mutation.kind === 'unchanged')
     return mutation.kind;
   if (mutation.kind === 'conflict') refused('core.vault.family.conflict');
@@ -79,6 +87,11 @@ export function createVaultFamilySeedModule(options: {
   const served = new Map<string, IntegrationCredentialFamily>();
   for (const family of options.families) {
     if (!vaultFamilySeedServed(family.row)) continue;
+    if (
+      servedVaultFamilySeed(family.row) === 'newest-wins' &&
+      !family.mergeSeed
+    )
+      continue;
     if (served.has(family.row.family))
       throw new Error('Two seed families claim one family.');
     served.set(family.row.family, family);
@@ -114,13 +127,20 @@ export function createVaultFamilySeedModule(options: {
           if (current === null || current !== generation)
             return refused('core.vault.family.staleGeneration');
           const bytes = Buffer.from(material, 'utf8');
-          let mutation: GitHubCredentialMutation;
+          const merge =
+            servedVaultFamilySeed(family.row) === 'newest-wins'
+              ? family.mergeSeed
+              : undefined;
+          const input = {
+            source: identity,
+            legacyGeneration: generation,
+            material: bytes,
+          };
+          let mutation: GitHubCredentialMutation | VaultFamilyMergeSeedResult;
           try {
-            mutation = await family.authority.importIfAbsent({
-              source: identity,
-              legacyGeneration: generation,
-              material: bytes,
-            });
+            mutation = await (merge
+              ? merge(input)
+              : family.authority.importIfAbsent(input));
           } finally {
             bytes.fill(0);
           }
@@ -130,7 +150,18 @@ export function createVaultFamilySeedModule(options: {
               () => refused('core.vault.family.storageUnavailable'),
             ),
           );
-          return { family: family.row.family, outcome };
+          // Keys only, never an entry's fields.
+          return mutation.kind === 'merged'
+            ? {
+                family: family.row.family,
+                outcome,
+                imported: [...mutation.imported],
+                skipped: mutation.skipped.map(({ key, reason }) => ({
+                  key,
+                  reason,
+                })),
+              }
+            : { family: family.row.family, outcome };
         },
       },
     },

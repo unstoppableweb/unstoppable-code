@@ -468,7 +468,7 @@ export function ArchivedChatsList({
       <div
         ref={scrollerRef}
         onFocus={handleListFocus}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 focus-rings-inset"
       >
         {body}
       </div>

@@ -71,6 +71,11 @@ export interface DeepLinkDeliveryDeps<
   ) => void;
   recordSettingsLinkDelivered: (windowId: number) => void;
   sendRemoteControlOpen: (webContents: TWebContents) => void;
+  /** The invite email's Join (CAN-10741): open this share once listed. */
+  sendLiveCollaborationOpen: (
+    webContents: TWebContents,
+    shareId: string,
+  ) => void;
   sendShareOpen: (
     webContents: TWebContents,
     link: DesktopShareDeepLink | DesktopShareUpdateRequiredDeepLink,
@@ -172,6 +177,12 @@ export function deliverDeepLink<
   }
   if (link.destination === 'remote-control') {
     deps.sendRemoteControlOpen(window.webContents);
+    return true;
+  }
+  if (link.destination === 'live-collaboration') {
+    if (!deps.isMainWindowRendererReady() || window.webContents.isDestroyed())
+      return false;
+    deps.sendLiveCollaborationOpen(window.webContents, link.shareId);
     return true;
   }
   // Every destination is routed above; a new one must be added there, never

@@ -16,15 +16,17 @@ import {
  * reports goes to the owning desktop over `worker.agent.hostRequests`, where
  * the shared approval service decides it on an unattended session (no
  * window: a check that would prompt is denied). Nothing here evaluates
- * policy.
+ * policy. The daemon's Claude worker runner opens a session per launch.
  *
  * Fail closed throughout: a call the owner did not answer `allow` to is
  * denied, whether it was refused, unknown, malformed, withdrawn, timed out,
  * raised to an owner that did not opt in, or raised after its session or
  * this port closed. `decide` never rejects.
  *
- * Inert until the daemon Claude worker runner (B4) opens sessions; no caller
- * raises these requests yet.
+ * When no one can answer (CAN-10779), a call is denied with
+ * `approval_unavailable`: its session's owner left, the port closed, or the
+ * check found no owner or passed its deadline. With no owner at open, the
+ * launch fails instead: its model policy check needs the owner too.
  */
 
 /** How long opening or closing a session waits for the owner. */
@@ -41,6 +43,15 @@ export const CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE =
 /** The denial for a tool call the channel cannot carry. */
 export const CLAUDE_WORKER_APPROVAL_UNREADABLE_MESSAGE =
   'Invalid tool name or input.';
+
+/** Why a call was denied when no one could answer its approval check. */
+export const APPROVAL_UNAVAILABLE_REASON = 'approval_unavailable';
+/**
+ * The denial for a call no one could approve. The model reads it, so it
+ * says the call didn't run and how to go on; it names no app or host.
+ */
+export const APPROVAL_UNAVAILABLE_MESSAGE =
+  "No one can approve this tool call right now, so it didn't run. Continue without it.";
 
 /** What one Claude worker launch's approval session is checked against. */
 export interface ClaudeWorkerApprovalSessionInit {
@@ -69,6 +80,8 @@ export interface ClaudeWorkerToolDecision {
   readonly message?: string;
   /** The denial also stops the worker's turn. */
   readonly stopTurn?: true;
+  /** Set only on a denial because no one could answer. */
+  readonly reason?: typeof APPROVAL_UNAVAILABLE_REASON;
 }
 
 export interface ClaudeWorkerApprovalSession {
@@ -97,6 +110,14 @@ export interface ClaudeWorkerToolApprovalPort {
 
 function denied(message: string): ClaudeWorkerToolDecision {
   return { decision: 'deny', message };
+}
+
+function approvalUnavailable(): ClaudeWorkerToolDecision {
+  return {
+    decision: 'deny',
+    message: APPROVAL_UNAVAILABLE_MESSAGE,
+    reason: APPROVAL_UNAVAILABLE_REASON,
+  };
 }
 
 export function createClaudeWorkerToolApprovalPort(
@@ -211,11 +232,13 @@ export function createClaudeWorkerToolApprovalPort(
       }
 
       let closed = false;
-      const current = (): boolean => !closed && !portClosed && ours();
+      // The owner went away, or the port closed: no one can answer now.
+      const unanswerable = (): boolean => portClosed || !ours();
       return {
         workerSessionId,
         async decide(call, callSignal): Promise<ClaudeWorkerToolDecision> {
-          if (!current()) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+          if (closed) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+          if (unanswerable()) return approvalUnavailable();
           let parsed: ReturnType<
             typeof WorkerAgentClaudeWorkerApprovalCheckRequestSchema.safeParse
           >;
@@ -246,8 +269,8 @@ export function createClaudeWorkerToolApprovalPort(
             // its session or owner went away, allows nothing.
             if (callSignal?.aborted)
               return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
-            if (!current())
-              return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+            if (closed) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+            if (unanswerable()) return approvalUnavailable();
             if (result.status !== 'claudeWorker.approval.decision')
               return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
             if (result.decision !== 'allow')
@@ -259,7 +282,14 @@ export function createClaudeWorkerToolApprovalPort(
               };
             return { decision: 'allow' };
           } catch {
-            return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
+            // An owner's answer, even a refusal, resolves the raise; it
+            // rejects only when no owner could take it (none there, the
+            // owner left, the deadline passed, or too many requests wait)
+            // or the call was withdrawn.
+            if (callSignal?.aborted)
+              return denied(CLAUDE_WORKER_APPROVAL_FAILED_MESSAGE);
+            if (closed) return denied(CLAUDE_WORKER_APPROVAL_CLOSED_MESSAGE);
+            return approvalUnavailable();
           }
         },
         async close(): Promise<void> {

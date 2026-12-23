@@ -308,29 +308,22 @@ export function ComposerIconButtonSheet(): JSX.Element {
             <MicIcon />
           </ComposerIconButton>
         </SpecimenCell>
-        <SpecimenCell label="Capsule: 32px circle, then wide with a trailing glyph">
-          <ComposerIconButton aria-label="Dictate" capsule>
+        <SpecimenCell label="32px circle, then the chip with a trailing glyph">
+          <ComposerIconButton aria-label="Dictate">
             <MicIcon />
           </ComposerIconButton>
-          <ComposerIconButton aria-label="Dictate, with options" capsule wide>
+          <ComposerIconButton aria-label="Dictate, with options" wide>
             <MicIcon />
             <CloseIcon />
           </ComposerIconButton>
         </SpecimenCell>
-        <SpecimenCell label="Square, wide with a trailing glyph">
-          <ComposerIconButton aria-label="Add, with options" wide>
-            <PlusLargeIcon />
-            <CloseIcon />
-          </ComposerIconButton>
-        </SpecimenCell>
-        <SpecimenCell label="Labeled capsule (auto width) and its long label">
-          <ComposerIconButton aria-label="Copy transcript" capsule autoWidth>
+        <SpecimenCell label="Labeled chip (auto width) and its long label">
+          <ComposerIconButton aria-label="Copy transcript" autoWidth>
             <CopyIcon />
             <span>Copy</span>
           </ComposerIconButton>
           <ComposerIconButton
             aria-label="Copy the whole transcript to the clipboard"
-            capsule
             autoWidth
           >
             <CopyIcon />

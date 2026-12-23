@@ -85,6 +85,7 @@ export interface W5WorkEntryHostOptions extends W5WorkEntryHostDeps {
   orderGroups(state: {
     groups: SidebarItemGroup[];
     order: string[];
+    pinnedIds?: ReadonlySet<string>;
   }): SidebarItemGroup[];
 }
 
@@ -143,6 +144,17 @@ export interface W5WorkEntryHost {
     workspaceId: string,
     signal?: AbortSignal,
   ): Promise<readonly SidebarGroupWorkEntryRow[]>;
+  /**
+   * Main's `removeUnstartedWorkEntry`: removes only the matching incarnation
+   * when `isEmpty()` confirms the entry's chat scope holds no live or archived
+   * chats, under the registry lock and retired marker (CAN-9912 L6).
+   */
+  removeIfUnstarted(
+    workspaceId: string,
+    entryId: string,
+    createdAt: string,
+    options: { readonly isEmpty: () => Promise<boolean> },
+  ): Promise<boolean>;
 }
 
 export function createW5WorkEntryHost(
@@ -358,5 +370,9 @@ export function createW5WorkEntryHost(
     },
     readEntries: (workspaceId, signal) =>
       streamWorkEntriesForSidebarGroups(registryPath(workspaceId), signal),
+    removeIfUnstarted: (workspaceId, entryId, createdAt, removeOptions) =>
+      repository.removeIfUnstarted(workspaceId, entryId, createdAt, {
+        isEmpty: removeOptions.isEmpty,
+      }),
   };
 }

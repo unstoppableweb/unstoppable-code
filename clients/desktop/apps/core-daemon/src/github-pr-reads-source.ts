@@ -1213,8 +1213,8 @@ export function createReferencePreviewHandlers(options: {
       ),
     isCoworkProject: async (projectId) =>
       (await workspaceTypeOf(projectId).catch(() => null)) === 'cowork',
-    // Electron main's `resolveUnambiguousGitHubRepository`: only a
-    // single-repository workspace's worktree origin qualifies.
+    // Only a single-repository workspace's worktree origin qualifies, so a
+    // bare `#N` never resolves to one of several repositories.
     resolveOriginRepository: async ({ projectId, worktreeId }) => {
       if ((await workspaceTypeOf(projectId)) !== 'single-repo') return null;
       const remote = githubRepositoryOfRemote(

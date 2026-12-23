@@ -9,6 +9,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import {
   WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES,
+  type CanopyAgentCustodyMode,
   type WorkerAgentHelperConnectorReadUnavailableStatus,
 } from '@canopy/protocol/canopy-core';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
@@ -35,6 +36,7 @@ import {
   isolatedHelperClaudeModAdmission,
 } from '../../lib/isolated-helper-launch';
 import { acquireDaemonAgentHostCodexRuntime } from './codex-runtime';
+import { serviceLoginSettings } from './plugin-free-session';
 import type { DaemonAgentHelperHarness } from './server';
 
 /*
@@ -173,9 +175,16 @@ function connectorReadUnavailableStatusOf(
  * and is killed (SIGKILL) when the SDK's forwarded signal aborts; a separate
  * agent host process, whose own env is already the filtered one, passes
  * nothing.
+ *
+ * Only a run known to be in `desktop` custody keeps the plain settings: under
+ * `daemon` custody, or when `custody` is missing, it gets those of a
+ * service-owned chat turn (CAN-10760). It needs no tool or slash command
+ * check: no agent-starting tool is offered, and every caller opens the prompt
+ * with its own fixed text.
  */
 export function createClaudeHelperHarness(
   spawning?: DaemonHelperClaudeSpawning,
+  custody?: CanopyAgentCustodyMode,
 ): DaemonAgentHelperHarness {
   return {
     async run({ helper, signal, onEvent }) {
@@ -223,6 +232,9 @@ export function createClaudeHelperHarness(
           }),
           ...(helper.freshSession === true && { ephemeralSession: true }),
           omitEnv: isDaemonHelperOmittedEnv,
+          ...(custody !== 'desktop' && {
+            restrictSettings: serviceLoginSettings,
+          }),
           ...(spawning && {
             spawnClaudeCodeProcess: (options: SpawnOptions): SpawnedProcess =>
               spawnDaemonHelperClaude(spawning, options, spawnOverride),

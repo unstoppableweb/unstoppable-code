@@ -1,3 +1,7 @@
+import {
+  bindClaudeBotTools,
+  ordinaryTurnStarter,
+} from './agent-claude-bot-tools';
 import type { Options as QueryOptions } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AgentProvider,
@@ -21,8 +25,8 @@ import type { CanopyToolServerRegistration } from '@canopy/execution-engine/node
 import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import type { DaemonClaudeHostTurn } from './agent-claude-host-ports';
+import type { DaemonApprovalTurn } from './agent-claude-turn-approvals';
 import {
-  DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
   DAEMON_CLAUDE_CHAT_BUSY,
   DAEMON_CLAUDE_HOST_STOPPED,
   DAEMON_CLAUDE_TEARDOWN_DEADLINE_MS,
@@ -39,8 +43,8 @@ import {
  * turn with no plugins, a chat here keeps one session alive across turns,
  * loading an explicit plugin list the daemon validated
  * (plugin-capable-session.ts). The safety posture is the harness's own, and
- * shared with it: the same process-wide ports, approvals denied but the
- * turn's AskUserQuestion on its own daemon-minted route, no permission skip,
+ * shared with it: the same process-wide ports, the same Bot gate and
+ * approval check for the turn running, no permission skip,
  * every tool check fails closed, and the same teardown deadline that stops
  * every Claude turn when a session does not end in time.
  *
@@ -110,6 +114,8 @@ interface CurrentTurn {
   readonly signal: AbortSignal;
   readonly onEvent: (data: unknown) => void;
   readonly settle: (outcome: Outcome) => void;
+  /** This turn as its approval requests name it (CAN-10760 R7a). */
+  readonly approvals: DaemonApprovalTurn;
 }
 
 interface HeldSession {
@@ -275,6 +281,8 @@ export function createDaemonClaudePluginSessions(
 
   return {
     async prepare(params, plugins, signal) {
+      const refusal = shared.commandRefusal(params, options.agentCustody);
+      if (refusal) return refusal;
       if (closed || shared.harnessStopped()) return DAEMON_CLAUDE_HOST_STOPPED;
       const chatKey = chatKeyOf(params);
       let list: Awaited<ReturnType<typeof validatePluginCapableList>>;
@@ -414,11 +422,17 @@ export function createDaemonClaudePluginSessions(
         if (!read || signal.aborted || owner.closing) return 'failed';
         const model = params.model ?? launch.model.selectedModelId;
         const instructions = launch.instructions;
+        // CAN-10760 R7a: Full Access never skips the approval check here
+        // either, nor after a live change (`createSession`).
+        const approvalMode = shared.sessionApprovalMode(
+          launch.approval.mode,
+          options.approvals,
+        );
         const config = JSON.stringify([
           cwd,
           model,
           launch.model.thinkingLevel,
-          launch.approval.mode,
+          approvalMode,
           instructions.systemPromptAppend,
           instructions.globalInstructionsBlock,
           // A Claude account switch or a new user credential: the live CLI
@@ -448,15 +462,23 @@ export function createDaemonClaudePluginSessions(
           nativeAuthenticated: true,
           modelPermitted: true,
           localMemoryEnabled: false,
-          botModeToolRefusal: (_chat, toolName) => {
-            const server = asks();
-            return Promise.resolve(
-              server !== undefined &&
-                toolName === `mcp__${server}__${shared.ASK_TOOL}`
-                ? null
-                : DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
-            );
-          },
+          botModeToolRefusal: bindClaudeBotTools(
+            params.scope,
+            options.checkBotTool,
+            AbortSignal.any([signal, owner.ended.signal]),
+            () =>
+              owner.current?.host === host &&
+              !owner.closing &&
+              !shared.harnessStopped(),
+            () => {
+              const server = asks();
+              return server === undefined
+                ? undefined
+                : `mcp__${server}__${shared.ASK_TOOL}`;
+            },
+            ordinaryTurnStarter(options, params.scope, launch.prompt.messageId),
+            options.agentCustody,
+          ),
         };
         owner.lastHost = host;
         owner.preferences = { ...read, promptSuggestionsEnabled: false };
@@ -491,6 +513,7 @@ export function createDaemonClaudePluginSessions(
         // One binding for the session's life: callbacks from the CLI read
         // the turn running when they arrive, never the one that started it.
         const bound: DaemonClaudeBoundSession = {
+          agentCustody: options.agentCustody,
           route,
           get host(): DaemonClaudeHostTurn {
             return owner.current?.host ?? owner.lastHost ?? host;
@@ -505,6 +528,14 @@ export function createDaemonClaudePluginSessions(
           // Admission refuses a plan-mode launch, so no attempt runs in it.
           planMode: false,
           asks,
+          ...(options.approvals && {
+            approvals: {
+              port: options.approvals,
+              turn: () =>
+                owner.closing ? undefined : owner.current?.approvals,
+              cwd,
+            },
+          }),
         };
         const sessionOptions: AgentSessionOptions = {
           cwd,
@@ -514,7 +545,7 @@ export function createDaemonClaudePluginSessions(
           providerType: 'claude',
           executionHarness: 'claude',
           assistantMode: 'default',
-          approvalMode: launch.approval.mode,
+          approvalMode,
           planMode: false,
           ...(model !== null && { model }),
           ...(launch.model.thinkingLevel !== null && {
@@ -542,6 +573,12 @@ export function createDaemonClaudePluginSessions(
         bindSteering?.({
           target: () => owner.agent?.getSteeringTarget?.(),
           steer: ({ text, attemptId, userMessageId, target }) => {
+            const refusal = shared.refusedSteer(
+              text,
+              attemptId,
+              options.agentCustody,
+            );
+            if (refusal) return Promise.resolve(refusal);
             const submit = owner.agent?.submitSteeringInput?.bind(owner.agent);
             if (!submit) return Promise.reject(new Error('No session.'));
             return submit(text, attemptId, userMessageId, target);
@@ -550,9 +587,7 @@ export function createDaemonClaudePluginSessions(
             owner.agent?.withdrawSteeringInput?.(attemptId) ??
             Promise.resolve({ kind: 'unsupported', attemptId }),
         });
-        const text = launch.prompt.blocks
-          .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-          .join('\n\n');
+        const text = shared.promptText(params);
         return turns.run(bound, () =>
           runInAgentWorker(
             { kind: 'turn', runId: params.turnRunId },
@@ -561,6 +596,7 @@ export function createDaemonClaudePluginSessions(
                 let taken = false;
                 let frames = 0;
                 let open = true;
+                const over = new AbortController();
                 const unlisten = (): void =>
                   signal.removeEventListener('abort', cancel);
                 const settle = (result: Outcome): void => {
@@ -568,6 +604,7 @@ export function createDaemonClaudePluginSessions(
                   open = false;
                   unlisten();
                   if (owner.current === turn) owner.current = undefined;
+                  over.abort();
                   resolve(result);
                 };
                 const onEvent = (data: unknown): void => {
@@ -611,6 +648,10 @@ export function createDaemonClaudePluginSessions(
                   signal,
                   onEvent,
                   settle,
+                  approvals: {
+                    turnRunId: params.turnRunId,
+                    signal: over.signal,
+                  },
                 };
                 // A cancel ends the turn and its session (the CLI may still
                 // be mid-tool); the next turn starts a fresh one.
@@ -623,8 +664,10 @@ export function createDaemonClaudePluginSessions(
                 signal.addEventListener('abort', cancel, { once: true });
                 owner.current = turn;
                 if (!owner.agent) {
-                  owner.agent = shared.createSession(sessionOptions, (data) =>
-                    owner.current?.onEvent(data),
+                  owner.agent = shared.createSession(
+                    sessionOptions,
+                    (data) => owner.current?.onEvent(data),
+                    options.approvals,
                   );
                   owner.config = config;
                 }

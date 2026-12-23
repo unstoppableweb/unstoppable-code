@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react';
 import { Button, type ButtonVariant } from '../primitives/Button';
+import { ListRow } from '../primitives/ListRow';
 import { Tooltip } from '../primitives/Tooltip';
 
 export type HeaderActionButtonTone =
@@ -69,12 +70,10 @@ export const HeaderActionDefaultToneContext =
   createContext<HeaderActionButtonTone>('accent');
 
 /**
- * How an icon-only header action is drawn. `capsule` is the established 28px
- * circle. `nested` (the Activity card's section headers) is the 24px button
- * with corners nested inside the 32px header row, a quieter control beside
- * the section's name.
+ * Card sections give actions a whole text row after the content. Inline
+ * controls elsewhere retain their compact icon shape.
  */
-export type HeaderActionIconStyle = 'capsule' | 'nested';
+export type HeaderActionIconStyle = 'capsule' | 'nested' | 'row';
 
 export const HeaderActionIconStyleContext =
   createContext<HeaderActionIconStyle>('capsule');
@@ -112,9 +111,20 @@ export const HeaderActionButton = forwardRef<
     ...buttonProps
   },
   ref,
-): JSX.Element {
+): JSX.Element | null {
   const defaultTone = useContext(HeaderActionDefaultToneContext);
-  const nestedIcon = useContext(HeaderActionIconStyleContext) === 'nested';
+  const style = useContext(HeaderActionIconStyleContext);
+  if (style === 'row') {
+    // Hide unavailable shortcuts, but keep progress in place during refresh.
+    if (buttonProps.disabled && !quietWhenDisabled && !buttonProps['aria-busy'])
+      return null;
+    return (
+      <ListRow {...buttonProps} ref={ref} aria-label={ariaLabel}>
+        <span className="text-xs fg-tertiary">{ariaLabel ?? children}</span>
+      </ListRow>
+    );
+  }
+  const nestedIcon = style === 'nested';
   const tone = toneProp ?? defaultTone;
   const toolbarStates = stateStyle === 'toolbar';
   const states = {

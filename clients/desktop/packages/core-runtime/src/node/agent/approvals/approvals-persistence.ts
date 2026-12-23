@@ -1094,6 +1094,11 @@ export function createApprovalRuleRevisions(): ApprovalRuleRevisions {
  * the manifest defines one and is never `'full-access'`.
  */
 export interface WorkspaceApprovalsManifest {
+  /**
+   * `unreadable`: a manifest exists, or may, but its rules could not be read,
+   * so a committed deny may be missing from `rules`.
+   */
+  status: 'missing' | 'ok' | 'unreadable';
   defaultMode?: ApprovalMode;
   rules: ApprovalRule[];
 }
@@ -1113,8 +1118,10 @@ export interface WorkspaceApprovalsManifestReader {
   readonly stopWatchers: () => void;
 }
 
-function emptyManifest(): WorkspaceApprovalsManifest {
-  return { rules: [] };
+function emptyManifest(
+  status: WorkspaceApprovalsManifest['status'],
+): WorkspaceApprovalsManifest {
+  return { status, rules: [] };
 }
 
 /**
@@ -1176,6 +1183,7 @@ export function createWorkspaceApprovalsManifestReader(
     const observed = JSON.stringify([
       manifest.defaultMode ?? null,
       manifest.rules,
+      manifest.status === 'unreadable',
     ]);
     const previous = observedManifests.get(workspaceId);
     observedManifests.set(workspaceId, observed);
@@ -1200,13 +1208,22 @@ export function createWorkspaceApprovalsManifestReader(
       try {
         const repoRoot = await host.resolveRepoRoot(workspaceId);
         if (!repoRoot) {
-          return observeManifest(workspaceId, emptyManifest());
+          return observeManifest(workspaceId, emptyManifest('missing'));
         }
         watchManifestRoot(workspaceId, repoRoot);
 
         const verdict = await host.canopyJson.read(repoRoot);
         if (verdict.kind !== 'valid' || !verdict.file.approvals) {
-          return observeManifest(workspaceId, emptyManifest());
+          return observeManifest(
+            workspaceId,
+            emptyManifest(
+              verdict.kind === 'valid'
+                ? 'ok'
+                : verdict.kind === 'missing'
+                  ? 'missing'
+                  : 'unreadable',
+            ),
+          );
         }
 
         const defaultMode = safeManifestDefaultMode(
@@ -1216,11 +1233,12 @@ export function createWorkspaceApprovalsManifestReader(
           verdict.file.approvals.rules ?? [],
         );
         return observeManifest(workspaceId, {
+          status: 'ok',
           ...(defaultMode !== undefined ? { defaultMode } : {}),
           rules,
         });
       } catch {
-        return observeManifest(workspaceId, emptyManifest());
+        return observeManifest(workspaceId, emptyManifest('unreadable'));
       }
     },
   };

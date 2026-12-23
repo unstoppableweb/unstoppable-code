@@ -504,11 +504,20 @@ describe('execution processes', () => {
     const file = path.join(dir, 'inheritor');
     const child = await start('inheritor', [file], { outputWindowBytes: 1 });
     const writer = await pidFrom(file);
+    let settled = false;
+    void child.outcome.then(() => (settled = true));
+    // The root's own exit is reported while the writer still holds its pipe.
+    await expect(child.exited).resolves.toEqual({
+      kind: 'exited',
+      code: 0,
+      signal: null,
+    });
     await until(() => (present(child.pid) ? undefined : true), 'root exit');
     // Without credit the writer blocks long before its 8 MiB are queued.
     await delay(1_500);
     expect(existsSync(`${file}.done`)).toBe(false);
     expect(present(writer)).toBe(true);
+    expect(settled).toBe(false);
     await child.terminate({ mode: 'force' });
     expect(present(writer)).toBe(false);
     await expect(child.outcome).resolves.toMatchObject({
@@ -528,6 +537,7 @@ describe('execution processes', () => {
       expect(present(grandchild)).toBe(false);
       expect(present(child.pid)).toBe(false);
       await expect(child.outcome).resolves.toMatchObject({ kind: 'cancelled' });
+      await expect(child.exited).resolves.toMatchObject({ kind: 'cancelled' });
       await expect(child.terminate()).resolves.toBeUndefined();
     },
     15_000,

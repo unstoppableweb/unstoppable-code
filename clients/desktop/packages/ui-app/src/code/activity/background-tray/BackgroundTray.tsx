@@ -342,6 +342,7 @@ export function BackgroundTray({
     approvalAgents,
     runningAgents,
     needsInputRuns,
+    unavailableRuns,
     pausedRuns,
     runningRuns,
     finishedRuns,
@@ -560,6 +561,7 @@ export function BackgroundTray({
         ...approvalAgents.map(agentRow),
         ...needsInputRuns.map(runRow),
         ...pausedRuns.map(runRow),
+        ...unavailableRuns.map(runRow),
       ],
     },
     {
@@ -637,7 +639,11 @@ export function BackgroundTray({
     viewportRef: setListRef,
     onExpandedChange: setCardExpanded,
     needsYou:
-      needsInputRuns.length + pausedRuns.length + approvalAgents.length > 0 ? (
+      needsInputRuns.length +
+        pausedRuns.length +
+        unavailableRuns.length +
+        approvalAgents.length >
+      0 ? (
         <ul className={DRAWER_ROW_LIST_CLASS}>
           {groups.find(({ group }) => group === 'needs-you')?.rows}
         </ul>
@@ -791,13 +797,14 @@ export function BackgroundTray({
         >
           <div className="flex h-7 min-w-0 items-center gap-1">
             <ControlButton
-              presentation="drawer-header-disclosure"
+              presentation="section-heading-toggle"
+              appearance={{ placement: 'bar' }}
               aria-expanded={expanded}
               aria-controls={expanded ? listId : undefined}
               onClick={toggle}
               data-testid="background-tray-header"
             >
-              <span className="flex h-7 w-6 shrink-0 items-center justify-center">
+              <span className="flex h-7 w-4 shrink-0 items-center justify-center">
                 {dot === null ? (
                   <AgentStateGlyph
                     state="background"
@@ -913,7 +920,8 @@ export function backgroundTrayCounts({
     needsYou:
       summary.approvalAgents.length +
       summary.needsInputRuns.length +
-      summary.pausedRuns.length,
+      summary.pausedRuns.length +
+      summary.unavailableRuns.length,
     running:
       summary.running -
       summary.runningRuns.filter((run) => run.kind !== 'pipeline').length,

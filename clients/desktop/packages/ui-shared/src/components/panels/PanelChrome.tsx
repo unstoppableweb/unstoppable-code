@@ -1,5 +1,8 @@
+import { WorkspaceChrome } from './WorkspaceChrome';
+import { WorkspaceLayoutTools } from './WorkspaceLayoutTools';
 import {
   memo,
+  useContext,
   useId,
   useRef,
   useState,
@@ -61,15 +64,11 @@ export interface PanelChromeLabels {
   popOut?: string;
   /** Why `popOut` is unavailable (the layout has a single group). */
   popOutBlocked?: string;
-  /** Direct collapse-button label/tooltip, shown when the affordance is enabled. */
-  collapse: string;
-  /** Collapse-button tooltip shown when the affordance is blocked. */
-  collapseBlocked: string;
   /** Direct expand-button label/tooltip, shown while the group is collapsed. */
   expand: string;
   /** Empty-group placeholder copy (group with zero tabs). */
   emptyGroup?: string;
-  /** Empty-group placeholder close-group button label. */
+  /** Close a single panel, including an empty one. */
   closeGroup?: string;
 }
 
@@ -80,7 +79,7 @@ export const DEFAULT_PANEL_CHROME_LABELS: PanelChromeLabels = {
   maximize: 'Full screen',
   restore: 'Exit full screen',
   more: 'More group actions',
-  close: 'Close all',
+  close: 'Close all tabs in panel',
   split: 'Split group',
   splitUp: 'Split up',
   splitDown: 'Split down',
@@ -88,12 +87,9 @@ export const DEFAULT_PANEL_CHROME_LABELS: PanelChromeLabels = {
   splitRight: 'Split right',
   popOut: DEFAULT_POP_OUT_LABEL,
   popOutBlocked: 'Split the layout first — the last group cannot pop out',
-  collapse: 'Collapse',
-  collapseBlocked:
-    'Expand another panel first. At least one panel must stay expanded.',
   expand: 'Expand',
   emptyGroup: 'No panels in this group',
-  closeGroup: 'Close group',
+  closeGroup: 'Close panel',
 };
 
 export interface PanelChromeProps {
@@ -106,6 +102,8 @@ export interface PanelChromeProps {
    * holds at least one view, and maximize requires >= 2 views).
    */
   hasMultipleGroups: boolean;
+  /** A collapsed drawer does not give the workspace anything to hide. */
+  canMaximize?: boolean;
   callbacks: PanelIntentCallbacks;
   /** @defaultValue {@link DEFAULT_PANEL_CHROME_LABELS} */
   labels?: PanelChromeLabels;
@@ -114,22 +112,9 @@ export interface PanelChromeProps {
    * `callbacks.onPopOutGroup` to be present (optional until Phase 9).
    */
   canPopOut?: boolean;
-  /**
-   * Collapse affordance for this group, or `null`/absent to render no
-   * collapse control (inner panel, collapsed already, or maximized).
-   */
-  collapse?: {
-    edge: PanelCollapseEdge;
-    blocked: boolean;
-    branch?: boolean;
-  } | null;
-  /**
-   * When set (and not maximized), renders the EXPAND toggle in the SAME
-   * trailing slot (after the layout menu) the collapse chevron occupies when
-   * expanded, so a collapsed group's toggle lines up pixel-for-pixel with the
-   * expanded chrome. Used by the collapsed bar (horizontal orientation).
-   * Mutually exclusive with {@link collapse}.
-   */
+  /** Expanded tab bars expose a direct close button scoped to their tabs. */
+  tabCount?: number;
+  /** A saved, collapsed horizontal strip can still be reopened. */
   expand?: { edge: PanelCollapseEdge } | null;
   /** @deprecated Menus always use the shared owner-document floating layer. */
   floating?: boolean;
@@ -165,18 +150,6 @@ function splitDirectionLabel(
   }
 }
 
-/**
- * Directional chevrons come from the app icon set, the same glyphs every
- * other chevron in the app uses, rather than hand-rolled paths.
- */
-/** Pointing AT the collapse edge (collapse direction). */
-const COLLAPSE_ICONS: Record<PanelCollapseEdge, AppIcon> = {
-  left: ChevronLeftMediumIcon,
-  right: ChevronRightMediumIcon,
-  top: ChevronTopMediumIcon,
-  bottom: ChevronDownMediumIcon,
-};
-
 /** Pointing AWAY from the collapse edge (expand direction). */
 const EXPAND_ICONS: Record<PanelCollapseEdge, AppIcon> = {
   left: ChevronRightMediumIcon,
@@ -188,7 +161,7 @@ const EXPAND_ICONS: Record<PanelCollapseEdge, AppIcon> = {
 interface ChromeIcons {
   maximize: AppIcon;
   restore: AppIcon;
-  hide: AppIcon;
+  close: AppIcon;
   /** Size of the maximize/restore arrows. */
   arrowSize: number;
 }
@@ -196,27 +169,29 @@ interface ChromeIcons {
 const CHROME_ICONS: ChromeIcons = {
   maximize: MaximizeIcon,
   restore: RestoreIcon,
-  hide: CloseIcon,
+  close: CloseIcon,
   arrowSize: 14,
 };
 
 /**
- * Group chrome: a direct restore button (while maximized), then the layout
- * menu holding the split directions, optional pop-out, full screen, and
- * close-all, then the collapse/expand caret as the trailing control.
+ * The workspace controls follow a visible group. Hosting them doesn't
+ * prevent that group from closing when another panel remains.
  * Display-only; every gesture routes through {@link PanelIntentCallbacks}.
  */
 function PanelChromeComponent({
   groupId,
   isMaximized,
   hasMultipleGroups,
+  canMaximize = hasMultipleGroups,
   callbacks,
   labels,
   canPopOut,
-  collapse,
+  tabCount,
   expand,
   minimal,
 }: PanelChromeProps): JSX.Element {
+  const slots = useContext(WorkspaceChrome);
+  const workspace = slots?.groupId === groupId ? slots : null;
   const resolvedLabels = labels ?? DEFAULT_PANEL_CHROME_LABELS;
   const icons = CHROME_ICONS;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -227,35 +202,35 @@ function PanelChromeComponent({
   const showPopOut =
     (canPopOut ?? false) && callbacks.onPopOutGroup !== undefined;
 
-  // Middle menu section: New window + Full screen. Either may be absent (a
-  // non-poppable group, or an already-maximized group).
-  const showMaximize = !isMaximized;
+  const showMaximize = canMaximize && !isMaximized;
+  const toggleLabel = isMaximized
+    ? resolvedLabels.restore
+    : resolvedLabels.maximize;
+  const fullScreenButton = (isMaximized ||
+    (showMaximize && (slots || minimal !== undefined))) && (
+    <TitlebarIconButton
+      surface="panelChrome"
+      data-testid={
+        isMaximized
+          ? `panel-group-restore-${groupId}`
+          : `panel-group-maximize-${groupId}`
+      }
+      icon={isMaximized ? icons.restore : icons.maximize}
+      iconSize={icons.arrowSize}
+      aria-label={toggleLabel}
+      title={toggleLabel}
+      onClick={() => callbacks.onMaximizeGroup(groupId, !isMaximized)}
+    />
+  );
 
   if (minimal !== undefined) {
     return (
       <div className="canopy-panel-chrome">
-        <TitlebarIconButton
-          surface="panelChrome"
-          data-testid={
-            isMaximized
-              ? `panel-group-restore-${groupId}`
-              : `panel-group-maximize-${groupId}`
-          }
-          icon={isMaximized ? icons.restore : icons.maximize}
-          iconSize={icons.arrowSize}
-          aria-label={
-            isMaximized ? resolvedLabels.restore : resolvedLabels.maximize
-          }
-          title={isMaximized ? resolvedLabels.restore : resolvedLabels.maximize}
-          disabled={!hasMultipleGroups}
-          onClick={(): void => {
-            callbacks.onMaximizeGroup(groupId, !isMaximized);
-          }}
-        />
+        {fullScreenButton}
         <TitlebarIconButton
           surface="panelChrome"
           data-testid={`panel-group-hide-${groupId}`}
-          icon={icons.hide}
+          icon={icons.close}
           aria-label={minimal.hideLabel}
           title={minimal.hideLabel}
           disabled={callbacks.onCollapseGroup === undefined}
@@ -268,8 +243,12 @@ function PanelChromeComponent({
     );
   }
 
-  // Splits, then New window + Full screen, then Close all as the last group,
-  // where the app's action menus keep their removal rows.
+  const showClose = tabCount !== undefined && hasMultipleGroups && !isMaximized;
+  const closeLabel =
+    tabCount !== undefined && tabCount > 1
+      ? resolvedLabels.close
+      : (resolvedLabels.closeGroup ?? 'Close panel');
+  const closeGroup = (): void => callbacks.onCloseGroup(groupId);
   const menuItems: ActionMenuItem[] = [
     ...SPLIT_DIRECTIONS.map(
       (direction): ActionMenuItem => ({
@@ -311,26 +290,26 @@ function PanelChromeComponent({
             icon: <PanelFullScreenIcon />,
             separatorBefore: !showPopOut,
             testId: `panel-group-maximize-${groupId}`,
-            disabled: !hasMultipleGroups,
             onSelect: (): void => {
               callbacks.onMaximizeGroup(groupId, true);
             },
           },
         ]
       : []),
-    {
+  ];
+  if (!showClose) {
+    menuItems.push({
       key: 'close',
       label: resolvedLabels.close,
       icon: <PanelCloseIcon />,
       separatorBefore: true,
       testId: `panel-group-close-${groupId}`,
       disabled: !hasMultipleGroups,
-      onSelect: (): void => {
-        callbacks.onCloseGroup(groupId);
-      },
-    },
-  ];
+      onSelect: closeGroup,
+    });
+  }
 
+  const menuLabel = resolvedLabels.more;
   const menuBody = (
     <Menu
       id={menuId}
@@ -338,7 +317,7 @@ function PanelChromeComponent({
       onOpenChange={setMenuOpen}
       anchorRef={triggerRef}
       placement="bottom-right"
-      aria-label={resolvedLabels.more}
+      aria-label={menuLabel}
       data-testid={`panel-group-actions-menu-${groupId}`}
       className="w-max min-w-30 max-w-[calc(100vw-16px)]"
     >
@@ -359,67 +338,44 @@ function PanelChromeComponent({
 
   return (
     <div className="canopy-panel-chrome">
-      {isMaximized ? (
-        <TitlebarIconButton
-          surface="panelChrome"
-          data-testid={`panel-group-restore-${groupId}`}
-          icon={icons.restore}
-          iconSize={icons.arrowSize}
-          aria-label={resolvedLabels.restore}
-          title={resolvedLabels.restore}
-          onClick={(): void => {
-            callbacks.onMaximizeGroup(groupId, false);
-          }}
+      {fullScreenButton}
+      {workspace?.toggles}
+      {workspace?.layouts && !isMaximized && callbacks.onMoveGroup && (
+        <WorkspaceLayoutTools
+          key={workspace.layouts.scope}
+          layouts={workspace.layouts}
         />
-      ) : null}
-      <div className="canopy-panel-chrome-menu-root">
+      )}
+      {!slots && (
+        <div className="canopy-panel-chrome-menu-root">
+          <TitlebarIconButton
+            ref={triggerRef}
+            surface="panelChrome"
+            data-testid={`panel-group-menu-${groupId}`}
+            // Layout, not generic overflow: this menu is the four split
+            // directions plus window placement, so it takes the canvas-grid
+            // glyph rather than the "…" every other overflow trigger uses.
+            icon={PanelLayoutIcon}
+            aria-label={menuLabel}
+            title={menuLabel}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-controls={menuOpen ? menuId : undefined}
+            onClick={(): void => {
+              setMenuOpen((open) => !open);
+            }}
+          />
+          {menuBody}
+        </div>
+      )}
+      {showClose ? (
         <TitlebarIconButton
-          ref={triggerRef}
           surface="panelChrome"
-          data-testid={`panel-group-menu-${groupId}`}
-          // Layout, not generic overflow: this menu is the four split
-          // directions plus window placement, so it takes the canvas-grid
-          // glyph rather than the "…" every other overflow trigger uses.
-          icon={PanelLayoutIcon}
-          aria-label={resolvedLabels.more}
-          title={resolvedLabels.more}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          aria-controls={menuOpen ? menuId : undefined}
-          onClick={(): void => {
-            setMenuOpen((open) => !open);
-          }}
-        />
-        {menuBody}
-      </div>
-      {/* The collapse/expand caret is always the trailing control. */}
-      {collapse !== null &&
-      collapse !== undefined &&
-      callbacks.onCollapseGroup !== undefined ? (
-        <TitlebarIconButton
-          surface="panelChrome"
-          data-testid={`panel-group-collapse-${groupId}`}
-          icon={COLLAPSE_ICONS[collapse.edge]}
-          aria-label={
-            collapse.branch
-              ? collapse.edge === 'left' || collapse.edge === 'right'
-                ? 'Collapse column'
-                : 'Collapse row'
-              : resolvedLabels.collapse
-          }
-          title={
-            collapse.blocked
-              ? resolvedLabels.collapseBlocked
-              : collapse.branch
-                ? collapse.edge === 'left' || collapse.edge === 'right'
-                  ? 'Collapse column'
-                  : 'Collapse row'
-                : resolvedLabels.collapse
-          }
-          disabled={collapse.blocked}
-          onClick={(): void => {
-            callbacks.onCollapseGroup?.(groupId, true);
-          }}
+          data-testid={`panel-group-close-${groupId}`}
+          icon={icons.close}
+          aria-label={closeLabel}
+          title={closeLabel}
+          onClick={closeGroup}
         />
       ) : expand !== null &&
         expand !== undefined &&

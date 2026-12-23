@@ -59,14 +59,16 @@ import {
   isChatIngestionLagEventData,
   isNoBillingSourceErrorEventData,
   isPromptSuggestionEventData,
+  isRefusedBeforeStartEventData,
   isTransientRetryStateEventData,
   PROMPT_SUGGESTION_EVENT_TYPE,
 } from '@canopy/desktop-shared/types';
 
 /**
- * Bind a no-billing refusal to the composer submission it refused, so the
- * composer can get the prompt back (CAN-5348). The event is already applied,
- * so the transcript's newest user message is the refused turn's.
+ * Bind a refusal before start (no billing source, or any CAN-10866 refusal)
+ * to the composer submission it refused, so the composer can get the prompt
+ * back (CAN-5348). The event is already applied, so the transcript's newest
+ * user message is the refused turn's.
  */
 function recordComposerRecoveryAbort(
   target: {
@@ -498,6 +500,10 @@ export function useChatEventSubscriptions(): void {
         // The recovery flows' retained answer is the third; see the
         // usage-limit branch above.
         invalidateSharedAiCreditsRead();
+        recordComposerRecoveryAbort(target, event.data);
+      } else if (isRefusedBeforeStartEventData(event.data)) {
+        // Any other refusal before the provider started (CAN-10866): the
+        // prompt did no work, so the composer gets it back the same way.
         recordComposerRecoveryAbort(target, event.data);
       } else if (isTransientRetryStateEventData(event.data)) {
         // Transient provider-error retry state flows through the same event

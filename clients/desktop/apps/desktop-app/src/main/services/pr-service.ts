@@ -76,6 +76,9 @@ function toRemoteControlRepoStatus(
 ): RemoteControlPullRequestRepoStatus {
   return {
     number: status.prNumber,
+    additions: status.additions,
+    deletions: status.deletions,
+    relatedPullRequests: status.relatedPullRequests,
     url: status.prUrl,
     state: status.state,
     baseRefName: status.baseRefName,
@@ -129,6 +132,9 @@ function buildRemoteControlPrState(
     workspaceLocalId: request.workspaceLocalId,
     worktreeLocalId: request.worktreeLocalId,
     number: first?.prNumber ?? null,
+    additions: first?.additions,
+    deletions: first?.deletions,
+    relatedPullRequests: first?.relatedPullRequests,
     url: first?.prUrl ?? null,
     state: first?.state,
     baseBranch: first?.baseRefName,

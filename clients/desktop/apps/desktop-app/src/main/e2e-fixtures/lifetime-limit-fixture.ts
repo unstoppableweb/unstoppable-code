@@ -7,6 +7,7 @@ import { isE2eBuild } from '../lib/e2e-gate';
 import { getWorktreeDataDir } from '../lib/paths';
 import { validateId } from '../lib/validation';
 import { readPreferencesFileDetailed } from '../lib/preferences-store';
+import { electronMainOwnsDelegationRecords } from '../agents/delegation/gate';
 import {
   configureManagedDelegationLifetimeService,
   ManagedDelegationLifetimeService,
@@ -25,7 +26,8 @@ const specSchema = z.strictObject({
 export async function seedDelegationLifetimeLimitFixture(
   specPath = process.env.CANOPY_E2E_SEED_LIFETIME_LIMIT_FIXTURE,
 ): Promise<void> {
-  if (!isE2eBuild() || !specPath) return;
+  if (!isE2eBuild() || !specPath || !electronMainOwnsDelegationRecords())
+    return;
   const spec = specSchema.parse(JSON.parse(await readFile(specPath, 'utf8')));
   validateId(spec.projectId, 'projectId');
   validateId(spec.worktreeId, 'worktreeId');

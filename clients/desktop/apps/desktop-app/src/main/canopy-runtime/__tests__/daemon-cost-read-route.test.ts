@@ -8,6 +8,7 @@ import { registerDaemonTelemetrySyncRouteSuite } from './daemon-telemetry-sync-r
 import { registerDaemonTerminalProfileRouteSuite } from './daemon-terminal-profile-route-suite';
 import { registerDaemonWorkspaceAccRouteSuite } from './daemon-workspace-acc-route-suite';
 import { registerDaemonProviderUsageFollowupSuite } from './daemon-provider-usage-followup-suite';
+import { registerDaemonCopilotConnectionGoldenSuite } from '../../copilot/__tests__/daemon-copilot-connection-golden-suite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type * as CostReadRoute from '../../lib/daemon-cost-read-route';
 import type * as ObsReadRoute from '../daemon-observability-read-route';
@@ -4702,9 +4703,8 @@ describe('search query on the agent host route (CAN-9913 7.9h)', () => {
  * CAN-9907 L0: `core.integration.get`, `list`, `resource.list` and
  * `resource.get` run on core-daemon. Main's dispatcher forwards each on its
  * own peer session with its desktop-only peer grant and answers `unavailable`
- * when the daemon cannot, reading nothing in process. A Linear read the
- * daemon answers notAuthenticated while main's file holds a key seeds the
- * daemon's copy once and asks again (never under owned custody). The preview
+ * when the daemon cannot, reading nothing in process. The daemon's Linear
+ * answers are final: main never seeds its vault or retries. The preview
  * channels map the daemon's typed answers back to the legacy results, with
  * the scope main's own channel reports.
  */
@@ -4948,7 +4948,7 @@ describe('core.integration reads on core-daemon (CAN-9907 L0)', () => {
     expect(mockGet).not.toHaveBeenCalled();
   });
 
-  it('seeds the daemon Linear copy once when it has none and main has a key, never under owned custody', async () => {
+  it('takes the daemon Linear answer as final, asking once', async () => {
     const notAuthenticated = (): Error =>
       new OperationError({
         kind: 'failed_precondition',
@@ -4956,19 +4956,13 @@ describe('core.integration reads on core-daemon (CAN-9907 L0)', () => {
         message: 'No working Linear API token is stored.',
         retry: { kind: 'never' },
       });
-    const seedLinear = jest.fn(() => Promise.resolve());
-    const linearFileHoldsKey = jest.fn(() => Promise.resolve(true));
-    const routeOptions = (
-      ownedCustody: boolean,
-    ): IntegrationConnectionsRouteModule.IntegrationConnectionsRoute => ({
-      // The fake client answers whatever `query` is primed with.
-      client: () => Promise.resolve({ query, manifest: { has } } as never),
-      isLatched: () => false,
-      platform: () => 'linux' as const,
-      seedLinear,
-      linearFileHoldsKey,
-      ownedCustody,
-    });
+    const routeOptions: IntegrationConnectionsRouteModule.IntegrationConnectionsRoute =
+      {
+        // The fake client answers whatever `query` is primed with.
+        client: () => Promise.resolve({ query, manifest: { has } } as never),
+        isLatched: () => false,
+        platform: () => 'linux' as const,
+      };
     const teams: ProtocolCanopyCoreModule.CoreIntegrationResourceListParams = {
       integrationId: 'linear',
       kinds: ['team'],
@@ -4976,59 +4970,26 @@ describe('core.integration reads on core-daemon (CAN-9907 L0)', () => {
       cursor: null,
       limit: 200,
     };
-    query
-      .mockRejectedValueOnce(notAuthenticated())
-      .mockResolvedValueOnce({ resources: [], nextCursor: null });
+    query.mockRejectedValueOnce(notAuthenticated());
     await expect(
-      route.listIntegrationResourcesOnDaemon(
-        teams,
-        undefined,
-        routeOptions(false),
-      ),
-    ).resolves.toEqual({ resources: [], nextCursor: null });
-    expect(seedLinear).toHaveBeenCalledTimes(1);
-    expect(query).toHaveBeenCalledTimes(2);
-
-    // Main's file holds nothing: the daemon's answer stands.
-    linearFileHoldsKey.mockResolvedValueOnce(false);
-    query.mockReset().mockRejectedValueOnce(notAuthenticated());
+      route.listIntegrationResourcesOnDaemon(teams, undefined, routeOptions),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.integration.notAuthenticated' },
+    });
+    query.mockRejectedValueOnce(notAuthenticated());
     await expect(
       route.getIntegrationResourceOnDaemon(
         { integrationId: 'linear', resourceId: 'CAN-1' },
         undefined,
-        routeOptions(false),
+        routeOptions,
       ),
     ).rejects.toMatchObject({
       payload: { code: 'core.integration.notAuthenticated' },
     });
-    expect(seedLinear).toHaveBeenCalledTimes(1);
-
-    // Owned custody: the vault's answer is final.
-    query.mockReset().mockRejectedValueOnce(notAuthenticated());
-    await expect(
-      route.listIntegrationResourcesOnDaemon(
-        teams,
-        undefined,
-        routeOptions(true),
-      ),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.integration.notAuthenticated' },
-    });
-    // A GitHub read never seeds Linear.
-    query.mockReset().mockRejectedValueOnce(notAuthenticated());
-    await expect(
-      route.listIntegrationResourcesOnDaemon(
-        { ...teams, integrationId: 'github', kinds: ['repository'] },
-        undefined,
-        routeOptions(false),
-      ),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.integration.notAuthenticated' },
-    });
-    expect(seedLinear).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
-  it('reference-preview:linear-scope routes to core-daemon on darwin/linux/win32, seeds once on credentialStale, never under owned custody, and fails closed as null (CAN-9912 L6)', async () => {
+  it('reference-preview:linear-scope routes to core-daemon on darwin/linux/win32 and fails closed as null, unseeded on credentialStale (CAN-9912 L6)', async () => {
     const stale = (): Error =>
       new OperationError({
         kind: 'failed_precondition',
@@ -5036,25 +4997,18 @@ describe('core.integration reads on core-daemon (CAN-9907 L0)', () => {
         message: 'The stored Linear API token must be seeded.',
         retry: { kind: 'same_request' },
       });
-    const seedLinear = jest.fn(() => Promise.resolve());
     const routeOptions = (
       platform: 'darwin' | 'linux' | 'win32',
-      ownedCustody: boolean,
     ): IntegrationConnectionsRouteModule.IntegrationConnectionsRoute => ({
       client: () => Promise.resolve({ query, manifest: { has } } as never),
       isLatched: () => latched,
       platform: () => platform,
-      seedLinear,
-      ownedCustody,
     });
 
     for (const platform of ['darwin', 'linux', 'win32'] as const) {
       query.mockResolvedValueOnce({ scope: `scope-${platform}` });
       await expect(
-        route.readLinearPreviewScopeOnDaemon(
-          undefined,
-          routeOptions(platform, false),
-        ),
+        route.readLinearPreviewScopeOnDaemon(undefined, routeOptions(platform)),
       ).resolves.toEqual({ scope: `scope-${platform}` });
     }
     expect(query).toHaveBeenLastCalledWith(
@@ -5062,45 +5016,23 @@ describe('core.integration reads on core-daemon (CAN-9907 L0)', () => {
       {},
       expect.anything(),
     );
-    expect(seedLinear).not.toHaveBeenCalled();
 
-    // Mirror custody: credentialStale triggers one seed and retry.
-    query
-      .mockRejectedValueOnce(stale())
-      .mockResolvedValueOnce({ scope: 'seeded-scope' });
+    // credentialStale is final: no seed or retry, fails closed as { scope: null }.
+    query.mockReset().mockRejectedValueOnce(stale());
     await expect(
-      route.readLinearPreviewScopeOnDaemon(
-        undefined,
-        routeOptions('win32', false),
-      ),
-    ).resolves.toEqual({ scope: 'seeded-scope' });
-    expect(seedLinear).toHaveBeenCalledTimes(1);
-
-    // Owned custody: never seeds, fails closed as { scope: null }.
-    query.mockRejectedValueOnce(stale());
-    await expect(
-      route.readLinearPreviewScopeOnDaemon(
-        undefined,
-        routeOptions('linux', true),
-      ),
+      route.readLinearPreviewScopeOnDaemon(undefined, routeOptions('linux')),
     ).resolves.toEqual({ scope: null });
-    expect(seedLinear).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(1);
 
     // Latched, unadvertising or unreachable daemon fails closed as { scope: null }.
     latched = true;
     await expect(
-      route.readLinearPreviewScopeOnDaemon(
-        undefined,
-        routeOptions('darwin', false),
-      ),
+      route.readLinearPreviewScopeOnDaemon(undefined, routeOptions('darwin')),
     ).resolves.toEqual({ scope: null });
     latched = false;
     has.mockReturnValueOnce(false);
     await expect(
-      route.readLinearPreviewScopeOnDaemon(
-        undefined,
-        routeOptions('darwin', false),
-      ),
+      route.readLinearPreviewScopeOnDaemon(undefined, routeOptions('darwin')),
     ).resolves.toEqual({ scope: null });
     mockGet.mockRejectedValueOnce(new Error('connect ECONNREFUSED'));
     await expect(route.readLinearPreviewScopeOnDaemon()).resolves.toEqual({
@@ -8619,6 +8551,10 @@ registerDaemonCommandSpoolRouteSuite();
 
 // CAN-9909: provider-usage monotonic fencing and source-timeout recovery.
 registerDaemonProviderUsageFollowupSuite();
+
+// CAN-9909 (Option A): the seven copilot-connection:* channels on a real
+// core-daemon, with the Copilot vault pilot off.
+registerDaemonCopilotConnectionGoldenSuite();
 
 // Kept last in the file: it mocks the Cloud config and Settings modules.
 // CAN-9905: a candidate Cloud API key validates on core-daemon when its Cloud

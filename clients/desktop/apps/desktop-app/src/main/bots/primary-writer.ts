@@ -4,9 +4,9 @@ import type { BotId } from '@canopy/protocol/chat-targets';
 /**
  * Names a Bot's Primary chat (CAN-9910). `core-daemon` is the Bot registry's
  * one writer, so Electron main sends the write there and never writes
- * `bots.json` itself. Refused unless the stored `primaryRevision` equals
- * `expectedPrimaryRevision`; `assertCurrent` is the caller's Bot effect
- * admission, checked just before the write is sent.
+ * `bots.json` itself. An exact replay repairs the tab without advancing
+ * either registry revision. The caller's Bot effect admission is checked
+ * just before the write is sent.
  */
 export async function writeBotPrimary(
   botId: BotId,

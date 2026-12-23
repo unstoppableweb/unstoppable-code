@@ -11,10 +11,12 @@ import {
  * `family` to any registry key. v9 adds optional exact-thinking metadata; v8
  * caches are promoted stale with their representation ETag discarded. v10 adds
  * optional image capability; v9 caches likewise promote without granting images.
+ * v11 changes catalog visibility, not the wire shape. Promote v10 stale and
+ * drop its ETag so the server returns the newly visible rows on refresh.
  * Older incompatible shapes expire.
  */
-export const AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION = 10 as const;
-const PROMOTABLE_CACHE_VERSIONS = new Set<unknown>([6, 7, 8, 9]);
+export const AI_GATEWAY_MODEL_CATALOG_CACHE_VERSION = 11 as const;
+const PROMOTABLE_CACHE_VERSIONS = new Set<unknown>([6, 7, 8, 9, 10]);
 export const AI_GATEWAY_MODEL_CATALOG_TTL_MS = 15 * 60 * 1000;
 
 export interface AiGatewayModelCatalogCacheFile {

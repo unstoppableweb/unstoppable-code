@@ -1,3 +1,4 @@
+import { LaunchIcon } from '@canopy/ui-shared/icons';
 /**
  * WorktreeLaunchButton — the standalone launch-scripts control extracted from
  * the old ActivityPanel header (the panel-unit rework removed that header).
@@ -14,11 +15,12 @@
 import { useCallback, useMemo, type JSX } from 'react';
 import type { ScriptRunResponse } from '@canopy/desktop-shared/types';
 import {
+  ActivityActionRow,
   ExecutionActionButton,
   HeaderActionButton,
   Tooltip,
 } from '@canopy/ui-shared/components';
-import { RocketLaunchIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { RocketLaunchIcon, StopIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { LoadingSpinner } from '@/components/shared/loading/spinners/LoadingSpinner';
 import { useProjectsStore } from '@/stores/projectsStore';
 import {
@@ -50,6 +52,7 @@ export interface WorktreeLaunchButtonProps {
   /** Host-owned launch flow, used by read-only shared recipients for consent. */
   onLaunch?: () => void;
   launchLabel?: string;
+  card?: boolean;
   launchTestId?: string;
 }
 
@@ -58,6 +61,7 @@ export function WorktreeLaunchButton({
   worktreeId,
   onLaunch,
   launchLabel = 'Launch',
+  card = false,
   launchTestId = 'worktree-top-launch',
 }: WorktreeLaunchButtonProps): JSX.Element {
   useWorktreeEffective(projectId, worktreeId);
@@ -269,6 +273,28 @@ export function WorktreeLaunchButton({
     return <></>;
   }
 
+  if (card) {
+    const stop = isRunning || isStopping;
+    return (
+      <>
+        {showRunButton && (
+          <ActivityActionRow
+            icon={stop ? <StopIcon /> : <LaunchIcon />}
+            label={isStopping ? 'Stopping' : stop ? 'Stop' : launchLabel}
+            title={stop ? 'Stop scripts' : 'Launch scripts'}
+            testId={launchTestId}
+            disabled={isStopping || (!stop && isSetupRunning)}
+            onClick={stop ? handleStop : handleRun}
+          />
+        )}
+        <ActivityOpenControl
+          sections={openSections}
+          context={devServerContext}
+          variant="header"
+        />
+      </>
+    );
+  }
   return (
     <div
       // Last tier of the header's progressive disclosure (the earlier tiers

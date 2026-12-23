@@ -50,7 +50,9 @@
  * so these only exist transiently in pre-rework in-memory layouts.)
  */
 import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
+import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { isPristineChatTab } from '@/stores/chat/tab-utils';
 import { useChatStore, type ChatTab } from '@/stores/chatStore';
 import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
 import {
@@ -78,6 +80,7 @@ import {
   type ChatTabPanelSeed,
 } from './chat-panel-binding';
 import { getWorkspaceLayoutMode } from '@/stores/workspaceLayoutModeStore';
+import { DEFAULT_CHAT_GROUP_ID } from './panel-group-ids';
 import {
   ensureMinimalDestination,
   removeMinimalDestinationProbe,
@@ -158,37 +161,6 @@ type FilePanelPlacementHint =
 
 const pendingFilePanelPlacements = new Map<string, FilePanelPlacementHint>();
 
-/** The chat that owns the content tab at `location` (see `panel-chat-scope`). */
-function panelChatScope(
-  location: { layoutKey: string; groupId: string; panelId: string } | null,
-): string | undefined {
-  if (location === null) return undefined;
-  return usePanelLayoutStore
-    .getState()
-    .layouts[
-      location.layoutKey
-    ]?.groups[location.groupId]?.tabs.find((tab) => tab.panelId === location.panelId)
-    ?.chatScope;
-}
-
-/**
- * The chat a file opened through `hint` belongs to: the chat it opened beside,
- * or the chat of the file it opened from. Every placement path, fallbacks
- * included, passes it on, so the file never lands in whichever chat happens
- * to be selected.
- */
-function filePlacementChatScope(
-  worktreeKey: string,
-  hint: FilePanelPlacementHint | undefined,
-): string | undefined {
-  if (hint?.kind === 'beside-chat') return hint.originChatTabId;
-  if (hint?.kind === 'file-sibling') {
-    return panelChatScope(
-      findPanelByInstanceKey(worktreeKey, `file-diff:${hint.originFileTabId}`),
-    );
-  }
-  return undefined;
-}
 /**
  * Chat tab ids whose panel was removed while their backing chat is still being
  * closed. `chatStore.closeTab` archives a chat with history over an async IPC
@@ -287,6 +259,33 @@ function isUncloseableActiveChat(tab: ChatTab, ownerKey: string): boolean {
 }
 
 /**
+ * Closing the last Chat panel leaves a starter in the chat store. It belongs
+ * to the next New Chat action. Placing it in a surviving terminal or editor
+ * would change that panel's tabs and selection on close and on every restore.
+ */
+export function unplacedChatStarter(worktreeKey: string): ChatTab | undefined {
+  const state = useChatStore.getState();
+  const tabs = state.worktreeChats[worktreeKey]?.tabs;
+  if (tabs?.length !== 1) return undefined;
+  const tab = tabs[0];
+  const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
+  if (
+    !layout ||
+    layout.groups[DEFAULT_CHAT_GROUP_ID] ||
+    getWorkspaceLayoutMode(worktreeKey) !== 'advanced' ||
+    !isPristineChatTab(tab, state) ||
+    tab.customTitle ||
+    isUncloseableActiveChat(tab, worktreeKey) ||
+    findPanelByInstanceKey(
+      worktreeKey,
+      getPanelInstanceKey(chatTabToPanelSeed(tab)),
+    ) !== null
+  )
+    return undefined;
+  return tab;
+}
+
+/**
  * The close blocker for a chat-bound panel tab in `layoutKey`'s family, or
  * `null` for unbound/non-chat panels and closeable chats.
  */
@@ -373,8 +372,23 @@ function suppressClosingChatPanels(
 }
 
 /**
- * Preserve chat panels that the chat store would refuse to close while still
- * allowing the rest of a panel-side batch close to proceed.
+ * Whether a panel batch close takes this tab: a file panel with unsaved edits
+ * stays open (closing it alone asks to save it instead). The `⌄` list counts
+ * its Close N with this, so the count matches what {@link closePanelTabs}
+ * closes.
+ */
+export function canBatchClosePanelTab(
+  tab: Pick<PanelTabModel, 'kind' | 'instance'>,
+): boolean {
+  if (tab.kind !== 'file-diff') return true;
+  const fileTabId = tab.instance?.fileTabId;
+  return !fileTabId || !desktopFileSessionController.isDirty(fileTabId);
+}
+
+/**
+ * Preserve chat panels that the chat store would refuse to close, and file
+ * panels with unsaved edits (the chat store's batch close skips those too),
+ * while still allowing the rest of a panel-side batch close to proceed.
  */
 function filterCloseablePanelIds(
   layoutKey: string,
@@ -391,6 +405,12 @@ function filterCloseablePanelIds(
   const protectedPanelIds = new Set<string>();
   const targetBlockers: ChatCloseBlocker[] = [];
   for (const panelTab of group.tabs) {
+    if (panelTab.kind === 'file-diff') {
+      if (!canBatchClosePanelTab(panelTab)) {
+        protectedPanelIds.add(panelTab.panelId);
+      }
+      continue;
+    }
     if (panelTab.kind !== 'chat') continue;
     const chatTabId = panelTab.instance?.chatTabId;
     if (!chatTabId) continue;
@@ -806,22 +826,17 @@ function materializeFilePanelAsSibling(
     return null;
   }
   const store = usePanelLayoutStore.getState();
-  // A sibling belongs to the same chat as the file it opened from.
-  const chatScope = panelChatScope(origin);
-  const scoped = chatScope === undefined ? {} : { chatScope };
   const panelId =
     store.addTab(origin.layoutKey, origin.groupId, seed.kind, {
       panelId: seed.panelId,
       title: seed.title,
       instance: seed.instance,
       ...(activate ? {} : { activate: false }),
-      ...scoped,
     }) ??
     store.addTab(origin.layoutKey, origin.groupId, seed.kind, {
       title: seed.title,
       instance: seed.instance,
       ...(activate ? {} : { activate: false }),
-      ...scoped,
     });
   if (panelId === null) {
     return null;
@@ -884,8 +899,6 @@ function materializeContentBesideChat(
     return null;
   }
 
-  // The panel belongs to the chat it opened beside, even while another chat
-  // is selected.
   const store = usePanelLayoutStore.getState();
   const layout = store.layouts[origin.layoutKey];
   if (!layout) {
@@ -901,7 +914,6 @@ function materializeContentBesideChat(
       panelId: seed.panelId,
       title: seed.title,
       instance: seed.instance,
-      chatScope: originChatTabId,
       ...(activate ? {} : { activate: false }),
     });
   }
@@ -911,7 +923,6 @@ function materializeContentBesideChat(
       panelId: seed.panelId,
       title: seed.title,
       instance: seed.instance,
-      chatScope: originChatTabId,
       activate: false,
     });
   }
@@ -928,7 +939,6 @@ function materializeContentBesideChat(
     panelId: seed.panelId,
     title: seed.title,
     instance: seed.instance,
-    chatScope: originChatTabId,
   });
   if (panelId === null) {
     rollbackCreatedChatSiblingGroup(origin.layoutKey, created);
@@ -1091,15 +1101,7 @@ function materializeFilePanelInDocumentsGroup(
           seed,
           originFileTabId,
           activate,
-        )) ??
-    addFileTabToDocumentsGroup(
-      layoutKey,
-      anchor,
-      seed,
-      activate,
-      // Beside the chat it opened for, else the chat it is placed beside.
-      originChatTabId ?? anchor.chatTabId,
-    );
+        )) ?? addFileTabToDocumentsGroup(layoutKey, anchor, seed, activate);
   if (panelId === null) {
     return { kind: 'failed' };
   }
@@ -1138,7 +1140,6 @@ function addFileTabToDocumentsGroup(
   anchor: ChatPanelAnchor,
   seed: ChatTabPanelSeed,
   activate: boolean,
-  chatScope: string,
 ): string | null {
   const destination = ensureDocumentsGroup(layoutKey, anchor.groupId, activate);
   if (destination === null) {
@@ -1149,7 +1150,6 @@ function addFileTabToDocumentsGroup(
     title: seed.title,
     instance: seed.instance,
     ...(activate ? {} : { activate: false }),
-    chatScope,
   };
   const panelId =
     store.addTab(layoutKey, destination.groupId, seed.kind, {
@@ -1545,6 +1545,8 @@ function runSweep(): void {
           }
           const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
           if (!layout) break;
+          if (!landingDrive && tab === unplacedChatStarter(worktreeKey))
+            continue;
           if (tab.kind === 'file' && documentsGroup) {
             const placement = materializeFilePanelInDocumentsGroup(
               worktreeKey,
@@ -1581,23 +1583,6 @@ function runSweep(): void {
           const preferredGroupId =
             minimalDestination ?? pickContentTargetGroupId(layout);
           if (preferredGroupId === null) break;
-          // Read before the hint is dropped: a fallback placement still
-          // belongs to the chat the file opened for.
-          const fileChatScope =
-            tab.kind === 'file'
-              ? filePlacementChatScope(
-                  worktreeKey,
-                  pendingFilePanelPlacements.get(tab.id),
-                )
-              : undefined;
-          // Keep the origin on main-layout fallbacks too. Content of a
-          // popped-out chat shows until that chat returns to this window.
-          const scoped =
-            fileChatScope === undefined
-              ? {}
-              : {
-                  chatScope: fileChatScope,
-                };
           // Resolved only when the placement hints below do not apply.
           const addToPlacementGroup = (): string | null => {
             const groupId = placementGroupId(worktreeKey, preferredGroupId);
@@ -1612,7 +1597,6 @@ function runSweep(): void {
                   title: seed.title,
                   instance: seed.instance,
                   ...(activate ? {} : { activate: false }),
-                  ...scoped,
                 }) ??
               usePanelLayoutStore
                 .getState()
@@ -1620,7 +1604,6 @@ function runSweep(): void {
                   title: seed.title,
                   instance: seed.instance,
                   ...(activate ? {} : { activate: false }),
-                  ...scoped,
                 })
             );
           };
@@ -1691,8 +1674,9 @@ function runSweep(): void {
               worktreeKey
             ]?.tabs.find((tab) => tab.id === useChatStore.getState().worktreeChats[worktreeKey]?.activeTabId) ??
           undefined;
+        // Reopening a file is a selection even when the chat store already
+        // has it active. Only the placement repair below is documents-only.
         const explicitFileOpen =
-          documentsGroup &&
           chatActiveTab?.kind === 'file' &&
           (reopenedFileOrigins.has(chatActiveTab.id) ||
             requestedFileTabId === chatActiveTab.id);
@@ -2246,7 +2230,6 @@ function addContentTab(
   layoutKey: string,
   groupId: string,
   seed: ContentPanelSeed,
-  chatScope?: string | null,
 ): string | null {
   const store = usePanelLayoutStore.getState();
   const options = {
@@ -2254,7 +2237,6 @@ function addContentTab(
     ...(Object.keys(seed.instance).length > 0
       ? { instance: seed.instance }
       : {}),
-    ...(chatScope === undefined ? {} : { chatScope }),
   };
   return (
     store.addTab(layoutKey, groupId, seed.kind, {
@@ -2307,17 +2289,7 @@ function placeContentPanelAutomatically(
     getWorkspaceLayoutMode(worktreeKey) === 'minimal'
       ? ensureMinimalDestination(worktreeKey, 'file-diff')
       : pickContentTargetGroupId(layout);
-  // A fallback still belongs to the chat it opened for.
-  const chatScope =
-    origin?.chatTabId ??
-    (origin?.fileTabId === undefined
-      ? undefined
-      : panelChatScope(
-          findPanelByInstanceKey(worktreeKey, `file-diff:${origin.fileTabId}`),
-        ));
-  return groupId === null
-    ? null
-    : addContentTab(worktreeKey, groupId, seed, chatScope);
+  return groupId === null ? null : addContentTab(worktreeKey, groupId, seed);
 }
 
 /** The `group` policy: exactly the requested group of the worktree's family. */

@@ -265,6 +265,23 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
     await expect
       .poll(() => window.evaluate(() => typeof window.api))
       .toBe('object');
+    // Drag feedback is a one-way shell request, even on hosts without haptics.
+    const feedbackChannel = 'app-window:alignment-feedback';
+    const listenerCount = () =>
+      electronApp.evaluate(
+        ({ ipcMain }, channel) => ipcMain.listenerCount(channel),
+        feedbackChannel,
+      );
+    const listeners = await listenerCount();
+    expect(listeners).toBeGreaterThan(0);
+    await electronApp.evaluate(({ ipcMain }, channel) => {
+      ipcMain.once(channel, () => {});
+    }, feedbackChannel);
+    expect(
+      await window.evaluate(() => window.api.requestAlignmentFeedback()),
+    ).toBeUndefined();
+    await expect.poll(listenerCount).toBe(listeners);
+
     // The model-gateway:load-credential wire contract keeps both call forms.
     // Existing callers omit the endpoint; configured, disabled gateways qualify
     // it so their staged key can be read without reusing another destination's.
@@ -1316,7 +1333,6 @@ test.describe('native background service recovery', () => {
           ),
         );
         await window.getByTestId('panel-add-tab-group-chat').click();
-        await window.getByTestId('panel-add-menu-item-new-chat').click();
         await expect(tabs).toHaveCount(before.size + 1);
         const created = (
           await tabs.evaluateAll((nodes) =>

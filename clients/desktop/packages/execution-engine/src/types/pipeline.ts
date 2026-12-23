@@ -1137,6 +1137,27 @@ export interface StepResult {
    * accepted (a refused steer).
    */
   chat_send?: PipelineChatSendRecord;
+  /**
+   * CAN-5727: the engine's record that a `wait-for-agent-reply` host step
+   * failed because the watched chat's AI Credits ran out. A composite step
+   * that failed on such a step carries it, so a reader can trust it where a
+   * step's outputs, which a script can write, can't be.
+   */
+  credits_refusal?: PipelineCreditsRefusal;
+  /**
+   * CAN-5727: on a composite action that failed on a nested `run-pipeline`
+   * step, the child execution that failed it, so a reader can follow the
+   * failure into the child. Unlike `child_execution_id`, never resumed.
+   */
+  failed_child_execution_id?: string;
+}
+
+/** CAN-5727: a reply wait refused for AI Credits, as the engine records it. */
+export interface PipelineCreditsRefusal {
+  /** The wallet the watched chat bills (`personal` / `org:<id>`); `''` when unknown. */
+  billing_owner: string;
+  /** The provider whose own sign-in also runs the refused model. */
+  sign_in_provider?: 'claude' | 'codex' | 'either';
 }
 
 /** A message a pipeline step sent to a project or bot chat. */

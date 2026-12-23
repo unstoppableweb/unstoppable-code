@@ -102,6 +102,17 @@ export const CoreWorktreeListResultSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 export const CoreWorktreeGetResultSchema = CoreWorktreeSchema.safeExtend({
+  creationBlockedBy: z
+    .enum([
+      'insufficient-credits',
+      'own-key-compute-limit',
+      'model-policy-blocked',
+      'model-policy-denied',
+      'model-key-missing',
+      'model-unavailable',
+      'auto-routing-unavailable',
+    ])
+    .optional(),
   /**
    * The web core's cloud worktree only (CAN-6110), as `GET
    * /api/cloud/worktrees/[id]` answers it: whether its first chat is still

@@ -22,6 +22,7 @@ import {
 import { stableStringify } from '@canopy/protocol/plans';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import { electronMainClientLane } from './electron-daemon-client-ids';
+import { createLeaseCallWatch } from './lease-call-watch';
 import { noteSecurityPolicyBlock } from './security-policy-block';
 
 type Connection = CanopyLeaseClient & CanopyAuthorityConnection;
@@ -853,6 +854,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     let closing: Promise<void> | undefined;
     let releasing = false;
     const sentAcquireKeys = new Set<string>();
+    const leaseCalls = createLeaseCallWatch();
     const rawClients = new WeakMap<C, C>();
     const leaseClients = new WeakMap<C, C>();
     const unwrap = (client: C): C => rawClients.get(client) ?? client;
@@ -884,7 +886,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         } else if (typeof acquireKey === 'string' && !connected.signal.aborted)
           // A closed socket writes nothing, so the daemon cannot own that key.
           sentAcquireKeys.add(acquireKey);
-        return connected.instruction(...args);
+        return leaseCalls.sent(name, connected.instruction(...args));
       };
       const wrapped = new Proxy(connected, {
         get(target, property): unknown {
@@ -1344,6 +1346,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           // The lifetime aborts before the sockets close, so their closing
           // reports no `lost`. Nothing here replays a call.
           if (isElectronDaemonRefusal(error)) return;
+          if (hold() !== 'recovery')
+            leaseCalls.logLost(error, !ownedLease.client.signal.aborted);
           lifetime.abort(
             hold() === 'recovery'
               ? electronDaemonRefusal()

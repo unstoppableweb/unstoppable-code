@@ -43,6 +43,10 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 
 /**
  * CAN-9199 S28: desktop route for create, update, fork, restore and visual staging.
+ * CAN-9908: and closes (`core.chat.delete`, `chat.archive_tab`): the daemon
+ * runs the close hooks main holds over its owner channel
+ * (chat-close-owner-responder.ts), so every client's close checks
+ * close-blocking work, revokes secrets and tears down the session.
  * Under `in_process` (compiled production rows today) the in-process chat
  * command adapter answers as before. Under `daemon`, a command the daemon
  * chat host serves whole goes to `core-daemon` over Electron main's
@@ -177,6 +181,12 @@ export function daemonChatLifecycleWrites(
           case 'core.chat.archive':
             return await client.instruction(
               'core.chat.archive',
+              routed.params,
+              options,
+            );
+          case 'core.chat.delete':
+            return await client.instruction(
+              'core.chat.delete',
               routed.params,
               options,
             );

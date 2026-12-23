@@ -191,14 +191,64 @@ describe('Git write commands (CAN-4108)', () => {
       ],
       timeoutMs: 10_000,
     });
-    // CAN-10303: main's repair fetch, within the origin fetch refspec, bounded.
+    // CAN-10303: main's repair fetch, within the origin fetch refspec,
+    // bounded, with the askpass helpers main's fetch runs.
     expect(
       gitWriteCommandFor(
         'linux',
         { kind: 'fetch-origin-bounded' },
-        environment,
+        { ...environment, GIT_ASKPASS: '/askpass/git' },
       )('/usr/bin/git'),
-    ).toMatchObject({ args: ['fetch', 'origin'], timeoutMs: 10_000 });
+    ).toEqual({
+      file: '/usr/bin/git',
+      args: ['fetch', 'origin'],
+      env: {
+        ...environment,
+        GIT_ASKPASS: '/askpass/git',
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'never',
+      },
+      timeoutMs: 10_000,
+    });
+    // CAN-10863: the admission's `askpass: 'off'` runs no askpass helper,
+    // configured or inherited, as the review reads run: credential helpers
+    // and the SSH agent still answer.
+    for (const [write, args] of [
+      [
+        { kind: 'fetch-origin-bounded', askpass: 'off' },
+        ['-c', 'core.askPass=', 'fetch', 'origin'],
+      ],
+      [
+        { kind: 'fetch-origin-bounded', prune: true, askpass: 'off' },
+        ['-c', 'core.askPass=', 'fetch', '--prune', 'origin'],
+      ],
+    ] as const)
+      expect(
+        gitWriteCommandFor('linux', write, {
+          ...environment,
+          GIT_ASKPASS: '/askpass/git',
+          SSH_ASKPASS: '/askpass/ssh',
+          SSH_ASKPASS_REQUIRE: 'force',
+        })('/usr/bin/git'),
+      ).toEqual({
+        file: '/usr/bin/git',
+        args,
+        env: {
+          ...environment,
+          GIT_TERMINAL_PROMPT: '0',
+          GCM_INTERACTIVE: 'never',
+          SSH_ASKPASS_REQUIRE: 'never',
+        },
+        timeoutMs: 10_000,
+      });
+    for (const askpass of ['on', 'OFF', true, false, null])
+      expect(() =>
+        gitWriteCommandFor(
+          'linux',
+          { kind: 'fetch-origin-bounded', askpass },
+          environment,
+        ),
+      ).toThrow(GitRepositoryWriteError);
   });
 
   it.each([
@@ -216,10 +266,55 @@ describe('Git write commands (CAN-4108)', () => {
       { kind: 'delete-branch-ref', branch: 'old', tip: 'b'.repeat(64) },
       ['update-ref', '-d', 'refs/heads/old', 'b'.repeat(64)],
     ],
+    // CAN-10710: forceAtTip's delete names the full id it deleted, and its
+    // recreate never moves an existing branch.
+    [
+      { kind: 'force-delete-branch-reporting', branch: 'old', hashLength: 40 },
+      ['-c', 'core.abbrev=40', 'branch', '-D', 'old'],
+    ],
+    [
+      { kind: 'force-delete-branch-reporting', branch: 'old', hashLength: 64 },
+      ['-c', 'core.abbrev=64', 'branch', '-D', 'old'],
+    ],
+    [
+      { kind: 'create-branch-at', branch: 'old', commit: 'a'.repeat(40) },
+      ['branch', '--no-track', 'old', 'a'.repeat(40)],
+    ],
   ])('plans the CAN-5516 ref command %o, unbounded', (write, args) => {
     expect(
       gitWriteCommandFor('linux', write, environment)('/usr/bin/git'),
     ).toMatchObject({ args, timeoutMs: undefined });
+  });
+
+  // CAN-10710: only the reporting delete runs in the C locale, over any
+  // spelling of the locale keys the request carried.
+  it('runs only the reporting branch delete in the C locale', () => {
+    const localized = { ...environment, lc_all: 'uk_UA.UTF-8', LANGUAGE: 'uk' };
+    expect(
+      gitWriteCommandFor(
+        'win32',
+        {
+          kind: 'force-delete-branch-reporting',
+          branch: 'old',
+          hashLength: 40,
+        },
+        { ...localized, SystemRoot: 'C:\\Windows', PATH: 'C:\\Git\\cmd' },
+      )('C:\\Git\\cmd\\git.exe').env,
+    ).toMatchObject({ LC_ALL: 'C', LANGUAGE: 'C' });
+    const reporting = gitWriteCommandFor(
+      'linux',
+      { kind: 'force-delete-branch-reporting', branch: 'old', hashLength: 40 },
+      localized,
+    )('/usr/bin/git').env;
+    expect(reporting).toMatchObject({ LC_ALL: 'C', LANGUAGE: 'C' });
+    expect(reporting).not.toHaveProperty('lc_all');
+    expect(
+      gitWriteCommandFor(
+        'linux',
+        { kind: 'force-delete-branch', branch: 'old' },
+        localized,
+      )('/usr/bin/git').env,
+    ).toMatchObject({ lc_all: 'uk_UA.UTF-8', LANGUAGE: 'uk' });
   });
 
   it.each([
@@ -232,6 +327,11 @@ describe('Git write commands (CAN-4108)', () => {
     [{ kind: 'delete-branch-ref', branch: 'old', tip: 'A'.repeat(40) }],
     [{ kind: 'delete-branch-ref', branch: 'old', tip: `${'a'.repeat(40)}^` }],
     [{ kind: 'delete-branch-ref', branch: '-d', tip: 'a'.repeat(40) }],
+    [{ kind: 'force-delete-branch-reporting', branch: 'old', hashLength: 12 }],
+    [{ kind: 'force-delete-branch-reporting', branch: 'old' }],
+    [{ kind: 'force-delete-branch-reporting', branch: '-D', hashLength: 40 }],
+    [{ kind: 'create-branch-at', branch: 'old', commit: 'HEAD' }],
+    [{ kind: 'create-branch-at', branch: '--force', commit: 'a'.repeat(40) }],
     [{ kind: 'checkout', branch: '-f' }],
     [{ kind: 'checkout', branch: '' }],
     [{ kind: 'checkout', branch: 'a\0b' }],

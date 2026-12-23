@@ -124,20 +124,30 @@ export async function probeMcpHttpOAuthRequirement(
   mcpUrl: string,
   headers: Record<string, string> = {},
   timeoutMs = 3_000,
-  options: { cacheOnly?: boolean } = {},
+  options: {
+    cacheOnly?: boolean;
+    /** Replaces the value-based key; the request still sends `headers`. */
+    cacheKey?: string;
+  } = {},
 ): Promise<McpHttpOAuthProbeResult> {
+  const cacheKey = options.cacheKey ?? buildOAuthProbeCacheKey(mcpUrl, headers);
   // Passive inventory must never initialize a remote server: initialization
   // can itself trigger an out-of-band authorization prompt at the provider.
   if (options.cacheOnly) {
     return (
-      oauthProbeCache.get(buildOAuthProbeCacheKey(mcpUrl, headers)) ?? {
+      oauthProbeCache.get(cacheKey) ?? {
         requirement: 'unknown',
         requiresOAuth: false,
         challenge: {},
       }
     );
   }
-  return probeMcpHttpOAuthRequirementInternal(mcpUrl, headers, timeoutMs, true);
+  return probeMcpHttpOAuthRequirementInternal(
+    mcpUrl,
+    headers,
+    timeoutMs,
+    cacheKey,
+  );
 }
 
 export async function probeMcpHttpOAuthRequirementUncached(
@@ -149,19 +159,20 @@ export async function probeMcpHttpOAuthRequirementUncached(
     mcpUrl,
     headers,
     timeoutMs,
-    false,
+    undefined,
   );
 }
 
+/** A `cacheKey` reads and writes that cache entry; none bypasses the cache. */
 async function probeMcpHttpOAuthRequirementInternal(
   mcpUrl: string,
   headers: Record<string, string>,
   timeoutMs: number,
-  useCache: boolean,
+  cacheKey: string | undefined,
 ): Promise<McpHttpOAuthProbeResult> {
-  const cacheKey = buildOAuthProbeCacheKey(mcpUrl, headers);
-  const cached = oauthProbeCache.get(cacheKey);
-  if (useCache && cached) {
+  const cached =
+    cacheKey === undefined ? undefined : oauthProbeCache.get(cacheKey);
+  if (cached) {
     return cached;
   }
 
@@ -218,7 +229,7 @@ async function probeMcpHttpOAuthRequirementInternal(
         requiresOAuth,
         challenge,
       };
-      if (useCache && requirement !== 'unknown') {
+      if (cacheKey !== undefined && requirement !== 'unknown') {
         setProbeCacheEntry(cacheKey, result);
       }
       return result;

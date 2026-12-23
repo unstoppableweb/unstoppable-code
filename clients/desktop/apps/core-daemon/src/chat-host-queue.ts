@@ -267,6 +267,7 @@ type ChatQueueDependencies = ConstructorParameters<typeof ChatQueueService>[0];
  * drains stay held.
  */
 export interface DaemonChatQueueExecutionSeam {
+  readonly ownerAtEdit?: ChatQueueDependencies['ownerAtEdit'];
   readonly dispatch: ChatQueueDependencies['dispatch'];
   readonly cancel: ChatQueueDependencies['cancel'];
   readonly hasActiveProviderTurn: ChatQueueDependencies['hasActiveProviderTurn'];
@@ -1139,6 +1140,28 @@ function reconcileDaemonHostQueue(
           );
         }
         if (mutation?.type === 'edit') {
+          if (mutation.custody) {
+            const { owner, entryId } = mutation.custody;
+            const view = transaction.turnLaunchAttempts;
+            const record = view?.forMessage(
+              target.chatId,
+              mutation.request.userMessageId,
+            );
+            if (view && record?.queueEntryId === entryId) {
+              if (record.state !== 'admitted' && record.state !== 'parked')
+                throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
+              // An edit can restrict the send, never establish Personal
+              // ownership for an organization or an older, unknown send.
+              if (
+                record.sentOwner?.kind !== 'organization' &&
+                owner?.kind !== 'personal'
+              ) {
+                const { sentOwner, ...attempt } = record;
+                if (owner) view.put({ ...attempt, sentOwner: owner });
+                else if (sentOwner) view.put(attempt);
+              }
+            }
+          }
           const ledger = tab?.inputDelivery;
           if (
             isInputLedger(ledger) &&
@@ -1974,6 +1997,14 @@ export function withScopeLoadAdmissionRejection(
     readonly getRepository: () => ChatStateV2Repository | undefined;
     readonly getFences: () => ScopeLoadFences | undefined;
     readonly onError?: (error: unknown, context: string) => void;
+    /**
+     * CAN-9908: in the same admitted pass, drops the retry state an earlier
+     * daemon run left in the scope's chat runtimes (no live retry backs it).
+     */
+    readonly clearStaleRetries?: (
+      repository: ChatStateV2Repository,
+      scope: ScopeKey,
+    ) => Promise<void>;
   },
 ): RuntimeModule {
   const read = module.handlers.queries['core.chat.snapshot.get'];
@@ -1992,8 +2023,18 @@ export function withScopeLoadAdmissionRejection(
       // on a read-only snapshot query (returns null so the pass runs once
       // storage actually exists).
       if (await repository.scopeStorageMissing(scope)) return null;
-      const run = (): Promise<number> =>
-        rejectLeftoverRemoteAdmissions(repository, scope);
+      const run = async (): Promise<number> => {
+        const rejected = await rejectLeftoverRemoteAdmissions(
+          repository,
+          scope,
+        );
+        await options
+          .clearStaleRetries?.(repository, scope)
+          .catch((error: unknown) =>
+            options.onError?.(error, 'chat scope load stale retry state'),
+          );
+        return rejected;
+      };
       return await (fences ? fences.runAdmitted(scope, run) : run());
     } catch (error) {
       options.onError?.(error, 'chat scope load admission rejection');
@@ -2066,6 +2107,7 @@ export function createDaemonChatQueueService(
   const execution = options.execution ?? REFUSING_QUEUE_EXECUTION;
   const loadedRowIds = new Set<string>();
   const service = new ChatQueueService({
+    ...(execution.ownerAtEdit && { ownerAtEdit: execution.ownerAtEdit }),
     dispatch: (...args): ReturnType<DaemonChatQueueExecutionSeam['dispatch']> =>
       execution.dispatch(...args),
     cancel: (...args): ReturnType<DaemonChatQueueExecutionSeam['cancel']> =>

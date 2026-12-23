@@ -45,6 +45,21 @@ import {
   validateMcpHttpDefinition,
   validateMcpOAuthDefinition,
 } from './mcp-server-security';
+import {
+  heldMcpServerSecrets,
+  MCP_SERVER_SECRETS_DOCUMENT_BASE_BYTES,
+  mcpServerSecretsDocumentBytes,
+  mcpServerSecretsEncodedEntryBytes,
+  mcpServerSecretsEntry,
+  mcpServerSecretsHeldEntryBytes,
+  mergeMcpServerSecrets,
+  sameMcpServerSecretsDocument,
+  sameMcpServerSecretsEntry,
+  withMcpServerSecrets,
+  type McpServerSecretsDocument,
+  type McpServerSecretsEntrySlots,
+  type McpServerSecretsStore,
+} from '../vault/mcp-server-secrets-document';
 
 type JsonObject = Record<string, unknown>;
 
@@ -146,6 +161,17 @@ export class McpServerUnlinkError extends Error {
 }
 
 /**
+ * A value read whose vault document could not be read (CAN-10581 M-1b). It
+ * has no cause: the vault's failure stays in the vault.
+ */
+export class McpServerSecretsUnavailableError extends Error {
+  constructor() {
+    super('MCP server secrets are unavailable.');
+    this.name = 'McpServerSecretsUnavailableError';
+  }
+}
+
+/**
  * A toggle that failed once its writes began: the definition or the index
  * may have changed, so it is not a rejection (CAN-10242).
  */
@@ -215,6 +241,22 @@ function isAbsentError(error: unknown): boolean {
 
 function isServerFileName(name: string): boolean {
   return /^server-.+\.json$/.test(name);
+}
+
+/** `document` without the entries of servers whose file `names` lacks. */
+function withListedMcpServerSecrets(
+  document: McpServerSecretsDocument,
+  names: readonly string[],
+): McpServerSecretsDocument {
+  const listed = new Set(names);
+  return {
+    version: 1,
+    servers: Object.fromEntries(
+      Object.entries(document.servers).filter(([id]) =>
+        listed.has(`server-${id}.json`),
+      ),
+    ),
+  };
 }
 
 function hasDuplicate(ids: readonly string[]): boolean {
@@ -1199,6 +1241,12 @@ function throwIfCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new Error('Operation cancelled');
 }
 
+function abortReasonOf(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException('Operation cancelled', 'AbortError');
+}
+
 export interface McpServerDiskRepositoryOptions {
   readonly withProcessFileLock?: McpProcessFileLock;
   readonly rename?: (source: string, target: string) => Promise<void>;
@@ -1220,7 +1268,25 @@ export interface McpServerDiskRepositoryOptions {
   readonly listCuratedCatalog?: () => Promise<{
     readonly servers: readonly unknown[];
   }>;
+  /**
+   * The `mcp-server` vault document (CAN-10581 M-1b), kept in step with the
+   * server files in their disk turns. Without it nothing is kept, and value
+   * reads read the files alone.
+   */
+  readonly secrets?: McpServerSecretsStore;
 }
+
+/** The vault document as a disk turn read it; `unavailable` when it couldn't be. */
+type SecretsRead = McpServerSecretsDocument | 'unavailable';
+
+const EMPTY_SECRETS_DOCUMENT: McpServerSecretsDocument = Object.freeze({
+  version: 1,
+  servers: Object.freeze({}),
+});
+
+// CAN-10581 M-1b: the files keep every value, so an empty slot was cleared
+// and the document never fills it. M-1d switches to 'stripped' with the strip.
+const EMPTY_FILE_SLOTS: 'cleared' | 'stripped' = 'cleared';
 
 const VALID_REMOVAL_CONFIG_ID = /^[a-f0-9-]{1,256}$/;
 
@@ -1238,6 +1304,7 @@ export class McpServerDiskRepository {
   private readonly listCuratedCatalog:
     | McpServerDiskRepositoryOptions['listCuratedCatalog']
     | undefined;
+  private readonly secrets: McpServerSecretsStore | undefined;
 
   constructor(
     readonly dataRoot: string,
@@ -1252,6 +1319,7 @@ export class McpServerDiskRepository {
     this.journalPath = join(this.dir, PUBLICATION_JOURNAL_FILE);
     this.warn = options?.warn ?? ((): void => undefined);
     this.listCuratedCatalog = options?.listCuratedCatalog;
+    this.secrets = options?.secrets;
   }
 
   serverPath(id: string): string {
@@ -1283,17 +1351,439 @@ export class McpServerDiskRepository {
   }
 
   private withDiskMutation<T>(mutation: () => Promise<T>): Promise<T> {
-    const run = (): Promise<T> =>
-      this.withProcessFileLock
-        ? this.withProcessFileLock([this.indexPath], mutation)
-        : mutation();
-    const next = this.diskMutation.then(run, run);
+    return this.withDiskQueue(() => this.withProcessLock(mutation));
+  }
+
+  /** This process's turn only; a write also needs `withProcessLock`. */
+  private withDiskQueue<T>(turn: () => Promise<T>): Promise<T> {
+    const next = this.diskMutation.then(turn, turn);
     this.diskMutation = next.catch((): void => undefined);
     return next;
   }
 
+  private withProcessLock<T>(mutation: () => Promise<T>): Promise<T> {
+    return this.withProcessFileLock
+      ? this.withProcessFileLock([this.indexPath], mutation)
+      : mutation();
+  }
+
   private readDoc(path: string): Promise<DocumentRead> {
     return readDocumentAt(path);
+  }
+
+  /*
+   * The vault document (CAN-10581 M-1b). Each call runs in its caller's disk
+   * turn, so it pairs with the server files that turn reads and writes. The
+   * files keep their plaintext until M-1d, so a document that can't be read
+   * or written never fails a save, delete or removal: the failure is logged,
+   * the document is left as it was, and a later turn folds the files back in.
+   */
+
+  private async readSecrets(
+    store: McpServerSecretsStore,
+  ): Promise<SecretsRead> {
+    try {
+      return (await store.read()) ?? EMPTY_SECRETS_DOCUMENT;
+    } catch {
+      return 'unavailable';
+    }
+  }
+
+  /**
+   * The one rule for a server's entry: it becomes `server`'s non-empty
+   * values, or is dropped when `server` is undefined, and is written only
+   * when that differs from what `held` holds. Never throws.
+   */
+  private syncSecrets(
+    store: McpServerSecretsStore,
+    held: SecretsRead,
+    id: string,
+    server: McpServerData | undefined,
+  ): Promise<void> {
+    return this.syncSecretsOf(store, held, [[id, server]]);
+  }
+
+  /**
+   * {@link syncSecrets} for several servers, in one write at most. Entries
+   * that shrink or leave are applied first, so the bound never holds them
+   * back; a growing entry it has no room left for is skipped with a warning,
+   * as its own write would have been refused.
+   */
+  private async syncSecretsOf(
+    store: McpServerSecretsStore,
+    held: SecretsRead,
+    servers: readonly (readonly [string, McpServerData | undefined])[],
+  ): Promise<void> {
+    // Never replaced unread: the document holds every other server's values.
+    if (held === 'unavailable') {
+      this.warn(
+        'MCP server secrets were not updated: the vault document could not be read',
+        undefined,
+      );
+      return;
+    }
+    try {
+      const growing: {
+        id: string;
+        slots: McpServerSecretsEntrySlots;
+        bytes: number;
+        heldBytes: number;
+      }[] = [];
+      let next = held;
+      for (const [id, server] of servers) {
+        let slots: McpServerSecretsEntrySlots | undefined;
+        let bytes = 0;
+        if (server !== undefined) {
+          const entry = mcpServerSecretsEntry(
+            id,
+            mergeMcpServerSecrets(id, server, held, EMPTY_FILE_SLOTS),
+            store.maxBytes,
+          );
+          if (entry === undefined) {
+            this.warn(
+              'MCP server secrets could not be written to the vault',
+              undefined,
+            );
+            continue;
+          }
+          if (entry.bytes > 0) ({ slots, bytes } = entry);
+        }
+        const current = heldMcpServerSecrets(next, id);
+        if (sameMcpServerSecretsEntry(current, slots)) continue;
+        const heldBytes =
+          current === undefined
+            ? 0
+            : mcpServerSecretsEncodedEntryBytes(id, current);
+        if (slots !== undefined && bytes > heldBytes)
+          growing.push({ id, slots, bytes, heldBytes });
+        else next = withMcpServerSecrets(next, id, slots);
+      }
+      if (growing.length > 0) {
+        let size = mcpServerSecretsDocumentBytes(next);
+        let entries = Object.keys(next.servers).length;
+        for (const { id, slots, bytes, heldBytes } of growing) {
+          // A new entry adds a comma unless it is the first.
+          const grows =
+            bytes - heldBytes + (heldBytes === 0 && entries > 0 ? 1 : 0);
+          if (size + grows > store.maxBytes) {
+            this.warn(
+              'MCP server secrets could not be written to the vault',
+              undefined,
+            );
+            continue;
+          }
+          size += grows;
+          if (heldBytes === 0) entries += 1;
+          next = withMcpServerSecrets(next, id, slots);
+        }
+      }
+      if (next !== held) await store.write(next);
+    } catch (error) {
+      this.warn('MCP server secrets could not be written to the vault', error);
+    }
+  }
+
+  /**
+   * The document a value read merges in, or undefined when the files serve
+   * alone. Never folds anything in.
+   */
+  private async readSecretsForValues(
+    store: McpServerSecretsStore,
+  ): Promise<McpServerSecretsDocument | undefined> {
+    const held = await this.readSecrets(store);
+    if (held !== 'unavailable') return held;
+    // CAN-10581 M-1c-1 (tier 2: refuse nothing that used to work): until the
+    // strip the files hold every value, which is the merged read anyway.
+    // M-1d's flip to 'stripped' refuses here; delete this fallback with it.
+    if (EMPTY_FILE_SLOTS === 'stripped')
+      throw new McpServerSecretsUnavailableError();
+    this.warn(
+      'MCP server secrets were read from the server files: the vault document could not be read',
+      undefined,
+    );
+    return undefined;
+  }
+
+  /** The import's write: `next` when it differs from `current`; never throws. */
+  private async writeSecrets(
+    store: McpServerSecretsStore,
+    current: McpServerSecretsDocument,
+    next: McpServerSecretsDocument,
+  ): Promise<void> {
+    try {
+      if (!sameMcpServerSecretsDocument(current, next)) await store.write(next);
+    } catch (error) {
+      this.warn('MCP server secrets could not be written to the vault', error);
+    }
+  }
+
+  /** Unlocked: whether any server file may exist; a failed listing may. */
+  private async mayHoldServerFiles(): Promise<boolean> {
+    try {
+      return (await fs.readdir(this.dir)).some(isServerFileName);
+    } catch (error) {
+      return !isAbsentError(error);
+    }
+  }
+
+  /** Drops a server's entry once its definition left its live path. */
+  private async dropSecrets(id: string): Promise<void> {
+    const store = this.secrets;
+    if (!store) return;
+    await this.syncSecrets(store, await this.readSecrets(store), id, undefined);
+  }
+
+  /**
+   * Folds every server file into the vault document in one disk turn: the
+   * first import, and the re-import of values main's fallback writers and
+   * older builds left only in a file. Each server's entry becomes its file's
+   * non-empty values, so a value cleared in the file leaves it too (M-1b);
+   * an entry whose server file is gone is dropped, even when an entry over
+   * the document's bound stops the fold; a damaged file keeps its entry. It
+   * queues in this process at once, so a value read issued after
+   * it waits for it. With nothing to fold in or drop, or a document it can't
+   * read, it takes no process lock, so a start with no MCP servers leaves no
+   * lock files. An abort stops it between file reads and before its write,
+   * which then writes nothing.
+   */
+  async importSecrets(signal?: AbortSignal): Promise<void> {
+    const store = this.secrets;
+    if (!store || signal?.aborted) return;
+    await this.withDiskQueue(async () => {
+      if (signal?.aborted) return;
+      const held = await this.readSecrets(store);
+      // Quiet: the vault reports its own state, and every start would log.
+      if (held === 'unavailable') return;
+      if (
+        Object.keys(held.servers).length === 0 &&
+        !(await this.mayHoldServerFiles())
+      )
+        return;
+      if (signal?.aborted) return;
+      await this.withProcessLock(() => this.importSecretsLocked(store, signal));
+    });
+  }
+
+  private async importSecretsLocked(
+    store: McpServerSecretsStore,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    await this.recoverPublication().catch((error: unknown): void => {
+      this.warn('MCP publication recovery failed', error);
+    });
+    let names: string[];
+    try {
+      names = await fs.readdir(this.dir);
+    } catch (error) {
+      if (!isAbsentError(error)) {
+        this.warn('MCP server secrets were not imported', error);
+        return;
+      }
+      names = [];
+    }
+    const current = await this.readSecrets(store);
+    // Never replaced unread: the document holds every other server's values.
+    if (current === 'unavailable') {
+      this.warn(
+        'MCP server secrets were not updated: the vault document could not be read',
+        undefined,
+      );
+      return;
+    }
+    // One pass, one file at a time: each entry is built against what is left
+    // of the bound, so past it the write would be refused anyway and the
+    // scan stops before holding or encoding any more.
+    const servers: [string, McpServerSecretsEntrySlots][] = [];
+    let bytes = MCP_SERVER_SECRETS_DOCUMENT_BASE_BYTES;
+    for (const name of names) {
+      // Shutdown may dispose the vault: stop between reads, writing nothing.
+      if (signal?.aborted) return;
+      const id = /^server-(.+)\.json$/.exec(name)?.[1];
+      if (
+        id === undefined ||
+        id.length > 256 ||
+        !SAFE_MCP_SERVER_ID_RE.test(id)
+      )
+        continue;
+      // A FIFO would block the read with the lock held: count it as damaged.
+      const read = await this.readRegularFile(this.serverPath(id), true);
+      const server =
+        read === 'irregular' ? undefined : classifyServerDocument(read, id);
+      // The comma before every entry but the first.
+      const budget = store.maxBytes - bytes - (servers.length > 0 ? 1 : 0);
+      let slots: McpServerSecretsEntrySlots | undefined;
+      let entryBytes: number | undefined;
+      if (server?.kind === 'valid') {
+        const entry = mcpServerSecretsEntry(
+          id,
+          mergeMcpServerSecrets(
+            id,
+            server.value.file.server,
+            current,
+            EMPTY_FILE_SLOTS,
+          ),
+          budget,
+        );
+        slots = entry?.slots;
+        entryBytes = entry?.bytes;
+      } else {
+        // A damaged file keeps its entry.
+        slots = heldMcpServerSecrets(current, id);
+        if (slots === undefined) continue;
+        entryBytes = mcpServerSecretsHeldEntryBytes(id, slots, budget);
+      }
+      if (slots === undefined || entryBytes === undefined) {
+        this.warn(
+          'MCP server secrets were not imported: they exceed the vault document bound',
+          undefined,
+        );
+        // Nothing is folded in, but a deleted server's values still leave.
+        if (signal?.aborted) return;
+        await this.writeSecrets(
+          store,
+          current,
+          withListedMcpServerSecrets(current, names),
+        );
+        return;
+      }
+      // An entry with no value is dropped, not held.
+      if (entryBytes === 0) continue;
+      bytes += entryBytes + (servers.length > 0 ? 1 : 0);
+      servers.push([id, slots]);
+    }
+    if (signal?.aborted) return;
+    // An entry whose server file is gone is never carried over.
+    await this.writeSecrets(store, current, {
+      version: 1,
+      servers: Object.fromEntries(servers),
+    });
+  }
+
+  /**
+   * Server `id` as execution reads its values (CAN-10581 M-1b): the strict
+   * file read under the disk lock, merged with the vault document. Undefined
+   * when the file is absent or no file can have that id; a damaged file
+   * throws as `readServerForMutation` does. Until the strip (M-1d), a
+   * document that can't be read serves the file and warns. Structure reads
+   * (`readServerRaw`, `loadServerView`, the index list) never read the vault.
+   */
+  async readServerWithSecrets(
+    id: string,
+  ): Promise<McpServerFileDocument | undefined> {
+    return (await this.readServersWithSecrets([id])).get(id);
+  }
+
+  /**
+   * {@link readServerWithSecrets} for every id in one disk turn, which reads
+   * the vault document once (CAN-10581 M-1c-1). One damaged file throws for
+   * the whole read. An abort throws as the turn starts, between file reads
+   * and before the fold-in, which then writes nothing.
+   */
+  readServersWithSecrets(
+    ids: Iterable<string>,
+    signal?: AbortSignal,
+  ): Promise<ReadonlyMap<string, McpServerFileDocument | undefined>> {
+    const read = new Map<string, McpServerFileDocument | undefined>();
+    const readable: string[] = [];
+    for (const id of new Set(ids)) {
+      read.set(id, undefined);
+      if (id.length <= 256 && SAFE_MCP_SERVER_ID_RE.test(id)) readable.push(id);
+    }
+    if (readable.length === 0) return Promise.resolve(read);
+    return this.withDiskMutation(async () => {
+      const files: [string, McpServerFileDocument][] = [];
+      for (const id of readable) {
+        signal?.throwIfAborted();
+        // A FIFO would block the read with the disk turn held: it is damaged.
+        const file = requireMutableState(
+          'server',
+          classifyServerDocument(
+            await this.readRecoveryTarget('server', this.serverPath(id)),
+            id,
+          ),
+        )?.file;
+        if (file !== undefined) files.push([id, file]);
+      }
+      const store = this.secrets;
+      const secrets =
+        files.length > 0 && store
+          ? await this.readSecretsForValues(store)
+          : undefined;
+      signal?.throwIfAborted();
+      if (store && secrets !== undefined)
+        // Each entry follows the file this turn read, so a value a fallback
+        // writer or an older build left only in a file is folded in now.
+        // Daemon maintenance from the on-disk files, not the caller's write,
+        // so the caller's lease does not fence it; it only warns on failure.
+        await this.syncSecretsOf(
+          store,
+          secrets,
+          files.map(([id, file]) => [id, file.server] as const),
+        );
+      for (const [id, file] of files)
+        read.set(
+          id,
+          secrets === undefined
+            ? file
+            : {
+                ...file,
+                server: mergeMcpServerSecrets(
+                  id,
+                  file.server,
+                  secrets,
+                  EMPTY_FILE_SLOTS,
+                ),
+              },
+        );
+      return read;
+    });
+  }
+
+  /**
+   * The vault document the probes build requests from (CAN-10581 M-1c-1),
+   * read once, as a merge for server files as `readServerRaw` reads them.
+   * Read those files after this settles: the read may wait behind a save,
+   * and a file read before it can be the structure that save replaced.
+   * Read-only: nothing is folded into the document. An abort rejects at
+   * once, even while the read waits for its turn.
+   */
+  async readRawSecretsMerger(
+    signal?: AbortSignal,
+  ): Promise<(id: string, server: McpServerData) => McpServerData> {
+    const held = await this.readSecretsForProbes(signal);
+    return (id, server) =>
+      held === undefined
+        ? server
+        : mergeMcpServerSecrets(id, server, held, EMPTY_FILE_SLOTS);
+  }
+
+  /**
+   * The document the probes merge in, read in this process's disk turn.
+   * Their files are read outside it, as `readServerRaw` always was: one that
+   * blocks (a FIFO) must not hold up every save behind it.
+   */
+  private readSecretsForProbes(
+    signal: AbortSignal | undefined,
+  ): Promise<McpServerSecretsDocument | undefined> {
+    const store = this.secrets;
+    if (!store) return Promise.resolve(undefined);
+    if (!signal)
+      return this.withDiskQueue(() => this.readSecretsForValues(store));
+    if (signal.aborted) return Promise.reject(abortReasonOf(signal));
+    // An abandoned turn still runs in order; one that starts aborted skips it.
+    const read = this.withDiskQueue(() =>
+      signal.aborted
+        ? Promise.reject(abortReasonOf(signal))
+        : this.readSecretsForValues(store),
+    );
+    return new Promise((resolve, reject) => {
+      const abandon = (): void => reject(abortReasonOf(signal));
+      signal.addEventListener('abort', abandon, { once: true });
+      void read
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener('abort', abandon));
+    });
   }
 
   // Inspection cannot use the presentation fallback or URL backfill. Open
@@ -1499,14 +1989,19 @@ export class McpServerDiskRepository {
     );
   }
 
-  /** The commit: the definition leaves its live path for the private slot. */
+  /**
+   * The commit: the definition leaves its live path for the private slot,
+   * and its vault entry is dropped in the same turn (CAN-10581).
+   */
   takeRemovalCustody(
     id: string,
     recoveryId: string,
   ): Promise<McpRemovalReceipt> {
-    return this.withRemovalTurn((evidence) =>
-      evidence.takeCustody(id, recoveryId),
-    );
+    return this.withRemovalTurn(async (evidence) => {
+      const receipt = await evidence.takeCustody(id, recoveryId);
+      await this.dropSecrets(id);
+      return receipt;
+    });
   }
 
   /** Records that the credential owner cleared the server's sign-ins. */
@@ -1771,7 +2266,9 @@ export class McpServerDiskRepository {
    * wait on Cloud, so callers run it outside the disk lock.
    */
   private async currentCuratedCatalog(
-    definition: McpServerDefinitionData | undefined,
+    definition:
+      | (Pick<McpServerDefinitionData, 'type'> & { readonly curated?: unknown })
+      | undefined,
   ): Promise<readonly unknown[] | undefined> {
     if (!this.listCuratedCatalog || !definition) return undefined;
     const curated = normalizeMcpCuratedMetadata(definition);
@@ -1933,6 +2430,18 @@ export class McpServerDiskRepository {
           classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
         )?.file,
     );
+  }
+
+  /**
+   * The redacted view of {@link readServerForMutation}'s strict read, the
+   * projection `loadServerView` serves main, so a materialization main
+   * describes from `get` agrees with the daemon's (CAN-10797).
+   */
+  async readServerViewForMutation(
+    id: string,
+  ): Promise<CatalogMcpServerFileView | undefined> {
+    const file = await this.readServerForMutation(id);
+    return file === undefined ? undefined : projectMcpServerFileView(file);
   }
 
   async loadServerView(id: string): Promise<CatalogMcpServerFileView> {
@@ -2548,35 +3057,18 @@ export class McpServerDiskRepository {
     const sender = params.sender ?? 'local';
     const definitionWithId = { ...params.definition, id };
 
+    const sent = {
+      definition: definitionWithId,
+      configs: params.configs,
+    };
+
     const saved = await this.withServerMutation(id, async () => {
       if (signal?.aborted) throw new Error('Operation cancelled');
-      const currentDoc = params.definition.id
-        ? await this.withDiskMutation(
-            async () =>
-              requireMutableState(
-                'server',
-                classifyServerDocument(
-                  await this.readDoc(this.serverPath(id)),
-                  id,
-                ),
-              )?.file,
-          )
-        : undefined;
-      const sent = {
-        definition: definitionWithId,
-        configs: params.configs,
-      };
-      const resolved = resolveMcpServerSecretInputs(
-        id,
-        sender === 'controller'
-          ? mergeMcpControllerServerUrls(sent, currentDoc?.server)
-          : sent,
-        currentDoc?.server,
-      );
-      const policy = await this.definitionPolicy(
-        id,
-        resolved.definition,
-        await this.currentCuratedCatalog(resolved.definition),
+      // Outside the disk lock: it may wait on Cloud. Only the definition's
+      // type and curated metadata pick it, never a secret; an invalid one
+      // throws again, in order, from the policy below.
+      const catalog = await this.currentCuratedCatalog(sent.definition).catch(
+        (): undefined => undefined,
       );
 
       if (signal?.aborted) throw new Error('Operation cancelled');
@@ -2590,6 +3082,25 @@ export class McpServerDiskRepository {
           'server',
           classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
         );
+        const stored = params.definition.id ? current?.file.server : undefined;
+        // CAN-10581: references resolve in this turn against the file merged
+        // with the vault document, so they pair with what is published.
+        const store = this.secrets;
+        const secrets = store ? await this.readSecrets(store) : undefined;
+        const resolved = resolveMcpServerSecretInputs(
+          id,
+          sender === 'controller'
+            ? mergeMcpControllerServerUrls(sent, stored)
+            : sent,
+          stored && secrets !== undefined && secrets !== 'unavailable'
+            ? mergeMcpServerSecrets(id, stored, secrets, EMPTY_FILE_SLOTS)
+            : stored,
+        );
+        const policy = await this.definitionPolicy(
+          id,
+          resolved.definition,
+          catalog,
+        );
         const publication = this.preparePublication(
           id,
           policy,
@@ -2599,6 +3110,9 @@ export class McpServerDiskRepository {
           params,
           {},
         );
+        // The vault read and the policy lookup await, so a lease lost there
+        // must stop the save here. Once the first write starts, it publishes.
+        throwIfCancelled(signal);
         await this.publishWithIndex(
           {
             version: 1,
@@ -2611,6 +3125,18 @@ export class McpServerDiskRepository {
             this.writeTextAtomic(this.serverPath(id), publication.output.text),
           publication.indexText,
         );
+        // The file first, then the vault document, so a failed publication
+        // writes no entry. Daemon maintenance from the published file, as on
+        // a value read: the lease does not fence it, and it only warns. If
+        // it is lost, the server's next value read or save, or the next
+        // import, folds the file in. M-1d restores vault-first with the strip.
+        if (store && secrets !== undefined)
+          await this.syncSecrets(
+            store,
+            secrets,
+            id,
+            publication.output.file.server,
+          );
         return publication.output.file;
       });
     });
@@ -2681,8 +3207,8 @@ export class McpServerDiskRepository {
         // Nothing is awaited between this check and the delete's first write.
         throwIfCancelled(signal);
         // Not journaled: rolling a delete forward would drop the index row
-        // main's in-process removal reads the OAuth config IDs from when a
-        // failed delete is retried there.
+        // main reads the OAuth config IDs from when it retries a failed
+        // delete.
         if (deletion.source !== null) {
           try {
             await fs.unlink(targetPath);
@@ -2714,7 +3240,16 @@ export class McpServerDiskRepository {
           await this.recoverPublication().catch((error: unknown): never => {
             throw asRemovalRefusal(error);
           });
-          return scopeGate ? scopeGate(remove) : remove();
+          // CAN-10581: no definition is left, so neither is its vault entry,
+          // even when the index write after the unlink failed. After the
+          // scope gate: only local vault I/O, and it never throws.
+          let removed = false;
+          try {
+            await (scopeGate ? scopeGate(remove) : remove());
+            removed = true;
+          } finally {
+            if (removed || definitionGone) await this.dropSecrets(id);
+          }
         });
       });
     } catch (error) {

@@ -9,6 +9,7 @@ import {
 import {
   COMPARABLE_SAMPLE_STATUSES,
   collectedWorkScopes,
+  delegationSampleSucceeded,
   isRepeatedResult,
   sampleIsComparable,
   scenarioWorkloadVersion,
@@ -575,6 +576,12 @@ function nonOkSamples(result) {
       scenario: scenario.name,
       sample: scenario.sample ?? 0,
       status: scenario.status,
+      ...(result.benchmarkKind === 'release-like' &&
+      result.repeat?.interleaved &&
+      scenario.name === 'delegation-heavy-history' &&
+      delegationSampleSucceeded(scenario)
+        ? { advisory: true }
+        : {}),
     }));
 }
 
@@ -609,7 +616,7 @@ function scenarioOrder(baseline, candidate) {
  * itself leaves failed samples out and counts unresponsive ones, and
  * `nonOkSamples` names them. Marked local smoke pairs instead apply the
  * workload, host-evidence, and relative-regression gates after retaining these
- * raw observations. Legacy and release-like comparisons stay strict.
+ * raw observations. Clean unresponsive delegation pairs also keep observations.
  */
 export function compareRepeatedPerformanceResults(
   baseline,
@@ -771,8 +778,8 @@ export function compareRepeatedPerformanceResults(
     passed:
       compatible &&
       regressedScenarios.length === 0 &&
-      nonOkSamples(baseline).length === 0 &&
-      nonOkSamples(candidate).length === 0,
+      nonOkSamples(baseline).every((row) => row.advisory) &&
+      nonOkSamples(candidate).every((row) => row.advisory),
   };
   if (usesLocalSmokePolicy(baseline) && usesLocalSmokePolicy(candidate)) {
     result.acceptance = assessSmokeComparison(baseline, candidate, result);

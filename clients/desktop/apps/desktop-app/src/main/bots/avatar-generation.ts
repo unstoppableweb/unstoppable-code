@@ -16,6 +16,7 @@
 import { BOT_AVATAR_SVG_MAX_CHARS } from '@canopy/protocol/bot-avatar-generation';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import { isRecord } from '../lib/type-guards';
+import { isDaemonSelfCustodyHelperError } from '../canopy-runtime/daemon-agent-custody';
 import { runBotHelper } from './bot-helper-call';
 
 import { BOT_AVATAR_GENERATE_TIMEOUT_MS } from '../ipc/bot-avatar-generation';
@@ -69,12 +70,14 @@ export function avatarUserPrompt(description: string): string {
 /**
  * What one helper run gave: the SVG text, `no_image` when the model answered
  * with anything else, or `policy_blocked` when the organization's policy
- * blocks the helper model (nothing is sent).
+ * blocks the helper model, or `service_login` when the background service
+ * answers with this computer's own login (nothing is sent in either case).
  */
 export type AvatarHelperOutcome =
   | { readonly svg: string }
   | 'no_image'
-  | 'policy_blocked';
+  | 'policy_blocked'
+  | 'service_login';
 
 /** Runs the helper. Throws on no billing source, abort or provider failure. */
 export async function runAvatarHelper(
@@ -82,7 +85,7 @@ export async function runAvatarHelper(
   abortController: AbortController,
 ): Promise<AvatarHelperOutcome> {
   const prompt = avatarUserPrompt(description);
-  const value = await runBotHelper(
+  const run = runBotHelper(
     {
       task: 'avatar',
       label: 'Bot Avatar',
@@ -94,7 +97,11 @@ export async function runAvatarHelper(
     },
     abortController,
   );
-  if (value === 'policy_blocked') return value;
+  const value = await run.catch((error: unknown): 'service_login' => {
+    if (isDaemonSelfCustodyHelperError(error)) return 'service_login';
+    throw error;
+  });
+  if (value === 'policy_blocked' || value === 'service_login') return value;
   const svg = value === null ? null : avatarSvgText(value);
   return svg === null ? 'no_image' : { svg };
 }

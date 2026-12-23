@@ -139,12 +139,12 @@ function entryKeyPrefix(botId: BotId): string {
 }
 
 /** A chat: it has a message, or the person changed it (renamed, pinned). */
-function isListedEntry(entry: CoworkWorkEntryMeta): boolean {
+export function isListedAppAdvisorEntry(entry: CoworkWorkEntryMeta): boolean {
   return entry.lastMessageAt !== undefined || entry.hasUserChanges === true;
 }
 
 /** Pinned entries first, each group in registry order. */
-function orderEntries(
+export function orderAppAdvisorEntries(
   entries: readonly CoworkWorkEntryMeta[],
 ): CoworkWorkEntryMeta[] {
   return [
@@ -261,7 +261,9 @@ export function useAppAdvisorSidebarEntries(
           if (!cancelled) {
             setListed({
               botId,
-              entries: orderEntries(response.entries.filter(isListedEntry)),
+              entries: orderAppAdvisorEntries(
+                response.entries.filter(isListedAppAdvisorEntry),
+              ),
             });
           }
         })

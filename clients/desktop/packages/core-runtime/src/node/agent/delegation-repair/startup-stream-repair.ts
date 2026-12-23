@@ -27,10 +27,8 @@ import {
   type StartupStreamRepairWorkEntriesFile,
   type StartupStreamRepairWorktreesRead,
 } from './host-ports';
-import {
-  boundStartupStreamRepairCheckpointScopes,
-  type StartupStreamRepairCheckpointState,
-} from './startup-stream-repair-checkpoint';
+import { boundStartupStreamRepairCheckpointScopes } from './checkpoint-limits';
+import type { StartupStreamRepairCheckpointState } from './startup-stream-repair-checkpoint';
 
 export interface StartupStreamRepairScope {
   readonly projectId: string;

@@ -44,7 +44,8 @@
  * resources/code-graph/ directory and real web-tree-sitter, typescript and
  * @typescript/old packages under node_modules/, which a SEA resolves beside its
  * executable, without source maps and, for Linux targets, without source-map
- * directive comments. Beside them, execution-hosts/ holds the bundled host
+ * directive comments. The Copilot SDK's CommonJS subset and vscode-jsonrpc
+ * stage there too (CAN-10638), unloaded until P9-C2. Beside them, execution-hosts/ holds the bundled host
  * entries the daemon runs in its execution host entry mode (CAN-5085). Every
  * packaging target, Windows included (CAN-8013), stages the same runtime and
  * every host entry beside its daemon, which serves terminals (CAN-5088),
@@ -124,6 +125,7 @@ import {
   DAEMON_PIPELINE_HOST_ENTRY,
   DAEMON_SECRET_PROTECTION_FILE,
   DAEMON_SECRET_PROTECTION_MEMBERS,
+  STAGED_RUNTIME_ROOTS,
 } from '../packages/core-platform/src/execution-host/daemon-payload.ts';
 import {
   DAEMON_W5_CONFINEMENT_ADDON_FILE,
@@ -189,6 +191,7 @@ import {
 } from './lib/daemon-node-pty.mjs';
 import { bundleDaemonW5Worker } from './lib/core-daemon-w5-host.mjs';
 import { stageCodeGraphRuntime } from './lib/code-graph-runtime-staging.mjs';
+import { assertStagedCopilotSdk } from './lib/staged-runtime-subset.mjs';
 import {
   assertWin32Arm64PublishPlanSafe,
   buildWin32Arm64PublishPlan,
@@ -852,6 +855,7 @@ try {
         throw new Error(
           `The staged code-graph runtime is missing ${required}.`,
         );
+    assertStagedCopilotSdk(targetDir, 'The staged Copilot SDK is incomplete');
   }
 
   // Each entry is its own CJS bundle, loaded by the execution host shell on a
@@ -1001,10 +1005,8 @@ try {
     );
   }
 
-  const arm64CodeGraphSubtrees = [
-    'resources/code-graph',
-    ...CODE_GRAPH_RUNTIME_MODULES.map((mod) => `node_modules/${mod}`),
-  ];
+  // Every staged runtime root, Copilot SDK included, under code-graph ownership.
+  const arm64CodeGraphSubtrees = STAGED_RUNTIME_ROOTS;
 
   if (stagingTargets) {
     // Built before the daemon and staged after it, so a failed build of either
@@ -1368,19 +1370,21 @@ try {
 
   if (!stagingTargets) {
     const hostFile = executableName(daemonName(brand), target);
-    const arm64RuntimeCompanions = isWin32Arm64Host
-      ? arm64RuntimeSubtrees.flatMap((subtree) =>
-          walkOwnedReleaseTree(
-            join(outDir, ...subtree.split('/')),
-            'stage-dir',
-            '',
-            { anchorRoot: root, label: `win32-arm64 ${subtree}` },
-          )
-            .files.filter((e) => basename(e.fullPath) !== '.DS_Store')
-            .map((e) => e.fullPath)
-            .sort(),
-        )
-      : [];
+    // Every host records its staged runtime, so dev freshness sees a staged
+    // file removed, changed or added (CAN-10638).
+    const runtimeCompanions = (
+      isWin32Arm64Host ? arm64RuntimeSubtrees : STAGED_RUNTIME_ROOTS
+    ).flatMap((subtree) =>
+      walkOwnedReleaseTree(
+        join(outDir, ...subtree.split('/')),
+        'stage-dir',
+        '',
+        { anchorRoot: root, label: `${target} ${subtree}` },
+      )
+        .files.filter((e) => basename(e.fullPath) !== '.DS_Store')
+        .map((e) => e.fullPath)
+        .sort(),
+    );
     const record = writeSourcesRecord({
       root,
       artifactPath: exePath,
@@ -1426,7 +1430,7 @@ try {
               `${hostFile}.identity.json`,
             ].map((name) => join(outDir, name))
           : []),
-        ...arm64RuntimeCompanions,
+        ...runtimeCompanions,
       ],
       startedAtMs,
     });

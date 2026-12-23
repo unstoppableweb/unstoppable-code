@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import {
+  VAULT_FAMILY_SEED_KEYS_MAX,
+  VAULT_FAMILY_SEED_KEY_MAX_LENGTH,
+} from '@canopy/protocol/canopy-core';
+import {
   isTokenEndpointAuthMethod,
   type TokenEndpointAuthMethod,
 } from '@canopy/mcp-oauth-core';
@@ -241,6 +245,50 @@ export function mcpOAuthTombstoneOver(
 export type McpOAuthTokenSeedEntry =
   | McpOAuthTokenRecord
   | McpOAuthTokenTombstone;
+
+/**
+ * A seed's material, the records main's token file holds decrypted
+ * (`{ version: 1, records }`, no revisions), with tombstones allowed.
+ * Strict like {@link parseMcpOAuthTokenDocument}: one bad entry, a key that
+ * disagrees with its record's ids, or a key or count past the result's
+ * bounds rejects the whole seed. Fixed messages only.
+ */
+export function parseMcpOAuthTokenSeed(
+  value: unknown,
+): Readonly<Record<string, McpOAuthTokenSeedEntry>> {
+  if (
+    !isPlainRecord(value) ||
+    value.version !== 1 ||
+    !isPlainRecord(value.records)
+  )
+    throw new Error('Invalid MCP OAuth token seed');
+  const entries = Object.entries(value.records);
+  if (entries.length > VAULT_FAMILY_SEED_KEYS_MAX)
+    throw new Error('Invalid MCP OAuth token seed');
+  const records: Record<string, McpOAuthTokenSeedEntry> = {};
+  for (const [key, entry] of entries) {
+    // Every key is `serverId:configId`, so none is `__proto__`.
+    if (
+      !key.includes(':') ||
+      key.length > VAULT_FAMILY_SEED_KEY_MAX_LENGTH ||
+      !isPlainRecord(entry)
+    )
+      throw new Error('Invalid MCP OAuth token seed');
+    if (entry.tombstone === true) {
+      if (typeof entry.at !== 'string')
+        throw new Error('Invalid MCP OAuth token seed');
+      records[key] = { tombstone: true, at: entry.at };
+      continue;
+    }
+    if (
+      !isTokenRecordShape(entry) ||
+      mcpOAuthTokenKey(entry.serverId, entry.configId) !== key
+    )
+      throw new Error('Invalid MCP OAuth token seed');
+    records[key] = copyTokenRecord(entry);
+  }
+  return records;
+}
 
 /**
  * The newest-wins seed merge (r3 §2, a third CF-0 seed mode). Per key, the

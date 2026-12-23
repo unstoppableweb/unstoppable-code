@@ -1,11 +1,30 @@
+import { randomUUID } from 'node:crypto';
 import {
+  CanopyOperationError,
   createCanopyDispatcher,
   createInProcessCanopyClient,
 } from '@canopy/core-runtime';
+import {
+  createOwnedLinearCredentialModule,
+  type VaultFamilyAuthority,
+} from '@canopy/core-runtime/node/vault';
+import type {
+  CanopyClientError,
+  decodeCanopyClientResponseError,
+} from '@canopy/core-client';
+import { buildAppErrorPostHogProperties } from '@canopy/desktop-instrumentation';
+import type * as DesktopInstrumentationNode from '@canopy/desktop-instrumentation/node';
+import {
+  appErrorException,
+  createAppErrorHandler,
+  type AppErrorHandler,
+} from '@canopy/protocol/app-errors';
 import { LINEAR_GRAPHQL_ENDPOINT } from '@canopy/core-runtime/node/linear';
 import {
   CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
   CORE_INTEGRATION_LINEAR_ISSUES_SEARCH_GRANT,
+  encodeCanopyError,
+  LINEAR_CREDENTIAL_WRITE_GRANT,
   type CoreIntegrationLinearCredentialCheckParams,
   type CoreIntegrationLinearCredentialCheckResult,
   type CoreIntegrationLinearIssuesSearchErrorCode,
@@ -30,8 +49,10 @@ import { remoteBridgeCaller } from '../desktop-ipc-caller';
 import { validateStoredLinearTokenForIpc } from '../linear-integration-dispatch';
 import {
   readLinearCredentialPresenceOnDaemon,
+  saveLinearTokenOnDaemon,
   readLinearTokenForExecutionOnDaemon,
 } from '../daemon-linear-token-route';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 
 const QUERY = 'core.integration.linear.issues.search';
 const CHECK = 'core.integration.linear.credential.check';
@@ -590,11 +611,10 @@ export function registerLinearIssueSearchRouteSuite(): void {
       expect(clientCalls).toBe(0);
     });
 
-    it('rechecks desktop egress before retry and preserves the same wire deadlineAt across seed retry', async () => {
+    it('rechecks desktop egress before retry and preserves the same wire deadlineAt across the stale retry', async () => {
       const deadlines: (string | undefined)[] = [];
       let attempts = 0;
-      let seeds = 0;
-      let egressBlocked = false;
+      let egressChecks = 0;
 
       const client = makeClient((_name, _params, options) => {
         attempts += 1;
@@ -609,7 +629,7 @@ export function registerLinearIssueSearchRouteSuite(): void {
             {
               id: 'issue-2',
               identifier: 'CAN-77',
-              title: 'Retried after seed',
+              title: 'Retried after stale',
               description: 'ok',
               url: 'https://linear.app/acme/issue/CAN-77/retried',
               priority: 3,
@@ -623,87 +643,39 @@ export function registerLinearIssueSearchRouteSuite(): void {
       const issues = await searchLinearIssuesInDaemon('CAN-77', {
         client: () => Promise.resolve(client),
         isLatched: () => false,
-        isEgressBlocked: () => Promise.resolve(egressBlocked),
+        isEgressBlocked: () => {
+          egressChecks += 1;
+          return Promise.resolve(false);
+        },
         isGuardedEgress: () => false,
         resolveEndpoint: () => LINEAR_GRAPHQL_ENDPOINT,
         platform: () => 'darwin',
-        seed: () => {
-          seeds += 1;
-          return Promise.resolve();
-        },
       });
 
       expect(attempts).toBe(2);
-      expect(seeds).toBe(1);
+      expect(egressChecks).toBe(2);
       expect(deadlines[0]).toBeDefined();
       expect(deadlines[1]).toBe(deadlines[0]);
       expect(issues.map((issue) => issue.identifier)).toEqual(['CAN-77']);
 
-      // If desktop egress blocks during seed, the retry must NOT be dispatched
+      // If desktop egress blocks before the retry, the retry must NOT be dispatched
       attempts = 0;
-      seeds = 0;
+      egressChecks = 0;
       await expect(
         searchLinearIssuesInDaemon('CAN-77', {
           client: () => Promise.resolve(client),
           isLatched: () => false,
-          isEgressBlocked: () => Promise.resolve(egressBlocked),
+          isEgressBlocked: () => {
+            egressChecks += 1;
+            return Promise.resolve(egressChecks > 1);
+          },
           isGuardedEgress: () => true,
           resolveEndpoint: () => LINEAR_GRAPHQL_ENDPOINT,
           platform: () => 'darwin',
-          seed: () => {
-            seeds += 1;
-            egressBlocked = true;
-            return Promise.resolve();
-          },
         }),
       ).rejects.toThrow('Couldn’t reach Linear. Try again.');
-      expect(seeds).toBe(1);
+      expect(egressChecks).toBe(2);
       expect(attempts).toBe(1);
-    });
-
-    it('seeds once when the current desktop store holds a restored token after explicit recovery and daemon reports notAuthenticated', async () => {
-      let attempts = 0;
-      let seeds = 0;
-      const client = makeClient(() => {
-        attempts += 1;
-        if (attempts === 1) {
-          return Promise.reject(
-            daemonError('core.integration.notAuthenticated'),
-          );
-        }
-        return Promise.resolve({
-          issues: [
-            {
-              id: 'issue-recovered',
-              identifier: 'CAN-88',
-              title: 'Recovered token search',
-              description: null,
-              url: 'https://linear.app/acme/issue/CAN-88',
-              priority: 2,
-              priorityLabel: 'High',
-              branchName: 'can-88',
-            },
-          ],
-        });
-      });
-
-      const issues = await searchLinearIssuesInDaemon('auth', {
-        client: () => Promise.resolve(client),
-        isLatched: () => false,
-        isEgressBlocked: () => Promise.resolve(false),
-        isGuardedEgress: () => false,
-        resolveEndpoint: () => LINEAR_GRAPHQL_ENDPOINT,
-        platform: () => 'linux',
-        hasCurrentStoredToken: () => Promise.resolve(true),
-        seed: () => {
-          seeds += 1;
-          return Promise.resolve();
-        },
-      });
-
-      expect(attempts).toBe(2);
-      expect(seeds).toBe(1);
-      expect(issues.map((issue) => issue.identifier)).toEqual(['CAN-88']);
     });
 
     it('allows an 18s search plus 15s attachment lookup (33s total) to complete within the overall deadline', async () => {
@@ -789,7 +761,6 @@ export function registerLinearIssueSearchRouteSuite(): void {
             isEgressBlocked: () => Promise.resolve(false),
             isGuardedEgress: () => false,
             resolveEndpoint: () => LINEAR_GRAPHQL_ENDPOINT,
-            hasCurrentStoredToken: () => Promise.resolve(false),
             platform: () => 'linux',
           }),
         ).rejects.toThrow(message);
@@ -801,7 +772,6 @@ export function registerLinearIssueSearchRouteSuite(): void {
             isEgressBlocked: () => Promise.resolve(false),
             isGuardedEgress: () => false,
             resolveEndpoint: () => LINEAR_GRAPHQL_ENDPOINT,
-            hasCurrentStoredToken: () => Promise.resolve(false),
             platform: () => 'linux',
           }),
         ).resolves.toEqual([]);
@@ -869,118 +839,6 @@ export function registerLinearIssueSearchRouteSuite(): void {
       expect(DAEMON_LINEAR_CREDENTIAL_CHECK_DEADLINE_MS).toBeGreaterThan(
         20_000,
       );
-    });
-
-    it('seeds once on a stale mirror or a restored local key, and never for a key that is not saved', async () => {
-      let attempts = 0;
-      let seeds = 0;
-      const seed = (): Promise<void> => {
-        seeds += 1;
-        return Promise.resolve();
-      };
-      const staleThenValid = makeCheckClient(() => {
-        attempts += 1;
-        return attempts === 1
-          ? Promise.reject(
-              daemonError('core.integration.linear.credentialStale'),
-            )
-          : Promise.resolve({ valid: true });
-      });
-      await expect(
-        checkStoredLinearTokenInDaemon({
-          ...OPEN_ROUTE,
-          client: () => Promise.resolve(staleThenValid),
-          seed,
-        }),
-      ).resolves.toEqual({ valid: true });
-      expect([attempts, seeds]).toEqual([2, 1]);
-
-      attempts = 0;
-      seeds = 0;
-      const alwaysStale = makeCheckClient(() => {
-        attempts += 1;
-        return Promise.reject(
-          daemonError('core.integration.linear.credentialStale'),
-        );
-      });
-      await expect(
-        checkStoredLinearTokenInDaemon({
-          ...OPEN_ROUTE,
-          client: () => Promise.resolve(alwaysStale),
-          seed,
-        }),
-      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
-      expect([attempts, seeds]).toEqual([2, 1]);
-
-      // Nothing saved is a result: not signed in, with no seed unless main's
-      // store holds a key the mirror lacks.
-      attempts = 0;
-      seeds = 0;
-      const absent: CoreIntegrationLinearCredentialCheckResult = {
-        valid: false,
-        errorKind: 'absent',
-      };
-      const notSaved = makeCheckClient(() => {
-        attempts += 1;
-        return Promise.resolve(absent);
-      });
-      await expect(
-        checkStoredLinearTokenInDaemon({
-          ...OPEN_ROUTE,
-          client: () => Promise.resolve(notSaved),
-          hasCurrentStoredToken: () => Promise.resolve(false),
-          seed,
-        }),
-      ).resolves.toEqual(absent);
-      expect([attempts, seeds]).toEqual([1, 0]);
-
-      attempts = 0;
-      const unseeded = makeCheckClient(() => {
-        attempts += 1;
-        return Promise.resolve(
-          attempts === 1 ? absent : { valid: true, displayName: 'Ada' },
-        );
-      });
-      await expect(
-        checkStoredLinearTokenInDaemon({
-          ...OPEN_ROUTE,
-          client: () => Promise.resolve(unseeded),
-          hasCurrentStoredToken: () => Promise.resolve(true),
-          seed,
-        }),
-      ).resolves.toEqual({ valid: true, displayName: 'Ada' });
-      expect([attempts, seeds]).toEqual([2, 1]);
-
-      // Once only: still absent after the seed answers absent.
-      attempts = 0;
-      seeds = 0;
-      await expect(
-        checkStoredLinearTokenInDaemon({
-          ...OPEN_ROUTE,
-          client: () => Promise.resolve(notSaved),
-          hasCurrentStoredToken: () => Promise.resolve(true),
-          seed,
-        }),
-      ).resolves.toEqual(absent);
-      expect([attempts, seeds]).toEqual([2, 1]);
-
-      // Egress closing during the seed stops the retry.
-      attempts = 0;
-      seeds = 0;
-      let blocked = false;
-      await expect(
-        checkStoredLinearTokenInDaemon({
-          ...OPEN_ROUTE,
-          isEgressBlocked: () => Promise.resolve(blocked),
-          client: () => Promise.resolve(alwaysStale),
-          seed: () => {
-            seeds += 1;
-            blocked = true;
-            return Promise.resolve();
-          },
-        }),
-      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
-      expect([attempts, seeds]).toEqual([1, 1]);
     });
 
     it('adopts the owner when the daemon lacks the check, and answers unreachable without attaching when it cannot reach the daemon', async () => {
@@ -1239,8 +1097,6 @@ export function registerLinearIssueSearchRouteSuite(): void {
     });
   });
 
-  // CAN-10593 (L-3): main's side of owned custody, compiled off
-  // (LINEAR_TOKEN_OWNED_CUSTODY) and exercised here through its seams.
   describe('Linear key owned custody daemon route (CAN-10593)', () => {
     const PRESENCE = 'core.integration.linear.credential.presence';
     const READ = 'core.vault.executionSecret.read';
@@ -1259,25 +1115,468 @@ export function registerLinearIssueSearchRouteSuite(): void {
       };
     }
 
-    it('never probes the legacy file or seeds when the vault says nothing is saved', async () => {
-      let probes = 0;
-      let seeds = 0;
-      const owned: LinearIssueSearchRoute = {
-        ...OPEN_ROUTE,
-        ownedCustody: true,
-        hasCurrentStoredToken: () => {
-          probes += 1;
-          return Promise.resolve(true);
-        },
-        seed: () => {
-          seeds += 1;
-          return Promise.resolve();
-        },
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'settings:save-linear-token sends a single peer instruction per Linear save or clear on %s and never replays a lost reply',
+      async (platform) => {
+        const sends: string[] = [];
+        const save = 'core.integration.linear.credential.save';
+        const client: LinearIssueSearchClient = {
+          ...peerClient(
+            () => Promise.reject(new Error('unexpected query')),
+            [save],
+          ),
+          instruction: (name, { secret }, options) => {
+            expect(name).toBe(save);
+            expect(options.metadata.idempotencyKey).toBeTruthy();
+            expect(options.metadata.deadlineAt).toBeTruthy();
+            sends.push(secret);
+            if (secret === 'lost') return Promise.reject(new Error('lost'));
+            return Promise.resolve({ configured: Boolean(secret) });
+          },
+        };
+        const route: LinearIssueSearchRoute = {
+          ...PEER_ROUTE,
+          platform: () => platform,
+          client: () => Promise.resolve(client),
+        };
+        await saveLinearTokenOnDaemon('  value  ', route);
+        await saveLinearTokenOnDaemon('   ', route);
+        await expect(saveLinearTokenOnDaemon('lost', route)).rejects.toThrow(
+          'lost',
+        );
+        expect(sends).toEqual(['value', '', 'lost']);
+      },
+    );
+
+    // CAN-10688: the handler the app registers for settings:save-linear-token,
+    // over main's own daemon access. Whatever stops the daemon save, it shows
+    // the existing generic failure and reports it; nothing reports a save the
+    // daemon never confirmed.
+    describe('settings:save-linear-token registered handler (CAN-10688)', () => {
+      const SAVE = 'core.integration.linear.credential.save';
+      const MOCKED = [
+        '../electron-daemon-access',
+        '../electron-daemon-owner',
+        '@canopy/core-platform',
+        '@canopy/desktop-instrumentation/node',
+        '../../observability/secure-storage-failure-reporter',
+        '../../lib/github-pat-env',
+        '../../ipc/register',
+      ];
+      const handlers = new Map<
+        string,
+        (event: unknown, ...args: unknown[]) => unknown
+      >();
+      // Main's daemon attach: the files context, then the pooled session.
+      const filesContext = jest.fn<Promise<{ authorityId: string }>, []>();
+      const attach = jest.fn<
+        Promise<{ client: LinearIssueSearchClient }>,
+        [unknown, unknown, unknown]
+      >();
+      const adoptOwner = jest.fn<Promise<unknown>, [unknown]>();
+      // The value main reports, its context and the report the handler made.
+      const reported = jest.fn<void, [unknown, unknown, unknown]>();
+      // Built as createMainAppErrorHandler builds main's. The sink keeps what
+      // captureMainAppError (not exported) sends, from the same two builders:
+      // the app error properties and the exception. Its gates and caps aren't
+      // run, and it always builds the exception, so it can only keep more.
+      const emitted: string[] = [];
+      const appErrorHandler = (): AppErrorHandler =>
+        createAppErrorHandler({
+          host: 'main',
+          appVersion: 'test',
+          sinks: [],
+          diagnosticSink: (record, frames) => {
+            const exception = appErrorException(record, frames);
+            emitted.push(
+              JSON.stringify([
+                buildAppErrorPostHogProperties(record),
+                exception.name,
+                exception.message,
+                exception.stack,
+              ]),
+            );
+          },
+          scheduler: { schedule: () => () => undefined },
+        });
+      let appErrors = appErrorHandler();
+      let decodeResponseError:
+        | typeof decodeCanopyClientResponseError
+        | undefined;
+      const storageReported = jest.fn<void, [unknown, unknown]>();
+      let latched = false;
+      let latchSpy: jest.SpyInstance | undefined;
+      let supportedHost = true;
+      let answer: (secret: string) => Promise<{ configured: boolean }> = (
+        secret,
+      ) => Promise.resolve({ configured: Boolean(secret) });
+      const sends: string[] = [];
+      const daemon = (
+        offered: readonly string[] = [SAVE],
+        instructions = true,
+      ): LinearIssueSearchClient => ({
+        ...peerClient(
+          () => Promise.reject(new Error('unexpected query')),
+          offered,
+        ),
+        ...(instructions
+          ? {
+              instruction: (
+                _name: typeof SAVE,
+                { secret }: { secret: string },
+              ): Promise<{ configured: boolean }> => {
+                sends.push(secret);
+                return answer(secret);
+              },
+            }
+          : {}),
+      });
+
+      beforeAll(async () => {
+        jest.doMock('../electron-daemon-access', () => ({
+          ...jest.requireActual<object>('../electron-daemon-access'),
+          getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+            filesContext(),
+          getElectronDaemonConnections: (): {
+            get: (...args: [unknown, unknown, unknown]) => unknown;
+          } => ({
+            get: (
+              caller: unknown,
+              owner: unknown,
+              options: unknown,
+            ): Promise<{ client: LinearIssueSearchClient }> =>
+              attach(caller, owner, options),
+          }),
+        }));
+        jest.doMock('../electron-daemon-owner', () => ({
+          ...jest.requireActual<object>('../electron-daemon-owner'),
+          getDaemonOwnerSession: (options: unknown): Promise<unknown> =>
+            adoptOwner(options),
+        }));
+        jest.doMock('@canopy/core-platform', () => ({
+          ...jest.requireActual<object>('@canopy/core-platform'),
+          hostPlatformOperatingSystem: (): string => {
+            if (!supportedHost) throw new Error('Unsupported host.');
+            return 'darwin';
+          },
+        }));
+        jest.doMock('@canopy/desktop-instrumentation/node', () => {
+          const actual = jest.requireActual<typeof DesktopInstrumentationNode>(
+            '@canopy/desktop-instrumentation/node',
+          );
+          return {
+            ...actual,
+            reportMainAppError: (
+              ...args: Parameters<typeof actual.reportMainAppError>
+            ): ReturnType<typeof actual.reportMainAppError> => {
+              const report = appErrors.report(...args);
+              reported(args[0], args[1], report);
+              return report;
+            },
+          };
+        });
+        jest.doMock(
+          '../../observability/secure-storage-failure-reporter',
+          () => ({
+            ...jest.requireActual<object>(
+              '../../observability/secure-storage-failure-reporter',
+            ),
+            reportSecureStorageFailure: (
+              store: unknown,
+              failure: unknown,
+            ): void => storageReported(store, failure),
+          }),
+        );
+        jest.doMock('../../lib/github-pat-env', () => ({
+          ...jest.requireActual<object>('../../lib/github-pat-env'),
+          initializeGitHubPatEnvRuntime: (): void => undefined,
+        }));
+        jest.doMock('../../ipc/register', () => ({
+          registerIpcHandler: (
+            channel: string,
+            handler: (event: unknown, ...args: unknown[]) => unknown,
+          ): void => {
+            handlers.set(channel, handler);
+          },
+        }));
+        await jest.isolateModulesAsync(async () => {
+          // The socket client's error class, as the handler's modules see it.
+          ({ decodeCanopyClientResponseError: decodeResponseError } =
+            await import('@canopy/core-client'));
+          const { getElectronDaemonHealth } =
+            await import('../electron-daemon-health');
+          latchSpy = jest
+            .spyOn(getElectronDaemonHealth(), 'isLatched')
+            .mockImplementation(() => latched);
+          const { registerSettingsHandlers } =
+            await import('../../ipc/settings');
+          registerSettingsHandlers({
+            dispatcher: createCanopyDispatcher({
+              profile: 'core',
+              definitions: { queries: {}, instructions: {}, streams: {} },
+              handlers: { queries: {}, instructions: {}, streams: {} },
+            }),
+            resolveCaller: () => {
+              throw new Error('The Linear key save needs no caller.');
+            },
+          });
+        });
+      });
+      afterAll(() => {
+        latchSpy?.mockRestore();
+        for (const path of MOCKED) jest.dontMock(path);
+      });
+      beforeEach(() => {
+        latched = false;
+        supportedHost = true;
+        answer = (secret): Promise<{ configured: boolean }> =>
+          Promise.resolve({ configured: Boolean(secret) });
+        sends.length = 0;
+        filesContext.mockReset().mockResolvedValue({ authorityId: 'local' });
+        attach.mockReset().mockResolvedValue({ client: daemon() });
+        adoptOwner
+          .mockReset()
+          .mockRejectedValue(new Error('No surviving daemon owner.'));
+        reported.mockReset();
+        storageReported.mockReset();
+      });
+
+      async function settingsSave(token: string): Promise<unknown> {
+        const handler = handlers.get(IPC_CHANNELS.settingsSaveLinearToken);
+        if (!handler) throw new Error('Missing Linear key save handler.');
+        return await handler({ sender: { id: 1 } }, token);
+      }
+      const GENERIC = { success: false, error: "Couldn't save credentials." };
+      const KEY = 'lin_api_saved';
+      // The generic failure, reported once through main's reporter, whose one
+      // emitted diagnostic never carries the key. `keyInCause` marks a cause
+      // whose own text carries it, so that check is live.
+      async function failsGenerically(
+        token: string,
+        keyInCause = false,
+      ): Promise<void> {
+        // A fresh handler: a repeat in one window folds and emits nothing.
+        appErrors = appErrorHandler();
+        emitted.length = 0;
+        const before = reported.mock.calls.length;
+        await expect(settingsSave(token)).resolves.toEqual(GENERIC);
+        expect(reported.mock.calls.slice(before)).toEqual([
+          [
+            expect.any(Error),
+            { source: 'settings.linear-token.save' },
+            expect.anything(),
+          ],
+        ]);
+        const [cause, , report] = reported.mock.calls[before] ?? [];
+        expect(report).toHaveProperty('error.code');
+        if (keyInCause)
+          expect(cause instanceof Error ? cause.message : '').toContain(KEY);
+        expect(emitted).toHaveLength(1);
+        expect(emitted.join('\n')).not.toContain(KEY);
+        expect(storageReported).not.toHaveBeenCalled();
+      }
+      type Outcome = Awaited<ReturnType<VaultFamilyAuthority['set']>>;
+      // The daemon's own save handler refusing behind a vault outcome: its
+      // dispatcher's payload, encoded as the control plane answers and
+      // decoded as the socket client does. `message` swaps in other text.
+      const refusal = async (
+        secret: string,
+        outcome: Outcome,
+        message?: string,
+      ): Promise<CanopyClientError> => {
+        if (!decodeResponseError) throw new Error('Missing error decoder.');
+        const write = (): Promise<Outcome> => Promise.resolve(outcome);
+        const owned = createOwnedLinearCredentialModule({
+          identity: { brandId: 'canopy', build: 'development' },
+          authority: {
+            resolve: () =>
+              Promise.resolve({ kind: 'blocked', reason: 'denied' }),
+            set: write,
+            clear: write,
+            importIfAbsent: write,
+          },
+          mirror: { clear: write },
+        });
+        const refused: unknown = await createCanopyDispatcher({
+          profile: 'core',
+          definitions: owned.definitions,
+          handlers: owned.handlers,
+        })
+          .instruction(
+            SAVE,
+            { secret },
+            {
+              caller: {
+                principalId: 'local-desktop-user',
+                clientInstanceId: 'electron-main:linear-issue-search',
+                authorityId: 'local',
+                interfaceKind: 'desktop',
+                grants: [LINEAR_CREDENTIAL_WRITE_GRANT],
+              },
+              metadata: { idempotencyKey: randomUUID() },
+            },
+          )
+          .then(
+            () => null,
+            (error: unknown) => error,
+          );
+        if (!(refused instanceof CanopyOperationError))
+          throw new Error('The daemon handler did not refuse.');
+        return decodeResponseError(
+          encodeCanopyError({
+            ...refused.payload,
+            ...(message !== undefined && { message }),
+          }),
+        );
       };
+
+      it('saves and clears through the daemon with nothing reported', async () => {
+        await expect(settingsSave('  lin_api_saved  ')).resolves.toEqual({
+          success: true,
+        });
+        await expect(settingsSave('   ')).resolves.toEqual({ success: true });
+        expect(sends).toEqual(['lin_api_saved', '']);
+        expect(attach).toHaveBeenCalledTimes(2);
+        expect(reported).not.toHaveBeenCalled();
+        expect(storageReported).not.toHaveBeenCalled();
+      });
+
+      it('fails generically before attaching while latched or on an unsupported host', async () => {
+        for (const guard of [
+          (): void => {
+            latched = true;
+          },
+          (): void => {
+            supportedHost = false;
+          },
+        ]) {
+          latched = false;
+          supportedHost = true;
+          guard();
+          for (const token of ['lin_api_saved', '']) {
+            await failsGenerically(token);
+            expect(filesContext).not.toHaveBeenCalled();
+            expect(attach).not.toHaveBeenCalled();
+            expect(adoptOwner).not.toHaveBeenCalled();
+          }
+        }
+        expect(sends).toEqual([]);
+      });
+
+      it('fails generically and sends nothing to an older daemon or a client without instructions', async () => {
+        // An older daemon: one owner adoption that fails, never a send.
+        attach.mockResolvedValue({ client: daemon([]) });
+        for (const token of ['lin_api_saved', ''])
+          await failsGenerically(token);
+        expect(adoptOwner).toHaveBeenCalledTimes(2);
+        attach.mockResolvedValue({ client: daemon([SAVE], false) });
+        for (const token of ['lin_api_saved', ''])
+          await failsGenerically(token);
+        expect(sends).toEqual([]);
+      });
+
+      it('fails generically when main never attaches to the daemon', async () => {
+        const unreachable = [
+          (): void => {
+            filesContext.mockRejectedValue(
+              new Error('No daemon files context.'),
+            );
+          },
+          (): void => {
+            filesContext.mockResolvedValue({ authorityId: 'local' });
+            attach.mockRejectedValue(new Error('The daemon is unreachable.'));
+          },
+        ];
+        for (const fail of unreachable) {
+          fail();
+          for (const token of [KEY, '']) await failsGenerically(token);
+        }
+        expect(filesContext).toHaveBeenCalledTimes(4);
+        expect(attach).toHaveBeenCalledTimes(2);
+        expect(sends).toEqual([]);
+      });
+
+      it('fails generically for each daemon refusal and a reply that contradicts the request', async () => {
+        const storage = { step: 'write', io: 'access_denied' } as const;
+        const refusing =
+          (outcome: Outcome, message?: string) =>
+          async (secret: string): Promise<{ configured: boolean }> => {
+            throw await refusal(secret, outcome, message);
+          };
+        // The decoded refusals Settings gets: only a storage one has details.
+        const payload = (
+          code: string,
+          details?: typeof storage,
+        ): Record<string, unknown> => ({
+          kind: 'unavailable',
+          code: `core.integration.credential.${code}`,
+          message: 'Credential storage could not complete the request.',
+          ...(details && { details }),
+          retry: { kind: 'never' },
+        });
+        expect(
+          (await refusal(KEY, { kind: 'blocked', reason: 'unconfirmed' }))
+            .payload,
+        ).toEqual(payload('writeFailed'));
+        expect(
+          (await refusal('', { kind: 'blocked', reason: 'unconfirmed' }))
+            .payload,
+        ).toEqual(payload('removeFailed'));
+        for (const secret of [KEY, ''])
+          expect(
+            (
+              await refusal(secret, {
+                kind: 'blocked',
+                reason: 'locked',
+                storage,
+              })
+            ).payload,
+          ).toEqual(payload('storageUnavailable', storage));
+        const answers: ((
+          secret: string,
+        ) => Promise<{ configured: boolean }>)[] = [
+          refusing({ kind: 'blocked', reason: 'unconfirmed' }),
+          refusing({ kind: 'blocked', reason: 'locked', storage }),
+          (secret) => Promise.resolve({ configured: !secret }),
+        ];
+        for (const next of answers) {
+          answer = next;
+          for (const token of [KEY, '']) await failsGenerically(token);
+        }
+        // A refusal whose own text carries the key: main's emitted
+        // diagnostic still omits it.
+        answer = refusing(
+          { kind: 'blocked', reason: 'unconfirmed' },
+          `Credential storage refused ${KEY}.`,
+        );
+        for (const token of [KEY, '']) await failsGenerically(token, true);
+        expect(sends).toEqual([...answers, answer].flatMap(() => [KEY, '']));
+      });
+
+      // The handler's own deadline, cut to 20 ms so a silent daemon ends it.
+      it('fails generically when the daemon never answers before the deadline', async () => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const deadlines = jest
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementation((ms) => timeout(Math.min(ms, 20)));
+        try {
+          answer = (): Promise<{ configured: boolean }> =>
+            new Promise(() => undefined);
+          for (const token of ['lin_api_saved', ''])
+            await failsGenerically(token);
+          expect(deadlines).toHaveBeenCalledTimes(2);
+          expect(sends).toEqual(['lin_api_saved', '']);
+        } finally {
+          deadlines.mockRestore();
+        }
+      });
+    });
+
+    it('takes the vault’s answer as final when it says nothing is saved', async () => {
       let searches = 0;
       await expect(
         searchLinearIssuesInDaemon('CAN-123', {
-          ...owned,
+          ...OPEN_ROUTE,
           client: () =>
             Promise.resolve(
               makeClient(() => {
@@ -1292,7 +1591,7 @@ export function registerLinearIssueSearchRouteSuite(): void {
       let checks = 0;
       await expect(
         checkStoredLinearTokenInDaemon({
-          ...owned,
+          ...OPEN_ROUTE,
           client: () =>
             Promise.resolve(
               makeCheckClient(() => {
@@ -1302,27 +1601,16 @@ export function registerLinearIssueSearchRouteSuite(): void {
             ),
         }),
       ).resolves.toEqual({ valid: false, errorKind: 'absent' });
-      expect([searches, checks, probes, seeds]).toEqual([1, 1, 0, 0]);
+      expect([searches, checks]).toEqual([1, 1]);
     });
 
-    it('retries a stale answer once on the daemon alone, rechecking egress, with no seed or legacy file read', async () => {
-      let probes = 0;
-      let seeds = 0;
+    it('retries a stale answer once on the daemon alone, rechecking egress', async () => {
       let egressChecks = 0;
       const owned: LinearIssueSearchRoute = {
         ...OPEN_ROUTE,
-        ownedCustody: true,
         isEgressBlocked: () => {
           egressChecks += 1;
           return Promise.resolve(false);
-        },
-        hasCurrentStoredToken: () => {
-          probes += 1;
-          return Promise.resolve(true);
-        },
-        seed: () => {
-          seeds += 1;
-          return Promise.resolve();
         },
       };
       const stale = (): Error =>
@@ -1342,7 +1630,7 @@ export function registerLinearIssueSearchRouteSuite(): void {
             ),
         }),
       ).resolves.toEqual({ valid: true, displayName: 'Ada' });
-      expect([checks, egressChecks, probes, seeds]).toEqual([2, 2, 0, 0]);
+      expect([checks, egressChecks]).toEqual([2, 2]);
 
       let searches = 0;
       egressChecks = 0;
@@ -1359,7 +1647,23 @@ export function registerLinearIssueSearchRouteSuite(): void {
         }),
       ).rejects.toThrow('Couldn’t reach Linear. Try again.');
       // One retry only: a second stale answer is final.
-      expect([searches, egressChecks, probes, seeds]).toEqual([2, 2, 0, 0]);
+      expect([searches, egressChecks]).toEqual([2, 2]);
+
+      checks = 0;
+      egressChecks = 0;
+      await expect(
+        checkStoredLinearTokenInDaemon({
+          ...owned,
+          client: () =>
+            Promise.resolve(
+              makeCheckClient(() => {
+                checks += 1;
+                return Promise.reject(stale());
+              }),
+            ),
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+      expect([checks, egressChecks]).toEqual([2, 2]);
 
       // Egress blocked before the retry: it is never sent.
       checks = 0;
@@ -1380,7 +1684,7 @@ export function registerLinearIssueSearchRouteSuite(): void {
             ),
         }),
       ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
-      expect([checks, egressChecks, probes, seeds]).toEqual([1, 2, 0, 0]);
+      expect([checks, egressChecks]).toEqual([1, 2]);
     });
 
     it('settings:load-linear-token reads core.integration.linear.credential.presence on the peer session, adopting the owner once, and reads unreadable when it cannot ask or the owned copy did not answer', async () => {

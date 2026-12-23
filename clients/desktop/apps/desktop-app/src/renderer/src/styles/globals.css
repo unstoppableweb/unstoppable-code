@@ -184,13 +184,14 @@
 
 /*
  * Intentionally unlayered: this shared app-window token must outrank local
- * layered foreground utilities inherited from the sidebar.
+ * layered foreground utilities inherited from the sidebar. A disabled or
+ * pressed control keeps the shared Button's own ink.
  */
-.titlebar-control-fg {
+.titlebar-control-fg:not(:disabled, [aria-pressed='true']) {
   color: var(--app-titlebar-control-fg, var(--fg-secondary));
 }
 
-.titlebar-control-fg:hover:not(:disabled) {
+.titlebar-control-fg:hover:not(:disabled, [aria-pressed='true']) {
   color: var(--app-titlebar-control-hover-fg, var(--fg-primary));
 }
 
@@ -339,8 +340,7 @@ body[data-app-advisor-docked] {
   background-color: transparent;
 }
 
-[data-window-layout='inset'] [data-testid='cowork-top-bar'],
-[data-window-layout='inset'] [data-testid='app-advisor-top-bar'] {
+[data-window-layout='inset'] [data-testid='cowork-top-bar'] {
   border-bottom-color: transparent;
   background-color: transparent;
 }
@@ -643,12 +643,12 @@ body[data-app-advisor-docked] {
 [data-window-layout='inset'] main[data-main-frame='card'],
 [data-window-layout='inset'] main[data-main-frame='card-below-bar'],
 [data-window-layout='inset']
-  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+  main[data-main-frame='split']:not(
     :has(
       :is(
+        [data-worktree-grid],
         [data-testid='worktree-top-bar'],
-        [data-testid='cowork-top-bar'],
-        [data-testid='app-advisor-top-bar']
+        [data-testid='cowork-top-bar']
       ):not([data-main-page-hidden] *)
     )
   ) {
@@ -666,12 +666,12 @@ body[data-app-advisor-docked] {
  * 4px past the page, which left the page over it with square corners. The
  * card clips at its own rounded edge. */
 [data-window-layout='inset']
-  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+  main[data-main-frame='split']:not(
     :has(
       :is(
+        [data-worktree-grid],
         [data-testid='worktree-top-bar'],
-        [data-testid='cowork-top-bar'],
-        [data-testid='app-advisor-top-bar']
+        [data-testid='cowork-top-bar']
       ):not([data-main-page-hidden] *)
     )
   ) {
@@ -737,6 +737,39 @@ body[data-app-advisor-docked] {
   border-radius: var(--inset-card-radius);
   background-color: var(--bg-primary);
   box-shadow: var(--inset-card-shadow);
+}
+
+/* With controls on the tab strip, the first card starts one gap from the
+ * window edge. The titlebar spacer still handles native window dragging. */
+[data-window-layout='inset']
+  main[data-main-frame='split']
+  [data-worktree-grid]
+  [data-testid='panel-grid-root'] {
+  margin-top: calc(var(--inset-card-gap) / 2);
+}
+
+[data-worktree-grid]
+  .canopy-panel-group-title:not([data-panel-movable]):has(
+    [data-testid='page-titlebar-spacer']
+  ) {
+  -webkit-app-region: drag;
+}
+
+/* Electron's window drag strip ignores stacking order. Exclude the whole
+ * movable row, including the empty space where a panel drag starts. */
+.canopy-panel-group-title[data-panel-movable],
+[data-worktree-grid]
+  .canopy-panel-group-title
+  :is(
+    .canopy-panel-tab,
+    .canopy-panel-add-tab-root,
+    .canopy-panel-chrome,
+    .canopy-scroll-thumb,
+    button,
+    input,
+    [role='button']
+  ) {
+  -webkit-app-region: no-drag;
 }
 
 /* The group itself does not clip (its menus open past its edges), so its
@@ -818,19 +851,17 @@ body[data-app-advisor-docked] {
   padding-top: 16px;
 }
 
-/* Every page without a top bar of its own (New Task, Automations, and the
- * rest, plus a worktree page with nothing selected) keeps the 46px top bar
- * row empty, so its card starts exactly where a worktree's panel grid does.
- * The docked Orchestrator page already sits under its host's top bar. */
+/* Pages without a top bar or worktree grid (New Task, Automations and
+ * the empty worktree page) keep a 46px titlebar row for window controls. */
 [data-window-layout='inset'] main[data-main-frame='card'],
 [data-window-layout='inset'] main[data-main-frame='card-below-bar'],
 [data-window-layout='inset']
-  main[data-main-frame='split']:not([data-main-frame-under-host-bar]):not(
+  main[data-main-frame='split']:not(
     :has(
       :is(
+        [data-worktree-grid],
         [data-testid='worktree-top-bar'],
-        [data-testid='cowork-top-bar'],
-        [data-testid='app-advisor-top-bar']
+        [data-testid='cowork-top-bar']
       ):not([data-main-page-hidden] *)
     )
   ) {

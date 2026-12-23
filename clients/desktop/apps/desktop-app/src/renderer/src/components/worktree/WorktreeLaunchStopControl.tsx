@@ -76,8 +76,12 @@ export function WorktreeIdStopLaunchButton({
           data-launch-status="shimmer"
           // Keep the ID's intrinsic width inside Tooltip's inline-flex wrapper.
           // The subtitle owns truncation; a percentage max-width here collapses it.
-          presentation="worktree-stop-launch-label"
-          appearance={isLaunchStopping}
+          presentation="agent-block-output"
+          appearance={{
+            tone: isLaunchStopping ? 'stopping' : 'running',
+            layout: 'inline',
+            touch: 'contained',
+          }}
         >
           <span className="truncate">
             <span

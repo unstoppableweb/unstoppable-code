@@ -71,6 +71,13 @@ export interface ConfinedTranscriptTarget {
 }
 const { O_RDONLY, O_NOFOLLOW = 0, O_DIRECTORY = 0, O_NONBLOCK = 0 } = fsC;
 const BASE_DIR = O_RDONLY | O_DIRECTORY | O_NONBLOCK;
+const O_PATH_LINUX = 0x200000;
+/**
+ * Linux walk ancestors only anchor the next lookup, so O_PATH suffices: it
+ * needs search permission on the directory, not read permission.
+ */
+export const LINUX_ANCESTOR_DIR_OPEN_FLAGS =
+  O_PATH_LINUX | O_DIRECTORY | O_NOFOLLOW;
 const WIN32_DEV_NS = /^[\\/]{2}[?.](?:[\\/]|$)/;
 const WIN32_RES =
   /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$) *(?:\.|$)/i;
@@ -95,6 +102,30 @@ const tryP = <T, R>(fn: PFn<T>, onE: (e: unknown) => R): Promise<T | R> =>
 const toNull = (): null => null;
 const closeQ = (h: { close(): Promise<void> }): Promise<void | null> =>
   tryP(() => h.close(), toNull);
+/**
+ * tryP runs its operation one microtask after the caller's own abort check,
+ * so the check is repeated in the same turn as the file-system call.
+ */
+const live =
+  <T>(sig: AbortSignal | undefined, fn: PFn<T>): PFn<T> =>
+  () =>
+    sig?.aborted ? fail('not_directory') : fn();
+/** Runs `run` with `h` open; an abort up to the end of close() refuses. */
+async function withOpen<T>(
+  h: { close(): Promise<void> },
+  sig: AbortSignal | undefined,
+  run: () => T | Promise<T>,
+): Promise<T> {
+  let out: T;
+  try {
+    if (sig?.aborted) fail('not_directory');
+    out = await run();
+  } finally {
+    await closeQ(h);
+  }
+  if (sig?.aborted) fail('not_directory');
+  return out;
+}
 const sameP = (p: Plat, a: string, b: string): boolean =>
   p === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 const okPosix = (s: string): boolean =>
@@ -151,6 +182,38 @@ export function samePinnedTranscriptRoot(a: Pin, b: Pin): boolean {
     return !!a.win32FileId && a.win32FileId === b.win32FileId && sameId(a, b);
   return okPin(a) && okPin(b) && sameId(a, b);
 }
+async function openPosixDir(
+  rp: string,
+  p: 'darwin' | 'linux',
+  od: (t: string, f: number) => Promise<DirH>,
+  sig?: AbortSignal,
+): Promise<DirH> {
+  const leaf = posixDirOpenFlags(p);
+  const openAt = (t: string, isLeaf: boolean): Promise<DirH> => {
+    const f = isLeaf ? leaf : LINUX_ANCESTOR_DIR_OPEN_FLAGS;
+    return tryP(
+      live(sig, () => od(t, f)),
+      mapErr,
+    );
+  };
+  const parts = p === 'linux' ? rp.split('/').filter(Boolean) : [];
+  let cur = await openAt(p === 'linux' ? '/' : rp, !parts.length);
+  try {
+    for (const [i, part] of parts.entries()) {
+      if (!okPosix(part) || !Number.isInteger(cur.fd) || cur.fd < 0)
+        fail('unverifiable_identity');
+      const t = `/proc/self/fd/${cur.fd}/${part}`;
+      const prev = cur;
+      cur = await openAt(t, i + 1 === parts.length);
+      await closeQ(prev);
+    }
+    if (sig?.aborted) fail('not_directory');
+    return cur;
+  } catch (e) {
+    await closeQ(cur);
+    throw e;
+  }
+}
 export async function pinTranscriptRoot(
   rootPath: string,
   options: TranscriptRootOptions,
@@ -162,54 +225,47 @@ export async function pinTranscriptRoot(
   if (platform === 'win32') {
     const ow = fsOps.openWin32Dir;
     if (!ow) fail('unverifiable_identity');
-    const wh = await tryP(() => ow(admittedPath), mapErr);
-    try {
-      if (sig?.aborted) fail('not_directory');
+    const wh = await tryP(
+      live(sig, () => ow(admittedPath)),
+      mapErr,
+    );
+    return withOpen(wh, sig, () => {
       const realPath = normRoot('win32', wh.realPath);
       if (!realPath || typeof wh.fileId !== 'string' || !wh.fileId)
         fail('unverifiable_identity');
       const id = { dev: wh.dev, ino: wh.ino, birthtimeNs: wh.birthtimeNs };
       const win32FileId = wh.fileId;
       return { admittedPath, realPath, ...id, win32FileId, platform };
-    } finally {
-      await closeQ(wh);
-    }
+    });
   }
   const od = fsOps.openDir;
   if (!od) fail('unverifiable_identity');
-  const raw = await tryP(() => fsOps.realpath(admittedPath), toNull);
+  const tryLive = <T>(fn: PFn<T>): Promise<T | null> =>
+    tryP(live(sig, fn), toNull);
+  const raw = await tryLive(() => fsOps.realpath(admittedPath));
   const realPath = raw ? normRoot(platform, raw) : null;
   if (!realPath) fail('not_directory');
-  const f = posixDirOpenFlags(platform);
-  const first = platform === 'darwin' ? realPath : '/';
-  let h = await tryP(() => od(first, f), mapErr);
-  try {
-    if (platform === 'linux') {
-      for (const part of realPath.split('/').filter(Boolean)) {
-        if (!okPosix(part) || !Number.isInteger(h.fd) || h.fd < 0)
-          fail('unverifiable_identity');
-        const prev = h;
-        const t = `/proc/self/fd/${prev.fd}/${part}`;
-        h = await tryP(() => od(t, f), mapErr);
-        await closeQ(prev);
-      }
-    }
-    const st = await tryP(() => h.stat({ bigint: true }), mapErr);
-    if (sig?.aborted || !st.isDirectory()) fail('not_directory');
+  const h = await openPosixDir(realPath, platform, od, sig);
+  return withOpen(h, sig, async () => {
+    const st = await tryP(
+      live(sig, () => h.stat({ bigint: true })),
+      mapErr,
+    );
+    if (!st.isDirectory()) fail('not_directory');
     if (!okPosixId(platform, st)) fail('unverifiable_identity');
     const isAlias = admittedPath !== realPath;
     const statAlias = async (): Promise<Stat | null> => {
-      const ah = await tryP(() => od(admittedPath, BASE_DIR), toNull);
+      const ah = await tryLive(() => od(admittedPath, BASE_DIR));
       if (!ah) return null;
-      const s = await tryP(() => ah.stat({ bigint: true }), toNull);
-      await closeQ(ah);
-      return sig?.aborted ? null : s;
+      return withOpen(ah, sig, () =>
+        tryLive(() => ah.stat({ bigint: true })),
+      ).catch(toNull);
     };
     const [chk, r1, r2, aSt] = await Promise.all([
-      tryP(() => fsOps.lstat(realPath), toNull),
-      tryP(() => fsOps.realpath(realPath), toNull),
-      isAlias ? tryP(() => fsOps.realpath(admittedPath), toNull) : realPath,
-      isAlias && !sig?.aborted ? statAlias() : st,
+      tryLive(() => fsOps.lstat(realPath)),
+      tryLive(() => fsOps.realpath(realPath)),
+      isAlias ? tryLive(() => fsOps.realpath(admittedPath)) : realPath,
+      isAlias ? statAlias() : st,
     ]);
     if (sig?.aborted) fail('not_directory');
     const id = { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs };
@@ -225,9 +281,7 @@ export async function pinTranscriptRoot(
       fail(u ? 'unverifiable_identity' : 'root_changed');
     }
     return pinned;
-  } finally {
-    await closeQ(h);
-  }
+  });
 }
 export async function verifyPinnedTranscriptRoot(
   pinned: Pin,
@@ -278,6 +332,7 @@ export async function resolveConfinedTranscriptTarget(
   const { platform: p, signal } = options;
   if (signal?.aborted || !isPlat(p)) return null;
   for (const root of allowedRoots) {
+    if (signal?.aborted) return null;
     if (root.platform !== p) continue;
     const { admittedPath: ap, realPath: rp } = root;
     const aM = ap !== rp ? matchUnder(p, ap, candidatePath) : null;

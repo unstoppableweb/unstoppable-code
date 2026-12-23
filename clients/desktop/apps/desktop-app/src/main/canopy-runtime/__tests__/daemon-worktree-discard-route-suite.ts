@@ -1,8 +1,8 @@
 /**
  * CAN-9912 L6: desktop daemon route & cross-implementation golden suite for
  * `workspace:delete-discard-describe` (Path B wired),
- * `worktree:discard-describe` (Path C ready), and
- * `worktree:discard` (Path C ready).
+ * `worktree:discard-describe` (wired), and
+ * `worktree:discard` (wired).
  */
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -37,6 +37,7 @@ import {
 import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_WORKTREE_DISCARD_GRANTS,
+  CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
   CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -49,6 +50,7 @@ import {
   describeProjectDeletionDiscardThroughDaemon,
   describeWorktreeDiscardThroughDaemon,
   discardWorktreeThroughDaemon,
+  deleteWorkspaceThroughDaemon,
 } from '../../lib/daemon-worktree-discard-route';
 import * as daemonAccess from '../electron-daemon-access';
 import * as daemonHealth from '../electron-daemon-health';
@@ -70,6 +72,8 @@ const DAEMON_DEFINITIONS = {
   instructions: {
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS,
+    'core.workspace.delete':
+      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.workspace.delete'],
   },
   streams: {},
 };
@@ -365,7 +369,14 @@ export function registerWorktreeDiscardRouteSuite(): void {
     });
 
     it('routes describeProjectDeletionDiscard, describeWorktreeDiscard, and discardWorktree to core-daemon with proven peer grants', async () => {
+      const steps = [
+        { kind: 'opened', sessionId: randomUUID() },
+        { kind: 'discard' },
+        { kind: 'done' },
+      ];
       const instruction = jest.fn((method: string) => {
+        if (method === 'core.workspace.removal.hostStep')
+          return Promise.resolve(steps.shift());
         if (method === 'core.workspace.delete.discard.describe') {
           return Promise.resolve(SAMPLE_PROJECT_DELETION_DESCRIPTION);
         }
@@ -439,11 +450,16 @@ export function registerWorktreeDiscardRouteSuite(): void {
         expect.any(Object),
       );
 
-      const discardResult = await discardWorktreeThroughDaemon({
-        workspaceId: 'ws-route-1',
-        worktreeId: '11111111-1111-4111-8111-111111111111',
-        confirmation: 'a'.repeat(64),
-      });
+      const execute = jest.fn(() => Promise.resolve(SAMPLE_DISCARD_RESULT));
+      const discardResult = await discardWorktreeThroughDaemon(
+        {
+          workspaceId: 'ws-route-1',
+          worktreeId: '11111111-1111-4111-8111-111111111111',
+          confirmation: 'a'.repeat(64),
+        },
+        execute,
+      );
+      expect(execute).toHaveBeenCalledTimes(1);
       expect(discardResult).toEqual(SAMPLE_DISCARD_RESULT);
       expect(getConnection).toHaveBeenLastCalledWith(
         expect.objectContaining({
@@ -452,7 +468,7 @@ export function registerWorktreeDiscardRouteSuite(): void {
         }),
         expect.any(Object),
       );
-      expect(instruction).toHaveBeenLastCalledWith(
+      expect(instruction).toHaveBeenCalledWith(
         'core.worktree.discard',
         {
           workspaceId: 'ws-route-1',
@@ -482,11 +498,14 @@ export function registerWorktreeDiscardRouteSuite(): void {
         ),
       ).rejects.toThrow(/background service is unavailable/i);
       await expect(
-        discardWorktreeThroughDaemon({
-          workspaceId: 'ws-route-1',
-          worktreeId: '11111111-1111-4111-8111-111111111111',
-          confirmation: 'a'.repeat(64),
-        }),
+        discardWorktreeThroughDaemon(
+          {
+            workspaceId: 'ws-route-1',
+            worktreeId: '11111111-1111-4111-8111-111111111111',
+            confirmation: 'a'.repeat(64),
+          },
+          jest.fn(),
+        ),
       ).rejects.toThrow(/background service is unavailable/i);
     });
 
@@ -816,6 +835,100 @@ export function registerWorktreeDiscardRouteSuite(): void {
         singleDaemonDesc = firstSingleItem.description;
         expect(singleDaemonDesc.sources[0]?.repoId).toBe('__single_repo__');
 
+        const describe = handlers.get(IPC_CHANNELS.worktreeDiscardDescribe);
+        if (!describe)
+          throw new Error('Missing worktree discard description handler');
+        const target = { projectId: singleWsId, worktreeId: singleWtId };
+        const event = {} as IpcMainInvokeEvent;
+        expect(await describe(event, target)).toEqual(singleDaemonDesc);
+        expect(
+          await describe(event, {
+            ...target,
+            recovery: {
+              intent: 'archive',
+              expectedCreatedAt: createdAt,
+              operationId: randomUUID(),
+            },
+          }),
+        ).toMatchObject({
+          status: 'refused',
+          refusal: { reason: 'evidence-mismatch' },
+          recovery: { actions: { discard: { eligible: false } } },
+        });
+        expect(
+          await describe(event, {
+            ...target,
+            recovery: { intent: 'delete', expectedCreatedAt: null },
+          }),
+        ).toMatchObject({
+          status: 'discardable',
+          confirmation: singleDaemonDesc.confirmation,
+          recovery: { actions: { discard: { eligible: false } } },
+        });
+        const discard = handlers.get(IPC_CHANNELS.worktreeDiscard);
+        if (!discard) throw new Error('Missing discard handler');
+        expect(
+          await discard(event, { ...target, confirmation: 'stale' }),
+        ).toMatchObject({
+          status: 'refused',
+          reason: 'changed',
+          description: singleDaemonDesc,
+        });
+        const effect = jest.fn(() => Promise.resolve(SAMPLE_DISCARD_RESULT));
+        expect(
+          await discardWorktreeThroughDaemon(
+            {
+              workspaceId: singleWsId,
+              worktreeId: singleWtId,
+              confirmation: singleDaemonDesc.confirmation,
+            },
+            effect,
+          ),
+        ).toEqual(SAMPLE_DISCARD_RESULT);
+        expect(effect).toHaveBeenCalledTimes(1);
+
+        const order: string[] = [];
+        const deletion = {
+          workspaceId: singleWsId,
+          expectedRevision: 7,
+          idempotencyKey: randomUUID(),
+        };
+        const refusal = new Error('Git cleanup pending');
+        const effects = {
+          fence: (): Promise<void> => {
+            order.push('fence');
+            return Promise.resolve();
+          },
+          archive: jest.fn((): Promise<void> => {
+            order.push('archive');
+            return Promise.resolve();
+          }),
+          remove: (): Promise<string> => {
+            order.push('remove');
+            return Promise.resolve('removed');
+          },
+        };
+        const facts = {
+          projectKind: 'single-repo',
+          userDeletion: true,
+        } as const;
+        effects.archive.mockRejectedValueOnce(refusal);
+        await expect(
+          deleteWorkspaceThroughDaemon(deletion, facts, effects),
+        ).rejects.toBe(refusal);
+        expect(order).toEqual(['fence']);
+        order.length = 0;
+        await expect(
+          deleteWorkspaceThroughDaemon(deletion, facts, effects),
+        ).resolves.toBe('removed');
+        expect(order).toEqual(['fence', 'archive', 'remove']);
+        order.length = 0;
+        await deleteWorkspaceThroughDaemon(
+          { workspaceId: singleWsId },
+          { ...facts, userDeletion: false },
+          effects,
+        );
+        expect(order).toEqual(['fence', 'remove']);
         // 2. Real IPC -> real core-daemon for indexed multi-repo project with
         // overlay, __workspace_root__, missing member repo-a, and empty includedRepoIds.
         const ipcMultiResult = (await ipcHandler?.({} as IpcMainInvokeEvent, {
@@ -832,6 +945,12 @@ export function registerWorktreeDiscardRouteSuite(): void {
           'repo-a',
         ]);
 
+        expect(
+          await describe(event, {
+            projectId: multiWsId,
+            worktreeId: multiWtId,
+          }),
+        ).toEqual(multiDaemonDesc);
         // 3. Explicit empty includedRepoIds: [] via daemon describe.
         daemonEmptyDesc = await describeWorktreeDiscardThroughDaemon(
           multiWsId,
@@ -839,6 +958,14 @@ export function registerWorktreeDiscardRouteSuite(): void {
         );
         expect(daemonEmptyDesc.status).toBe('refused');
         expect(daemonEmptyDesc.refusal?.reason).toBe('no-broken-removal');
+        spies.push(
+          jest.spyOn(daemonHealth, 'getElectronDaemonHealth').mockReturnValue({
+            isLatched: () => true,
+          } as ReturnType<typeof daemonHealth.getElectronDaemonHealth>),
+        );
+        await expect(describe(event, target)).rejects.toThrow(
+          /background service is unavailable/i,
+        );
       } finally {
         await client.close();
         const idx = daemons.indexOf(daemon);

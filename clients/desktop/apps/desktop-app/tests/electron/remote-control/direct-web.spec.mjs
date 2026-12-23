@@ -512,7 +512,6 @@ async function registerChatReply(label) {
  */
 async function openNewChat(page) {
   await page.locator('[data-testid^="panel-add-tab-"]').first().click();
-  await page.getByRole('menuitem', { name: 'New chat' }).click();
   await expect(
     page.locator(':text("What should we work on?"):visible').first(),
   ).toBeVisible({ timeout: 30_000 });

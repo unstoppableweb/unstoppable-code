@@ -695,7 +695,7 @@ function AskUserQuestionCardImpl({
       className={
         embedded
           ? 'flex w-full flex-col gap-3 p-3 text-pretty outline-none'
-          : `flex w-full flex-col gap-3 overflow-hidden ${QUESTION_BOX_CLASS} p-3 text-pretty`
+          : `flex w-full flex-col gap-3 overflow-hidden focus-rings-inset ${QUESTION_BOX_CLASS} p-3 text-pretty`
       }
       onSubmit={(event) => {
         event.preventDefault();

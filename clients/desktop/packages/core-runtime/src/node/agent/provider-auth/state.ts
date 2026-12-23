@@ -212,6 +212,11 @@ export function createProviderAuthStateMachine(options: {
           !indeterminate && params.forceInvalidation,
           params.explicitInvalidationApplied,
         );
+        // One probe reading "signed out" is not a sign-out until the next
+        // agrees: every reader keeps the confirmed sign-in, so a send is not
+        // refused on an unconfirmed answer (CAN-10865).
+        if (decision.outcome === 'pending' && !status.authenticated)
+          return decision;
         state.cache = { status, checkedAtMs: now() };
         if (!indeterminate) state.lastConfirmedStatus = status;
         return decision;

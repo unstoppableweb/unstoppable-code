@@ -488,6 +488,40 @@ async function serve(): Promise<{
       });
     }
   }, 60_000);
+
+  // CAN-10787: a service daemon's vacant handover takes a same-user pipe
+  // claim by token alone, and refuses the next one while the lease holds.
+  it('a vacant handover takes a same-user pipe claim and refuses a second claimant while the owner lives', async () => {
+    const served = await serve();
+    const handover = createCanopyOwnerHandover({
+      vacant: true,
+      dataRootHash: '0'.repeat(64),
+      windowsPipe: true,
+      inspectProcess: inspectLiveProcess,
+      leaseGraceMs: PROBE_LEASE_GRACE_MS,
+    });
+    cleanups.own(() => {
+      handover.dispose();
+      return Promise.resolve();
+    });
+    expect(handover.state()).toEqual({ owner: 'vacant', ownerGeneration: 0 });
+    const first = await connectLegitSameUserPeer(served);
+    expect(await attemptOwnerClaim(handover, first)).toEqual({
+      accepted: true,
+      ownerGeneration: 1,
+      errorCode: null,
+    });
+    const closeOwner = handover.ownerConnected();
+    const second = await connectLegitSameUserPeer(served);
+    expect(await attemptOwnerClaim(handover, second)).toEqual({
+      accepted: false,
+      ownerGeneration: null,
+      errorCode: CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive,
+    });
+    closeOwner();
+    await delay(PROBE_LEASE_GRACE_MS + PROBE_LEASE_MARGIN_MS);
+    expect(handover.state()).toEqual({ owner: 'vacant', ownerGeneration: 1 });
+  }, 60_000);
 });
 
 // CAN-10553: empirical probe for whether a same-user named-pipe client can

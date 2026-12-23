@@ -31,6 +31,11 @@ import {
   type RuntimeModule,
 } from '../../../index';
 import {
+  evaluateStorageWrite,
+  STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
+} from '../../../storage';
+import {
   DelegationHostPortsConflictError,
   installDelegationHostPorts,
   type DelegationHostPorts,
@@ -393,6 +398,8 @@ export interface CoreDelegationControlModuleOptions {
    * idempotency check until the close's drains and owner cleanup settle.
    */
   readonly scopeFence?: DelegationScopeFence;
+  /** Ownership rows deciding whether Electron main may still host live delegation. */
+  readonly ownership?: readonly StorageOwnershipRow[];
 }
 
 type DelegationScopeFence = (
@@ -469,6 +476,18 @@ export function createCoreDelegationControlModules(
     readonly projectId: string;
     readonly worktreeId: string;
   }): string => `${scope.projectId}\u0000${scope.worktreeId}`;
+  /**
+   * Whether the desktop owner can hold live delegates: every one needs its
+   * record written, so only while the rows still admit Electron main.
+   */
+  const ownerMayHoldDelegates = (): boolean => {
+    const decision = evaluateStorageWrite(
+      'delegation_records',
+      'electron_main',
+      options.ownership ?? STORAGE_OWNERSHIP,
+    );
+    return decision.allowed || decision.reason === 'unknown_namespace';
+  };
   const inFlightStopAll = new Map<string, Promise<{ stopped: number }>>();
   const pendingLifetimeSyncs = new Map<
     string,
@@ -576,6 +595,21 @@ export function createCoreDelegationControlModules(
             retry: { kind: 'same_idempotency_key', delayMs: 500 },
           })
         : undefined,
+    // Under daemon-owned delegation_records with no daemon-local message
+    // runtime, neither host can deliver to a retained delegate: refuse before
+    // writing a pending receipt while keeping completed-receipt replay intact.
+    refuseUndeliverable: ():
+      | StoredManagedDelegationMessageResult
+      | undefined => {
+      if (options.localRuntime?.message || ownerMayHoldDelegates())
+        return undefined;
+      return {
+        ok: false,
+        code: 'parent_unavailable',
+        error:
+          'Live managed delegation is unavailable while delegation records are daemon-owned.',
+      };
+    },
     deliverToLiveBroker: async (
       request,
       signal,
@@ -875,6 +909,7 @@ export function createCoreDelegationControlModules(
             if (running) return running;
 
             const started = (async (): Promise<{ stopped: number }> => {
+              let localStopped = 0;
               if (options.localRuntime?.stopAll) {
                 const local = await options.localRuntime.stopAll(
                   {
@@ -885,12 +920,17 @@ export function createCoreDelegationControlModules(
                   new AbortController().signal,
                 );
                 if (local !== null) {
-                  if (local.ok) return { stopped: local.stopped };
-                  throw stopFailureToOperationError(
-                    local.error,
-                    local.errorCode,
-                    local.retryable,
-                  );
+                  if (!local.ok)
+                    throw stopFailureToOperationError(
+                      local.error,
+                      local.errorCode,
+                      local.retryable,
+                    );
+                  // Final only when the owner can hold none of this chat's
+                  // delegates; otherwise its own are stopped below too.
+                  if (!ownerMayHoldDelegates())
+                    return { stopped: local.stopped };
+                  localStopped = local.stopped;
                 }
               }
               // No owner yet (or one reconnecting): retryable, never "nothing to stop".
@@ -916,7 +956,7 @@ export function createCoreDelegationControlModules(
                   },
                 );
                 if (response.result.ok) {
-                  return { stopped: response.result.stopped };
+                  return { stopped: localStopped + response.result.stopped };
                 }
                 throw stopFailureToOperationError(
                   response.result.error,

@@ -35,6 +35,11 @@ import {
   BotOwnerScopeSchema,
   BotRecordSchema,
 } from './record';
+import {
+  BotActiveHoursSchema,
+  BotCheckInsSettingSchema,
+  BotSuggestionsPerDaySchema,
+} from './work';
 
 export const BOT_PROJECT_ID_MAX_LENGTH = 512;
 const projectId = z.string().min(1).max(BOT_PROJECT_ID_MAX_LENGTH);
@@ -971,6 +976,12 @@ export const BotSettingsGetResultSchema = z.strictObject({
   answersTelegram: z.boolean(),
   /** CAN-10491: the template the Bot was created from, or `null`. */
   createdFromTemplate: BotTemplateProvenanceSchema.nullable(),
+  /** Whether the Bot checks in on due work, and when Not now was chosen. */
+  checkIns: BotCheckInsSettingSchema,
+  /** When the Bot may check in or suggest; `null` is any time. */
+  activeHours: BotActiveHoursSchema.nullable(),
+  /** Unprompted suggestions a check-in may offer per rolling 24 hours. */
+  suggestionsPerDay: BotSuggestionsPerDaySchema,
 });
 
 /**
@@ -1031,6 +1042,27 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     botId: BotIdSchema,
     kind: z.literal('answersTelegram'),
     answersTelegram: z.boolean(),
+  }),
+  /**
+   * Turns check-ins on or off, or records Not now on the chat's offer (the
+   * writer stamps the time; the first time stays). Neither changes nothing.
+   */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('checkIns'),
+    enabled: z.boolean().optional(),
+    dismissOffer: z.literal(true).optional(),
+  }),
+  /** When the Bot may check in or suggest; `null` is any time. */
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('activeHours'),
+    activeHours: BotActiveHoursSchema.nullable(),
+  }),
+  z.strictObject({
+    botId: BotIdSchema,
+    kind: z.literal('suggestionsPerDay'),
+    suggestionsPerDay: BotSuggestionsPerDaySchema,
   }),
   /**
    * CAN-10161: records that the one-time Autopilot card showed. The writer
@@ -1100,6 +1132,18 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('answersTelegram'),
     answersTelegram: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('checkIns'),
+    checkIns: BotCheckInsSettingSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('activeHours'),
+    activeHours: BotActiveHoursSchema.nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('suggestionsPerDay'),
+    suggestionsPerDay: BotSuggestionsPerDaySchema,
   }),
   z.strictObject({
     kind: z.literal('botModeIntroSeen'),

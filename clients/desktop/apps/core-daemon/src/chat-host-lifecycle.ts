@@ -40,6 +40,7 @@ import {
   CORE_INSTRUCTION_DEFINITIONS,
   CoreChatArchiveParamsSchema,
   CoreChatDeleteParamsSchema,
+  daemonChatReplacement,
   type CanopyCallerDescriptor,
   type CanopyInstructionParams,
   type CanopyInstructionResult,
@@ -59,6 +60,7 @@ import {
   codexSpeedFastMode,
 } from '@canopy/protocol/codex-speed';
 import { stableStringify } from '@canopy/protocol/plans';
+import { desktopSharedPluginSelectionsNormalizer } from './canopy-json-source';
 import {
   isChatThinkingLevel,
   isThinkingLevel,
@@ -66,12 +68,11 @@ import {
 import {
   archiveActionIds,
   archiveRevokesSecrets,
-  commitCloseTab,
-  commitCloseTabs,
+  closedChatTargets,
   commitRestoreArchive,
   createDaemonChatArchiveEffects,
   DAEMON_CHAT_ARCHIVE_REASONS,
-  unservedArchiveFields,
+  prepareChatClose,
   type ArchiveCommitContext,
   type DaemonChatArchivePorts,
 } from './chat-host-archive';
@@ -162,11 +163,9 @@ import {
  * under the same ownership, key, scope and outcome rules, then run
  * core-runtime's `withChatArchiveEffects` over the daemon's bookkeeping
  * ports (`chat-host-archive.ts`). Bot, plan-explore, code-review and
- * shared-container viewer projects refuse `surface_unserved`; a seeded
- * replacement and the web core's revision refuse `unserved`; a close that
- * archives a chat refuses `secret_revocation_unavailable` unless the host
- * composes secret revocation, which the daemon does not while agent secrets
- * live in Electron main.
+ * shared-container viewer projects refuse `surface_unserved`. An empty
+ * resolved replacement shares the close's revision. Transcript/file seeds
+ * and web revisions refuse `unserved`. Main supplies the close hooks.
  */
 
 /** The lifecycle instructions this module registers, sorted. */
@@ -481,7 +480,7 @@ function surfaceAdmitsDaemonArchive(projectId: string): boolean {
 }
 
 /** Workflow assistant scopes are managed only where their owner check runs. */
-function assertScopeServed(scope: ScopeKey): void {
+export function assertScopeServed(scope: ScopeKey): void {
   const project = scope.projectId.toLowerCase();
   const worktree = scope.worktreeId.toLowerCase();
   if (
@@ -605,7 +604,7 @@ function readSetModelThinkingLevel(
   return value;
 }
 
-function validateCreate(action: CreateTabAction): void {
+function validateCreate(action: CreateTabAction, replacement = false): void {
   assertNewChatIdWithinCap('tabId', action.tabId);
   readId(action.tabId, 'action.tabId');
   if (action.selectedRepoId !== undefined)
@@ -615,10 +614,11 @@ function validateCreate(action: CreateTabAction): void {
   readBounded(action.defaultStampModel, 'action.defaultStampModel');
   const config = action.modelConfig;
   if (config) {
+    const validThinking = replacement ? isChatThinkingLevel : isThinkingLevel;
     if (
       config.thinkingLevel !== undefined &&
       config.thinkingLevel !== null &&
-      !isThinkingLevel(config.thinkingLevel)
+      !validThinking(config.thinkingLevel)
     )
       throw invalid('action.modelConfig.thinkingLevel is unsupported.');
     if (
@@ -635,8 +635,14 @@ function validateCreate(action: CreateTabAction): void {
 }
 
 /** The new tab a served create commits, as the desktop core builds it. */
-function createdTab(action: CreateTabAction, createdAt: string): PersistedTab {
-  const normalized = normalizeAgentModelConfig(action.modelConfig);
+function createdTab(
+  action: CreateTabAction,
+  createdAt: string,
+  replacement = false,
+): PersistedTab {
+  const normalized = replacement
+    ? normalizeAgentModelConfig(action.modelConfig, 'chat')
+    : normalizeAgentModelConfig(action.modelConfig);
   const modelConfig = normalized
     ? canonicalizeAgentModelConfig(normalized)
     : undefined;
@@ -677,9 +683,9 @@ function createdTab(action: CreateTabAction, createdAt: string): PersistedTab {
         approvalMode: action.approvalMode,
       }),
     ...(action.pluginSelections !== undefined && {
-      pluginSelections: normalizeChatTabPluginSelections(
-        action.pluginSelections,
-      ),
+      pluginSelections: replacement
+        ? desktopSharedPluginSelectionsNormalizer(action.pluginSelections)
+        : normalizeChatTabPluginSelections(action.pluginSelections),
     }),
     inheritedPluginDefaultsVersion:
       DAEMON_CHAT_INHERITED_PLUGIN_DEFAULTS_VERSION,
@@ -1535,7 +1541,10 @@ export function createDaemonChatLifecycleModule(
           return setModel(repository, scope, params, transact, action);
         // The desktop's `setApprovalMode`. With live sessions composed, a
         // downgrade restricts the live session before the commit and an
-        // escalation reaches it only after the commit (fail closed).
+        // escalation reaches it only after the commit (fail closed). A turn
+        // accepted while the downgrade was committing had no live session to
+        // restrict, so a downgrade syncs again after its commit; that sync
+        // stops a turn it cannot restrict.
         case 'chat.set_approval_mode': {
           const target = { ...scope, chatId: action.tabId };
           const sync = live?.setLiveApprovalMode;
@@ -1548,41 +1557,65 @@ export function createDaemonChatLifecycleModule(
           const downgrade =
             approvalRank(action.approvalMode) <
             approvalRank(previous ?? 'full-access');
-          if (sync && downgrade)
-            await liveSync(() =>
-              sync({ target, approvalMode: action.approvalMode }),
+          let finishLowering: (() => void) | undefined;
+          try {
+            if (sync && downgrade) {
+              const changeSettled = new Promise<void>((resolve) => {
+                finishLowering = resolve;
+              });
+              await liveSync(() =>
+                sync({
+                  target,
+                  approvalMode: action.approvalMode,
+                  lowering: true,
+                  changeSettled,
+                }),
+              );
+            }
+            let outcome: LifecycleResult['outcome'] = 'applied';
+            let lowered = downgrade;
+            const committed = await repository.transactWith(
+              scope,
+              (current) => {
+                outcome = 'applied';
+                const tab = current.tabsFile.tabs.find(
+                  ({ id }) => id === action.tabId,
+                );
+                if (!tab) {
+                  outcome = 'not_found';
+                  return [];
+                }
+                // Another change may have landed since `previous` was read.
+                lowered =
+                  downgrade ||
+                  approvalRank(action.approvalMode) <
+                    approvalRank(tab.approvalMode ?? 'full-access');
+                return [
+                  {
+                    type: 'tab.metadata_patched',
+                    tabId: action.tabId,
+                    patch: { approvalMode: action.approvalMode },
+                  },
+                ];
+              },
+              forEntity(params, transact, action.tabId),
             );
-          let outcome: LifecycleResult['outcome'] = 'applied';
-          const committed = await repository.transactWith(
-            scope,
-            (current) => {
-              outcome = 'applied';
-              if (
-                !current.tabsFile.tabs.some(({ id }) => id === action.tabId)
-              ) {
-                outcome = 'not_found';
-                return [];
-              }
-              return [
-                {
-                  type: 'tab.metadata_patched',
-                  tabId: action.tabId,
-                  patch: { approvalMode: action.approvalMode },
-                },
-              ];
-            },
-            forEntity(params, transact, action.tabId),
-          );
-          if (!committed.applied && outcome === 'applied')
-            outcome = 'already_applied';
-          if (sync && !downgrade && outcome === 'applied')
-            await sync({ target, approvalMode: action.approvalMode }).catch(
-              (error: unknown) =>
+            if (!committed.applied && outcome === 'applied')
+              outcome = 'already_applied';
+            if (sync && outcome === 'applied')
+              await sync({
+                target,
+                approvalMode: action.approvalMode,
+                ...(lowered && { committed: true as const }),
+              }).catch((error: unknown) =>
                 options.onError?.(error, 'chat-lifecycle:live-approval-mode'),
-            );
-          return result(params, committed.revision, outcome, {
-            entityId: action.tabId,
-          });
+              );
+            return result(params, committed.revision, outcome, {
+              entityId: action.tabId,
+            });
+          } finally {
+            finishLowering?.();
+          }
         }
         // The desktop's `recordTerminalPlanImplementation(..., 'failed',
         // { pendingOnly: true })`: a terminal-sourced commit keyed by the
@@ -1748,7 +1781,7 @@ export function createDaemonChatLifecycleModule(
     fingerprint: string,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
-      const { sourceTabId, targetTabId, atMessageId } = params.action;
+      const { sourceTabId, targetTabId, atMessageId, activate } = params.action;
       let workspaceId: string;
       try {
         workspaceId = await readCoworkWorkspaceId(
@@ -1796,7 +1829,10 @@ export function createDaemonChatLifecycleModule(
           }
           return [
             { type: 'tab.created', tab, transcriptSourceChatId: source.id },
-            { type: 'tab.active_changed', activeTabId: tab.id },
+            // CAN-10546: a background fork keeps the scope's active tab.
+            ...(activate === false
+              ? []
+              : [{ type: 'tab.active_changed' as const, activeTabId: tab.id }]),
           ];
         },
         {
@@ -1907,13 +1943,22 @@ export function createDaemonChatLifecycleModule(
    * scope and outcome rules.
    */
   const archivePorts = options.archive ?? {};
+  // CAN-9908: a deferred revocation skips a chat that is open again.
+  archivePorts.bindChatOpen?.(async ({ projectId, worktreeId, chatId }) => {
+    const repository = options.getRepository();
+    if (!repository) throw new Error('The chat store is not open.');
+    const state = await repository.getState({ projectId, worktreeId });
+    return state.tabsFile.tabs.some((tab) => tab.id === chatId);
+  });
   const closeBlockReason =
     archivePorts.chatCloseBlockReason ?? ((): null => null);
   const archiveCommit = (
     params: ArchiveParams | DeleteParams,
     fingerprint: string,
+    replacement: Exclude<ReturnType<typeof daemonChatReplacement>, false>,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
+      const action = params.action;
       const ctx: ArchiveCommitContext = {
         repository,
         scope,
@@ -1921,16 +1966,21 @@ export function createDaemonChatLifecycleModule(
         transact,
         now,
         closeBlockReason,
-        replacementTab: (tabId, createdAt) =>
-          createdTab({ type: 'chat.create_tab', tabId }, createdAt),
+        replacementTab: (tabId, createdAt) => ({
+          ...createdTab(
+            replacement ?? { type: 'chat.create_tab', tabId },
+            createdAt,
+            true,
+          ),
+          ...(replacement?.aiCreditsRouting && {
+            aiCreditsRouting: replacement.aiCreditsRouting,
+          }),
+        }),
       };
-      const action = params.action;
       const committed =
         action.type === 'chat.restore_archive'
           ? await commitRestoreArchive(ctx, action)
-          : action.type === 'chat.close_tabs'
-            ? await commitCloseTabs(ctx, action)
-            : await commitCloseTab(ctx, action);
+          : await prepareChatClose(ctx, action, archivePorts.prepareClose);
       const { revision, outcome, ...details } = committed;
       return result(params, revision, outcome, details);
     });
@@ -1941,12 +1991,27 @@ export function createDaemonChatLifecycleModule(
     params: ArchiveParams | DeleteParams,
   ): Promise<LifecycleResult> => {
     admit(params);
-    const unserved = unservedArchiveFields(params);
-    if (unserved.length > 0)
+    const { action } = params;
+    const replacement =
+      action.type === 'chat.close_tab' || action.type === 'chat.close_tabs'
+        ? daemonChatReplacement(action)
+        : undefined;
+    if (
+      replacement === false ||
+      ('revision' in params && params.revision !== undefined)
+    )
       throw new CanopyOperationError({
         kind: 'capability_unavailable',
         message: 'Daemon chats do not serve these fields.',
-        details: { unsupported: unserved, reason: 'unserved' },
+        details: {
+          unsupported: [
+            ...('revision' in params && params.revision !== undefined
+              ? ['revision']
+              : []),
+            ...(replacement === false ? ['action.replacementTab'] : []),
+          ],
+          reason: 'unserved',
+        },
         retry: {
           kind: 'after_refresh',
           resource: 'core.runtime.manifest.get',
@@ -1959,6 +2024,13 @@ export function createDaemonChatLifecycleModule(
       );
     for (const [id, label] of archiveActionIds(params.action))
       readId(id, label);
+    if (replacement) validateCreate(replacement, true);
+    const closes = closedChatTargets(action);
+    if ('replacementTabId' in action && action.replacementTabId !== undefined) {
+      assertNewChatIdWithinCap('replacementTabId', action.replacementTabId);
+      if (closes.some(({ chatId }) => chatId === action.replacementTabId))
+        throw invalid('A replacement must name a new chat.');
+    }
     // Never commit a close whose secret revocation can't run.
     if (
       archiveRevokesSecrets(params.action) &&
@@ -1969,9 +2041,40 @@ export function createDaemonChatLifecycleModule(
         "The daemon can't delete an archived chat's secrets yet.",
         { action: params.action.type },
       );
+    // CAN-9908: never commit a close whose close hooks can't run.
+    if (closes.length > 0 && archivePorts.closeHooksAvailable?.() === false)
+      throw unavailable(
+        'close_hooks_unavailable',
+        "The daemon can't close this chat while the desktop app that holds its sessions and secrets isn't connected.",
+        { action: params.action.type },
+      );
     return once(operation, params, (fingerprint) =>
-      archiveCommit(params, fingerprint),
-    );
+      archiveCommit(params, fingerprint, replacement),
+    ).then(async (committed) => {
+      // As desktop's closeTab: a fresh close tears down the closed chats'
+      // host sessions before the archive bookkeeping revokes their secrets.
+      if (committed.outcome !== 'applied') return committed;
+      const teardown = archivePorts.teardownClosedChat;
+      const destroy = options.liveSessions?.destroySession;
+      for (const { chatId, teardown: how } of closes) {
+        const target = {
+          projectId: params.projectId,
+          worktreeId: params.worktreeId,
+          chatId,
+        };
+        // The daemon's own live session (an idle one; a bound run refused
+        // the close), then what Electron main keeps for the chat.
+        if (destroy && !how.keepSession)
+          await destroy(target).catch((error: unknown) => {
+            options.onError?.(
+              error,
+              '[core.chat.delete] Live session teardown failed',
+            );
+          });
+        if (teardown) await teardown(target, how);
+      }
+      return committed;
+    });
   };
 
   const archiveEffects = createDaemonChatArchiveEffects(

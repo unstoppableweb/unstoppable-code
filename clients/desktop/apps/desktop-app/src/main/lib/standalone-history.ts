@@ -2,14 +2,20 @@ import { iterateAsync } from './cooperative-json';
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { ChatStorageV2 } from './chat-storage-v2';
+import { LegacyChatInput } from './legacy-chat-input';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import {
   ChatStateV2Backend,
   type ChatReadSelection,
 } from '../services/chat-state-v2-backend';
-import { LegacyChatInput } from './legacy-chat-input';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { openMigratedStandaloneHistory } from '@canopy/core-runtime/node/chat/history-archive-open';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  migrateStandaloneHistoryOnDaemon,
+  routesStandaloneHistoryToDaemon,
+} from '../canopy-runtime/daemon-chat-archive-route';
 import type {
   StandaloneArchiveSnapshotFile,
   StandaloneChatMetaFile,
@@ -27,7 +33,7 @@ import {
   type StandaloneArchiveListing,
 } from '@canopy/core-runtime/node/chat/history-index';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
-import { isErrnoException, isRecord } from './type-guards';
+import { isRecord } from './type-guards';
 
 function isStandaloneChatMetaFile(
   value: unknown,
@@ -51,34 +57,17 @@ async function sourceHash(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
-/** Legacy history gets the same manifest, continuous log and artifact closure
- * as live chats. Missing and corrupt archives remain distinct outcomes. */
-export async function getStandaloneHistoryStorage(
-  projectId: string,
-  chatId: string,
-): Promise<ChatStorageV2 | null> {
-  return openStandaloneHistorySnapshot(
-    chatId,
-    getWorkspaceChatHistoryConversationFilePath(
-      resolveCoworkWorkspaceId(projectId),
-      chatId,
-    ),
-  );
-}
-
-export async function openStandaloneHistorySnapshot(
+/**
+ * The legacy in-app migration, only for the `in_process` agent host route,
+ * where Electron main is the chat host and the rows admit it
+ * (`ChatStorageV2.migrate` admits Electron main or refuses). Production rows
+ * select the daemon route, where core-daemon migrates instead.
+ */
+async function migrateInProcess(
   chatId: string,
   filePath: string,
 ): Promise<ChatStorageV2 | null> {
   const store = new ChatStorageV2(dirname(filePath), chatId, [filePath]);
-  if ((await store.authority()) === 'v1') {
-    try {
-      await stat(filePath);
-    } catch (error) {
-      if (isErrnoException(error) && error.code === 'ENOENT') return null;
-      throw error;
-    }
-  }
   let input: LegacyChatInput | undefined;
   let scratch: string | undefined;
   try {
@@ -130,6 +119,62 @@ export async function openStandaloneHistorySnapshot(
     await input?.close();
     if (scratch) await rm(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * A legacy standalone archive's store, for reading. Electron main never
+ * migrates one itself (CAN-6995, boss ruling 2b option B): an archive that
+ * was never migrated is migrated by core-daemon on first access, through
+ * `core.chat.history.archive.get`, and then read here without a write. Only
+ * when this process is the chat host (the `in_process` route, whose rows
+ * admit Electron main) does the migration run here. Missing and corrupt
+ * archives remain distinct outcomes: null, and a thrown error.
+ */
+export async function getStandaloneHistoryStorage(
+  projectId: string,
+  chatId: string,
+): Promise<ChatStorageV2 | null> {
+  const filePath = getWorkspaceChatHistoryConversationFilePath(
+    resolveCoworkWorkspaceId(projectId),
+    chatId,
+  );
+  const opened = await openMigratedStandaloneHistory(chatId, filePath);
+  if (opened.kind === 'migrated') return opened.store;
+  if (opened.kind === 'missing') return null;
+  if (!routesStandaloneHistoryToDaemon())
+    return migrateInProcess(chatId, filePath);
+  await migrateStandaloneHistoryOnDaemon({ projectId, chatId });
+  const migrated = await openMigratedStandaloneHistory(chatId, filePath);
+  if (migrated.kind === 'migrated') return migrated.store;
+  if (migrated.kind === 'missing') return null;
+  throw new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: 'core.chat.history.archive.get.invalidState',
+    message: 'The archived chat could not be loaded.',
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * A standalone archive snapshot at `filePath` (a bundle being imported or
+ * exported), read-only. Electron main never migrates one: an unmigrated
+ * snapshot fails closed, typed, with nothing written.
+ */
+export async function openStandaloneHistorySnapshot(
+  chatId: string,
+  filePath: string,
+): Promise<ChatStorageV2 | null> {
+  const opened = await openMigratedStandaloneHistory(chatId, filePath);
+  if (opened.kind === 'migrated') return opened.store;
+  if (opened.kind === 'missing') return null;
+  if (!routesStandaloneHistoryToDaemon())
+    return migrateInProcess(chatId, filePath);
+  throw new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: 'core.chat.history.archive.get.invalidState',
+    message: 'The archived chat is migrated by the background service.',
+    retry: { kind: 'never' },
+  });
 }
 
 export type { StandaloneArchiveListing } from '@canopy/core-runtime/node/chat/history-index';

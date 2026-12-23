@@ -100,7 +100,6 @@ export function PipelineNavToggleZone({
       <RailIconButton
         ref={controller.setToggleElement}
         icon={SidebarHiddenLeftWideIcon}
-        hoverSurface
         aria-label={label}
         aria-expanded={expanded || previewOpen}
         aria-controls={expanded || previewOpen ? navId : undefined}

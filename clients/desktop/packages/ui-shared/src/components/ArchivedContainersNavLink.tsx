@@ -70,8 +70,8 @@ export function SidebarOverviewNavLink({
         // label under their titles. Both sizes take the rows' right inset, so
         // the count sits under their ages and the count beside the project
         // name.
-        presentation="archived-container-item"
-        appearance={{ rowSized, size, selected: !!selected }}
+        presentation="sidebar-nav"
+        appearance={{ grid: 'list', selected: !!selected }}
       >
         <span className={SIDEBAR_ROW_LEADING_SLOT_CLASSNAME} aria-hidden="true">
           {size === 'item' ? null : <ArrowUpRight size={12} />}

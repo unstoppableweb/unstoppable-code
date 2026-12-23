@@ -3,6 +3,7 @@ import { BrowserWindow } from 'electron';
 import { performance } from 'node:perf_hooks';
 import {
   IPC_CHANNELS,
+  type ResumeQueueItem,
   type ResumeQueueSnapshot,
 } from '@canopy/desktop-shared/types';
 import {
@@ -11,10 +12,16 @@ import {
 } from '../lib/main-process-logging';
 import {
   currentResumeQueueEntry,
+  isTransientResumeQueueError,
   ResumeQueueService,
   type ResumeQueueDependencies,
 } from './resume-queue-service';
-import { ResumeQueueStorage } from './resume-queue-storage';
+import {
+  enqueueResumeQueueOnDaemon,
+  getResumeQueueFromDaemon,
+  loadResumeQueueFromDaemon,
+  saveResumeQueueToDaemon,
+} from './resume-queue-storage';
 import { sendToWebContents } from '../lib/web-contents-send';
 
 interface HostDependencies {
@@ -47,10 +54,17 @@ export function configureResumeQueue(deps: HostDependencies): void {
 
 export function getResumeQueue(): ResumeQueueService {
   if (queue) return queue;
-  const storage = new ResumeQueueStorage();
   queue = new ResumeQueueService({
-    load: (): Promise<ResumeQueueSnapshot | null> => storage.load(),
-    save: (snapshot): Promise<void> => storage.save(snapshot),
+    load: (): Promise<ResumeQueueSnapshot | null> =>
+      loadResumeQueueFromDaemon(),
+    save: (snapshot): Promise<void> => saveResumeQueueToDaemon(snapshot),
+    getSnapshot: (): Promise<ResumeQueueSnapshot> => getResumeQueueFromDaemon(),
+    enqueue: (
+      request,
+    ): Promise<{
+      readonly snapshot: ResumeQueueSnapshot;
+      readonly changed: boolean;
+    }> => enqueueResumeQueueOnDaemon(request),
     now: Date.now,
     changed: broadcast,
     readLiveAutomaticResumeInterruptionKeys: (
@@ -84,6 +98,16 @@ export function getResumeQueue(): ResumeQueueService {
   return queue;
 }
 
+export function getResumeQueueSnapshot(): Promise<ResumeQueueSnapshot> {
+  return getResumeQueue().readSnapshot(() => getResumeQueueFromDaemon());
+}
+
+export function enqueueResumeQueueItems(
+  items: ResumeQueueItem[],
+): Promise<ResumeQueueSnapshot> {
+  return getResumeQueue().enqueue(items);
+}
+
 /** Called only after interrupted-work recovery, handler registration and renderer readiness. */
 export function startResumeQueue(): void {
   if (started || shuttingDown) return;
@@ -93,7 +117,13 @@ export function startResumeQueue(): void {
       timer = undefined;
       void (async (): Promise<void> => {
         const service = getResumeQueue();
-        await service.initialize();
+        try {
+          await service.initialize();
+        } catch (error) {
+          // A daemon outage during startup: retry on the next tick.
+          if (isTransientResumeQueueError(error)) return;
+          throw error;
+        }
         if (!service.snapshot().paused && !shuttingDown) {
           try {
             await dependencies?.collect?.(service);
@@ -119,6 +149,11 @@ export function startResumeQueue(): void {
         }
       })()
         .catch((error: unknown) => {
+          if (isTransientResumeQueueError(error)) {
+            // A daemon outage: the queue state is unchanged, so retry next tick.
+            logMainProcessError('[resume-queue] Tick deferred', error);
+            return;
+          }
           logMainProcessError('[resume-queue] Scheduling stopped', error);
           queue?.stop(
             'The resume queue stopped unexpectedly. Your saved queue is safe. Restart the app to retry.',

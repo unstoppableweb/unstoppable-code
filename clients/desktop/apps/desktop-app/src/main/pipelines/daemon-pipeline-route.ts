@@ -148,6 +148,7 @@ import {
   type DaemonPipelineRouteContext,
 } from './daemon-pipeline-route-context';
 import type { prepareNativePipelineStartAdmission } from './daemon-pipeline-start-setup';
+import { nativeRouteEvidenceForTarget } from './daemon-pipeline-evidence-target';
 import { desktopPipelineHostActionsOf } from './pipeline-host-requests';
 import { isErrnoException } from '../lib/type-guards';
 import { attachDaemonPipelineOwnerRun } from './daemon-pipeline-model-owner';
@@ -1079,6 +1080,19 @@ type NativeRouteBlocker = NonNullable<
   NativeSurvivalLaunchMembers['nativeRouteBlockers']
 >[number];
 
+/** Whether the daemon serves revision 2 of the start (CAN-10602). */
+function acceptsGatewayRouteEvidence(target: ElectronDaemonClient): boolean {
+  try {
+    return (
+      (target.manifest.schemaRevisions?.get(
+        'worker.pipeline.execution.start',
+      ) ?? 1) >= 2
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** JSON data as it crosses to the daemon, or undefined when it cannot. */
 function jsonCopy(value: WorkerPipelineStartSetup): unknown {
   try {
@@ -1254,38 +1268,21 @@ async function startPipelineRoute(
                   }),
                 }) ?? Promise.resolve(null),
               inspectRoutes: async () => {
-                const { inspectNativePipelineLaunch } =
+                const { inspectNativePipelineLaunchForAccount } =
                   await import('./daemon-pipeline-native-admission');
-                const input = {
-                  params,
-                  selections,
-                  environment: nativeEnvironment,
-                  modelCatalog: launch.pipelineLaunch.modelCatalog,
-                };
-                const independent = await inspectNativePipelineLaunch(input);
-                // Wait only when custody could remove every blocker.
-                const accountResolvable = new Set(['policy', 'ai-credits']);
-                if (
-                  independent.blockers.length === 0 ||
-                  independent.blockers.some(
-                    (blocker) => !accountResolvable.has(blocker),
-                  )
-                )
-                  return independent;
-                const cloudAccountRoute =
-                  getDaemonDomainRoute<CloudAccountDaemonRoute>(
-                    DAEMON_DOMAIN_IDS.cloudAccount,
-                  );
-                const accountIdentity = cloudAccountRoute
-                  ? await cloudAccountRoute.admissionIdentity(session)
-                  : undefined;
-                if (accountIdentity === undefined) return independent;
-                return inspectNativePipelineLaunch({
-                  ...input,
-                  // CAN-6997: false until the daemon holds the account.
-                  managedAccount: accountIdentity !== undefined,
-                  expectedAccountIdentity: accountIdentity,
-                });
+                // Waits only when custody could remove every blocker.
+                return inspectNativePipelineLaunchForAccount(
+                  {
+                    params,
+                    selections,
+                    environment: nativeEnvironment,
+                    modelCatalog: launch.pipelineLaunch.modelCatalog,
+                  },
+                  async () =>
+                    getDaemonDomainRoute<CloudAccountDaemonRoute>(
+                      DAEMON_DOMAIN_IDS.cloudAccount,
+                    )?.admissionIdentity(session),
+                );
               },
             }),
           )
@@ -1303,20 +1300,17 @@ async function startPipelineRoute(
       target: ElectronDaemonClient,
     ): Promise<WorkerPipelineExecutionResult> => {
       const targetSurvival = { ...nativeSurvival };
-      if (
-        targetSurvival.nativeRouteEvidence &&
-        !(
-          getDaemonDomainRoute<CloudAccountDaemonRoute>(
-            DAEMON_DOMAIN_IDS.cloudAccount,
-          )?.provisioned(target) ?? false
-        )
-      ) {
-        const legacy = { ...targetSurvival.nativeRouteEvidence };
-        delete legacy.policyScope;
-        delete legacy.expectedAccountIdentity;
-        delete legacy.aiCreditsAttribution;
-        targetSurvival.nativeRouteEvidence = legacy;
-      }
+      if (targetSurvival.nativeRouteEvidence)
+        targetSurvival.nativeRouteEvidence = nativeRouteEvidenceForTarget(
+          targetSurvival.nativeRouteEvidence,
+          {
+            provisioned:
+              getDaemonDomainRoute<CloudAccountDaemonRoute>(
+                DAEMON_DOMAIN_IDS.cloudAccount,
+              )?.provisioned(target) ?? false,
+            gatewayRouteEvidence: acceptsGatewayRouteEvidence(target),
+          },
+        );
       // Admission and native setup may have yielded to a rollback. A
       // refusal before the first send has no daemon run to settle its marker.
       try {
@@ -1370,10 +1364,7 @@ async function startPipelineRoute(
         options.runtime.executionsDir,
         params.executionId,
       );
-    const refuse = async (
-      reason: 'host_unavailable' | 'owner_unavailable',
-    ): Promise<never> => {
-      note(reason);
+    const clearRefusedMarker = async (): Promise<void> => {
       if (commitHooksPending)
         await clearDaemonCommitHooksPending(
           options.runtime.executionsDir,
@@ -1387,6 +1378,12 @@ async function startPipelineRoute(
             },
           );
         });
+    };
+    const refuse = async (
+      reason: 'host_unavailable' | 'owner_unavailable',
+    ): Promise<never> => {
+      note(reason);
+      await clearRefusedMarker();
       throw daemonPipelineUnavailable(reason);
     };
     try {
@@ -1399,6 +1396,12 @@ async function startPipelineRoute(
       // The subscription can close between settlement and admission.
       if (clientErrorCode(error) === 'worker.pipeline.ownerUnavailable')
         return await refuse('owner_unavailable');
+      // The first send's own answer, so nothing ran (CAN-10760). A resend's
+      // proves nothing about the first, and keeps the marker.
+      if (clientErrorCode(error) === 'worker.pipeline.modelStepsUnsupported') {
+        await clearRefusedMarker();
+        throw answerOf(error);
+      }
       const dropped =
         session.signal.aborted && !owner.signal.aborted
           ? markUnreachable(error, 'connection_lost')

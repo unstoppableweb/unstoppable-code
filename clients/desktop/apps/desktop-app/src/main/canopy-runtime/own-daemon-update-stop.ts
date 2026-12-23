@@ -32,6 +32,8 @@ export type OwnDaemonUpdateStop =
   /** Windows, or an unpackaged app. */
   | 'not_stoppable'
   | 'not_published'
+  /** A service daemon (CAN-10787): its service manager updates it. */
+  | 'service_lifetime'
   /** Another build's daemon, or this app's build is unknown. */
   | 'another_build'
   /** It stopped publishing, or another daemon publishes in its place. */
@@ -71,6 +73,13 @@ export async function stopOwnDaemonBeforeUpdateInstall(): Promise<OwnDaemonUpdat
   try {
     const descriptor = await readPublishedElectronDaemon(signal);
     if (descriptor === null) return 'not_published';
+    if (descriptor.lifetime === 'service') {
+      logMainProcessInfo(
+        'Leaving the background service running for the update: a service manager runs it',
+        { pid: descriptor.pid },
+      );
+      return 'service_lifetime';
+    }
     // An unknown build is never a match: it may be any build's daemon.
     if (
       appBuildVersion === undefined ||

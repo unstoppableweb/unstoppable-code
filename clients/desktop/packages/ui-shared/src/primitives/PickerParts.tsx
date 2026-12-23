@@ -15,8 +15,11 @@ import {
   CloseIcon,
   SearchIcon,
 } from '../icons/AppIcons';
-import { Button, DROPDOWN_TRIGGER_INTERACTION_CLASS } from './Button';
-import { COARSE_HIT_AREA_CLASS } from './control-button-shared';
+import { Button } from './Button';
+import {
+  COARSE_HIT_AREA_CLASS,
+  DROPDOWN_FIELD_EDGE_CLASS,
+} from './control-button-shared';
 import { useContextMenuPlacement } from './context-menu-placement';
 import { OverlayScrollArea } from './OverlayScrollArea';
 import { SKELETON_KEEP } from './Skeleton';
@@ -100,7 +103,8 @@ export function ComposerPickerPlaceholder({
 const PICKER_TRIGGER_WRAPPER_HOVERS: Record<PickerTriggerVariant, string> = {
   capsule:
     ' enabled:group-hover/picker-trigger:bg-subtle enabled:group-hover/picker-trigger:fg-primary',
-  field: ' enabled:group-hover/picker-trigger:bg-subtle',
+  // A field never fills on hover.
+  field: '',
 };
 
 // A capsule that is on only swaps its transparent resting fill for a filled
@@ -111,10 +115,10 @@ const PICKER_TRIGGER_SELECTED_CAPSULE_SHELL =
 const PICKER_TRIGGER_SHELLS: Record<PickerTriggerVariant, string> = {
   capsule:
     'gap-1 rounded-full border-0 bg-transparent px-2.5 transition-colors hover:bg-subtle hover:fg-primary disabled:hover:bg-transparent disabled:hover:fg-secondary',
-  // The shared field look (`TextInput`, `Select`): the 1px `shadow-field` edge
-  // on a transparent fill, the shared row corners. Default callers sit in
+  // The text input's look: its edge at rest, focused, open and disabled, on
+  // the shared row corners, with no fill on hover and no press. Default callers sit in
   // 32px rows; the composer size opts into a 40px filled field.
-  field: `gap-2 rounded-row text-s shadow-field transition-[box-shadow,transform,scale] ${DROPDOWN_TRIGGER_INTERACTION_CLASS} disabled:pointer-events-none`,
+  field: `gap-2 rounded-row text-s ${DROPDOWN_FIELD_EDGE_CLASS}`,
 };
 
 // Capsule heights, in small text. Field geometry is selected separately below.
@@ -128,11 +132,11 @@ const PICKER_TRIGGER_HEIGHTS: Record<
   composer: 'h-10 text-xs',
 };
 
-// A field focuses like the shared fields: the neutral edge and halo replace
-// its resting edge. A capsule keeps the app-wide focus ring.
+// A field focuses like the shared fields (its shell). A capsule keeps the
+// app-wide focus ring, and dims while disabled.
 const PICKER_TRIGGER_FOCUS: Record<PickerTriggerVariant, string> = {
-  capsule: 'focus-ring',
-  field: 'outline-none focus-visible:shadow-field-focus',
+  capsule: 'focus-ring disabled:cursor-not-allowed disabled:opacity-40',
+  field: '',
 };
 
 const PICKER_TRIGGER_INKS: Record<PickerTriggerVariant, string> = {
@@ -141,9 +145,10 @@ const PICKER_TRIGGER_INKS: Record<PickerTriggerVariant, string> = {
 };
 
 /**
- * Shared trigger geometry; callers compose their domain icon and label. The
- * disabled treatment is the composer chip's: 40% opacity, no hover surface,
- * and the resting ink kept under the pointer.
+ * Shared trigger geometry; callers compose their domain icon and label. A
+ * disabled capsule is the composer chip's: 40% opacity, no hover surface, and
+ * the resting ink kept under the pointer. A disabled field is the text
+ * input's.
  */
 export const PickerTrigger = forwardRef<HTMLButtonElement, PickerTriggerProps>(
   function PickerTrigger(
@@ -170,7 +175,7 @@ export const PickerTrigger = forwardRef<HTMLButtonElement, PickerTriggerProps>(
         ref={ref}
         type={type}
         aria-disabled={unavailable || props['aria-disabled']}
-        className={`${PICKER_TRIGGER_FOCUS[variant]}${coarsePointerTarget ? ` ${COARSE_HIT_AREA_CLASS}` : ''}${unavailable ? ' cursor-not-allowed opacity-40' : ''} flex min-w-0 items-center text-left disabled:cursor-not-allowed disabled:opacity-40 ${variant === 'capsule' ? PICKER_TRIGGER_HEIGHTS[size] : size === 'composer' ? COMPOSER_PICKER_FIELD : 'h-8 bg-transparent px-2'} ${tone === 'selected' && variant === 'capsule' ? PICKER_TRIGGER_SELECTED_CAPSULE_SHELL : PICKER_TRIGGER_SHELLS[variant]}${
+        className={`${PICKER_TRIGGER_FOCUS[variant]}${coarsePointerTarget ? ` ${COARSE_HIT_AREA_CLASS}` : ''}${unavailable ? ' cursor-not-allowed opacity-40' : ''} flex min-w-0 items-center text-left ${variant === 'capsule' ? PICKER_TRIGGER_HEIGHTS[size] : size === 'composer' ? COMPOSER_PICKER_FIELD : 'h-8 bg-transparent px-2'} ${tone === 'selected' && variant === 'capsule' ? PICKER_TRIGGER_SELECTED_CAPSULE_SHELL : PICKER_TRIGGER_SHELLS[variant]}${
           variant !== 'capsule' || size === 'page'
             ? ''
             : labelOnly
@@ -384,7 +389,7 @@ export const PickerTabList = forwardRef<
       {...props}
       ref={ref}
       role={role}
-      className={`canopy-picker-menu-tabs -mx-1 shrink-0 border-b px-1 ${className}`}
+      className={`canopy-picker-menu-tabs focus-rings-inset -mx-1 shrink-0 border-b px-1 ${className}`}
     />
   );
 });

@@ -40,7 +40,6 @@ import { getSkillSourceDirectoryName } from '@canopy/core-runtime/node/catalog/s
 import {
   ExecutionSecretGrants,
   ExecutionSecretStageError,
-  storedSecretRef,
 } from '@canopy/core-runtime/node/execution-secrets';
 import {
   isPathInside,
@@ -62,9 +61,6 @@ import {
   accountMcpAccountName,
   isAccountMcpConnectionEnabled,
   type AccountMcpConnection,
-  type McpServerConfigData,
-  type McpServerData,
-  type McpServerDefinitionData,
   type McpServerIndexEntry,
 } from '@canopy/protocol/mcp-servers';
 import type { PluginCopyProvenance } from '@canopy/protocol/plugins';
@@ -89,10 +85,6 @@ export const WORKER_CATALOG_OWNER_GRANTS: Readonly<
 const LEGACY_ACCOUNT_MCP_REF_PREFIX = 'account:';
 const CUSTOM_ACCOUNT_MCP_SERVER_PREFIX = 'custom:';
 const FACET_KEYS = ['claude', 'codex', 'codexCompatibility'] as const;
-
-type SecretValueInput =
-  | string
-  | { readonly kind: 'stored-secret'; readonly ref: string };
 
 /** Fresh account list reads, memoized per bound account id. */
 type AccountListMemo = Map<
@@ -780,88 +772,6 @@ function savedAccountConnectionRevision(
   };
 }
 
-function mapRecord<A, B>(
-  record: Readonly<Record<string, A>> | undefined,
-  map: (key: string, value: A) => B,
-): Record<string, B> | undefined {
-  if (record === undefined) return undefined;
-  return Object.fromEntries(
-    Object.entries(record).map(([key, value]) => [key, map(key, value)]),
-  );
-}
-
-function toStoredSecretInput(
-  serverId: string,
-  slot: string,
-  value: string,
-): SecretValueInput {
-  if (value.length === 0) return '';
-  return {
-    kind: 'stored-secret',
-    ref: storedSecretRef('mcp.server', serverId, slot),
-  };
-}
-
-/**
- * Exact parity with Electron main's `projectMcpServerData` (CAN-4411 F4 / CAN-4125):
- * preserves every definition and config field verbatim, replacing non-empty
- * secret fields with `{ kind: 'stored-secret', ref }` so `configRevision`
- * hashes match main's resolver byte-for-byte.
- */
-function projectMcpServerForMaterialization(server: McpServerData): {
-  readonly definition: McpServerDefinitionData<SecretValueInput>;
-  readonly configs: readonly McpServerConfigData<SecretValueInput>[];
-} {
-  const id = server.definition.id;
-  const project = (slot: string, value: string): SecretValueInput =>
-    toStoredSecretInput(id, slot, value);
-  const { definition } = server;
-  const headers = mapRecord(definition.headers, (name, value) =>
-    project(`definition/headers/${name}`, value),
-  );
-  const projectedDefinition: McpServerDefinitionData<SecretValueInput> = {
-    ...definition,
-    ...(headers !== undefined ? { headers } : {}),
-    ...(definition.oauth !== undefined
-      ? {
-          oauth: {
-            ...definition.oauth,
-            ...(definition.oauth.clientSecret !== undefined
-              ? {
-                  clientSecret: project(
-                    MCP_OAUTH_CLIENT_SECRET_SLOT,
-                    definition.oauth.clientSecret,
-                  ),
-                }
-              : {}),
-          },
-        }
-      : {}),
-  };
-  return {
-    definition: projectedDefinition,
-    configs: server.configs.map((config) => ({
-      ...config,
-      envVars:
-        mapRecord(config.envVars, (key, value) =>
-          project(`config/${config.id}/envVars/${key}`, value),
-        ) ?? {},
-      extraHeaders:
-        mapRecord(config.extraHeaders, (name, value) =>
-          project(`config/${config.id}/extraHeaders/${name}`, value),
-        ) ?? {},
-      ...(config.authToken !== undefined
-        ? {
-            authToken: project(
-              `config/${config.id}/authToken`,
-              config.authToken,
-            ),
-          }
-        : {}),
-    })),
-  };
-}
-
 function mapStoredSecrets(
   value: unknown,
   map: (ref: string) => unknown,
@@ -1249,12 +1159,11 @@ export function createDaemonCatalogMaterialization(
     const summary = entry.configs.find((config) => config.id === ref.configId);
     if (summary === undefined) return null;
     if (!SAFE_MCP_SERVER_ID_RE.test(ref.serverId)) return null;
-    const serverDocument =
-      await options.mcpServerRepository.readServerForMutation(ref.serverId);
-    const projected =
-      serverDocument === undefined
-        ? undefined
-        : projectMcpServerForMaterialization(serverDocument.server);
+    // The view `get` serves, which main's describe reads, so both hosts hash
+    // one projection (CAN-10797).
+    const projected = (
+      await options.mcpServerRepository.readServerViewForMutation(ref.serverId)
+    )?.server;
     const config = projected?.configs.find(
       (candidate) => candidate.id === ref.configId,
     );

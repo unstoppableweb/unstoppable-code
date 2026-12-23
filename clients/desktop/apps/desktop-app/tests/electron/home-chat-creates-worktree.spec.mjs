@@ -1424,9 +1424,9 @@ test.describe('Home chat send', () => {
         },
         [
           gatewayModel(
-            'gateway-sonnet-5-5',
-            'anthropic/claude-sonnet-5.5',
-            'Gateway Sonnet 5.5',
+            'gateway-sonnet-5-6',
+            'anthropic/claude-sonnet-5.6',
+            'Gateway Sonnet 5.6',
           ),
           gatewayModel(
             'gateway-qwen3-5-coder',

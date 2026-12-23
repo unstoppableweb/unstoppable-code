@@ -40,6 +40,9 @@ export const WAIT_FOR_AGENT_REPLY_OUTPUTS = [
   'reply_text',
   'reply_truncated',
   'reply_file',
+  // CAN-5727: on a `no_credits` failure, the wallet the watched chat billed
+  // (`personal` or `org:<id>`); `''` otherwise or when it can't be told.
+  'billing_owner',
 ] as const;
 
 /** Every output `''` except `reply_truncated: 'false'`; the shape every typed failure carries. */

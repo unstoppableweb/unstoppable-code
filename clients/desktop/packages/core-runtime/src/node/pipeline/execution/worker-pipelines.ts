@@ -318,6 +318,20 @@ export function pipelineModelStepsUnsupportedError(): CanopyOperationError {
   });
 }
 
+/**
+ * A workflow with model steps on a background service that uses its own login
+ * (CAN-10760). A scheduled or webhook run records this text as its failure.
+ */
+export function pipelineServiceLoginRefusedError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    code: 'worker.pipeline.modelStepsUnsupported',
+    message:
+      "Couldn't start this workflow because steps that use a model can't run on the background service's own login yet. Remove those steps to run it.",
+    retry: { kind: 'never' },
+  });
+}
+
 export function pipelineHostUnavailableError(
   /** Why the host process never started, when it did not (CAN-7113). */
   details?: SpawnFailureDetails,

@@ -31356,6 +31356,59 @@ describe('chat state service', () => {
     expect(state.tabsFile.activeTabId).toBe('chat-1');
   });
 
+  it.each([
+    { activate: false as const, activeTabId: 'chat-1' },
+    { activate: undefined, activeTabId: 'fork-target' },
+  ])(
+    'a fork with activate=$activate leaves $activeTabId active (CAN-10546)',
+    async ({ activate, activeTabId }) => {
+      const { target, repository } = serviceWithRepository();
+      await createChat(target);
+      await repository.transact(
+        SCOPE,
+        [
+          {
+            type: 'message.upserted',
+            chatId: 'chat-1',
+            message: {
+              id: 'u1',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Fork me' }],
+            },
+          },
+        ],
+        { source: 'migration' },
+      );
+      const published: ChatStateChange[] = [];
+      target.subscribe((event) => published.push(...event.changes));
+      await expect(
+        target.command(
+          envelope('fork-activation', {
+            type: 'chat.fork_tab',
+            sourceTabId: 'chat-1',
+            targetTabId: 'fork-target',
+            ...(activate === undefined ? {} : { activate }),
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      // The renderer applies exactly these changes to its worktree state.
+      expect(
+        published.filter((change) => change.type === 'tab.active_changed'),
+      ).toEqual(
+        activate === false
+          ? []
+          : [{ type: 'tab.active_changed', activeTabId: 'fork-target' }],
+      );
+      const state = await target.getState(SCOPE);
+      expect(state.tabsFile.tabs.map((tab) => tab.id)).toEqual([
+        'chat-1',
+        'fork-target',
+      ]);
+      expect(state.tabsFile.activeTabId).toBe(activeTabId);
+    },
+  );
+
   it('preserveActiveTab still activates the first tab in an empty scope', async () => {
     const target = service();
     await target.command(
@@ -50386,6 +50439,397 @@ describe('chat state service', () => {
       expect(runtime).not.toHaveProperty('emptyCompletionRecovery');
     },
   );
+
+  // CAN-10314: another chat's notice ("no reply needed") can end in silence,
+  // which is a normal end. Only the host-recorded origin of the turn's input
+  // decides it, never the message's wording; a person's own prompt, an
+  // external MCP agent's (the person's own), and a workflow step's, whose
+  // wait-for-reply needs the answer, still flag the empty turn.
+  describe('an empty turn started by background input', () => {
+    afterEach(() => jest.restoreAllMocks());
+    type AgentSend = Pick<
+      ChatSendMessageRequest,
+      'agentSent' | 'agentSenderProvenance' | 'hiddenContext'
+    >;
+    const provenance = {
+      version: 1 as const,
+      capturedAt: '2026-12-21T00:00:00.000Z',
+      acceptedInputId: 'user-notice',
+    };
+    const hiddenContext = {
+      kind: 'agent-sender-context' as const,
+      text: '<system_instruction>Sender</system_instruction>',
+    };
+    const projectSender = {
+      kind: 'project' as const,
+      projectType: 'code' as const,
+      projectId: 'canopy',
+      taskId: 'coordinator-task',
+      chatId: 'coordinator-chat',
+    };
+    const projectSent: AgentSend = {
+      agentSent: {
+        sender: projectSender,
+        chatTitle: 'Coordinator',
+        projectLabel: 'Canopy',
+      },
+      agentSenderProvenance: {
+        ...provenance,
+        sender: projectSender,
+        owner: { kind: 'personal' as const },
+      },
+      hiddenContext,
+    };
+    const botSender = {
+      kind: 'bot' as const,
+      botId: 'app_advisor',
+      taskId: 'home',
+      chatId: 'advisor-chat',
+    };
+    const botSent: AgentSend = {
+      agentSent: {
+        sender: botSender,
+        chatTitle: 'Orchestrator',
+        projectLabel: 'Orchestrator',
+      },
+      agentSenderProvenance: {
+        ...provenance,
+        sender: botSender,
+        owner: { kind: 'none' as const },
+      },
+      hiddenContext,
+    };
+    const pipelineSender = {
+      kind: 'pipeline' as const,
+      executionId: 'execution-1',
+      pipelineId: 'pipeline-1',
+      stepId: 'ask',
+    };
+    const pipelineSent: AgentSend = {
+      agentSent: {
+        sender: pipelineSender,
+        chatTitle: 'Nightly review',
+        projectLabel: '',
+      },
+      agentSenderProvenance: {
+        ...provenance,
+        sender: pipelineSender,
+        owner: { kind: 'personal' as const },
+      },
+      hiddenContext,
+    };
+    const automationSender = {
+      kind: 'pipeline' as const,
+      automationId: 'automation-1',
+    };
+    const automationSent: AgentSend = {
+      agentSent: {
+        sender: automationSender,
+        chatTitle: 'Morning check-in',
+        projectLabel: '',
+      },
+      agentSenderProvenance: {
+        ...provenance,
+        sender: automationSender,
+        owner: { kind: 'personal' as const },
+      },
+      hiddenContext,
+    };
+    const externalSent: AgentSend = {
+      agentSent: {
+        kind: 'external_agent',
+        connectionId: '123e4567-e89b-42d3-a456-426614174000',
+        clientName: 'Web MCP Agent',
+        verified: true,
+        userId: '123e4567-e89b-42d3-a456-426614174001',
+      },
+    };
+    const codexTerminal = {
+      type: 'codex',
+      event: {
+        type: 'turn.completed',
+        thread_id: 'thread-notice',
+        turn_id: 'turn-notice',
+      },
+    };
+    const claudeTerminal = {
+      type: 'result',
+      is_error: false,
+      result: '',
+      session_id: 'session-notice',
+    };
+
+    async function endEmptyTurn(
+      providerType: 'claude' | 'codex',
+      send: AgentSend,
+      terminal: Record<string, unknown>,
+      recordDiagnostic = jest.fn<void, [SessionDiagnosticRecord]>(),
+    ) {
+      jest
+        .spyOn(senderContext, 'revalidateAgentSenderRequest')
+        .mockResolvedValue(undefined);
+      const target = serviceWithRepository({ recordDiagnostic }).target;
+      await target.command(
+        envelope('create-notice', {
+          type: 'chat.create_tab',
+          tabId: 'notice-chat',
+          title: 'Notice recipient',
+          providerType,
+          model: providerType === 'codex' ? 'gpt-6-astra' : 'claude-opus-4-6',
+        }),
+      );
+      await expect(
+        target.command(
+          envelope('send-notice', {
+            type: 'chat.send_message',
+            chatId: 'notice-chat',
+            userMessageId: 'user-notice',
+            text: 'FYI: the release branch is cut. No reply needed.',
+            ...send,
+          }),
+        ),
+      ).resolves.toMatchObject({ outcome: 'applied' });
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'notice-chat',
+        providerType,
+        turnUserMessageId: 'user-notice',
+        mutationId: 'notice-terminal',
+        data: terminal,
+      });
+      return target;
+    }
+    async function noticeRuntime(target: ChatStateService) {
+      return (await target.getState(SCOPE)).runtimeByChatId['notice-chat'];
+    }
+
+    it.each<[string, 'claude' | 'codex', AgentSend]>([
+      ['a Codex chat sent a project chat notice', 'codex', projectSent],
+      ['a Claude chat sent a project chat notice', 'claude', projectSent],
+      ['a Codex chat sent a Bot notice', 'codex', botSent],
+    ])('completes normally when %s', async (_label, providerType, send) => {
+      const runtime = await noticeRuntime(
+        await endEmptyTurn(
+          providerType,
+          send,
+          providerType === 'codex' ? codexTerminal : claudeTerminal,
+        ),
+      );
+      expect(runtime?.status).toBe('completed');
+      expect(runtime).not.toHaveProperty('error');
+      expect(runtime).not.toHaveProperty('emptyCompletionRecovery');
+    });
+
+    // Support can still count a provider that returned nothing.
+    it('still records the empty end as a suppressed diagnostic', async () => {
+      const recordDiagnostic = jest.fn<void, [SessionDiagnosticRecord]>();
+      const target = await endEmptyTurn(
+        'codex',
+        projectSent,
+        codexTerminal,
+        recordDiagnostic,
+      );
+      expect((await noticeRuntime(target))?.status).toBe('completed');
+      expect(recordDiagnostic).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'empty_turn_completion',
+          chatId: 'notice-chat',
+          emptyCompletionTurnUserMessageId: 'user-notice',
+          emptyCompletionSuppressed: 'background_input',
+        }),
+      );
+    });
+
+    it('keeps a notice turn ended through a duplicate terminal event', async () => {
+      const recordDiagnostic = jest.fn<void, [SessionDiagnosticRecord]>();
+      const target = await endEmptyTurn(
+        'claude',
+        projectSent,
+        claudeTerminal,
+        recordDiagnostic,
+      );
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'notice-chat',
+        providerType: 'claude',
+        turnUserMessageId: 'user-notice',
+        mutationId: 'notice-duplicate-terminal',
+        data: claudeTerminal,
+      });
+      const snapshot = await target.getState(SCOPE);
+      expect(snapshot.runtimeByChatId['notice-chat']).toMatchObject({
+        status: 'completed',
+      });
+      expect(snapshot.runtimeByChatId['notice-chat']).not.toHaveProperty(
+        'error',
+      );
+      expect(
+        snapshot.tabsFile.tabs.find((tab) => tab.id === 'notice-chat')
+          ?.turnEnds?.['user-notice']?.outcome,
+      ).toBe('completed');
+      expect(
+        recordDiagnostic.mock.calls.filter(
+          ([record]) => record.kind === 'empty_turn_completion',
+        ),
+      ).toHaveLength(1);
+    });
+
+    // A reply can follow its turn's terminal event. A person's empty turn
+    // takes it in empty-completion recovery; a notice's silent end must too.
+    it('keeps a reply that arrives after a notice turn ended silently', async () => {
+      const target = await endEmptyTurn('claude', projectSent, claudeTerminal);
+      await expect(
+        target.ingestProviderEvent({
+          ...SCOPE,
+          chatId: 'notice-chat',
+          providerType: 'claude',
+          turnUserMessageId: 'user-notice',
+          mutationId: 'notice-late-assistant',
+          data: {
+            type: 'assistant',
+            canopy_turn_user_message_id: 'user-notice',
+            message: {
+              id: 'late-notice-message',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Noted, thanks.' }],
+            },
+          },
+        }),
+      ).resolves.toBe(true);
+      const snapshot = await target.getState(SCOPE);
+      expect(snapshot.runtimeByChatId['notice-chat']?.status).toBe('completed');
+      expect(
+        JSON.stringify(
+          snapshot.tabsFile.tabs.find((tab) => tab.id === 'notice-chat')
+            ?.messages,
+        ),
+      ).toContain('Noted, thanks.');
+    });
+
+    it.each<[string, Partial<PersistedChatMessage>]>([
+      ['a watcher fired', { watcherFired: { kind: 'Pipeline completion' } }],
+      [
+        'a cloud chat sent it',
+        {
+          userMessageSource: 'agent',
+          agentSent: {
+            sender: {
+              kind: 'cloud_chat',
+              projectId: 'cloud-project',
+              taskId: 'cloud-task',
+              chatId: 'cloud-chat',
+            },
+            chatTitle: 'Cloud coordinator',
+            projectLabel: 'Cloud project',
+          },
+        },
+      ],
+    ])('completes an empty turn normally when %s', async (_label, origin) => {
+      const target = service();
+      await createChat(target);
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'chat-1',
+        turnUserMessageId: 'user-background',
+        mutationId: 'chat-1:user-background:user-prompt',
+        data: {
+          type: 'canopy_user_prompt',
+          original_text: 'The deploy finished.',
+          canopy_turn_user_message_id: 'user-background',
+          canopy_persisted_messages: [
+            {
+              id: 'user-background',
+              role: 'user',
+              timestamp: 1_786_104_000_000,
+              blocks: [{ type: 'text', text: 'The deploy finished.' }],
+              ...origin,
+            },
+          ],
+        },
+      });
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'chat-1',
+        turnUserMessageId: 'user-background',
+        mutationId: 'background-terminal',
+        data: claudeTerminal,
+      });
+      const runtime = (await target.getState(SCOPE)).runtimeByChatId['chat-1'];
+      expect(runtime?.status).toBe('completed');
+      expect(runtime).not.toHaveProperty('emptyCompletionRecovery');
+    });
+
+    // A hook's prompt is a task the person wrote ahead, not a notice.
+    it('still flags an empty turn a hook started', async () => {
+      const target = service();
+      await createChat(target);
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'chat-1',
+        turnUserMessageId: 'user-hook',
+        mutationId: 'chat-1:user-hook:user-prompt',
+        data: {
+          type: 'canopy_user_prompt',
+          original_text: 'Review the opened pull request.',
+          canopy_turn_user_message_id: 'user-hook',
+          canopy_persisted_messages: [
+            {
+              id: 'user-hook',
+              role: 'user',
+              timestamp: 1_786_104_000_000,
+              userMessageSource: 'hook',
+              blocks: [
+                { type: 'text', text: 'Review the opened pull request.' },
+              ],
+            },
+          ],
+        },
+      });
+      await target.ingestProviderEvent({
+        ...SCOPE,
+        chatId: 'chat-1',
+        turnUserMessageId: 'user-hook',
+        mutationId: 'hook-terminal',
+        data: claudeTerminal,
+      });
+      expect(
+        (await target.getState(SCOPE)).runtimeByChatId['chat-1'],
+      ).toMatchObject({
+        status: 'failed',
+        error: { code: 'empty_completion' },
+      });
+    });
+
+    it.each<[string, AgentSend]>([
+      ['a person typed it', {}],
+      ['a workflow step sent it', pipelineSent],
+      ['an automation sent it', automationSent],
+      ['an external MCP agent sent it', externalSent],
+    ])('still flags an empty Codex turn when %s', async (_label, send) => {
+      const runtime = await noticeRuntime(
+        await endEmptyTurn('codex', send, codexTerminal),
+      );
+      expect(runtime).toMatchObject({
+        status: 'failed',
+        error: { code: 'empty_completion' },
+        emptyCompletionRecovery: { turnUserMessageId: 'user-notice' },
+      });
+    });
+
+    it('keeps a provider failure on a notice turn visible', async () => {
+      const runtime = await noticeRuntime(
+        await endEmptyTurn('codex', projectSent, {
+          type: 'codex',
+          event: { type: 'turn.failed', message: 'Upstream stream closed' },
+        }),
+      );
+      expect(runtime).toMatchObject({
+        status: 'failed',
+        error: { code: 'provider_error', message: 'Upstream stream closed' },
+      });
+      expect(runtime).not.toHaveProperty('emptyCompletionRecovery');
+    });
+  });
 
   it('maps SDK turn-limit errors without a result into canonical runtime', async () => {
     const target = service();

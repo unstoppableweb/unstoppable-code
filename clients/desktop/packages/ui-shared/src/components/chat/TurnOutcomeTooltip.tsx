@@ -1,4 +1,4 @@
-import { ControlButton } from '../../primitives/Button';
+import { ListRow, ListRowStatic } from '../../primitives/ListRow';
 import type { JSX } from 'react';
 import type {
   TurnOutcomeCounts,
@@ -91,54 +91,44 @@ function TurnOutcomeTooltipEntry({
 }): JSX.Element {
   const { label } = getToolDisplayInfo(step.toolName, step.input);
   const brandAppName = useChatAppName();
-  // The shared Tooltip's title and description pair, left-aligned for a
-  // list: what the step did, then why it stopped. No glyph or color; the
-  // reason names the outcome, and "Recovered" marks an error a later call
-  // of the same kind got past.
-  const body = (
-    <span className="flex min-w-0 flex-1 flex-col">
-      <span className="flex min-w-0 items-baseline gap-2">
-        <span
-          className={`min-w-0 flex-1 truncate text-2xs font-medium leading-tight ${REPLAY_BLOCK_CLASS}`}
-          data-turn-outcome-step-label=""
-        >
-          {/* Keep the step label stable; the reason below names its outcome. */}
-          <StepTenseProvider value={step.outcome}>{label}</StepTenseProvider>
-        </span>
-        {step.recovered === true && (
-          <span
-            className="flex-shrink-0 text-3xs leading-tight fg-tertiary"
-            data-turn-outcome-step-recovered=""
-          >
-            {TURN_OUTCOME_RECOVERED_LABEL}
-          </span>
-        )}
-      </span>
+  // What the step did, then why it stopped. No glyph or color; the reason
+  // names the outcome, and "Recovered" marks an error a later call of the same
+  // kind got past.
+  const title = (
+    <span
+      className={`text-2xs font-medium ${REPLAY_BLOCK_CLASS}`}
+      data-turn-outcome-step-label=""
+    >
+      {/* Keep the step label stable; the reason below names its outcome. */}
+      <StepTenseProvider value={step.outcome}>{label}</StepTenseProvider>
+    </span>
+  );
+  const slots = {
+    size: 'sm',
+    description: (
       <span
-        className={`mt-0.5 line-clamp-2 break-words text-3xs leading-snug fg-secondary ${REPLAY_BLOCK_CLASS}`}
+        className={`line-clamp-2 whitespace-normal break-words text-3xs leading-snug ${REPLAY_BLOCK_CLASS}`}
         data-turn-outcome-step-reason=""
       >
         {summarizeToolOutcome(step, brandAppName)}
       </span>
-    </span>
-  );
-  const rowClass = 'flex w-full items-start rounded-sm px-1.5 py-1';
-  if (!onSelectStep) {
-    return (
-      <div className={rowClass} data-turn-outcome-step={step.toolUseId}>
-        {body}
-      </div>
-    );
-  }
+    ),
+    trailing:
+      step.recovered === true ? (
+        <span
+          className="text-3xs fg-tertiary"
+          data-turn-outcome-step-recovered=""
+        >
+          {TURN_OUTCOME_RECOVERED_LABEL}
+        </span>
+      ) : undefined,
+    'data-turn-outcome-step': step.toolUseId,
+  } as const;
+  if (!onSelectStep) return <ListRowStatic {...slots}>{title}</ListRowStatic>;
   return (
-    <ControlButton
-      type="button"
-      presentation="turn-outcome-step"
-      data-turn-outcome-step={step.toolUseId}
-      onClick={(): void => onSelectStep(step.toolUseId)}
-    >
-      {body}
-    </ControlButton>
+    <ListRow {...slots} onClick={(): void => onSelectStep(step.toolUseId)}>
+      {title}
+    </ListRow>
   );
 }
 
@@ -194,7 +184,7 @@ export function TurnOutcomeTooltip({
       </ul>
       {more > 0 && (
         <p
-          className="px-1.5 py-1 text-3xs leading-tight fg-tertiary"
+          className="px-2 py-1 text-3xs leading-tight fg-tertiary"
           data-turn-outcome-more={more}
         >
           +{more} more

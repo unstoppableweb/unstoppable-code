@@ -32,6 +32,7 @@ import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
+import { isReadLeaseLost } from './daemon-read-lease';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
@@ -123,9 +124,6 @@ async function onSession<T>(
   }
 }
 
-const DAEMON_LEASE_REQUIRED_MESSAGE =
-  'This operation requires a live client lease on this connection.';
-
 function payloadOf(
   error: unknown,
 ): CanopyOperationError['payload'] | undefined {
@@ -138,16 +136,6 @@ function payloadOf(
 /** A daemon that cannot serve the read. */
 export function readsObservabilityInProcess(error: unknown): boolean {
   return payloadOf(error)?.kind === 'capability_unavailable';
-}
-
-/** A lapsed lease: the same request can be retried. */
-function isLapsedLease(error: unknown): boolean {
-  const payload = payloadOf(error);
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
-    payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
-  );
 }
 
 function sameState(
@@ -214,7 +202,7 @@ async function readObservabilityOnDaemon<T>(
       getElectronDaemonHealth().noteFallback('observability_reads', reason);
       return await unavailable();
     }
-    if (isLapsedLease(error)) return await unavailable();
+    if (isReadLeaseLost(error)) return await unavailable();
     if (readsObservabilityInProcess(error)) return await inProcess();
     // Pool or session at capacity, or the call's own deadline passed first.
     const refusal = payloadOf(error)?.kind;

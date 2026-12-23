@@ -1,5 +1,10 @@
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import type { ModelGatewayCredentialValidation } from '@canopy/desktop-shared/types';
-import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
+import {
+  CANOPY_OUTCOME_UNKNOWN_CODE,
+  type CanopyErrorPayload,
+} from '@canopy/protocol/canopy-core';
 import {
   ModelGatewayCredentialSaveParamsSchema,
   type ModelGatewayCredentialSaveCode,
@@ -11,6 +16,7 @@ import {
   GatewayCredentialOutsideAccountPolicyError,
   GatewayCredentialStorageUnavailableError,
 } from './model-gateway-credential-store';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from './model-gateway-owned-custody';
 
 /*
  * The desktop's map of its gateway key save onto the typed internal outcome
@@ -71,6 +77,16 @@ function saveErrorPayload(
   signal: AbortSignal | undefined,
   writing: boolean,
 ): CanopyErrorPayload {
+  // CAN-10598 (G-2c): a custody save already sent runs on whatever the
+  // caller's signal does, so its outcome-unknown (the key may be stored)
+  // outranks the abort.
+  if (
+    MODEL_GATEWAY_OWNED_CUSTODY &&
+    (error instanceof CanopyOperationError ||
+      error instanceof CanopyClientError) &&
+    error.payload.code === CANOPY_OUTCOME_UNKNOWN_CODE
+  )
+    return error.payload;
   // Any failure after the abort is the cancellation, whichever step noticed
   // it: an account switch also fails the hosted session's authorization and
   // the store's account fences with their own errors. Both stores commit last
@@ -109,6 +125,33 @@ function saveErrorPayload(
       'conflict',
       'The account or its gateway authorization changed during the save.',
     );
+  // CAN-10598 (G-2c): the custody's save answered with its own code; the
+  // ones main has map to main's payload, the rest (notServed, notSeeded,
+  // outcome-unknown, an unreachable daemon) keep the custody's.
+  if (
+    MODEL_GATEWAY_OWNED_CUSTODY &&
+    (error instanceof CanopyOperationError ||
+      error instanceof CanopyClientError)
+  ) {
+    if (
+      error.payload.code ===
+      'core.integration.modelGatewayCredential.writeFailed'
+    )
+      return codedError(
+        'core.integration.modelGatewayCredential.writeFailed',
+        'unavailable',
+        "The gateway key couldn't be saved.",
+      );
+    if (
+      error.payload.code === 'core.integration.modelGatewayCredential.cancelled'
+    )
+      return codedError(
+        'core.integration.modelGatewayCredential.cancelled',
+        'cancelled',
+        'The gateway key save was cancelled.',
+      );
+    return error.payload;
+  }
   if (writing)
     return codedError(
       'core.integration.modelGatewayCredential.writeFailed',

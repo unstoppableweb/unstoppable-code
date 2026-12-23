@@ -1,11 +1,11 @@
-import { ListRowFrame } from '../primitives/ListRow';
+import { ListRow } from '../primitives/ListRow';
 import type { CSSProperties, JSX, ReactNode } from 'react';
 import { CHAT_UNIT_LABEL } from '@canopy/protocol';
 import { SummaryIcon, UnarchiveIcon } from '../icons/AppIcons';
 import { OPERATIONAL_STATUS_COLORS } from '../lib/operational-status-colors';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Dot } from '../primitives/Badge';
-import { ControlButton, Button } from '../primitives/Button';
+import { Button } from '../primitives/Button';
 import {
   MenuItem,
   MenuLabel,
@@ -70,20 +70,17 @@ function ArchivedChatsCardRow({
   const busy = item.restoring === true || item.summarizing === true;
   const restoreLabel = `Restore ${CHAT_UNIT_LABEL.toLowerCase()}`;
   return (
-    // The row is a menu row: 8px corners nested in the card's 12px under its
-    // 4px inset, the menu hover, and the arrow cursor. Opening the transcript
-    // and the two actions are sibling buttons, so no control nests in another.
-    <ListRowFrame
-      layout="archive-menu"
-      data-testid="chat-tab-archive-popover-row"
-      data-archived-chat-id={item.id}
-    >
-      <ControlButton
-        type="button"
-        excludeFromAutocapture
-        onClick={onOpen}
-        presentation="archived-chat-row"
-      >
+    // Opening the transcript and the two actions are sibling buttons, so no
+    // control nests in another. The list scrolls, so the ring sits inside.
+    <ListRow
+      rowProps={{
+        'data-testid': 'chat-tab-archive-popover-row',
+        'data-archived-chat-id': item.id,
+      }}
+      excludeFromAutocapture
+      focusInset
+      onClick={onOpen}
+      icon={
         <span
           aria-hidden="true"
           data-unread={item.unread === true ? 'true' : undefined}
@@ -97,59 +94,64 @@ function ArchivedChatsCardRow({
             <Dot tone={item.unread === true ? 'unread' : 'filter'} />
           )}
         </span>
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className={`${REPLAY_MASK_CLASS} truncate text-xs fg-primary`}>
-            {item.title}
-          </span>
-          {item.meta ? (
-            <span className="truncate text-2xs fg-tertiary">{item.meta}</span>
+      }
+      description={
+        item.meta ? (
+          <span className="text-2xs fg-tertiary">{item.meta}</span>
+        ) : undefined
+      }
+      actionsReveal={false}
+      actions={
+        <>
+          {item.restorable ? (
+            <Tooltip label={restoreLabel}>
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label={restoreLabel}
+                data-testid="archived-chat-restore"
+                aria-disabled={busy || restoreDisabled || undefined}
+                onClick={busy || restoreDisabled ? undefined : onRestore}
+              >
+                {item.restoring === true ? (
+                  <LoadingSpinner />
+                ) : (
+                  <UnarchiveIcon
+                    size={14}
+                    drawnStrokeWidth={CARD_ICON_STROKE_PX}
+                  />
+                )}
+              </Button>
+            </Tooltip>
           ) : null}
-        </span>
-      </ControlButton>
-      <span className="flex shrink-0 items-center">
-        {item.restorable ? (
-          <Tooltip label={restoreLabel}>
-            <Button
-              variant="ghost"
-              size="sm"
-              iconOnly
-              aria-label={restoreLabel}
-              data-testid="archived-chat-restore"
-              aria-disabled={busy || restoreDisabled || undefined}
-              onClick={busy || restoreDisabled ? undefined : onRestore}
-            >
-              {item.restoring === true ? (
-                <LoadingSpinner />
-              ) : (
-                <UnarchiveIcon
-                  size={14}
-                  drawnStrokeWidth={CARD_ICON_STROKE_PX}
-                />
-              )}
-            </Button>
-          </Tooltip>
-        ) : null}
-        {onSummarize ? (
-          <Tooltip label="Summarize">
-            <Button
-              variant="ghost"
-              size="sm"
-              iconOnly
-              aria-label="Summarize"
-              data-testid="archived-chat-summarize"
-              aria-disabled={busy || undefined}
-              onClick={busy ? undefined : onSummarize}
-            >
-              {item.summarizing === true ? (
-                <LoadingSpinner />
-              ) : (
-                <SummaryIcon size={14} drawnStrokeWidth={CARD_ICON_STROKE_PX} />
-              )}
-            </Button>
-          </Tooltip>
-        ) : null}
-      </span>
-    </ListRowFrame>
+          {onSummarize ? (
+            <Tooltip label="Summarize">
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label="Summarize"
+                data-testid="archived-chat-summarize"
+                aria-disabled={busy || undefined}
+                onClick={busy ? undefined : onSummarize}
+              >
+                {item.summarizing === true ? (
+                  <LoadingSpinner />
+                ) : (
+                  <SummaryIcon
+                    size={14}
+                    drawnStrokeWidth={CARD_ICON_STROKE_PX}
+                  />
+                )}
+              </Button>
+            </Tooltip>
+          ) : null}
+        </>
+      }
+    >
+      <span className={`${REPLAY_MASK_CLASS} text-xs`}>{item.title}</span>
+    </ListRow>
   );
 }
 

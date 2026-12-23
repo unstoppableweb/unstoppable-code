@@ -1,4 +1,5 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { serverSecretProtectionSandboxDeniedReadPaths } from '@canopy/core-platform/secret-protection/server';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import path from 'node:path';
 import type { JsonValue } from './generated/serde_json/JsonValue';
@@ -47,6 +48,35 @@ export function agentSecretSandboxDeniedReadPaths(
   return [...new Set(dataRoots.map(agentSecretAmbientEnvDirUnder))];
 }
 
+/**
+ * A daemon host's read denies for its data root: the ambient secrets, and
+ * the server vault key folder on an OS with a key-file backend (CAN-10781).
+ * The key folder deny helps only sandboxed Codex threads. `secureDataRoot`
+ * is the root the daemon's vault key owner uses, which the daemon passes to
+ * every host it launches; it is used as given, never resolved again (a
+ * resolver that trims would name another folder). A host without one (a
+ * cloud runner) has no daemon vault, so it denies no key folder.
+ */
+export function daemonHostSandboxDeniedReadPaths(
+  dataRoot: string,
+  options: {
+    readonly secureDataRoot?: string;
+    readonly platform?: PlatformOperatingSystem;
+  } = {},
+): string[] {
+  const platform = options.platform ?? hostPlatformOperatingSystem();
+  const { secureDataRoot } = options;
+  return [
+    ...agentSecretSandboxDeniedReadPaths([dataRoot], platform),
+    ...(secureDataRoot === undefined
+      ? []
+      : serverSecretProtectionSandboxDeniedReadPaths({
+          os: platform,
+          secureDataRoot: () => secureDataRoot,
+        })),
+  ];
+}
+
 /** The `read-only` sandbox plus the host's read denies. */
 export const CODEX_CONFINED_READ_ONLY_PROFILE = 'canopy_read_only';
 /** The `workspace-write` sandbox plus the host's read denies. */
@@ -56,8 +86,10 @@ export const CODEX_CONFINED_WORKSPACE_PROFILE = 'canopy_workspace';
 // config.
 type ConfinedProfile = {
   readonly extends: string;
-  readonly filesystem: Readonly<Record<string, 'deny'>>;
+  readonly filesystem: Readonly<Record<string, LiteralDeny>>;
 };
+
+type LiteralDeny = { readonly '.': 'deny' };
 
 type ThreadConfig = { [key in string]?: JsonValue };
 
@@ -71,8 +103,13 @@ export function codexConfinedPermissionProfiles(
   deniedPaths: readonly string[] = codexSandboxDeniedReadPaths(),
 ): Record<string, ConfinedProfile> | null {
   if (!deniedPaths.length) return null;
+  // Codex reads a top-level key holding * ? [ or ] as a glob, which can miss
+  // the folder (Linux masks only files it matches at start). The scoped "."
+  // form is always the exact path. No upstream test pins that for an absolute
+  // path, so the bracketed live goldens guard it on a Codex bump.
+  const literalDeny: LiteralDeny = { '.': 'deny' };
   const filesystem = Object.fromEntries(
-    deniedPaths.map((entry) => [entry, 'deny'] as const),
+    deniedPaths.map((entry) => [entry, literalDeny] as const),
   );
   return {
     [CODEX_CONFINED_READ_ONLY_PROFILE]: { extends: ':read-only', filesystem },

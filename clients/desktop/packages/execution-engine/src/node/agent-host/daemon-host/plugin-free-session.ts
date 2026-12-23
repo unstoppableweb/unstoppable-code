@@ -1,5 +1,6 @@
 import { readdirSync, type Dirent } from 'node:fs';
 import * as path from 'node:path';
+import type { Settings } from '@anthropic-ai/claude-agent-sdk';
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { ASK_USER_HTTP_TIMEOUT_MS } from '../../../lib/canopy-injected-tool-surfaces';
@@ -140,6 +141,7 @@ const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
 const ALLOWED_SDK_ENV_KEYS = new Set<string>([
   'APPDATA',
   'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'CLAUDE_CODE_DISABLE_TERMINAL_TITLE',
   'COLORTERM',
   'COMSPEC',
   'DISABLE_TELEMETRY',
@@ -367,6 +369,25 @@ function isolatedSettings(
       useAutoModeDuringPlan,
     }),
   };
+}
+
+/**
+ * The settings of a Claude launch on the background service's own login
+ * (`daemon` custody, CAN-10760), for chat turns and helper calls alike. It
+ * keeps every other restriction, turns workflows and bundled skills off (a
+ * review skill can fork without a tool call), and never invites workflow
+ * orchestration.
+ */
+export function serviceLoginSettings(
+  settings: Settings | string | undefined,
+): Settings {
+  const restricted: Settings = {
+    ...(typeof settings === 'object' && settings),
+    disableBundledSkills: true,
+    disableWorkflows: true,
+  };
+  delete restricted.ultracode;
+  return restricted;
 }
 
 /**

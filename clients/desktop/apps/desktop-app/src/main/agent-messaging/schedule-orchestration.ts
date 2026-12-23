@@ -19,6 +19,8 @@ import {
   AgentChatSendError,
   type AgentChatSendContext,
 } from './send-orchestration';
+import { noteSenderContentShared } from './sender-lineage';
+import { ContentLineageUnavailableError } from '../agent-secrets/content-lineage';
 import {
   buildAgentSenderRequest,
   sendingTurnBotModeOrigins,
@@ -56,6 +58,7 @@ export async function dispatchAgentChatSchedule(
   context: AgentChatScheduleContext,
 ): Promise<{ receipt: ScheduledMessageReceipt; activity: ScheduledActivity }> {
   try {
+    await noteSenderContentShared(context.caller);
     return await scheduleMessage(action, context);
   } catch (error) {
     if (isAgentSenderContextError(error)) {
@@ -74,6 +77,8 @@ export async function dispatchAgentChatSchedule(
           : 'not_found',
         'The target chat is not available.',
       );
+    if (error instanceof ContentLineageUnavailableError)
+      throw new AgentChatSendError('policy_blocked', error.message, error);
     throw error;
   }
 }

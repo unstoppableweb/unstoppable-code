@@ -3,6 +3,7 @@ import {
   ActionMenuItems,
   ActionMenuRowStyle,
   Button,
+  ComposerActionList,
   MenuItemIcon,
   MenuLinkItem,
   MenuSurface,
@@ -13,6 +14,7 @@ import {
   spaceNotificationMenuChoices,
   spaceNotificationMenuStatus,
   type ActionMenuItem,
+  type ComposerActionRow,
   type SpaceNotificationMenuChoice,
   type SpaceNotificationMenuState,
 } from '@canopy/ui-shared/components';
@@ -24,6 +26,7 @@ import {
   FolderIcon,
   FolderPlusIcon,
   LoginIcon,
+  MapIcon,
   MinusIcon,
   PencilIcon,
   PinIcon,
@@ -210,6 +213,83 @@ function LiveNotificationsMenu(): JSX.Element {
   );
 }
 
+const COMPOSER_ROWS: readonly ComposerActionRow[] = [
+  {
+    id: 'files',
+    label: 'Files',
+    description: 'Add files or photos from this computer',
+    icon: <FolderIcon size="sm" />,
+    group: 'Add',
+    onSelect: noop,
+  },
+  {
+    id: 'plan',
+    label: 'Plan',
+    description:
+      'Agree on the steps before anything changes, with a description too long for one line',
+    icon: <MapIcon size="sm" />,
+    group: 'Add',
+    value: 'On',
+    opensMenu: true,
+    onSelect: noop,
+  },
+  {
+    id: 'link',
+    label: 'Copy link',
+    description: 'This chat has no link yet',
+    icon: <CopyIcon size="sm" />,
+    group: 'Add',
+    disabled: true,
+    onSelect: noop,
+  },
+  {
+    id: 'skill',
+    label: 'Release notes',
+    description: 'Turning on',
+    icon: <SettingsIcon size="sm" />,
+    group: 'Skills',
+    busy: true,
+    onSelect: noop,
+  },
+];
+
+const COMPOSER_CHOICE_IDS: readonly string[] = ['Ask first', 'Edit files'];
+
+/** The composer's box corners (20px), which its rows' 16px corners nest in. */
+function ComposerMenu({
+  rows,
+}: {
+  readonly rows: ComposerActionRow[];
+}): JSX.Element {
+  return (
+    <div className="w-full max-w-md">
+      <MenuSurface
+        role="group"
+        aria-label="Composer menu preview"
+        style={{ borderRadius: 'var(--radius-2xl)', paddingBlock: 0 }}
+      >
+        <ComposerActionList rows={rows} dataTestIdPrefix="components-lab" />
+      </MenuSurface>
+    </div>
+  );
+}
+
+function ComposerChoiceMenu(): JSX.Element {
+  const [choice, setChoice] = useState('Ask first');
+  return (
+    <ComposerMenu
+      rows={COMPOSER_CHOICE_IDS.map((id) => ({
+        id,
+        label: id,
+        icon: <PencilIcon size="sm" />,
+        group: 'Permissions',
+        checked: id === choice,
+        onSelect: (): void => setChoice(id),
+      }))}
+    />
+  );
+}
+
 function ButtonMenu(): JSX.Element {
   const anchorRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -314,6 +394,27 @@ export function MenusSheet(): JSX.Element {
                 disabledReason: SPACE_NOTIFICATION_MENU_COPY.signIn,
               }}
             />
+          </SpecimenCell>
+        </SpecimenGrid>
+      </SpecimenPanel>
+      <SpecimenPanel
+        title="Composer menus"
+        hint="The + and / menus: the same row, with corners that match the composer"
+      >
+        <SpecimenGrid min={360}>
+          <SpecimenCell label="Pointer: a value, a disabled row and a busy row">
+            <ComposerMenu rows={[...COMPOSER_ROWS]} />
+          </SpecimenCell>
+          <SpecimenCell label="Keyboard: the arrow keys move the highlight">
+            <ComposerMenu
+              rows={COMPOSER_ROWS.map((row) => ({
+                ...row,
+                selected: row.id === 'plan',
+              }))}
+            />
+          </SpecimenCell>
+          <SpecimenCell label="A choice: the check marks the saved row">
+            <ComposerChoiceMenu />
           </SpecimenCell>
         </SpecimenGrid>
       </SpecimenPanel>

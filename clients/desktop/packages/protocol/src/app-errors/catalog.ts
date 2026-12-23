@@ -670,6 +670,20 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Saved GitHub token locked',
   },
+  // CAN-10730: main refuses a daemon Git request before sending it when its
+  // own environment exceeds the host execution limits. The fix is on the
+  // computer running Git, so the code stays out of the remote display set,
+  // and the copy never names a variable or value.
+  'external.git_environment_too_large': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't run this Git action.",
+      description:
+        "The app's environment variables are too many or too large to pass to Git, so nothing ran. Remove unused ones or shorten long values, then restart the app.",
+    },
+    summary: 'Git environment over the host execution limits',
+  },
   // Provider connection outcomes (CAN-7884). A provider row shows only the
   // title, so each title names the outcome on its own. The provider-neutral
   // codes fit any device-code sign-in; the Copilot ones name its plan,
@@ -816,6 +830,9 @@ const REMOTE_DISPLAY_APP_ERROR_CODES: ReadonlySet<string> =
     'external.worktree_recovery_unreadable',
     'external.removal_not_permitted',
     'external.chat_history_link_outside',
+    // The paired computer's MCP retire; the move flow re-sends it on this
+    // code (CAN-10706), and its copy matches the host's text.
+    'external.mcp_server_retirement_incomplete',
   ]);
 
 /** A paired computer's app error code this computer may show, if it is one. */

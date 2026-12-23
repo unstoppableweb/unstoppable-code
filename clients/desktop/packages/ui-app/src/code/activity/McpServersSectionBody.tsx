@@ -1,6 +1,5 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
 import { type JSX, type ReactNode } from 'react';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
@@ -340,7 +339,7 @@ export function McpServersSectionBody({
                         active={proxyActive}
                         updating={proxyUpdating}
                         ariaLabel={`Use ${brandAppName} proxy for ${server.displayName}`}
-                        bordered={!compact}
+                        revealOnRowHover={compact}
                         heading={toggleHeading}
                         action={toggleAction}
                         logo={proxyLogo}
@@ -491,8 +490,8 @@ interface ProxyToggleProps {
   readonly active: boolean;
   readonly updating: boolean;
   readonly ariaLabel: string;
-  /** Draws the outline; the card's compact rows go without. */
-  readonly bordered: boolean;
+  /** An off toggle in the card's compact rows shows on the row's hover. */
+  readonly revealOnRowHover: boolean;
   readonly heading: string;
   readonly action: string;
   readonly logo: ReactNode;
@@ -503,33 +502,39 @@ function ProxyToggle({
   active,
   updating,
   ariaLabel,
-  bordered,
+  revealOnRowHover,
   heading,
   action,
   logo,
   onToggle,
 }: ProxyToggleProps): JSX.Element {
   return (
-    <Tooltip label={heading} description={action}>
-      <ControlButton
-        onClick={onToggle}
-        disabled={updating}
-        aria-label={ariaLabel}
-        aria-pressed={active}
-        data-testid="mcp-servers-card-proxy-toggle"
-        presentation={
-          bordered
-            ? active
-              ? 'proxy-toggle-panel-on'
-              : 'proxy-toggle-panel-off'
-            : active
-              ? 'proxy-toggle-card-on'
-              : 'proxy-toggle-card-off'
-        }
-      >
-        {logo}
-      </ControlButton>
-    </Tooltip>
+    // The row's hover shows an off toggle; one that is on always shows.
+    <span
+      className={`inline-flex shrink-0 ${
+        revealOnRowHover && !active
+          ? 'opacity-0 focus-within:opacity-100 group-hover/mcp-row:opacity-100 group-focus-within/mcp-row:opacity-100 pointer-coarse:opacity-100'
+          : ''
+      }`}
+    >
+      <Tooltip label={heading} description={action}>
+        <Button
+          variant="ghost"
+          size="sm"
+          iconOnly
+          iconShape="nested"
+          // An update takes a moment; dimming it would read as a flicker.
+          quietWhenDisabled
+          onClick={onToggle}
+          disabled={updating}
+          aria-label={ariaLabel}
+          aria-pressed={active}
+          data-testid="mcp-servers-card-proxy-toggle"
+        >
+          {logo}
+        </Button>
+      </Tooltip>
+    </span>
   );
 }
 

@@ -9,6 +9,10 @@ export {
   resolveClaudeWorkerConfigDir,
   type ResolvedClaudeWorkerConfigDir,
 } from './config-dir';
+export {
+  ClaudeWorkerSignInRefusedError,
+  type ClaudeWorkerSignInWork,
+} from './sign-in';
 export { ClaudeWorkerSpawnConfirmedNoTerminalError } from './spawn-lifecycle';
 export {
   readClaudeTranscriptSummary,

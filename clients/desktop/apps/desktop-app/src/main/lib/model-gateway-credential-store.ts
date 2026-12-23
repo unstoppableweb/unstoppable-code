@@ -1250,6 +1250,35 @@ export async function authorizeModelGatewayCredential(
 }
 
 /**
+ * Each owner's default gateway as `entry` names it: what the legacy claim
+ * stamps on unnamed keys at that gateway's URL.
+ */
+export function legacyClaimDefaults(entry: GatewayOwnerFields | null): {
+  organizationId: string;
+  gatewayId: string;
+  baseUrlFingerprint: string;
+}[] {
+  if (!entry) return [];
+  const organizationIds = new Set<string>([
+    ...(entry.personalOrganizationId ? [entry.personalOrganizationId] : []),
+    ...(entry.organizationModelGatewayConfigs ?? []).map(
+      (config) => config.organizationId,
+    ),
+    ...(entry.enforcedSettings ?? []).map((org) => org.organizationId),
+  ]);
+  return [...organizationIds].flatMap((organizationId) => {
+    const gatewayId = defaultModelGatewayId(entry, organizationId);
+    const baseUrlFingerprint = defaultModelGatewayFingerprint(
+      entry,
+      organizationId,
+    );
+    return gatewayId && baseUrlFingerprint
+      ? [{ organizationId, gatewayId, baseUrlFingerprint }]
+      : [];
+  });
+}
+
+/**
  * Name the default gateway on keys earlier builds saved into the legacy
  * slot, while the account still says which gateway that is. Without it, a
  * later change of default would hand the old default's key to the new one
@@ -1265,19 +1294,11 @@ export async function claimLegacyModelGatewayCredentials(
     string,
     { gatewayId: string; fingerprint: string }
   >();
-  const organizationIds = new Set<string>([
-    ...(entry.personalOrganizationId ? [entry.personalOrganizationId] : []),
-    ...(entry.organizationModelGatewayConfigs ?? []).map(
-      (config) => config.organizationId,
-    ),
-    ...(entry.enforcedSettings ?? []).map((org) => org.organizationId),
-  ]);
-  for (const organizationId of organizationIds) {
-    const gatewayId = defaultModelGatewayId(entry, organizationId);
-    const fingerprint = defaultModelGatewayFingerprint(entry, organizationId);
-    if (gatewayId && fingerprint)
-      defaults.set(organizationId, { gatewayId, fingerprint });
-  }
+  for (const named of legacyClaimDefaults(entry))
+    defaults.set(named.organizationId, {
+      gatewayId: named.gatewayId,
+      fingerprint: named.baseUrlFingerprint,
+    });
   if (defaults.size === 0) return;
   await queueMutation((file) => {
     let changed = false;

@@ -19,11 +19,24 @@ export async function recordChatArchived(
   target: ChatArchiveTarget,
   archivedAt: string,
 ): Promise<void> {
+  await recordChatArchiveHandback(target, archivedAt);
+  getChatSearchService().worktreeChatArchived(
+    target.projectId,
+    target.worktreeId,
+    target.chatId,
+  );
+}
+
+/** Daemon archives already update search in the commit projection. */
+export async function recordChatArchiveHandback(
+  target: ChatArchiveTarget,
+  archivedAt: string,
+): Promise<boolean> {
   // The archive is committed first. A quit before the intent write lands
   // can lose this handback; startup completes every intent recorded after
   // that accepted commit-to-intent window. Never await the sweep itself.
   try {
-    await notifyLedgerSessionEnded({
+    const outcome = await notifyLedgerSessionEnded({
       target: { projectId: target.projectId, worktreeId: target.worktreeId },
       actor: { kind: 'chat', originKey: target.chatId },
       recipient: { kind: 'user' },
@@ -31,14 +44,11 @@ export async function recordChatArchived(
       transitionKey: `chat-archive:${target.projectId}:${target.worktreeId}:${target.chatId}:${archivedAt}`,
       transitionAt: archivedAt,
     });
+    return outcome !== 'failed';
   } catch {
     // Ledger bookkeeping must never fail a committed archive.
+    return false;
   }
-  getChatSearchService().worktreeChatArchived(
-    target.projectId,
-    target.worktreeId,
-    target.chatId,
-  );
 }
 
 /** Ends an archived chat's deferred-tools reload (lifted from chat:archive-tab). */

@@ -88,7 +88,8 @@ export function JobCard({
           <ControlButton
             {...attributes}
             {...listeners}
-            presentation="workflow-job-handle"
+            presentation="workspace-drag-handle"
+            appearance={{ mark: 'grip' }}
             onClick={(e) => e.stopPropagation()}
           >
             <DragHandleIcon size="sm" />

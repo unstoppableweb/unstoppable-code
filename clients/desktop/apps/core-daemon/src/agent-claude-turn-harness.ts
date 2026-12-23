@@ -1,3 +1,11 @@
+import {
+  bindClaudeBotTools,
+  serviceCommandRefusal,
+  DAEMON_REFUSED_DELEGATE_TOOLS,
+  type DaemonBotToolCheck,
+  type DaemonTurnStarterReader,
+  ordinaryTurnStarter,
+} from './agent-claude-bot-tools';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   CanUseTool,
@@ -33,13 +41,18 @@ import { verifiedCwd } from '@canopy/execution-engine/node/agent-host/daemon-hos
 import {
   pluginFreeSession,
   pluginFreeSystemPromptAppend,
+  serviceLoginSettings,
   type PluginFreeCanopyRoute,
 } from '@canopy/execution-engine/node/agent-host/daemon-host/plugin-free-session';
 import type { DaemonAgentHostServeOptions } from '@canopy/execution-engine/node/agent-host/daemon-host/server';
 import {
   WORKER_AGENT_TURN_PAYLOAD_MAX_BYTES,
   type WorkerAgentTurnScope,
+  type WorkerAgentTurnRunParams,
+  type WorkerAgentTurnSteerResult,
+  type CanopyAgentCustodyMode,
 } from '@canopy/protocol/canopy-core';
+import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import type {
   CanopyToolServerRegistration,
@@ -54,6 +67,12 @@ import {
   type ClaudeMcpHttpProxyService,
 } from './agent-claude-host-ports';
 import { isAdmittedClaudeSession } from './agent-claude-turn-admission';
+import type { DaemonChatTurnApprovalPort } from './agent-claude-turn-approval-port';
+import {
+  createDaemonChatTurnApprovalSession,
+  type DaemonApprovalTurn,
+  DAEMON_CHAT_TURN_APPROVAL_PROMPT_MS,
+} from './agent-claude-turn-approvals';
 
 /**
  * The provider each turn's session comes from. Core-plane tests observe its
@@ -70,8 +89,12 @@ export { ClaudeCodeProvider };
  * process; each turn's answers are bound with AsyncLocalStorage, so a member
  * called outside a turn refuses). Every SDK attempt passes the plugin-free
  * isolation last: one toolless, daemon-minted Canopy route, so the worker
- * never holds a route that can write. Approvals are denied and the Bot gate
- * refuses tools, except AskUserQuestion on that route while the turn's
+ * never holds a route that can write. With no approval port, approvals are
+ * denied; with one (CAN-10760 R7a), a tool check is decided by the daemon's
+ * rules and, when it would prompt, by a `core.approval.pending` request any
+ * interface client may answer (expiry denies, the turn continues). Before
+ * that every call passes the Bot gate (agent-claude-bot-tools.ts). The one
+ * exception to both is AskUserQuestion on that route while the turn's
  * question waits are bound (S2b); no attempt skips permissions, and a tool
  * check that fails denies the tool. The turn is accepted on the CLI's first
  * turn message (never a setup frame) and ends on the root `result`, an
@@ -81,8 +104,7 @@ export { ClaudeCodeProvider };
 export const DAEMON_CLAUDE_APPROVAL_UNAVAILABLE =
   'Approvals are not available on the daemon agent host.';
 
-export const DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE =
-  'This Bot chat cannot use tools on the daemon agent host.';
+export { DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE } from './agent-claude-bot-tools';
 
 export const DAEMON_CLAUDE_TOOL_CHECK_FAILED =
   'The tool check did not finish, so the tool was not run.';
@@ -101,6 +123,60 @@ export const DAEMON_CLAUDE_TOOL_CHECK_DEADLINE_MS = 30_000;
 /** The SDK's own hook timeout (seconds), past the deadline: the deny wins. */
 const HOOK_MATCHER_TIMEOUT_S = 60;
 
+/**
+ * The SDK's hook timeout (seconds) when a tool check may wait on a person
+ * for `promptMs`: past the one deadline its requests share and the check
+ * deadline, so the daemon's deny (or the answer) always comes first.
+ */
+export function daemonClaudeHookTimeoutS(promptMs: number | undefined): number {
+  if (promptMs === undefined) return HOOK_MATCHER_TIMEOUT_S;
+  return Math.max(
+    HOOK_MATCHER_TIMEOUT_S,
+    Math.ceil((promptMs + DAEMON_CLAUDE_TOOL_CHECK_DEADLINE_MS) / 1000) + 30,
+  );
+}
+
+/**
+ * Tool use ids whose approval request is open (CAN-10760 R7a), with a count:
+ * the CLI may check one tool use through both seams. While an id is here,
+ * its PreToolUse hook is exempt from the check deadline; the request's own
+ * expiry bounds it instead.
+ */
+const promptsOpen = new Map<string, number>();
+
+/** The hooks waiting on each id, told when its last open request closes. */
+const promptClosed = new Map<string, Set<() => void>>();
+
+function markPromptOpen(toolUseId: string, isOpen: boolean): void {
+  const count = (promptsOpen.get(toolUseId) ?? 0) + (isOpen ? 1 : -1);
+  if (count > 0) {
+    promptsOpen.set(toolUseId, count);
+    return;
+  }
+  promptsOpen.delete(toolUseId);
+  for (const closed of promptClosed.get(toolUseId) ?? []) closed();
+}
+
+/** Calls `closed` each time the id's last open request closes. */
+function watchPromptClosed(
+  toolUseId: string | undefined,
+  closed: () => void,
+): () => void {
+  if (toolUseId === undefined) return () => undefined;
+  const waiting = promptClosed.get(toolUseId) ?? new Set();
+  promptClosed.set(toolUseId, waiting);
+  waiting.add(closed);
+  return () => {
+    waiting.delete(closed);
+    if (waiting.size === 0) promptClosed.delete(toolUseId);
+  };
+}
+
+/** Whether a tool use waits on an open approval request. */
+export function daemonClaudePromptOpen(toolUseId: string | undefined): boolean {
+  return toolUseId !== undefined && promptsOpen.has(toolUseId);
+}
+
 type PreToolUseMatcher = NonNullable<
   NonNullable<QueryOptions['hooks']>['PreToolUse']
 >[number];
@@ -113,18 +189,41 @@ const deniedTool = (): HookJSONOutput => ({
   },
 });
 
+/** The tool use id a hook input names, when it names one. */
+function hookToolUseId(input: unknown): string | undefined {
+  const id: unknown =
+    typeof input === 'object' && input !== null
+      ? Reflect.get(input, 'tool_use_id')
+      : undefined;
+  return typeof id === 'string' ? id : undefined;
+}
+
 /** A PreToolUse hook that denies its tool on a throw, reject, overrun or abort. */
 function failClosedHook(hook: HookCallback, deadlineMs: number): HookCallback {
   return (input, toolUseID, options) =>
     new Promise<HookJSONOutput>((resolve) => {
       if (options.signal.aborted) return resolve(deniedTool());
+      const id = toolUseID ?? hookToolUseId(input);
       const settle = (output: HookJSONOutput): void => {
         clearTimeout(timer);
+        unwatch();
         options.signal.removeEventListener('abort', deny);
         resolve(output);
       };
       const deny = (): void => settle(deniedTool());
-      const timer = setTimeout(deny, deadlineMs);
+      // While the tool waits on a person, the deadline waits too (R7a):
+      // the request's expiry, not this timer, ends that wait.
+      const expire = (): void => {
+        if (daemonClaudePromptOpen(id)) restart();
+        else deny();
+      };
+      const restart = (): void => {
+        clearTimeout(timer);
+        timer = setTimeout(expire, deadlineMs);
+      };
+      let timer = setTimeout(expire, deadlineMs);
+      // The answer came: the hook gets a whole deadline to finish with it.
+      const unwatch = watchPromptClosed(id, restart);
       options.signal.addEventListener('abort', deny, { once: true });
       void Promise.resolve()
         .then(() => hook(input, toolUseID, options))
@@ -159,20 +258,35 @@ function failClosedCanUseTool(canUseTool: CanUseTool): CanUseTool {
  */
 export function failClosedSdkOptions(
   options: QueryOptions,
+  custody: CanopyAgentCustodyMode,
   deadlineMs: number = DAEMON_CLAUDE_TOOL_CHECK_DEADLINE_MS,
   planMode = false,
+  hookTimeoutS: number = HOOK_MATCHER_TIMEOUT_S,
 ): QueryOptions {
   const { hooks, canUseTool } = options;
   const preToolUse = hooks?.PreToolUse;
   const guard = (matcher: PreToolUseMatcher): PreToolUseMatcher => ({
     ...matcher,
-    timeout: HOOK_MATCHER_TIMEOUT_S,
+    timeout: hookTimeoutS,
     // A hook the SDK or the CLI fails blocks the tool too.
     onFailure: 'block',
     hooks: matcher.hooks.map((hook) => failClosedHook(hook, deadlineMs)),
   });
+  // Both isolations have already rebuilt settings. Keep their restrictions,
+  // but never invite workflow orchestration on the service's own login.
+  const restricted: QueryOptions = {};
+  if (custody === 'daemon') {
+    restricted.disallowedTools = [
+      ...new Set([
+        ...(options.disallowedTools ?? []),
+        ...DAEMON_REFUSED_DELEGATE_TOOLS,
+      ]),
+    ];
+    restricted.settings = serviceLoginSettings(options.settings);
+  }
   return {
     ...options,
+    ...restricted,
     permissionMode: planMode ? 'plan' : 'default',
     allowDangerouslySkipPermissions: false,
     promptSuggestions: false,
@@ -296,10 +410,38 @@ export function questionAnswers(
   };
 }
 
+function promptText(params: WorkerAgentTurnRunParams): string {
+  return (
+    params.launch?.prompt.blocks
+      .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+      .join('\n\n') ?? ''
+  );
+}
+
+function commandRefusal(
+  params: WorkerAgentTurnRunParams,
+  custody: CanopyAgentCustodyMode,
+): string | null {
+  return serviceCommandRefusal(promptText(params), custody);
+}
+
+function refusedSteer(
+  text: string,
+  attemptId: string,
+  custody: CanopyAgentCustodyMode,
+): WorkerAgentTurnSteerResult | null {
+  const reason = serviceCommandRefusal(text, custody);
+  if (!reason) return null;
+  const refusal = chatInputRefusal('steering-unavailable');
+  return { kind: 'rejected', attemptId, reason, refusal };
+}
+
 export interface DaemonClaudeTurnHarnessOptions {
   readonly dataDir: string;
   /** The tool namespace the plugin-free isolation accepts. */
   readonly toolsNamespace: string;
+  readonly checkBotTool?: DaemonBotToolCheck;
+  readonly agentCustody: CanopyAgentCustodyMode;
   readonly resolveCwd: (
     scope: WorkerAgentTurnScope,
     cwdRootId: string,
@@ -309,9 +451,28 @@ export interface DaemonClaudeTurnHarnessOptions {
   readonly readPreferences: () => Promise<PreferencesData> | undefined;
   /** Tests only: shorter deadlines than the production ones. */
   readonly deadlines?: { readonly teardownMs: number; readonly waitMs: number };
+  /**
+   * The daemon's approval authority (CAN-10760 R7a). Absent, every approval
+   * is denied, as before; present, rules decide and a tool that would prompt
+   * opens a `core.approval.pending` request.
+   */
+  readonly approvals?: DaemonChatTurnApprovalPort;
+  /**
+   * Who started a turn outside a Bot's project (CAN-10760 R7a). Absent, or
+   * without `approvals`, the Bot gate refuses every tool there.
+   */
+  readonly turnStarter?: DaemonTurnStarterReader;
+  /**
+   * The env of main's turn-scoped lease for a run (CAN-6995 native_auth
+   * option A), read when the turn starts.
+   */
+  readonly routeEnv?: (
+    turnRunId: string,
+  ) => Readonly<Record<string, string>> | undefined;
 }
 
 interface BoundTurn {
+  readonly agentCustody: CanopyAgentCustodyMode;
   readonly host: DaemonClaudeHostTurn;
   /** The daemon's preferences, read when the turn started (fail closed). */
   readonly preferences: PreferencesData;
@@ -324,6 +485,29 @@ interface BoundTurn {
    * turn runs (S2b); a callback that outlives the turn reads none.
    */
   readonly asks: () => string | undefined;
+  /** The turn's approval binding (R7a); absent, approvals are denied. */
+  readonly approvals?: {
+    readonly port: DaemonChatTurnApprovalPort;
+    /** The turn running now; none denies, and its end withdraws requests. */
+    readonly turn: () => DaemonApprovalTurn | undefined;
+    readonly cwd: string;
+  };
+}
+
+/**
+ * INTERIM (CAN-10760 R7a): the approval mode a turn's Claude session runs in.
+ * In Full Access the session allows a tool without its approval session, so
+ * no deny rule, safety deny or prompt would apply. A turn with an approval
+ * port therefore always runs in Ask, at launch and after a live change.
+ * Whether Full Access should skip prompts on daemon turns, as it does in the
+ * desktop app, is an open product decision: this is the one place to undo it.
+ * Plugin-capable sessions run in the same mode, through this function.
+ */
+function sessionApprovalMode<Mode extends string>(
+  mode: Mode,
+  approvals: DaemonChatTurnApprovalPort | undefined,
+): Mode | 'ask' {
+  return approvals ? 'ask' : mode;
 }
 
 /** The one tool a turn with bound question waits may call (S2b I1). */
@@ -416,8 +600,13 @@ function installOnce(
       throw new DaemonClaudeHostPortRefusedError('sdkAttempt.stopped');
     return failClosedSdkOptions(
       turn.isolate(options),
+      turn.agentCustody,
       undefined,
       turn.planMode,
+      daemonClaudeHookTimeoutS(
+        turn.approvals &&
+          (turn.approvals.port.promptMs ?? DAEMON_CHAT_TURN_APPROVAL_PROMPT_MS),
+      ),
     );
   });
   bound = { dataDir, turns };
@@ -428,25 +617,34 @@ type ApprovalSession = ReturnType<
   AgentInterfacePort['broker']['createApprovalSession']
 >;
 
+/** The bound turn's AskUserQuestion on its own route (S2b). */
+function isOwnAsk(
+  turn: BoundTurn | undefined,
+  check: Parameters<ApprovalSession['check']>[0],
+): boolean {
+  const asks = turn?.asks();
+  return (
+    asks !== undefined &&
+    check.kind === 'mcp' &&
+    check.server === asks &&
+    check.tool === ASK_TOOL
+  );
+}
+
 /**
  * Denies every approval but the bound turn's AskUserQuestion on its own
  * route (S2b); any other member refuses.
  */
 const denyAll = narrow<ApprovalSession>('approvalSession', {
-  check: (check) => {
-    const asks = bound?.turns.getStore()?.asks();
-    return Promise.resolve(
-      asks !== undefined &&
-        check.kind === 'mcp' &&
-        check.server === asks &&
-        check.tool === ASK_TOOL
+  check: (check) =>
+    Promise.resolve(
+      isOwnAsk(bound?.turns.getStore(), check)
         ? { decision: 'allow' as const }
         : {
             decision: 'deny' as const,
             message: DAEMON_CLAUDE_APPROVAL_UNAVAILABLE,
           },
-    );
-  },
+    ),
   setMode: () => undefined,
   reevaluatePendingApprovals: () => Promise.resolve(),
   invalidatePending: () => undefined,
@@ -521,11 +719,70 @@ function tornDownBy(
   });
 }
 
+/**
+ * The session's approvals: the daemon's approval service for a turn bound
+ * with an approval port (R7a), else `denyAll`. The session's own ids are
+ * read, but its mode never widens a daemon decision.
+ */
+function approvalSessionFor(input: Record<string, unknown>): ApprovalSession {
+  const turn = bound?.turns.getStore();
+  const approvals = turn?.approvals;
+  const { projectId, worktreeId, chatId } = input;
+  if (
+    !turn ||
+    !approvals ||
+    typeof projectId !== 'string' ||
+    typeof worktreeId !== 'string' ||
+    typeof chatId !== 'string'
+  )
+    return denyAll;
+  const session = createDaemonChatTurnApprovalSession({
+    port: approvals.port,
+    turn: approvals.turn,
+    projectId,
+    worktreeId,
+    chatId,
+    workspaceRoot: approvals.cwd,
+    // The daemon seeds no session rules: a grant made here stays here.
+    sessionRules: [],
+    selfAnswered: (check) => isOwnAsk(turn, check),
+    promptOpen: markPromptOpen,
+  });
+  return narrow<ApprovalSession>('approvalSession', {
+    check: (check, display) => session.check(check, display),
+    setMode: () => undefined,
+    reevaluatePendingApprovals: () => Promise.resolve(),
+    invalidatePending: () => session.invalidatePending(),
+    fileWriteNarrowingInFlight: () => false,
+    dispose: () => session.dispose(),
+  });
+}
+
 const interfacePort = narrow<AgentInterfacePort>('interfacePort', {
   broker: narrow<AgentInterfacePort['broker']>('broker', {
-    createApprovalSession: () => denyAll,
+    createApprovalSession: approvalSessionFor,
   }),
 });
+
+/**
+ * A daemon turn's Claude session. The clamp sits on the session itself, so a
+ * live mode change stays inside it whoever makes it (CAN-10760 R7a).
+ */
+function createTurnSession(
+  sessionOptions: AgentSessionOptions,
+  onEvent: (data: unknown) => void,
+  approvals: DaemonChatTurnApprovalPort | undefined,
+): ReturnType<AgentProvider['createSession']> {
+  const session = new ClaudeCodeProvider().createSession(
+    sessionOptions,
+    onEvent,
+    interfacePort,
+  );
+  const change = session.setApprovalMode.bind(session);
+  session.setApprovalMode = (mode): Promise<void> =>
+    change(sessionApprovalMode(mode, approvals));
+  return session;
+}
 
 /**
  * SDK messages the CLI sends only once it took the prompt, each with its
@@ -584,6 +841,8 @@ export function createDaemonClaudeTurnHarness(
      * clock starts only after this, so a slow teardown never spends it.
      */
     async prepare(params, signal) {
+      const refusal = commandRefusal(params, options.agentCustody);
+      if (refusal) return refusal;
       if (harnessStopped()) return DAEMON_CLAUDE_HOST_STOPPED;
       const { turnRunId } = params;
       const chatKey = JSON.stringify(params.scope);
@@ -700,27 +959,40 @@ export function createDaemonClaudeTurnHarness(
           waits && !signal.aborted && !ended.signal.aborted
             ? route.serverName
             : undefined;
+        const routeEnv = options.routeEnv?.(params.turnRunId);
+        const running = AbortSignal.any([signal, ended.signal]);
+        const approvalTurn = { turnRunId: params.turnRunId, signal: running };
         const turn: BoundTurn = {
+          agentCustody: options.agentCustody,
           route,
           // No composer shows a prompt suggestion here: none is asked for.
           preferences: { ...read, promptSuggestionsEnabled: false },
           host: {
-            // What the gate proved; memory off and the Bot gate on are
-            // cautious defaults (the launch says neither).
+            // The launch has not admitted local memory.
             routing: claudeRouting,
             owner: { kind: 'personal' },
             nativeAuthenticated: true,
             modelPermitted: true,
             localMemoryEnabled: false,
-            botModeToolRefusal: (_chat, toolName) => {
-              const server = asks();
-              return Promise.resolve(
-                server !== undefined &&
-                  toolName === `mcp__${server}__${ASK_TOOL}`
-                  ? null
-                  : DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
-              );
-            },
+            ...(routeEnv && { routeEnv }),
+            botModeToolRefusal: bindClaudeBotTools(
+              params.scope,
+              options.checkBotTool,
+              running,
+              () => !harnessStopped(),
+              () => {
+                const server = asks();
+                return server === undefined
+                  ? undefined
+                  : `mcp__${server}__${ASK_TOOL}`;
+              },
+              ordinaryTurnStarter(
+                options,
+                params.scope,
+                launch.prompt.messageId,
+              ),
+              options.agentCustody,
+            ),
           },
           // Every field the isolation owns is taken from it.
           isolate: (sdk) => ({
@@ -729,6 +1001,13 @@ export function createDaemonClaudeTurnHarness(
           }),
           planMode: launch.mode.planMode === true,
           asks,
+          ...(options.approvals && {
+            approvals: {
+              port: options.approvals,
+              turn: () => (running.aborted ? undefined : approvalTurn),
+              cwd,
+            },
+          }),
         };
         // The launch's session, as main's stored-session send sets it.
         const { providerSessionId, fork } = launch.session;
@@ -748,7 +1027,10 @@ export function createDaemonClaudeTurnHarness(
           providerType: 'claude',
           executionHarness: 'claude',
           assistantMode: 'default',
-          approvalMode: launch.approval.mode,
+          approvalMode: sessionApprovalMode(
+            launch.approval.mode,
+            options.approvals,
+          ),
           planMode: turn.planMode,
           ...(providerSessionId !== null && {
             sdkSessionId: providerSessionId,
@@ -784,9 +1066,15 @@ export function createDaemonClaudeTurnHarness(
         // The live session's steering (CAN-9909 S1); the host offers a steer
         // only once a `steering` frame said the session takes one.
         bindSteering?.({
+          setApprovalMode: async (mode) => {
+            if (!agent || signal.aborted) throw new Error('No live session.');
+            await agent.setApprovalMode(mode);
+          },
           // Claude names no turn, so a steer naming one is refused.
           target: () => agent?.getSteeringTarget?.(),
           steer: ({ text, attemptId, userMessageId, target }) => {
+            const refusal = refusedSteer(text, attemptId, options.agentCustody);
+            if (refusal) return Promise.resolve(refusal);
             const submit = agent?.submitSteeringInput?.bind(agent);
             if (!submit) return Promise.reject(new Error('No session.'));
             return submit(text, attemptId, userMessageId, target);
@@ -795,9 +1083,7 @@ export function createDaemonClaudeTurnHarness(
             agent?.withdrawSteeringInput?.(attemptId) ??
             Promise.resolve({ kind: 'unsupported', attemptId }),
         });
-        const text = launch.prompt.blocks
-          .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-          .join('\n\n');
+        const text = promptText(params);
         try {
           return await turns.run(turn, () =>
             runInAgentWorker(
@@ -854,10 +1140,10 @@ export function createDaemonClaudeTurnHarness(
                   };
                   // The last check before a CLI starts: none after a stop.
                   if (harnessStopped()) return settle('failed');
-                  const created = new ClaudeCodeProvider().createSession(
+                  const created = createTurnSession(
                     sessionOptions,
                     onEvent,
-                    interfacePort,
+                    options.approvals,
                   );
                   agent = created;
                   const cancelSession = (): void => {
@@ -910,22 +1196,20 @@ export type DaemonClaudeBoundSession = BoundTurn;
  */
 export const daemonClaudeHarnessShared = Object.freeze({
   installOnce,
+  commandRefusal,
+  refusedSteer,
+  promptText,
   harnessStopped,
   tornDownBy,
   untilAborted,
   chatSlots,
-  createSession: (
-    sessionOptions: AgentSessionOptions,
-    onEvent: (data: unknown) => void,
-  ): ReturnType<AgentProvider['createSession']> =>
-    new ClaudeCodeProvider().createSession(
-      sessionOptions,
-      onEvent,
-      interfacePort,
-    ),
+  createSession: createTurnSession,
   field,
   fits,
   terminalPayload,
   CLI_MESSAGE_TYPES,
   ASK_TOOL,
+  sessionApprovalMode,
+  /** Marks a tool use's approval request open or settled (R7a deadline). */
+  markPromptOpen,
 });

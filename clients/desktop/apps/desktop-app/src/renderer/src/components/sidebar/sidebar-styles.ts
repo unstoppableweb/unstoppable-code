@@ -11,13 +11,9 @@ export {
   SIDEBAR_NAV_ICON_CLASSNAME,
 } from '@canopy/ui-shared/components';
 
-import {
-  SIDEBAR_LIST_ICON_CLASSNAME as LIST_ICON,
-  SIDEBAR_LIST_ITEM_CLASSNAME as LIST_ITEM,
-} from '@canopy/ui-shared/components';
+import { SIDEBAR_LIST_ITEM_CLASSNAME as LIST_ITEM } from '@canopy/ui-shared/components';
 
 export const SIDEBAR_FOOTER_ITEM_CLASSNAME = `${LIST_ITEM} fg-secondary`;
-export const SIDEBAR_FOOTER_ICON_CLASSNAME = `${LIST_ICON} fg-quaternary`;
 
 export const APP_STATUS_ITEM_CLASSNAME =
   'focus-ring group flex h-7 min-w-0 items-center justify-start gap-1.5 whitespace-nowrap rounded-md text-left text-2xs font-normal';

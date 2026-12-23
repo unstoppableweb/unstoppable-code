@@ -20,7 +20,11 @@ import {
   type CursorConfigSet,
 } from '@canopy/execution-engine/lib/cursor-thinking';
 import { AcpClientError, connectAcp, type AcpClient } from '../acp';
-import { isTransientAcpFailure } from './acp-failure';
+import {
+  CURSOR_LOGIN_EXPIRED_MESSAGE,
+  isCursorLoginRefusal,
+  isTransientAcpFailure,
+} from './acp-failure';
 import {
   CursorEventProjection,
   CursorProjectionLimitError,
@@ -280,6 +284,11 @@ export interface CursorTurnHost {
   clientName: string;
   /** Called immediately before sending the single follow-up prompt. */
   onContinuation?(): void;
+  /**
+   * Called immediately before the turn authenticates over ACP: the moment
+   * its sign-in evidence, including a refusal, is gathered.
+   */
+  onAuthenticate?(): void;
   /** Interactive chats accept the pinned provider's native diagnostic reports. */
   allowsNativeLintPaths?(paths: readonly string[]): Promise<boolean>;
   /** Host-only; the driver never branches on it — hosts apply plan mode in authorizeNative/authorizeMcp and beforePrompt. */
@@ -431,6 +440,12 @@ export interface CursorTurnResult {
   readonly runtimeCause?: unknown;
   /** The account change Cursor asked for when it refused the turn. */
   actionRequired?: CursorTerminalAction;
+  /**
+   * The agent refused ACP `authenticate`: verified evidence that the stored
+   * login no longer works. Unlike `actionRequired`, which assistant text can
+   * also produce, only this may revoke state shared by every chat.
+   */
+  loginRefused?: true;
   /** True when `inheritedContext` was sent and the turn ended normally. */
   inheritedContextDelivered: boolean;
   /** Proposal source after recovery, separate from the full transcript. */
@@ -1332,8 +1347,10 @@ export async function runCursorTurn(
       client
         .getInitialization()
         .authMethods?.some((method) => method.id === 'cursor_login')
-    )
+    ) {
+      host.onAuthenticate?.();
       await client.authenticate({ methodId: 'cursor_login' }, abort.signal);
+    }
     const capabilities =
       client.getInitialization().agentCapabilities?.mcpCapabilities;
     const mcp = await host.prepareMcp(capabilities, gates);
@@ -1674,6 +1691,19 @@ export async function runCursorTurn(
     // `childFailure` marks the one that is a genuine infrastructure error
     // rather than a user's stop.
     const cancelled = abort.signal.aborted && childFailure === undefined;
+    // An expired login is the person's to fix in Settings, not a failed reply
+    // to retry; the agent's text only names a browser it could not open.
+    if (!cancelled && childFailure === undefined && isCursorLoginRefusal(error))
+      return await result({
+        sessionId,
+        isError: true,
+        cancelled: false,
+        message: CURSOR_LOGIN_EXPIRED_MESSAGE,
+        actionRequired: 'login',
+        loginRefused: true,
+        contextLost,
+        inheritedContextDelivered,
+      });
     const failureMessage =
       childFailure?.message ??
       (error instanceof Error ? error.message : 'Cursor chat failed.');

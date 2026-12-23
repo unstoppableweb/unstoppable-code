@@ -1,5 +1,8 @@
 import {
+  createContext,
   memo,
+  useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -10,6 +13,14 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { createPortal } from 'react-dom';
+import { AppErrorBoundary } from '@canopy/ui-app';
+import {
+  PanelHostContext,
+  type PanelHostState,
+  PanelWorktreeContext,
+} from '@canopy/ui-app/panel-contexts';
+import { panelErrorBoundaryHost } from '@/lib/desktop-error-boundary-host';
 import {
   MenuSurface,
   OverlayScrollArea,
@@ -93,7 +104,6 @@ export function ActivityCardToggle({
           surface, primary ink), like the Side Panel toggle beside it while
           its panel shows. */}
       <TitlebarIconButton
-        holdHoverWhenExpanded
         data-testid="worktree-activity-card-toggle"
         icon={BulletListIcon}
         onClick={(): void => setCardShown(!open)}
@@ -130,11 +140,83 @@ interface ActivityCardFit {
   readonly chatInsetPx: number;
 }
 
-interface ActivityCardProps {
+type AttachCard = (slot: HTMLDivElement | null) => void;
+
+const ActivityCardSlot = createContext<AttachCard | null>(null);
+
+/**
+ * A tab owns the position of Activity, but the worktree owns its content.
+ * As in PanelContentRoot, move one portal container between visible tabs.
+ * Changing the portal target itself would restart the section subscriptions
+ * and briefly replace the chosen app and cost with loading states.
+ */
+export function ActivityCardRoot({
+  children,
+  ...props
+}: ActivityCardContentProps & { readonly children: ReactNode }): JSX.Element {
+  const [container] = useState(() => {
+    const node = document.createElement('div');
+    node.className = 'contents';
+    return node;
+  });
+  const [mounted, setMounted] = useState(false);
+  const attach = useCallback(
+    (slot: HTMLDivElement | null) => {
+      if (slot) slot.appendChild(container);
+      else container.remove();
+      // React detaches the old ref and attaches the new one in one commit.
+      // With no visible chat left, release the card and its subscriptions.
+      setMounted(slot !== null);
+    },
+    [container],
+  );
+
+  return (
+    <ActivityCardSlot.Provider value={attach}>
+      {children}
+      {mounted && createPortal(<ActivityCardContent {...props} />, container)}
+    </ActivityCardSlot.Provider>
+  );
+}
+
+interface ActivityCardContentProps {
   readonly projectId: string;
   readonly worktreeId: string;
-  readonly placement: ActivityCardPlacement;
+  readonly hostState: PanelHostState;
 }
+
+const ActivityCardContent = memo(function ActivityCardContent({
+  projectId,
+  worktreeId,
+  hostState,
+}: ActivityCardContentProps): JSX.Element {
+  const selection = useMemo(
+    () => ({ projectId, worktreeId }),
+    [projectId, worktreeId],
+  );
+  const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
+  return (
+    <PanelHostContext.Provider value={hostState}>
+      <PanelWorktreeContext.Provider value={selection}>
+        <AppErrorBoundary
+          layout="inline"
+          message="Couldn't show this panel."
+          host={panelErrorBoundaryHost}
+          context={{ panelKind: 'activity-card' }}
+          resetKey={worktreeKey}
+        >
+          <OverlayScrollArea className="pointer-events-auto min-h-0 min-w-0 flex-1">
+            <SharedActivityPanelAdapter
+              key={worktreeKey}
+              worktreeSelection={selection}
+              layout="card"
+            />
+          </OverlayScrollArea>
+        </AppErrorBoundary>
+      </PanelWorktreeContext.Provider>
+    </PanelHostContext.Provider>
+  );
+});
 
 /**
  * The Activity card itself: the shared ActivityPanel in its `card` layout, so
@@ -153,23 +235,11 @@ interface ActivityCardProps {
  * between the two as the window resizes.
  */
 const ActivityCard = memo(function ActivityCard({
-  projectId,
-  worktreeId,
   placement,
-}: ActivityCardProps): JSX.Element {
-  const selection = useMemo(
-    () => ({ projectId, worktreeId }),
-    [projectId, worktreeId],
-  );
-  const content = (
-    <OverlayScrollArea className="pointer-events-auto min-h-0 min-w-0 flex-1">
-      <SharedActivityPanelAdapter
-        key={`${projectId}/${worktreeId}`}
-        worktreeSelection={selection}
-        layout="card"
-      />
-    </OverlayScrollArea>
-  );
+}: {
+  readonly placement: ActivityCardPlacement;
+}): JSX.Element {
+  const attach = useContext(ActivityCardSlot);
   // One element tree for both placements, so switching only restyles it: a
   // different root element would remount the Activity panel and reload its
   // sections (the MCP server count flickered back from zero). The floating
@@ -200,7 +270,7 @@ const ActivityCard = memo(function ActivityCard({
           />
         ) : null}
         {/* 4px in, as the menu surface pads its rows. */}
-        <div className="relative flex min-h-0 flex-col p-1">{content}</div>
+        <div ref={attach} className="relative flex min-h-0 flex-col p-1" />
       </section>
     </div>
   );
@@ -422,11 +492,7 @@ export function ActivityCardChatLayout({
           data-testid="activity-card-host"
           className={visible ? 'contents' : 'hidden'}
         >
-          <ActivityCard
-            projectId={selectedWorktree.projectId}
-            worktreeId={selectedWorktree.worktreeId}
-            placement={placement}
-          />
+          <ActivityCard placement={placement} />
         </div>
       ) : null}
     </div>

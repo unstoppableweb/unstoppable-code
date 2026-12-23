@@ -29,4 +29,4 @@ export {
   TEMPLATE_HOLD_ACTION_MESSAGE,
   TEMPLATE_HOLD_RUN_MESSAGE,
   TEMPLATE_HOLD_TURN_ON_MESSAGE,
-} from '@canopy/core-runtime/node/bots';
+} from '@canopy/core-runtime/node/bots/share/review-hold';

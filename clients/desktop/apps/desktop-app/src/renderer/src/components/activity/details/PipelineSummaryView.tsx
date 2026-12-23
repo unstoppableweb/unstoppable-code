@@ -63,23 +63,25 @@ function AdaptiveAdvisor({
   const headerHealth = advisorSnapshot?.latestReport?.health?.status;
 
   return (
-    <Surface variant="sunken" corner="8" data-testid="pipeline-summary-advisor">
-      <div className="flex items-center gap-2 px-4 py-2.5">
+    <Surface
+      variant="sunken"
+      corner="12"
+      data-testid="pipeline-summary-advisor"
+    >
+      <div className="flex items-center">
         <ControlButton
           type="button"
           onClick={(): void => setExpanded((v) => !v)}
           aria-expanded={expanded}
           data-testid="pipeline-summary-advisor-toggle"
-          presentation="workflow-advisor-toggle"
+          presentation="disclosure-box"
         >
           <AgentAssistantIcon
             size="sm"
             className="shrink-0 fg-info"
             aria-hidden="true"
           />
-          <span className="text-s font-medium fg-primary">
-            Workflow Advisor
-          </span>
+          <span>Workflow Advisor</span>
           {headerHealth ? (
             <Badge tone={advisorHealthBadgeTone(headerHealth)}>
               {headerHealth}
@@ -88,12 +90,14 @@ function AdaptiveAdvisor({
           <span className="flex-1" />
           <ChevronIcon open={expanded} />
         </ControlButton>
-        <AdvisorHeaderAction
-          snapshot={advisorSnapshot}
-          pipelineStatus={state.status}
-          running={advisorRunning}
-          onRun={onRunAdvisor}
-        />
+        <span className="flex shrink-0 pr-4 empty:hidden">
+          <AdvisorHeaderAction
+            snapshot={advisorSnapshot}
+            pipelineStatus={state.status}
+            running={advisorRunning}
+            onRun={onRunAdvisor}
+          />
+        </span>
       </div>
       {expanded ? (
         <Surface variant="section" boundary="top">

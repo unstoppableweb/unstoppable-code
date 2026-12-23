@@ -1,32 +1,28 @@
 /**
  * The Orchestrator as a page in the main window, in the same layout as a
- * cowork chat: the main sidebar stays, this page draws the cowork top bar
- * (`CoworkTopBar` in its custom-slot mode), and below it a slot where the
- * main process places the Orchestrator's own page (its `WebContentsView`,
- * docked; see `main/app-advisor/advisor-host.ts`). That page keeps the
- * single writer for Orchestrator chats and draws the panel grid: tabs, Side
- * Panel and composer.
+ * worktree chat. The main sidebar stays, and the main process places the
+ * Orchestrator's own page in the dock slot (its WebContentsView,
+ * docked; see main/app-advisor/advisor-host.ts). The page owns the chats,
+ * tab strip and workspace controls.
  *
  * The slot reports its rectangle on every layout change. A native view
  * paints over this page, so while a menu, dialog or palette of this window
  * covers the slot, the slot asks for a still frame of the Orchestrator page,
  * shows it, and hides the live page until the overlay closes.
  */
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { createPortal } from 'react-dom';
+import { useSidebarStore } from '@/stores/sidebarStore';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import {
-  POSTHOG_REPLAY_BLOCK_CLASS,
-  POSTHOG_REPLAY_MASK_CLASS,
-} from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   useEffect,
   useId,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
 import type { AppAdvisorDockRect } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
@@ -38,34 +34,12 @@ import {
   findActiveCustomBot,
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
-import {
-  BotConversationsButton,
-  BotNewChatButton,
-  BotOpeningRegion,
-  botConversationsCount,
-} from '@canopy/ui-app/bots';
-import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
-import {
-  OrchestratorName,
-  useOrchestratorName,
-} from '@canopy/ui-app/orchestrator/OrchestratorName';
+import { BotOpeningRegion } from '@canopy/ui-app/bots';
+import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
-import {
-  BotGlyph,
-  Heading,
-  TitlebarIconButton,
-} from '@canopy/ui-shared/components';
-import {
-  AppAdvisorIcon,
-  ArchiveBoxIcon,
-  SearchIcon,
-  SettingsIcon,
-  ShareIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
-import { CoworkTopBar } from '@/components/panels/CoworkTopBar';
+import { TitlebarIconButton } from '@canopy/ui-shared/components';
+import { SearchIcon, ShareIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
-import { OpenDropdown } from '@/components/worktree/OpenDropdown';
-import { APP_ADVISOR_DOCK_EDGE_ROOM_PX } from '@/lib/appAdvisorDockEdgeRoom';
 import { liftsOverNativePages } from '@/components/overlay-layer/overlayLayerLift';
 import {
   ABOVE_BROWSER_NATIVE_PAGE_ATTRIBUTE,
@@ -78,36 +52,28 @@ import {
   usePrimaryPresentationBot,
   useShownCustomBot,
 } from '@/components/bots/useBotWorkspace';
-import {
-  BOT_CONVERSATIONS_TEST_ID,
-  DesktopBotConversationsPanel,
-  startBotNewChat,
-  useBotConversationsModel,
-  type BotConversationsModel,
-} from '@/components/bots/DesktopBotConversations';
-import { DesktopBotModeControl } from '@/components/bots/DesktopBotModeControl';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
 import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
 import {
-  setBotConversationsOpen,
-  useBotConversationsStore,
-} from '@/stores/botConversationsStore';
+  closeBotWorkPanel,
+  openBotWorkPanel,
+  takeBotWorkPanelRequest,
+  useBotWorkPanelStore,
+} from '@/stores/botWorkPanelStore';
+import {
+  DesktopBotWorkPanel,
+  noteBotWorkPanelOpenedFromHeader,
+  useDesktopBotWorkEnabled,
+} from '@/components/bots/DesktopBotWork';
+import {
+  BotWorkTrigger,
+  botWorkNeedsYou,
+  useBotWorkRecord,
+} from '@canopy/ui-app/bots/work';
+import { useOptionalCanopyClient } from '@canopy/app-state';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
-import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
-
-/** The Orchestrator's active Work Entry, as its page last reported it. */
-function useActiveWorkEntryId(): string | null {
-  return useCurrentUiStateStore((s) => {
-    const slice = s.slices['appAdvisor.window'];
-    if (typeof slice !== 'object' || slice === null || Array.isArray(slice)) {
-      return null;
-    }
-    const id = slice.activeWorkEntryId;
-    return typeof id === 'string' ? id : null;
-  });
-}
 
 function sameRect(
   a: AppAdvisorDockRect | null,
@@ -125,219 +91,95 @@ function sameRect(
 }
 
 /**
- * The custom Bot the top bar names: the opening Bot while one opens (null for
- * the Orchestrator), else the shown one. An opening Bot the Bots list does
- * not have yet keeps the shown Bot's title.
+ * The Bot the page shows, for its Work panel: the shown custom Bot, or the
+ * Orchestrator while it has a Primary chat, which it does only with Bots on
+ * (BOTS-20). Null otherwise.
  */
-function useOpeningTitleBot(shown: BotRecord | null): BotRecord | null {
-  const openingBotId = useBotOpeningStore((s) => s.openingBotId);
-  const snapshot = useSharedBotsSnapshot();
-  if (openingBotId === null) return shown;
-  if (openingBotId === APP_ADVISOR_BOT_ID) return null;
-  return findActiveCustomBot(snapshot, openingBotId) ?? shown;
-}
-
-/**
- * The Bot whose conversations the page can list (CAN-10248): the shown custom
- * Bot, or the Orchestrator while it has a Primary chat, which it does only
- * with Bots on (BOTS-20). Null otherwise, and the page keeps its old header.
- */
-function useConversationsBot(): BotRecord | null {
+function usePageBot(): BotRecord | null {
   const customBot = useShownCustomBot();
   const orchestrator = usePrimaryPresentationBot(APP_ADVISOR_PROJECT_ID);
   return customBot ?? orchestrator;
 }
 
-/** The Bot page's Conversations and New chat (CAN-10248). */
-function BotConversationsNav({
-  bot,
-  model,
+/**
+ * The Work action stays with the selected Bot in the main window.
+ */
+function BotWorkHeaderTrigger({
+  botId,
   panelId,
+  children,
 }: {
-  bot: BotRecord;
-  model: BotConversationsModel;
+  botId: string | null;
   panelId: string;
-}): JSX.Element {
-  const open = useBotConversationsStore((s) => s.open);
-  const count = useMemo(
-    () => botConversationsCount(model.conversations, model.shownKey),
-    [model],
+  children: ReactNode;
+}): JSX.Element | null {
+  const enabled = useDesktopBotWorkEnabled();
+  const client = useOptionalCanopyClient();
+  const bots = client?.capabilities.bots === true ? client.bots : undefined;
+  const open = useBotWorkPanelStore((s) => s.open);
+  const { state } = useBotWorkRecord(
+    enabled && botId !== null ? bots : undefined,
+    botId ?? '',
   );
+  if (!enabled || botId === null || bots?.botWork === undefined) return null;
   return (
-    <div className="electron-no-drag flex shrink-0 items-center gap-1">
-      <BotConversationsButton
+    <span className="electron-no-drag flex min-w-0 items-center">
+      <BotWorkTrigger
         open={open}
-        onToggle={(): void => setBotConversationsOpen(!open)}
-        count={count}
-        panelId={panelId}
-        testId="app-advisor-dock-conversations"
-      />
-      <BotNewChatButton
-        onNewChat={(): void => {
-          setBotConversationsOpen(false);
-          startBotNewChat(bot.botId);
+        needsYou={state.status === 'ready' && botWorkNeedsYou(state.items)}
+        onToggle={(): void => {
+          if (open) closeBotWorkPanel();
+          else {
+            openBotWorkPanel();
+            noteBotWorkPanelOpenedFromHeader(botId);
+          }
         }}
-        testId="app-advisor-dock-new-chat"
-      />
-    </div>
+        panelId={panelId}
+        testId="app-advisor-dock-work"
+      >
+        {children}
+      </BotWorkTrigger>
+    </span>
   );
 }
 
-function AppAdvisorDockTopBar({
-  conversationsBot,
-  conversations,
-  conversationsPanelId,
+function BotPageActions({
+  bot,
+  panelId,
 }: {
-  conversationsBot: BotRecord | null;
-  conversations: BotConversationsModel;
-  conversationsPanelId: string;
+  bot: BotRecord | null;
+  panelId: string;
 }): JSX.Element {
-  const openDocked = useAppAdvisorStore((s) => s.openDocked);
-  const activeWorkEntryId = useActiveWorkEntryId();
-  const openCommandPalette = useNavigationStore((s) => s.openCommandPalette);
-  // A custom Bot shows its own glyph and name, and its controls act on its
-  // own project (BOTS-09, 02-product-and-ux.md › Bot workspace).
   const customBot = useShownCustomBot();
-  // While a Bot row's click opens a Bot, the title names that Bot rather
-  // than the one shown before it (CAN-8917); the controls act on the shown
-  // Bot until the opening one shows.
-  const titleBot = useOpeningTitleBot(customBot);
-  const orchestratorName = useOrchestratorName();
-  const shownProjectId =
-    customBot === null
-      ? APP_ADVISOR_PROJECT_ID
-      : projectIdForBotId(customBot.botId);
-  // The Orchestrator is the default Bot: with Bots on, Search history reads
-  // its own chats (CAN-7402).
+  const openCommandPalette = useNavigationStore((s) => s.openCommandPalette);
   const historyProjectId = botHistorySearchProjectId(
-    shownProjectId,
+    customBot ? projectIdForBotId(customBot.botId) : APP_ADVISOR_PROJECT_ID,
     useLabsExperimentEnabled(BOTS_EXPERIMENT_ID),
   );
   return (
-    <CoworkTopBar
-      workspaceId={shownProjectId}
-      readOnlyContent={{
-        leadingAccessory: <CollapsedTitlebarToggle />,
-        statusContent: (
-          <div
-            className="flex min-w-0 items-center gap-2 pl-1"
-            data-testid="app-advisor-dock-title"
-          >
-            {titleBot === null ? (
-              <>
-                <OrchestratorGlyph
-                  size="xs"
-                  fallback={
-                    <AppAdvisorIcon
-                      size={16}
-                      aria-hidden="true"
-                      className="shrink-0 fg-secondary"
-                    />
-                  }
-                />
-                <Heading level={1} variant="title" truncate className="min-w-0">
-                  <OrchestratorName />
-                </Heading>
-                <DesktopBotModeControl
-                  botId={APP_ADVISOR_BOT_ID}
-                  botName={orchestratorName}
-                />
-              </>
-            ) : (
-              <>
-                <BotGlyph value={titleBot.glyph} size="xs" />
-                <Heading level={1} variant="title" truncate className="min-w-0">
-                  <span className={POSTHOG_REPLAY_MASK_CLASS}>
-                    {titleBot.name}
-                  </span>
-                </Heading>
-                <DesktopBotModeControl
-                  botId={titleBot.botId}
-                  botName={titleBot.name}
-                />
-              </>
-            )}
-            {conversationsBot !== null && (
-              <BotConversationsNav
-                bot={conversationsBot}
-                model={conversations}
-                panelId={conversationsPanelId}
-              />
-            )}
-          </div>
-        ),
-        trailingAccessory: (
-          <div className="electron-drag flex shrink-0 items-center gap-1 pr-2.25">
-            <div className="electron-no-drag flex items-center gap-1">
-              {historyProjectId !== null && (
-                <TitlebarIconButton
-                  icon={SearchIcon}
-                  aria-label="Search history"
-                  data-testid="app-advisor-dock-search-history"
-                  onClick={(): void =>
-                    openCommandPalette('', { historyProjectId })
-                  }
-                />
-              )}
-              {/* The shown Bot's own Archived and deleted view, where its
-                  archived Tasks and chats are restored: a custom Bot names
-                  itself so the view never opens on another Bot (CAN-9797). */}
-              <TitlebarIconButton
-                icon={ArchiveBoxIcon}
-                aria-label="Archived and deleted"
-                data-testid="app-advisor-dock-archived"
-                onClick={(): void =>
-                  openDocked(
-                    customBot === null
-                      ? { archivedOverview: {} }
-                      : { botId: customBot.botId, archivedOverview: {} },
-                  )
-                }
-              />
-              {/* CAN-9525: the same Share dialog as the sidebar row menu;
-                  the Orchestrator is never shared. */}
-              {customBot !== null && (
-                <TitlebarIconButton
-                  icon={ShareIcon}
-                  // A static name: the Bot's own name is masked from
-                  // session replay, and labels and tooltips aren't.
-                  aria-label="Share Bot"
-                  data-testid="app-advisor-dock-share"
-                  onClick={(): void => {
-                    useBotShareDialogStore.getState().open(customBot.botId);
-                  }}
-                />
-              )}
-              {/* The settings of the Bot this header shows, a custom Bot
-                  (BOTS-26) or the Orchestrator: the Bot page opens that
-                  Bot's settings and keeps showing it (CAN-7405). A custom
-                  Bot's name stays out of the label (session replay). */}
-              <TitlebarIconButton
-                icon={SettingsIcon}
-                aria-label={
-                  customBot === null
-                    ? `${ORCHESTRATOR_LABEL} settings`
-                    : 'Bot settings'
-                }
-                data-testid="app-advisor-dock-settings"
-                onClick={(): void =>
-                  openDocked({
-                    botId: customBot?.botId ?? APP_ADVISOR_BOT_ID,
-                    openSettings: true,
-                  })
-                }
-              />
-            </div>
-            {activeWorkEntryId !== null && (
-              <OpenDropdown
-                projectId={shownProjectId}
-                worktreeId={activeWorkEntryId}
-              />
-            )}
-          </div>
-        ),
-      }}
-    />
+    <div className="electron-no-drag flex min-w-0 flex-wrap items-center gap-1">
+      <BotWorkHeaderTrigger botId={bot?.botId ?? null} panelId={panelId}>
+        Work
+      </BotWorkHeaderTrigger>
+      {historyProjectId !== null && (
+        <TitlebarIconButton
+          icon={SearchIcon}
+          aria-label="Search history"
+          data-testid="app-advisor-dock-search-history"
+          onClick={() => openCommandPalette('', { historyProjectId })}
+        />
+      )}
+      {customBot !== null && (
+        <TitlebarIconButton
+          icon={ShareIcon}
+          aria-label="Share Bot"
+          data-testid="app-advisor-dock-share"
+          onClick={(): void => {
+            useBotShareDialogStore.getState().open(customBot.botId);
+          }}
+        />
+      )}
+    </div>
   );
 }
 
@@ -522,101 +364,90 @@ function AppAdvisorDockSlot(): JSX.Element {
 }
 
 /**
- * The shown Bot's Conversations beside its page (CAN-10248): a side panel
- * when the page is wide, above the page when it is narrow. The page's slot
- * shrinks to make room, so the Bot page stays live beside it.
+ * The shown Bot's Work panel beside its page: a side panel when the page is
+ * wide, above the page when it is narrow.
  */
-function BotConversationsAside({
+function BotWorkAside({
   id,
   bot,
-  model,
 }: {
   id: string;
   bot: BotRecord | null;
-  model: BotConversationsModel;
 }): JSX.Element | null {
-  const open = useBotConversationsStore((s) => s.open);
-  const orchestratorName = useOrchestratorName();
-  if (bot === null || !open) return null;
-  const orchestrator = bot.botId === APP_ADVISOR_BOT_ID;
+  const open = useBotWorkPanelStore((s) => s.open);
+  const enabled = useDesktopBotWorkEnabled();
+  if (bot === null || !open || !enabled) return null;
   return (
     <div
       id={id}
       className="flex h-1/2 min-h-0 w-full shrink-0 flex-col @3xl:order-last @3xl:h-auto @3xl:w-80"
-      // The row reaches up over the top bar's bottom edge for the page's
-      // cards; the panel starts below that edge.
-      style={{ paddingTop: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
-      data-testid={`${BOT_CONVERSATIONS_TEST_ID}-aside`}
+      data-testid="bot-work-aside"
     >
-      <DesktopBotConversationsPanel
-        // A new Bot starts on All with an empty search.
-        key={bot.botId}
-        botId={bot.botId}
-        botName={orchestrator ? orchestratorName : bot.name}
-        botGlyph={
-          orchestrator ? (
-            <OrchestratorGlyph
-              size="xs"
-              fallback={
-                <AppAdvisorIcon
-                  size={16}
-                  aria-hidden="true"
-                  className="shrink-0 fg-secondary"
-                />
-              }
-            />
-          ) : (
-            <BotGlyph value={bot.glyph} size="xs" />
-          )
-        }
-        model={model}
-      />
+      <DesktopBotWorkPanel botId={bot.botId} />
     </div>
   );
 }
 
 export function AppAdvisorDockPage(): JSX.Element {
-  const conversationsPanelId = useId();
-  const bot = useConversationsBot();
-  const open = useBotConversationsStore((s) => s.open);
-  // One list for the button's count and the panel; it polls only while the
-  // panel shows.
-  const conversations = useBotConversationsModel(bot, open);
-  // The panel belongs to the Bot it opened on and to this page: it closes
-  // when the page shows another Bot or none, and when the page closes.
+  const workPanelId = useId();
+  const bot = usePageBot();
+  // The Work panel belongs to the Bot it opened on and to this page: it
+  // closes when the page shows another Bot or none, and when the page closes.
   const botId = bot?.botId ?? null;
   useEffect(() => {
-    setBotConversationsOpen(false);
+    closeBotWorkPanel();
   }, [botId]);
-  useEffect(() => (): void => setBotConversationsOpen(false), []);
+  useEffect(
+    () => (): void => {
+      closeBotWorkPanel();
+    },
+    [],
+  );
+  // Open on a tracking line or the check-in card asked for this Bot's Work
+  // panel (after the reset above, so a Bot change doesn't close it again),
+  // or for another Bot's: the page moves to that Bot first, once.
+  const workRequest = useBotWorkPanelStore((s) => s.request);
+  const movedForRequest = useRef<number | null>(null);
+  useEffect(() => {
+    if (botId === null || workRequest === null) return;
+    if (takeBotWorkPanelRequest(botId)) return;
+    if (
+      workRequest.botId !== botId &&
+      movedForRequest.current !== workRequest.requestedAt
+    ) {
+      movedForRequest.current = workRequest.requestedAt;
+      useAppAdvisorStore
+        .getState()
+        .openBot(workRequest.botId, { docked: true });
+    }
+  }, [botId, workRequest]);
+  // Main-window actions stay in the sidebar. The docked renderer owns
+  // the tab strip and Activity, including the archive and settings actions.
+  const sidebarHidden = useSidebarStore((state) => state.hidden);
+  const navHost = useAppAdvisorStore((state) => state.dockActionsHost);
+  const navigation = <BotPageActions bot={bot} panelId={workPanelId} />;
   return (
     <section
       className="flex h-full flex-col"
+      data-worktree-grid=""
       data-testid="app-advisor-dock-page"
     >
-      <AppAdvisorDockTopBar
-        conversationsBot={bot}
-        conversations={conversations}
-        conversationsPanelId={conversationsPanelId}
-      />
-      <div
-        // Reaches up over the top bar's bottom edge, which draws nothing
-        // there, so the docked page's cards have room for their top edge line
-        // (the page starts its cards this far down).
-        style={{ marginTop: -APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
-        className="@container flex min-h-0 flex-1 flex-col"
-      >
+      {sidebarHidden ? (
+        <div className="electron-drag flex min-h-10.75 shrink-0 items-center">
+          <CollapsedTitlebarToggle />
+          {navigation}
+        </div>
+      ) : navHost && navigation ? (
+        createPortal(navigation, navHost)
+      ) : null}
+      <div className="@container flex min-h-0 flex-1 flex-col">
         {/* A container query styles what is inside the container, never the
             container itself, so the layout is one level in. The panel comes
             first, so its place in the reading order matches
             where it shows when narrow (above the page); wide, it moves to
             the page's end. */}
         <div className="flex min-h-0 flex-1 flex-col @3xl:flex-row">
-          <BotConversationsAside
-            id={conversationsPanelId}
-            bot={bot}
-            model={conversations}
-          />
+          <BotWorkAside id={workPanelId} bot={bot} />
           <AppAdvisorDockSlot />
         </div>
       </div>

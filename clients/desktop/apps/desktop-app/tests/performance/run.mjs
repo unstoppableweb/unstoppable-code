@@ -25,7 +25,11 @@ import {
   performanceUsage,
 } from './profiles.mjs';
 import { quitSummaryLines } from './quit-latency.mjs';
-import { finalizeResult, performanceRunSucceeded } from './results.mjs';
+import {
+  INTERLEAVED_PAIR_CHILD_ENV,
+  finalizeResult,
+  performanceRunSucceeded,
+} from './results.mjs';
 import { roundMetric } from './statistics.mjs';
 import { armRunnerExitWatchdog } from './runner-exit.mjs';
 import { formatScalingRatioLines } from './scaling-ratios.mjs';
@@ -549,7 +553,12 @@ async function main() {
     }
   }
 
-  if (!performanceRunSucceeded(result)) {
+  if (
+    !performanceRunSucceeded(result, {
+      allowUnresponsiveDelegation:
+        process.env[INTERLEAVED_PAIR_CHILD_ENV] === '1',
+    })
+  ) {
     process.exitCode = 1;
   }
   // A handle that outlives the run would keep this process (and its app or

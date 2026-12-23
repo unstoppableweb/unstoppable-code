@@ -28,7 +28,7 @@ import {
 import type {
   GitHubCliStarOutcome,
   GitHubRepositoryTarget,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/core-integration';
 import { CORE_INTEGRATION_GRANTS } from '@canopy/protocol/canopy-core';
 import {
   getElectronDaemonConnections,

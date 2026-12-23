@@ -1,7 +1,4 @@
 import { AntigravityAccountCard, OpenCodeAccountCard } from '@canopy/ui-shared';
-/* eslint-disable react-refresh/only-export-components -- exports the shared
-   provider-selection helpers (reused by the Usage panel) alongside the card
-   components; splitting them would fragment a single cohesive display module. */
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
@@ -57,21 +54,11 @@ import { buildSubCards } from './usage-sub-cards';
 import { UsageErrorNotice, resolveUsageErrorInfo } from './UsageErrorNotice';
 import { AccountProxyUsageSection } from './AccountProxyUsageSection';
 import { useProviderAccountSource } from '@/stores/accountProxyStore';
-
-type UsageLoginProvider = Extract<AgentProviderType, 'claude' | 'codex'>;
-type LoginProviderUsageSummary = ProviderUsageSummary & {
-  provider: UsageLoginProvider;
-};
-
-export type UsageAccountProvider =
-  | UsageLoginProvider
-  | 'cursor'
-  | 'copilot'
-  | 'opencode';
-export type AccountProviderUsageSummary =
-  | LoginProviderUsageSummary
-  | (ProviderUsageSummary & { provider: 'cursor' })
-  | (ProviderUsageSummary & { provider: 'copilot' });
+import {
+  selectAccountProviderUsageSummaries,
+  type AccountProviderUsageSummary,
+  type LoginProviderUsageSummary,
+} from './account-provider-usage';
 
 interface ProviderUsageCardsProps {
   nowMs: number;
@@ -443,24 +430,6 @@ function UsageLimitedSessionsSection({
       )}
     </>
   );
-}
-
-function isAccountProviderUsageSummary(
-  provider: ProviderUsageSummary,
-): provider is AccountProviderUsageSummary {
-  return (
-    provider.provider === 'claude' ||
-    provider.provider === 'codex' ||
-    provider.provider === 'cursor' ||
-    provider.provider === 'copilot'
-  );
-}
-
-/** Account-usage summaries in wire order. */
-export function selectAccountProviderUsageSummaries(
-  usage: AgentUsageOverview,
-): AccountProviderUsageSummary[] {
-  return usage.providers.filter(isAccountProviderUsageSummary);
 }
 
 interface ProviderUsageCardProps {

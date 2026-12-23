@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import {
+  codexParentDelegation,
   codexSessionShape,
   hostedCodexTurnRefusal,
 } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
@@ -27,6 +28,11 @@ import {
   type CodexRuntimeEvent,
 } from '../../codex-runtime/thread-handle';
 import type { DaemonAgentTurnHarness } from './server';
+import {
+  PARENT_DELEGATION_CAPABILITY_SNAPSHOT_ID,
+  parentDynamicTools,
+  parentToolPolicy,
+} from './parent-tools';
 
 /*
  * The daemon agent host's Codex turn harness (CAN-9909 G0-3a): one Codex
@@ -51,6 +57,15 @@ import type { DaemonAgentTurnHarness } from './server';
  * the claim only once it settles. A run naming a claimed thread fails
  * without touching it, so neither a concurrent resume nor a resend after a
  * Stop reaches a turn the holder may still run.
+ *
+ * CAN-9909 B5a: a new thread of an admitted Codex parent carries the
+ * daemon's delegation tools under one family snapshot id. A resume keeps the
+ * snapshot the thread's lease records, so a mode or Subagents change never
+ * strands the chat: a delegating thread resumes with the run's current tools
+ * answered by the daemon, or with none answered (the runtime refuses each
+ * call) when the run is offered none. Any other thread resumes without
+ * tools, as before B5a; a lease the harness did not write keeps the
+ * runtime's own refusal.
  */
 
 export const DAEMON_CODEX_TURN_REFUSED_MESSAGE =
@@ -65,6 +80,10 @@ export interface CodexTurnHarnessOptions {
   readonly resolveCwd: (
     scope: WorkerAgentTurnScope,
     cwdRootId: string,
+  ) => Promise<string | null>;
+  /** The snapshot id a thread's capability lease records, or null. */
+  readonly threadCapabilitySnapshot?: (
+    threadId: string,
   ) => Promise<string | null>;
 }
 
@@ -114,6 +133,7 @@ export function createCodexTurnHarness(
         emit,
         accepted,
         bindSteering,
+        delegation,
       }: Parameters<DaemonAgentTurnHarness['run']>[0],
       held: Held,
     ): Promise<'completed' | 'failed'> {
@@ -148,9 +168,36 @@ export function createCodexTurnHarness(
         threadOnlyProviderBaseUrl: true,
       };
       const fullAccess = launch.approval.mode === 'full-access';
+      // CAN-9909 B5a: an admitted Codex parent gets the daemon's delegation
+      // tools; no answer, or none, runs without them. A resumed thread keeps
+      // the tools it started with, so its lease decides (see above).
+      const recorded =
+        source === null
+          ? null
+          : await (
+              options.threadCapabilitySnapshot?.(source) ??
+              Promise.resolve(null)
+            ).catch(() => null);
+      const delegating =
+        source === null ||
+        recorded === PARENT_DELEGATION_CAPABILITY_SNAPSHOT_ID;
+      const parentTools =
+        delegating && delegation && codexParentDelegation(launch)
+          ? await delegation.open(signal).catch(() => null)
+          : null;
+      const delegationTools = parentTools
+        ? parentDynamicTools(parentTools.tools)
+        : null;
+      if (signal.aborted) return 'failed';
+      const capabilitySnapshotId = (
+        source === null ? delegationTools !== null : delegating
+      )
+        ? PARENT_DELEGATION_CAPABILITY_SNAPSHOT_ID
+        : NO_CAPABILITIES_SNAPSHOT_ID;
       const instructions = [
         source === null ? launch.instructions.globalInstructionsBlock : null,
         launch.instructions.systemPromptAppend,
+        delegationTools ? (parentTools?.guidance ?? null) : null,
       ].filter((text): text is string => !!text);
       const { speed, thinkingLevel } = launch.model;
       const thread: Parameters<CodexRuntimeService['startThread']>[0] = {
@@ -182,12 +229,12 @@ export function createCodexTurnHarness(
             ...codexNativeMemoryThreadConfig(false),
           },
           ...(source === null && {
-            dynamicTools: [],
+            dynamicTools: delegationTools ?? [],
             selectedCapabilityRoots: [],
             experimentalRawEvents: false,
           }),
         },
-        capabilitySnapshotId: NO_CAPABILITIES_SNAPSHOT_ID,
+        capabilitySnapshotId,
         capabilityLeaseKind: 'persisted-chat',
         profile,
       };
@@ -216,6 +263,14 @@ export function createCodexTurnHarness(
       // thread has no withdrawal, so a withdraw answers unsupported.
       let turnId: string | undefined;
       bindSteering?.({
+        // The sandbox is fixed at turn/start. As in the desktop thread client,
+        // a downgrade out of full access must interrupt before acknowledging.
+        setApprovalMode: async (mode) => {
+          if (signal.aborted) throw new Error('No live turn.');
+          if (fullAccess && mode !== 'full-access') await handle.interrupt();
+          else if (!fullAccess && mode === 'full-access')
+            throw new Error('Changing the sandbox requires a new turn.');
+        },
         target: () => ({ sessionId: threadId, ...(turnId && { turnId }) }),
         steer: ({ text, attemptId, target }) =>
           handle.submitSteeringInput(text, attemptId, target?.turnId ?? turnId),
@@ -261,6 +316,10 @@ export function createCodexTurnHarness(
           }),
           onEvent,
           signal,
+          ...(delegationTools &&
+            delegation && {
+              hostToolPolicy: parentToolPolicy(delegationTools, delegation),
+            }),
         });
         return taken && outcome.status === 'completed' ? 'completed' : 'failed';
       } finally {

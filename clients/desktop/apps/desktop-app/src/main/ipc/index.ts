@@ -345,7 +345,7 @@ export function registerAllIpcHandlers(
   );
   registerPlanFileVisibilityHandlers();
   registerApprovalHandlers();
-  registerSecretRequestHandlers();
+  registerSecretRequestHandlers(getMainWindow);
   registerCursorApprovalCheckHandlers();
   registerCursorConnectionHandlers();
   registerCopilotConnectionHandlers();
@@ -453,6 +453,7 @@ export function registerAllIpcHandlers(
   registerFilePreviewHandlers(
     canopyRuntime.dispatcher,
     canopyRuntime.resolveCaller,
+    () => [accessors.getMainWindow(), accessors.getAppAdvisorWindow()],
   );
   registerUpdateHandlers(canopyRuntime.dispatcher, canopyRuntime.resolveCaller);
   registerModelRegistryHandlers(getMainWindow, canopyRuntime);

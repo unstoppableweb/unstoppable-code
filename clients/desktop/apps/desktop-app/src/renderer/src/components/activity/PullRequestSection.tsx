@@ -1,3 +1,4 @@
+import { countActivityPullRequests } from '@canopy/protocol/pull-requests';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
@@ -176,6 +177,7 @@ const SPLIT_PR_REFUSAL_COPY: Record<SplitPrPlanRefusalCode, string | null> = {
   no_open_pr: 'There is no open pull request to split.',
   multi_repo_unsupported:
     'Splitting is only supported in single-repo projects.',
+  service_login: null,
   invalid_plan: null,
 };
 
@@ -480,8 +482,7 @@ export function usePullRequestHeaderChrome({
       collapsedIconColor: 'muted',
       hasContent: true,
     };
-  const count =
-    status?.repos.filter((repo) => repo.status !== null).length ?? 0;
+  const count = countActivityPullRequests(status?.repos ?? []);
   return {
     subtitle: creating
       ? 'Creating pull request…'

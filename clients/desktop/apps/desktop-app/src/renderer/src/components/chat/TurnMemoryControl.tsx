@@ -33,7 +33,8 @@ export function TurnMemoryControl({
       <ControlButton
         ref={triggerRef}
         type="button"
-        presentation="collapsed-turn-outcomes"
+        presentation="agent-block-output"
+        appearance={{ layout: 'wrapped', touch: 'contained' }}
         aria-label={`${words}, show them`}
         data-testid="turn-memory-control"
         onClick={(event): void => {

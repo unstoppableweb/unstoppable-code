@@ -294,7 +294,9 @@ export function registerSkillHandlers(): void {
         });
         const detail = await (
           await import('../lib/daemon-skill-shared-route')
-        ).createSharedSkillViaDaemon(event, request, credentials);
+        ).createSharedSkillViaDaemon(event, request, credentials, {
+          capabilityChecked: true,
+        });
         // A cloud that predates the create's audience precondition can answer
         // a share that named its audience with an identical skill shared more
         // widely; it is never linked, and fails as the cloud would (CAN-7037).
@@ -347,7 +349,9 @@ export function registerSkillHandlers(): void {
         });
         const detail = await (
           await import('../lib/daemon-skill-shared-route')
-        ).updateSharedSkillViaDaemon(event, request, credentials);
+        ).updateSharedSkillViaDaemon(event, request, credentials, {
+          capabilityChecked: true,
+        });
         const { sourceSkillId } = request;
         if (sourceSkillId && credentials) {
           // The update has landed; only storing its local link can fail here.

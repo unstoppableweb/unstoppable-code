@@ -57,3 +57,39 @@ export const IN_PROCESS_ROWS: readonly StorageOwnershipRow[] = Object.freeze([
   ...STORAGE_OWNERSHIP.filter((row) => !AGENT_HOST_NAMESPACE_SET.has(row.id)),
   ...PRE_FLIP_AGENT_HOST_ROWS,
 ]);
+
+function makeLedgerDaemonRows(): readonly StorageOwnershipRow[] {
+  return STORAGE_OWNERSHIP.map(
+    (row): StorageOwnershipRow =>
+      row.id === 'operation_ledger'
+        ? { ...row, transitionOwner: 'daemon', currentWriters: ['daemon'] }
+        : row,
+  );
+}
+
+function makeAllDaemonRows(): readonly StorageOwnershipRow[] {
+  const ledger = makeLedgerDaemonRows();
+  const agentIds = new Set<string>(AGENT_HOST_NAMESPACES);
+  const existing = new Set<string>(ledger.map((row) => row.id));
+  const synthetic: StorageOwnershipRow[] = AGENT_HOST_NAMESPACES.filter(
+    (id) => !existing.has(id),
+  ).map((id) => ({
+    id,
+    transitionOwner: 'daemon',
+    currentWriters: ['daemon'],
+    schemaVersion: 1,
+    backupPolicy: 'required_before_flip',
+  }));
+  return [
+    ...ledger.map(
+      (row): StorageOwnershipRow =>
+        agentIds.has(row.id)
+          ? { ...row, transitionOwner: 'daemon', currentWriters: ['daemon'] }
+          : row,
+    ),
+    ...synthetic,
+  ];
+}
+
+export const LEDGER_DAEMON_ROWS = makeLedgerDaemonRows();
+export const ALL_DAEMON_ROWS = makeAllDaemonRows();

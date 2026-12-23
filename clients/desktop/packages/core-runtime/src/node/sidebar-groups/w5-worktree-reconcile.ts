@@ -50,6 +50,7 @@ export interface W5WorktreeSidebarGroupHost {
   orderGroups: (state: {
     groups: SidebarItemGroup[];
     order: string[];
+    pinnedIds?: ReadonlySet<string>;
   }) => SidebarItemGroup[];
 }
 

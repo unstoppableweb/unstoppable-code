@@ -21,6 +21,8 @@ import {
 } from './worktree-read-availability';
 import { rethrowGitReadOutage } from './git-error-classification';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+// CAN-10709: core-daemon's existing-branch fetch bound, one constant for both hosts.
+import { FETCH_TIMEOUT_MS } from '@canopy/core-platform/git-write/host';
 import { matchesRecordedDirectoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { worktreeSourceFailure } from '@canopy/core-runtime/node/git';
 import { isNativeError } from 'node:util/types';
@@ -185,7 +187,6 @@ import {
   resolveExactRefStartPoint,
   resolveRefSha,
   validateBranchName,
-  WORKTREE_GIT_TIMEOUT_MS,
   withWorktreeRemovalLock,
   runWorktreeNameProbeGit,
 } from './git';
@@ -212,13 +213,19 @@ import {
   selectUnusedRestoredWorktreeUuid,
   singleRepoWorktreeCreatePorts,
   worktreeCreateReservationPorts,
+  addedBranchCommitKey,
+  type AddedBranchCommits,
   type WorktreeCreateReservationBinding,
 } from './worktree-create-ports';
 import {
+  assertExistingBranchUsable,
+  multiRepoCreateScope,
   reserveWorktreeCreation,
   runMultiRepoCreation,
   runSingleRepoCreation,
   WORKTREE_CREATE_NEEDS_REPAIR,
+  type ExistingBranchFact,
+  type MultiRepoCreateScopeCheck,
   type MultiRepoMemberCheckout,
   type WorktreeCreateLifecyclePort,
   type WorktreeCreateTarget,
@@ -274,6 +281,7 @@ import {
   readWorkspaceConfig,
   readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
+  readWorkspaceOwnership,
   readWorkspaceWorktreesDetailed,
   removeWorkspaceWorktrees,
 } from './workspace-persistence';
@@ -346,8 +354,6 @@ import {
 } from './worktree-setup-cancellation';
 import { cleanupCompatibilitySymlinks } from './adhoc-multi-repo-workspaces';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
-import { getChatQueueService } from '../services/chat-queue-service';
-import { getChatStateService } from '../services/chat-state-service';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
 import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import {
@@ -362,6 +368,7 @@ import {
   stageExactMacosWorktreeDirectoryForRemoval,
 } from './macos-worktree-directory-cleanup';
 import { eagerSeedNewWorktreeCodeGraph } from './code-graph-eager-seed';
+import { ambientArchivedContainerCapture } from '../canopy-runtime/chat-scope-fence-hold';
 import {
   beginArchivedContainerCapture,
   broadcastArchivedContainersChanged,
@@ -2092,10 +2099,13 @@ async function recordCreationPhase(
  */
 async function reserveCreatedWorktree(
   options: CreateWorktreeServiceOptions,
-  row: Pick<
+  {
+    scope,
+    ...row
+  }: Pick<
     WorktreeCreateReservationBinding,
     'buildWorktree' | 'isCandidateUsable' | 'gitProbe' | 'memberRepos'
-  >,
+  > & { scope?: MultiRepoCreateScopeCheck },
 ): Promise<PersistedReservation> {
   const keyed = options.w5KeyedCreation;
   const boundaryCommit = options.w5BoundaryCommit;
@@ -2122,6 +2132,7 @@ async function reserveCreatedWorktree(
       expectedRevision: options.expectedRevision,
       keyed: keyed?.attempt,
       boundaryAttempt: options.w5BoundaryAttempt,
+      ...(scope ? { scope } : {}),
     },
   );
   return { id: claim.worktreeId, metadataDir: claim.metadataDir, worktree };
@@ -2287,19 +2298,30 @@ async function cancelledSetupBranchDeleter(
  * Deletes a cancelled setup's branches once its cancelling archive has
  * committed, with the deleter that archive's choice resolves to then: a
  * choice taken earlier could belong to an attempt that was since abandoned.
- * A branch that no longer points at the commit it had when cleanup started
- * is no longer the setup's, so it is kept.
+ * A branch that no longer points at the commit its add made it at
+ * (`addedCommits`, CAN-10710) is no longer the setup's, so it is kept, as is
+ * one the add made without answering its commit. A branch the add didn't
+ * answer as made (a daemon below revision 4) is compared with the commit it
+ * had when cleanup started.
  */
 async function deleteCancelledSetupBranches(
   ref: WorktreeSetupCancellationRef,
   branches: ReadonlyArray<{ repoPath: string; branchName: string }>,
+  addedCommits?: AddedBranchCommits,
 ): Promise<void> {
   const tipOf = ({
     repoPath,
     branchName,
   }: (typeof branches)[number]): Promise<string | null> =>
     resolveExactRefSha(repoPath, `refs/heads/${branchName}`).catch(() => null);
-  const tips = await settleAll(branches.map(tipOf));
+  const tips = await settleAll(
+    branches.map((branch) => {
+      const key = addedBranchCommitKey(branch.repoPath, branch.branchName);
+      return addedCommits?.has(key) === true
+        ? Promise.resolve(addedCommits.get(key) ?? null)
+        : tipOf(branch);
+    }),
+  );
   await afterWorktreeSetupCancellationCommits(ref, async () => {
     const deleter = await cancelledSetupBranchDeleter(ref);
     if (!deleter) return;
@@ -2317,6 +2339,7 @@ async function cleanupCancelledSingleRepoSetup(options: {
   worktreePath: string;
   metadataDir: string;
   createdBranchName: string | null;
+  addedCommits: AddedBranchCommits;
 }): Promise<void> {
   if (await isSupersededByReusedWorktreeId(options.setupRef)) {
     // Nothing to delete, but the choice is still taken.
@@ -2335,6 +2358,7 @@ async function cleanupCancelledSingleRepoSetup(options: {
     createdBranchName
       ? [{ repoPath: referenceRepoPath, branchName: createdBranchName }]
       : [],
+    options.addedCommits,
   );
 
   await removeMetadataDirIfReservationIsStale(
@@ -2361,6 +2385,7 @@ async function cleanupCancelledMultiRepoSetup(options: {
   repos: WorkspaceRepoData[];
   createdRepoBranches: Map<string, string>;
   rootBranchName: string | null;
+  addedCommits: AddedBranchCommits;
 }): Promise<void> {
   if (await isSupersededByReusedWorktreeId(options.setupRef)) {
     // Nothing to delete, but the choice is still taken.
@@ -2406,12 +2431,16 @@ async function cleanupCancelledMultiRepoSetup(options: {
       });
   }
   const { referenceRepoPath, rootBranchName } = options;
-  await deleteCancelledSetupBranches(options.setupRef, [
-    ...branches.values(),
-    ...(referenceRepoPath && rootBranchName
-      ? [{ repoPath: referenceRepoPath, branchName: rootBranchName }]
-      : []),
-  ]);
+  await deleteCancelledSetupBranches(
+    options.setupRef,
+    [
+      ...branches.values(),
+      ...(referenceRepoPath && rootBranchName
+        ? [{ repoPath: referenceRepoPath, branchName: rootBranchName }]
+        : []),
+    ],
+    options.addedCommits,
+  );
 
   await removeMetadataDirIfReservationIsStale(
     options.setupRef,
@@ -2583,6 +2612,45 @@ async function ensureBranchCanBeCreated(
   }
 }
 
+/**
+ * CAN-10709: every desktop existing-branch admission reads its facts here,
+ * as core-daemon's `existingBranchFacts`: a bounded, non-interactive fetch
+ * (a failed one falls back to the refs present), then the local and remote
+ * refs and Git's own worktree list.
+ */
+async function readExistingBranchFact(
+  repoPath: string,
+  branchName: string,
+): Promise<ExistingBranchFact> {
+  // The caller is still waiting to leave its composer, so a credential prompt
+  // or stalled remote must not hold creation open. The signal also bounds an
+  // in-flight fetch this call joins. No askpass helper runs either, as
+  // core-daemon's bounded fetch runs (CAN-10863).
+  let originRefreshed = true;
+  try {
+    await fetchOrigin(repoPath, {
+      nonInteractive: true,
+      timeoutMs: FETCH_TIMEOUT_MS,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      dropAskpass: true,
+    });
+  } catch {
+    originRefreshed = false;
+  }
+  const [local, remote, checkedOut] = await settleAll([
+    doesLocalBranchExist(repoPath, branchName),
+    doesRemoteBranchExist(repoPath, branchName),
+    listCheckedOutBranches(repoPath),
+  ]);
+  const checkedOutAt = checkedOut.get(branchName);
+  return {
+    local,
+    remote,
+    originRefreshed,
+    ...(checkedOutAt === undefined ? {} : { checkedOutAt }),
+  };
+}
+
 async function ensureExistingBranchIsUsable(
   repoPath: string,
   branchName: string,
@@ -2590,47 +2658,29 @@ async function ensureExistingBranchIsUsable(
   namespace?: 'local' | 'origin',
 ): Promise<void> {
   attempt?.beforeEffects();
-  // The caller is still waiting to leave its composer, so a credential prompt
-  // or stalled remote must not hold creation open. The signal also bounds an
-  // in-flight fetch this call joins. A failed fetch falls back to the local
-  // and remote-tracking refs already present.
-  let originRefreshed = true;
-  try {
-    await fetchOrigin(repoPath, {
-      nonInteractive: true,
-      timeoutMs: WORKTREE_GIT_TIMEOUT_MS,
-      signal: AbortSignal.timeout(WORKTREE_GIT_TIMEOUT_MS),
-    });
-  } catch {
-    originRefreshed = false;
-  }
-  const [localExists, remoteExists] = await settleAll([
-    doesLocalBranchExist(repoPath, branchName),
-    doesRemoteBranchExist(repoPath, branchName),
-  ]);
+  const fact = await readExistingBranchFact(repoPath, branchName);
   const found =
     namespace === 'local'
-      ? localExists
+      ? fact.local
       : namespace === 'origin'
-        ? remoteExists
-        : localExists || remoteExists;
+        ? fact.remote
+        : fact.local || fact.remote;
   if (!found) {
     throw new WorktreeCreationRefusedError(
       'branch-not-found',
-      originRefreshed
+      fact.originRefreshed
         ? `Branch "${branchName}" was not found`
         : `Branch "${branchName}" was not found, and origin could not be refreshed`,
     );
   }
   // The origin branch is a different identity from a same-named local branch.
-  if (namespace === 'origin' && localExists) {
+  if (namespace === 'origin' && fact.local) {
     throw new WorktreeCreationRefusedError(
       'branch-reserved',
       `Branch "${branchName}" already exists locally`,
     );
   }
-  const checkedOut = await listCheckedOutBranches(repoPath);
-  const usedAt = checkedOut.get(branchName);
+  const usedAt = fact.checkedOutAt;
   if (usedAt) {
     throw new WorktreeCreationRefusedError(
       'branch-checked-out',
@@ -2715,6 +2765,17 @@ function usesExactBaseBranch(options: CreateWorktreeServiceOptions): boolean {
   );
 }
 
+/**
+ * CAN-10904: the fetch for a base that names an origin ref (`origin/<b>`,
+ * an exact remote base, `refs/remotes/origin/<b>`) runs no askpass helper,
+ * configured or inherited, as core-daemon's `resolveBase` does. A failure
+ * there leaves that ref as it is, or refuses the base when it's missing, so
+ * an origin that answers only through a helper costs freshness, not a wrong
+ * answer. A bare name or a 40-hex base keeps the helpers: after a failed
+ * fetch it falls through to a same-named tag or commit.
+ */
+const ORIGIN_BASE_FETCH = { dropAskpass: true } as const;
+
 async function resolveExactBaseBranch(
   repoPath: string,
   baseBranch: string,
@@ -2725,7 +2786,7 @@ async function resolveExactBaseBranch(
   if (target) {
     if (target.isRemote && allowNetwork) {
       attempt?.beforeEffects();
-      await fetchOrigin(repoPath);
+      await fetchOrigin(repoPath, ORIGIN_BASE_FETCH);
     }
     const trackedBranch = target.branchName;
     const ref = target.isRemote
@@ -2774,6 +2835,8 @@ async function resolveBaseBranch(
     let available = await hasLocalCommit(repoPath, baseBranch);
     if (!available && allowNetwork) {
       attempt?.beforeEffects();
+      // Keeps the askpass helpers: a failed fetch falls through below
+      // (CAN-10904).
       await fetchOrigin(repoPath);
       fetchedOrigin = true;
       available = await hasLocalCommit(repoPath, baseBranch);
@@ -2787,7 +2850,7 @@ async function resolveBaseBranch(
     const trackedBranch = baseBranch.slice('origin/'.length);
     if (allowNetwork && !fetchedOrigin) {
       attempt?.beforeEffects();
-      await fetchOrigin(repoPath);
+      await fetchOrigin(repoPath, ORIGIN_BASE_FETCH);
     }
     if (!(await doesRemoteBranchExist(repoPath, trackedBranch))) {
       throw worktreeValidationError(
@@ -2820,6 +2883,8 @@ async function resolveBaseBranch(
   }
   if (allowNetwork && !fetchedOrigin) {
     attempt?.beforeEffects();
+    // Keeps the askpass helpers: a failed fetch falls through to a
+    // same-named tag or commit below (CAN-10904).
     await fetchOrigin(repoPath);
   }
   if (await doesRemoteBranchExist(repoPath, baseBranch)) {
@@ -2863,7 +2928,7 @@ async function resolveQualifiedBaseBranch(
   if (prefix) {
     if (prefix === remotePrefix && allowNetwork) {
       attempt?.beforeEffects();
-      await fetchOrigin(repoPath);
+      await fetchOrigin(repoPath, ORIGIN_BASE_FETCH);
     }
     const startPoint = await resolveExactRefStartPoint(repoPath, ref).catch(
       () => undefined,
@@ -3564,11 +3629,14 @@ async function createAdmittedSingleRepoWorktree(
     workspaceId: options.workspaceId,
     worktreeId: reservation.id,
   };
+  // The commit each add made its branch at, for the cancel (CAN-10710).
+  const addedCommits: AddedBranchCommits = new Map();
 
   return runSingleRepoCreation(
     singleRepoWorktreeCreatePorts<CreateWorktreeResponse>({
       checkout: { target, repoPath: referenceRepoPath, worktreePath },
       deferred: shouldDeferGitSetup,
+      addedCommits,
       branchFacts: {
         suggestedExists: (_target, branch) =>
           resolveSuggestedBranchExists(
@@ -3599,6 +3667,7 @@ async function createAdmittedSingleRepoWorktree(
             worktreePath,
             metadataDir: reservation.metadataDir,
             createdBranchName,
+            addedCommits,
           });
           consumeWorktreeSetupCancellation(setupRef);
         },
@@ -3774,6 +3843,50 @@ async function resolveMappedMultiRepoBaseBranches(
   return Object.fromEntries(entries);
 }
 
+/**
+ * CAN-10719, CAN-10699: the project's organization owner as a scope key;
+ * null for a personal project. An unreadable owner fails the read.
+ */
+async function readScopeOwner(workspaceId: string): Promise<string | null> {
+  const read = await readWorkspaceOwnership(workspaceId);
+  if (read.authority === 'absent') return null;
+  if (read.authority !== 'ok')
+    refuseWorktreeCreation(
+      'configuration-unavailable',
+      "Couldn't create this worktree because this project's settings couldn't be read.",
+    );
+  return read.owner
+    ? `${read.owner.organizationId}/${read.owner.projectId}`
+    : null;
+}
+
+/**
+ * Whether each checkout group has the existing branch, by folder, from one
+ * bounded fetch and read per group, in parallel. `decide` refuses as
+ * core-daemon does before the key.
+ */
+async function readExistingBranchFound(
+  groups: readonly IncludedCheckoutGroup[],
+  branchName: string,
+  decide: boolean,
+): Promise<ReadonlyMap<string, boolean>> {
+  const facts = new Map(
+    await settleAll(
+      groups.map(
+        async (group) =>
+          [
+            group.dirName,
+            await readExistingBranchFact(group.repoPath, branchName),
+          ] as const,
+      ),
+    ),
+  );
+  if (decide) return assertExistingBranchUsable(facts, branchName);
+  return new Map(
+    [...facts].map(([dirName, fact]) => [dirName, fact.local || fact.remote]),
+  );
+}
+
 /** A checkout a multi-repo create makes: one per repository its included members use. */
 interface IncludedCheckoutGroup {
   /** The owner's id across every configured member: the folder under `repos/`. */
@@ -3939,12 +4052,11 @@ async function createAdmittedMultiRepoWorktree(
   // Phase A must stay fast and shadow-free so the reservation response is
   // bounded by plain filesystem reads — `getWorkspaceById` guarantees that
   // (see its doc comment and docs/repo-shadow.md "Latency invariant").
-  const workspace = await getWorkspaceById(
-    options.workspaceId,
+  const readOnlyRead =
     !!options.w5KeyedCreation ||
-      !!options.w5BoundaryCommit?.expectedRevisions ||
-      !!options.w5BoundaryCommit?.beforeDecision,
-  );
+    !!options.w5BoundaryCommit?.expectedRevisions ||
+    !!options.w5BoundaryCommit?.beforeDecision;
+  const workspace = await getWorkspaceById(options.workspaceId, readOnlyRead);
   if (workspace.type !== 'multi-repo') {
     refuseWorktreeCreation(
       'unsupported-workspace',
@@ -3986,6 +4098,23 @@ async function createAdmittedMultiRepoWorktree(
     ? workspace.repos.filter((repo) => requestedRepoIds.has(repo.id))
     : workspace.repos;
   const checkoutGroups = includedCheckoutGroups(workspace.repos, includedRepos);
+  // CAN-10719, CAN-10699: the scope the shared create checks again before its
+  // reservation and before promotion.
+  const scopeCheck: MultiRepoCreateScopeCheck = {
+    admitted: multiRepoCreateScope(
+      await readScopeOwner(options.workspaceId),
+      workspace.repos,
+      includedRepoIds,
+    ),
+    read: async () => {
+      const owner = await readScopeOwner(options.workspaceId);
+      const current = await getWorkspaceById(options.workspaceId, readOnlyRead);
+      return {
+        owner,
+        repos: current.type === 'multi-repo' ? current.repos : [],
+      };
+    },
+  };
 
   const referenceRepoPath = workspace.sourceRepoPath
     ? await resolveWorkspaceReferenceRepoPath(workspace.sourceRepoPath)
@@ -4031,6 +4160,18 @@ async function createAdmittedMultiRepoWorktree(
   }
   const defaultBranchTimestamp = Date.now();
 
+  // CAN-10709: without a source, every checkout's facts decide before the
+  // key, as on core-daemon; with one, the source's check below decides. The
+  // facts also say where the branch was at admission (CAN-10719). A restore
+  // keeps its own check.
+  const existingBranchFound =
+    existingBranch && !existingBranchRepoPaths
+      ? await readExistingBranchFound(
+          checkoutGroups,
+          existingBranch,
+          !referenceRepoPath,
+        )
+      : null;
   let baseResolutions: Record<string, BaseBranchResolution> | null = null;
   if (
     existingBranch &&
@@ -4158,6 +4299,7 @@ async function createAdmittedMultiRepoWorktree(
       runGit: runWorktreeNameProbeGit,
     },
     memberRepos: workspace.repos,
+    scope: scopeCheck,
   });
 
   // Keep creation-time layout policy ahead of the deferred reservation
@@ -4201,6 +4343,8 @@ async function createAdmittedMultiRepoWorktree(
       throw new Error('The worktree checkout was not admitted.');
     return repoPath;
   };
+  // The commit each add made its branch at, for the cancel (CAN-10710).
+  const addedCommits: AddedBranchCommits = new Map();
   // Phase B's host effects through core's ports (CAN-4097 L5-2c-a); its
   // adds stay direct until L5-2c-b moves phase B into core.
   const hostPorts = multiRepoWorktreeCreateHostPorts({
@@ -4227,6 +4371,7 @@ async function createAdmittedMultiRepoWorktree(
       assertCreatable: (targets, branch) =>
         ensureBranchCanBeCreated(targets.map(repoPathOf), branch),
     },
+    addedCommits,
   });
   const startPointOf = (
     repoId: string,
@@ -4257,6 +4402,12 @@ async function createAdmittedMultiRepoWorktree(
         memberIds: group.members.map((member) => member.id),
         ...startPointOf(repo.id),
         ...(defaultStartPoint ? { defaultStartPoint } : {}),
+        ...(existingBranchFound
+          ? {
+              existingBranchFound:
+                existingBranchFound.get(group.dirName) === true,
+            }
+          : {}),
         // The archive may name the repository in any member's path text.
         ...(existingBranchRepoPaths
           ? {
@@ -4311,6 +4462,7 @@ async function createAdmittedMultiRepoWorktree(
             repos: includedRepos,
             createdRepoBranches: new Map(createdRepoBranches),
             rootBranchName,
+            addedCommits,
           });
           consumeWorktreeSetupCancellation(setupRef);
         },
@@ -4482,6 +4634,7 @@ async function createAdmittedMultiRepoWorktree(
         isWorktreeSnapshotRefusalError(reason) ? reason.code : undefined,
       trackedRepoBaseBranches,
       deferred: shouldDeferGitSetup,
+      scope: scopeCheck,
     },
   );
 }
@@ -4614,6 +4767,9 @@ async function prepareWorktreeArchiveContainer(options: {
   await requireArchivePublicationDaemon(
     options.lockAfterArchive ? 'core.worktree.archive' : 'core.worktree.delete',
   );
+  // CAN-9912 L6: under the removal's core-daemon fence the daemon captures
+  // the chats; with chats in process main's own capture runs, as before.
+  const captureChats = ambientArchivedContainerCapture();
   const capture = options.captureWorkspaceRootFiles
     ? await destructiveCall(
         'retained-payload-capture',
@@ -4625,6 +4781,7 @@ async function prepareWorktreeArchiveContainer(options: {
           managedRepoIds: options.managedRepoIds,
           expectedCreatedAt: options.persistedWorktree.createdAt,
           sourceWorktreeId: options.worktreeId,
+          ...(captureChats ? { captureChats } : {}),
         },
       )
     : await destructiveCall(
@@ -4635,6 +4792,7 @@ async function prepareWorktreeArchiveContainer(options: {
         {
           expectedCreatedAt: options.persistedWorktree.createdAt,
           sourceWorktreeId: options.worktreeId,
+          ...(captureChats ? { captureChats } : {}),
         },
       );
   try {
@@ -5379,12 +5537,20 @@ interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
  */
 export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCaptureTypes> =
   {
-    begin: (target, options) =>
-      beginArchivedContainerCapture(target.workspaceId, target.containerId, {
-        ...options,
-        expectedCreatedAt: target.expectedCreatedAt,
-        sourceWorktreeId: target.worktreeId,
-      }),
+    begin: (target, options) => {
+      // CAN-9912 L6: the daemon captures the chats under the held fence.
+      const captureChats = ambientArchivedContainerCapture();
+      return beginArchivedContainerCapture(
+        target.workspaceId,
+        target.containerId,
+        {
+          ...options,
+          expectedCreatedAt: target.expectedCreatedAt,
+          sourceWorktreeId: target.worktreeId,
+          ...(captureChats ? { captureChats } : {}),
+        },
+      );
+    },
     captureGit: (target, input) =>
       captureArchivedContainerGitState({
         ...input,
@@ -6041,6 +6207,26 @@ function withAppAdvisorWatchers(
   };
 }
 
+async function readSingleRepoArchiveConfig({
+  workspaceId,
+  repoPath: requestedRepoPath,
+}: Pick<SingleRepoArchiveOptions, 'workspaceId' | 'repoPath'>): Promise<{
+  config: WorkspaceConfigFile;
+  repoPath: string;
+}> {
+  const config = await readWorkspaceConfig(workspaceId);
+  const repoPath = config.repoPath;
+  if (!repoPath) {
+    throw new Error(`Project ${workspaceId} is missing a repo path`);
+  }
+  if (requestedRepoPath && requestedRepoPath !== repoPath) {
+    throw new Error(
+      'Cannot archive the worktree because the requested repository does not match the project repository.',
+    );
+  }
+  return { config, repoPath };
+}
+
 async function archiveSingleRepoWorktreeWithoutOperationLock(
   options: SingleRepoArchiveOptions,
 ): Promise<ArchiveWorktreeResponse> {
@@ -6056,18 +6242,7 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(
   const host: W5WorktreeArchiveHostPort<ElectronWorktreeArchiveHostTypes> = {
     ...electronWorktreeArchiveHost,
     async prepare(options, persistedWorktree) {
-      const config = await readWorkspaceConfig(options.workspaceId);
-      const repoPath = config.repoPath ?? '';
-      if (!repoPath) {
-        throw new Error(
-          `Project ${options.workspaceId} is missing a repo path`,
-        );
-      }
-      if (options.repoPath && options.repoPath !== repoPath) {
-        throw new Error(
-          'Cannot archive the worktree because the requested repository does not match the project repository.',
-        );
-      }
+      const { config, repoPath } = await readSingleRepoArchiveConfig(options);
       const runtime = runtimeForMode(
         options.observabilityMode ?? 'persisted-only',
       );
@@ -6721,6 +6896,9 @@ async function archiveSingleRepoWorktreeAdmitted(
     options.expectedBranchName,
     getWorkspaceWorktreeDir(options.workspaceId, options.worktreeId),
   );
+  // Reject a mismatched repository before chat queue deletion. Preparation
+  // checks again under the archive lock in case the project changed.
+  if (options.repoPath) await readSingleRepoArchiveConfig(options);
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
@@ -6909,17 +7087,25 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
         return runWithBrowserRetirementDeadlineScope(work);
       });
     },
-    withScopeDeletion: ({ workspaceId, worktreeId }, work) =>
-      getChatStateService().runWithScopeDeletionLifecycle(
+    // CAN-4737: the scope's chat fence and chat queue deletion, on whichever
+    // process owns the scope's chats (main's services, or core-daemon's
+    // `core.chat.scope.deletion.*` fence once main builds no chat services).
+    async withScopeDeletion({ workspaceId, worktreeId }, work) {
+      const { getChatScopeDeletion } =
+        await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+      return getChatScopeDeletion().runWithScopeDeletionLifecycle(
         { projectId: workspaceId, worktreeId },
         () =>
           runWithWorkspaceTargetActivityDeletion(workspaceId, worktreeId, work),
-      ),
-    async withQueueDeletion({ workspaceId, worktreeId }, work) {
-      const queueDeletion = getChatQueueService().beginWorktreeDeletion(
-        workspaceId,
-        worktreeId,
       );
+    },
+    async withQueueDeletion({ workspaceId, worktreeId }, work) {
+      const { beginChatQueueScopeDeletion } =
+        await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
+      const queueDeletion = beginChatQueueScopeDeletion({
+        projectId: workspaceId,
+        worktreeId,
+      });
       let queueDeletionCommitted = false;
       let sessionsDestroyed = false;
       const commitQueueDeletion = (): void => {

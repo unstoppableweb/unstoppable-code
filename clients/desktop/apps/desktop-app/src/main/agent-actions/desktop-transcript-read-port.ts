@@ -7,6 +7,10 @@ import {
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
 import {
+  ContentLineageUnavailableError,
+  noteContentShared,
+} from '../agent-secrets/content-lineage';
+import {
   agentActionCaller,
   createDesktopChatMetadataLookup,
   desktopEnvironmentPortDeps,
@@ -39,6 +43,9 @@ async function readOperation<T>(
   try {
     return await operation();
   } catch (error) {
+    // A lineage refusal's message names no path (CAN-10777).
+    if (error instanceof AgentPortError && error.code === 'policy_blocked')
+      throw error;
     if (error instanceof AgentPortError) {
       throw new AgentPortError(
         error.code,
@@ -90,6 +97,31 @@ export function createDesktopTranscriptReadPort(
     caller: agentActionCaller(call, ['core.chat.read']),
     signal: call.signal,
   });
+  // Another chat's transcript goes into the caller's context, so a loss
+  // there must reach every chat (CAN-10777). Recorded before it is read;
+  // the caller's own chat (its delegations) stays within its lineage.
+  const noteRead = async (
+    owner: AgentTranscriptReadOwner,
+    call: Call,
+  ): Promise<void> => {
+    if (
+      call.scope?.workspaceId === owner.scope.workspaceId &&
+      call.scope.worktreeId === owner.scope.worktreeId &&
+      call.scope.chatId === owner.scope.chatId
+    )
+      return;
+    try {
+      await noteContentShared({
+        projectId: owner.scope.workspaceId,
+        worktreeId: owner.scope.worktreeId,
+        chatId: owner.scope.chatId,
+      });
+    } catch (error) {
+      if (error instanceof ContentLineageUnavailableError)
+        throw new AgentPortError('policy_blocked', error.message);
+      throw error;
+    }
+  };
   const notFound = (): never => {
     throw new AgentPortError('not_found', 'Transcript owner was not found.');
   };
@@ -152,23 +184,23 @@ export function createDesktopTranscriptReadPort(
         };
       }),
     page: (input, owner, call) =>
-      readOperation(
-        () =>
-          deps.runtime().query(
-            'core.chat.transcript.page',
-            {
-              ...input,
-              scope: owner.scope,
-              archivedContainerId: owner.archivedContainerId,
-              standaloneHistory: owner.standaloneHistory,
-            },
-            options(call),
-          ),
-        input.cursor !== undefined,
-      ),
+      readOperation(async () => {
+        await noteRead(owner, call);
+        return deps.runtime().query(
+          'core.chat.transcript.page',
+          {
+            ...input,
+            scope: owner.scope,
+            archivedContainerId: owner.archivedContainerId,
+            standaloneHistory: owner.standaloneHistory,
+          },
+          options(call),
+        );
+      }, input.cursor !== undefined),
     content: (input, owner, call) =>
-      readOperation(() =>
-        deps.runtime().query(
+      readOperation(async () => {
+        await noteRead(owner, call);
+        return deps.runtime().query(
           'core.chat.content.read',
           {
             ...input,
@@ -177,10 +209,11 @@ export function createDesktopTranscriptReadPort(
             standaloneHistory: owner.standaloneHistory,
           },
           options(call),
-        ),
-      ),
+        );
+      }),
     blocks: (input, owner, call) =>
       readOperation(async () => {
+        await noteRead(owner, call);
         const page = await deps.runtime().query(
           'core.chat.transcript.blocks.page',
           {

@@ -198,6 +198,7 @@ function AgentBodyToggle({
         aria-expanded={open}
         onClick={onToggle}
         presentation="agent-block-output"
+        appearance={{}}
       >
         {open ? hideLabel : showLabel}
       </ControlButton>

@@ -75,7 +75,10 @@ import { webCoreCoworkProject } from '@/lib/cowork-directory';
 import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
 import { readInstalledOrchestratorPrimaryChatId } from '@/lib/bots/orchestrator-primary';
 import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
-import { beginBotScopeLanding } from '@/lib/bots/bot-chat-seen';
+import {
+  beginBotScopeLanding,
+  primaryScopeOpeningTabId,
+} from '@/lib/bots/bot-chat-seen';
 import { webCoreUnavailable } from './chat/web-core/web-core-chat-backend';
 import { pendingTabCreation } from './chat/pending-tab-creation';
 
@@ -285,23 +288,29 @@ function sortChatProjects(projects: ChatProjectData[]): ChatProjectData[] {
 
 function syncCoworkWorkEntryCount(
   workspaceId: string,
-  workEntryCount: number,
+  entries: readonly { readonly pinned?: boolean }[],
 ): void {
   // Scoped/popout test harnesses replace the projects store with a minimal
   // facade because those surfaces do not own the main sidebar.
   if (typeof useProjectsStore.setState !== 'function') return;
+  const workEntryCount = entries.length;
+  const pinnedWorkEntryCount = entries.reduce(
+    (total, entry) => total + (entry.pinned === true ? 1 : 0),
+    0,
+  );
   useProjectsStore.setState((state) => {
     let changed = false;
     const projects = state.projects.map((project) => {
       if (
         project.id !== workspaceId ||
         project.type !== 'cowork' ||
-        project.workEntryCount === workEntryCount
+        (project.workEntryCount === workEntryCount &&
+          project.pinnedWorkEntryCount === pinnedWorkEntryCount)
       ) {
         return project;
       }
       changed = true;
-      return { ...project, workEntryCount };
+      return { ...project, workEntryCount, pinnedWorkEntryCount };
     });
     return changed ? { projects } : state;
   });
@@ -491,9 +500,11 @@ interface StandaloneChatState {
    * recent entry through the standard chatStore worktree selection.
    * `openPrimary` lands a custom Bot on its Primary scope, also when that
    * Bot is already shown on a Task (BOTS-09: its sidebar row, Bots list
-   * Open and ⌘K open the Primary chat). The default Bot lands on its
-   * Primary, and honors `openPrimary`, only while Bots is on and main has
-   * written that chat (BOTS-20); otherwise it opens as before.
+   * Open and ⌘K open the Primary scope), on the chat tab that scope last
+   * showed, or its Primary chat when that tab is gone (CAN-10887). The
+   * default Bot lands on its Primary, and honors `openPrimary`, only while
+   * Bots is on and main has written that chat (BOTS-20); otherwise it
+   * opens as before.
    */
   initializeScoped: (
     workspaceId: string,
@@ -845,19 +856,16 @@ let switchChatProjectRequestId = 0;
 const scopedActiveEntryByWorkspace = new Map<string, string>();
 let coworkDestinationRequestId = 0;
 
-/**
- * Shows a Bot's Primary chat tab in its loaded Bot-level Primary scope, also
- * when a chat added beside it was the active tab. Nothing changes while the
- * scope has no Primary tab.
- */
-function showPrimaryTab(workspaceId: string): void {
+/** Shows the tab a Bot's loaded Primary scope opens on (CAN-10887). */
+function showPrimaryScopeTab(workspaceId: string): void {
   const homeChats =
     useChatStore.getState().worktreeChats[
       workEntryKey(workspaceId, BOT_PRIMARY_SCOPE_ID)
     ];
-  const primaryTab = homeChats?.tabs.find((tab) => tab.role === 'primary');
-  if (primaryTab && homeChats?.activeTabId !== primaryTab.id)
-    useChatStore.getState().switchTab(primaryTab.id, {
+  if (!homeChats) return;
+  const tabId = primaryScopeOpeningTabId(homeChats);
+  if (tabId !== null && homeChats.activeTabId !== tabId)
+    useChatStore.getState().switchTab(tabId, {
       projectId: workspaceId,
       worktreeId: BOT_PRIMARY_SCOPE_ID,
     });
@@ -922,9 +930,10 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const defaultBot = workspaceId === APP_ADVISOR_PROJECT_ID;
       const customBot = !defaultBot && isBotProjectId(workspaceId);
       if (get().initialized && get().scopedWorkspaceId === workspaceId) {
-        // The Bot is already shown: opening it again returns to its Primary
-        // chat from a Task, or from a chat beside the Primary (CAN-10248).
-        // The Orchestrator has one only while Bots is on (BOTS-20).
+        // The Bot is already shown: opening it again returns from a Task to
+        // its Primary scope, on the tab that scope last showed (CAN-10248,
+        // CAN-10887). The Orchestrator has one only while Bots is on
+        // (BOTS-20).
         if (
           options.openPrimary === true &&
           (customBot ||
@@ -932,9 +941,9 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               (await readInstalledOrchestratorPrimaryChatId()) !== null)) &&
           get().scopedWorkspaceId === workspaceId
         ) {
-          // Until the Primary's tab is active, the page shows the Primary,
-          // not the chat beside it the scope last showed: that chat stays
-          // unread (CAN-10248).
+          // While the page moves onto the scope, the tab it opens on is the
+          // chat on screen, also before its tabs load, so no other chat there
+          // is read (CAN-10248, CAN-10887).
           const endLanding = beginBotScopeLanding(workspaceId);
           try {
             if (get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID)
@@ -943,7 +952,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               get().scopedWorkspaceId === workspaceId &&
               get().activeWorkEntryId === BOT_PRIMARY_SCOPE_ID
             )
-              showPrimaryTab(workspaceId);
+              showPrimaryScopeTab(workspaceId);
           } finally {
             endLanding();
           }
@@ -1065,8 +1074,9 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       chatStore.selectWorktree(workspaceId, entryId);
       await chatStore.loadTabs();
       // The Primary scope also holds chat tabs added beside the Primary
-      // (owner decision 2026-12-03); the page still opens on the Primary.
-      if (entryId === BOT_PRIMARY_SCOPE_ID) showPrimaryTab(workspaceId);
+      // (owner decision 2026-12-03); the page opens on the one it last
+      // showed, kept with its tabs (CAN-10887).
+      if (entryId === BOT_PRIMARY_SCOPE_ID) showPrimaryScopeTab(workspaceId);
       await chatStore.syncActiveEmptyTabToDefaults();
       if (get().scopedWorkspaceId !== workspaceId) return;
 
@@ -1206,7 +1216,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             entryId = created.entry.id;
           }
 
-          syncCoworkWorkEntryCount(activeProjectId, entries.length);
+          syncCoworkWorkEntryCount(activeProjectId, entries);
 
           if (get().activeChatProjectId !== activeProjectId) {
             set({ activeChatProjectId: activeProjectId });
@@ -1326,7 +1336,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         projectId,
         (workEntrySnapshotRevisions.get(projectId) ?? 0) + 1,
       );
-      syncCoworkWorkEntryCount(projectId, entries.length);
+      syncCoworkWorkEntryCount(projectId, entries);
       set((state) => {
         if (state.activeChatProjectId === projectId) {
           return workEntryMetaListEqual(state.workEntries, entries)
@@ -1366,7 +1376,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           revision !== (workEntrySnapshotRevisions.get(resolvedProjectId) ?? 0)
         )
           return false;
-        syncCoworkWorkEntryCount(resolvedProjectId, response.entries.length);
+        syncCoworkWorkEntryCount(resolvedProjectId, response.entries);
 
         if (generationCommitIf !== undefined && !generationCommitIf()) {
           return true;
@@ -1649,7 +1659,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         entries = [created.entry];
         entryId = created.entry.id;
       }
-      syncCoworkWorkEntryCount(projectId, entries.length);
+      syncCoworkWorkEntryCount(projectId, entries);
 
       const chatStore = useChatStore.getState();
       chatStore.setWorktreeDefaultPlugins(
@@ -3184,7 +3194,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       // flight: if this project became active, drop the result and let the
       // derived path own it.
       if (get().activeChatProjectId === projectId) {
-        syncCoworkWorkEntryCount(projectId, response.entries.length);
+        syncCoworkWorkEntryCount(projectId, response.entries);
         return;
       }
       get().applyWorkEntriesSnapshot(projectId, response.entries);

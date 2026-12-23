@@ -1,5 +1,5 @@
 import { type JSX, useEffect, useMemo, useState } from 'react';
-import { Notice, NoticeButton } from '@canopy/ui-shared/components';
+import { ModelGatewayNotice } from '@canopy/ui-app';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
   findGatewayForOrganization,
@@ -188,31 +188,18 @@ export function ModelGatewayKeyBanner({
         : `${gateway.organizationName} didn't accept your gateway key, so paste a current one or ask an org admin for a new key.`;
 
   return (
-    <Notice
-      intent="attention"
-      title={title}
-      data-testid="chat-input-model-gateway-key-banner"
-      data-gateway-key-state={keyState.status}
-      actions={
-        <NoticeButton
-          variant="primary"
-          data-testid="chat-input-model-gateway-key-banner-action"
-          onClick={(): void =>
-            // The key row of the gateway this banner is about, yours or an
-            // organization's.
-            openSettings('account', {
-              scrollTo: modelGatewayCredentialTarget(
-                gateway.organizationId,
-                gatewayId,
-              ),
-            })
-          }
-        >
-          Add gateway key
-        </NoticeButton>
-      }
-    >
-      {message}
-    </Notice>
+    <ModelGatewayNotice
+      notice={{ title, message }}
+      keyAction={{
+        state: keyState.status,
+        onAddKey: () =>
+          openSettings('account', {
+            scrollTo: modelGatewayCredentialTarget(
+              gateway.organizationId,
+              gatewayId,
+            ),
+          }),
+      }}
+    />
   );
 }

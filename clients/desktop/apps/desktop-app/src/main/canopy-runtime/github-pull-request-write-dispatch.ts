@@ -15,9 +15,9 @@ import {
   mintPullRequestId,
   mintRepositoryId,
   sameGitHubRepository,
-  type GitHubRepositoryRef,
   type RecordedRepositoryRef,
-} from '@canopy/core-runtime/node/github';
+} from '@canopy/core-runtime/node/github/pull-request-ids';
+import { type GitHubRepositoryRef } from '@canopy/core-runtime/node/github/request-handle';
 import {
   runInGitHubProjection,
   type PullRequestWriteCapture,

@@ -8,6 +8,7 @@ import { createDelegationRunState, reduceDelegationEvent } from '../lifecycle';
 import { projectAgentRoute, validateAgentRoute } from '../route';
 import { waitForDelegations } from '../wait';
 import { FakeParent, FakeRunner, routeFixture } from './fixtures';
+import { registerDaemonGatewayIndexEquivalenceSuite } from '../../../lib/__tests__/daemon-gateway-index-equivalence-suite';
 
 describe('third parent and two-mode runner contract', () => {
   it.each([
@@ -1026,6 +1027,22 @@ describe('delegation host ports (CAN-9184)', () => {
     // The daemon's installer, which installs the ports at startup and
     // releases them on stop (CAN-9199 S0a).
     allowed.add(nodePath.join(repo, 'apps/core-daemon/src/chat-host-ports.ts'));
+    // CAN-9909: daemon subagent admission imports the delegation path
+    // type-only. Its delegation reader imports core-runtime's delegation
+    // storage directly and runs on the ports the daemon installs at startup
+    // (./chat-host-ports), never desktop's host ports.
+    allowed.add(
+      nodePath.join(repo, 'apps/core-daemon/src/subagent-admission.ts'),
+    );
+    allowed.add(
+      nodePath.join(repo, 'apps/core-daemon/src/subagent-delegations.ts'),
+    );
+    // CAN-9909 B5a: the daemon's delegation parents build a DelegationParent
+    // over the daemon broker actor, on the ports the daemon installs at
+    // startup (./chat-host-ports), never desktop's host ports.
+    allowed.add(
+      nodePath.join(repo, 'apps/core-daemon/src/daemon-parent-delegation.ts'),
+    );
     const candidates = (await sourceFiles(roots)).filter(
       (file) => !allowed.has(file),
     );
@@ -1267,3 +1284,7 @@ describe('delegation host ports (CAN-9184)', () => {
     }
   });
 });
+
+// CAN-10600 (G-4a-2): the daemon gateway index against main's, in this
+// package because only desktop-shared imports both.
+registerDaemonGatewayIndexEquivalenceSuite();

@@ -46,7 +46,12 @@ import {
   recordedGitCleanup,
   type GitCleanupOutcome,
 } from '../w5/worktree-discard-journal';
-import { captureWorktreeKeys } from '../w5/worktree-storage-keys';
+import type { CoreWorktreeDiscardDescribeParams } from '@canopy/protocol/canopy-core';
+import { readWorktreeRowIdentity } from '../w5/worktree-identity';
+import {
+  captureWorktreeKeys,
+  worktreeSavedReferencesOfRow,
+} from '../w5/worktree-storage-keys';
 import {
   readWorkspaceManifest,
   readWorktreeList,
@@ -518,7 +523,9 @@ interface ParsedRecoveryJournal {
   readonly version: 1;
   readonly createdAt: string;
   readonly phase: 'captured' | 'verified' | 'removed';
+  readonly sourceDigest?: string;
   readonly recovery: {
+    readonly digest: string;
     readonly payloadId: string;
     readonly source: 'retained' | 'partial' | 'absent';
     readonly gitCleanupPending?: boolean;
@@ -1218,6 +1225,7 @@ async function hashRecoveryFile(
   filePath: string,
   expected: Stats,
   signal?: AbortSignal,
+  payload?: ReturnType<typeof createHash>,
 ): Promise<{ size: number; digest: string }> {
   throwIfCancelled(signal);
   const file = await open(
@@ -1240,6 +1248,7 @@ async function hashRecoveryFile(
         throw new Error('Recovery payload changed.');
       }
       hash.update(buffer.subarray(0, bytesRead));
+      payload?.update(buffer.subarray(0, bytesRead));
     }
     if (
       size !== expected.size ||
@@ -1252,6 +1261,49 @@ async function hashRecoveryFile(
   } finally {
     await file.close();
   }
+}
+
+// Use the archive's workspaceRootPayloadDigest byte format, but fail
+// closed on changed files and observe cancellation throughout the walk.
+async function retainedPayloadMatches(
+  dataRoot: string,
+  root: string,
+  expected: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  await assertOwnedRecoveryPath(dataRoot, root);
+  const digest = createHash('sha256');
+  async function visit(directory: string, prefix: string): Promise<void> {
+    throwIfCancelled(signal);
+    const before = await lstat(directory);
+    if (!before.isDirectory()) throw new Error('Invalid recovery directory.');
+    const names = (await readdir(directory)).sort((a, b) => a.localeCompare(b));
+    for (const name of names) {
+      throwIfCancelled(signal);
+      const file = join(directory, name);
+      const stat = await lstat(file);
+      const key = prefix ? `${prefix}/${name}` : name;
+      const mode = key === 'repos' ? 0 : stat.mode & 0o777;
+      digest.update(`${key}\0${mode}\0`);
+      if (stat.isDirectory()) {
+        digest.update('directory\0');
+        await visit(file, key);
+      } else if (stat.isSymbolicLink()) {
+        digest.update(`symlink\0${await readlink(file)}\0`);
+      } else if (stat.isFile()) {
+        digest.update(`file\0${stat.size}\0`);
+        await hashRecoveryFile(file, stat, signal, digest);
+        digest.update('\0');
+      } else {
+        digest.update('unsupported\0');
+      }
+    }
+    if (!unchangedRecoveryMember(before, await lstat(directory)))
+      throw new Error('Recovery directory changed.');
+  }
+  if (!(await lstatOrNull(root))?.isDirectory()) return false;
+  await visit(root, '');
+  return digest.digest('hex') === expected;
 }
 
 async function inventoryRecoveryTree(
@@ -2072,24 +2124,63 @@ function isSupersededChildArchiveFailure(
   );
 }
 
-function isInterruptedArchiveGitCapture(
-  record: DestructiveRecoveryRecord,
-): boolean {
-  return (
-    record.operation === 'worktree-archive' &&
-    record.steps.some(
-      (step) => step.phase === 'git-capture' && step.state !== 'done',
-    )
-  );
-}
+// Match standalone W5 retry admission after the live owner check. A
+// stopped Git capture retains the discard escape hatch (CAN-6776).
+const ARCHIVE_REMOVAL_RETRY = [
+  'live-state-teardown',
+  'retained-payload-capture',
+  'git-capture',
+  'provider-capture',
+  'checkout-quarantine',
+  'git-worktree-removal',
+];
 
-function canResumeInterruptedArchive(
+function canRetryRemovalInsteadOfDiscard(
   record: DestructiveRecoveryRecord,
+  descriptor: ParsedStagedDescriptor | null,
 ): boolean {
+  if (
+    record.parentOperation !== undefined ||
+    record.worktreeId === undefined ||
+    record.createdAt === undefined ||
+    record.steps.length === 0 ||
+    (record.state !== 'active' && record.state !== 'recovery-required')
+  )
+    return false;
+  // A standalone checkout retry does not cover stranded archive refs.
+  // Keep the staged descriptor in the discard plan and predict residue.
+  if (record.operation === 'worktree-delete')
+    return (
+      !descriptor?.repositories.length &&
+      record.steps.every((step) =>
+        step.phase === 'checkout-removal' ||
+        step.phase === 'git-worktree-unregister'
+          ? step.state !== 'done'
+          : step.state === 'done' &&
+            (step.phase === 'teardown-script' ||
+              step.phase === 'live-state-teardown'),
+      )
+    );
   if (record.operation !== 'worktree-archive') return false;
-  if (record.steps.length === 0) return true;
-  return record.steps.every((step) =>
-    PRE_GIT_CAPTURE_ARCHIVE_PHASES.has(step.phase),
+  if (
+    record.steps.every(
+      (step) =>
+        PRE_GIT_CAPTURE_ARCHIVE_PHASES.has(step.phase) &&
+        step.state !== 'failed',
+    )
+  )
+    return true;
+  const [first] = record.steps;
+  const steps =
+    first.phase === 'teardown-script' ? record.steps.slice(1) : record.steps;
+  return (
+    (steps === record.steps || first.state === 'done') &&
+    steps.length === ARCHIVE_REMOVAL_RETRY.length &&
+    steps.every(
+      (step, index) =>
+        step.phase === ARCHIVE_REMOVAL_RETRY[index] &&
+        step.state === (index === steps.length - 1 ? 'pending' : 'done'),
+    )
   );
 }
 
@@ -2134,8 +2225,12 @@ function parseStagedDescriptor(raw: string): ParsedStagedDescriptor {
         : {}),
       canonicalPath: parsed.teardown.canonicalPath,
       quarantinePath: parsed.teardown.quarantinePath,
-      ...(typeof parsed.teardown.quarantineIdentity === 'string'
-        ? { quarantineIdentity: parsed.teardown.quarantineIdentity }
+      ...(isRecoveryIdentity(parsed.teardown.quarantineIdentity)
+        ? {
+            quarantineIdentity: directoryStatIdentity(
+              parsed.teardown.quarantineIdentity,
+            ),
+          }
         : {}),
       enteredAt: parsed.teardown.enteredAt,
     };
@@ -2188,6 +2283,9 @@ function parseRecoveryJournal(raw: string): ParsedRecoveryJournal {
       parsed.phase !== 'verified' &&
       parsed.phase !== 'removed') ||
     !isRecord(parsed.recovery) ||
+    parsed.recovery.kind !== 'files-only' ||
+    typeof parsed.recovery.digest !== 'string' ||
+    !SHA256_RE.test(parsed.recovery.digest) ||
     typeof parsed.recovery.payloadId !== 'string' ||
     !RECOVERY_UUID_RE.test(parsed.recovery.payloadId) ||
     (parsed.recovery.source !== 'retained' &&
@@ -2218,7 +2316,11 @@ function parseRecoveryJournal(raw: string): ParsedRecoveryJournal {
     version: 1,
     createdAt: parsed.createdAt,
     phase: parsed.phase,
+    ...(parsed.sourceDigest !== undefined
+      ? { sourceDigest: parsed.sourceDigest }
+      : {}),
     recovery: {
+      digest: parsed.recovery.digest,
       payloadId: parsed.recovery.payloadId,
       source: parsed.recovery.source,
       ...(typeof parsed.recovery.gitCleanupPending === 'boolean'
@@ -2242,11 +2344,16 @@ function parseArchivedManifest(raw: string): ParsedArchivedManifest | null {
     typeof parsed.projectId !== 'string' ||
     typeof parsed.createdAt !== 'string' ||
     typeof parsed.archivedAt !== 'string' ||
-    !isRecord(parsed.originalWorktree) ||
-    typeof parsed.originalWorktree.uuid !== 'string'
+    !isRecord(parsed.originalWorktree)
   ) {
     return null;
   }
+  const original = readWorktreeRowIdentity(
+    parsed.projectId,
+    parsed.originalWorktree.id === undefined ? 2 : 1,
+    parsed.originalWorktree,
+  );
+  if (!original) return null;
   const gitRepos: ParsedStagedRepository[] = [];
   if (
     isRecord(parsed.gitState) &&
@@ -2285,10 +2392,8 @@ function parseArchivedManifest(raw: string): ParsedArchivedManifest | null {
       ? { restoreStaging: parsed.restoreStaging }
       : {}),
     originalWorktree: {
-      uuid: parsed.originalWorktree.uuid,
-      ...(typeof parsed.originalWorktree.displayName === 'string'
-        ? { displayName: parsed.originalWorktree.displayName }
-        : {}),
+      uuid: original.uuid,
+      displayName: original.displayName,
       ...(typeof parsed.originalWorktree.branchName === 'string'
         ? { branchName: parsed.originalWorktree.branchName }
         : {}),
@@ -2377,6 +2482,7 @@ export interface WorktreeDiscardService {
     readonly worktreeId: string;
     readonly retainedArchives?: boolean;
     readonly ignoreInterruptedDeletion?: boolean;
+    readonly review?: CoreWorktreeDiscardDescribeParams['review'];
     readonly inFlightOperationIds?: readonly string[];
     readonly signal?: AbortSignal;
   }): Promise<WorktreeDiscardDescription>;
@@ -2386,14 +2492,17 @@ export interface WorktreeDiscardService {
     readonly inFlightOperationIds?: readonly string[];
     readonly signal?: AbortSignal;
   }): Promise<ProjectDeletionDiscardDescription>;
-  discardWorktree(params: {
-    readonly workspaceId: string;
-    readonly worktreeId: string;
-    readonly confirmation: string;
-    readonly retainedArchives?: boolean;
-    readonly inFlightOperationIds?: readonly string[];
-    readonly signal?: AbortSignal;
-  }): Promise<WorktreeDiscardResult>;
+  discardWorktree(
+    params: {
+      readonly workspaceId: string;
+      readonly worktreeId: string;
+      readonly confirmation: string;
+      readonly retainedArchives?: boolean;
+      readonly inFlightOperationIds?: readonly string[];
+      readonly signal?: AbortSignal;
+    },
+    desktopEffect?: () => Promise<WorktreeDiscardResult>,
+  ): Promise<WorktreeDiscardResult>;
 }
 
 const ORDINARY_REMOVAL: ReadonlySet<WorktreeDiscardRefusal> = new Set([
@@ -2492,16 +2601,15 @@ export function createWorktreeDiscardService(
   ): Promise<boolean> {
     for (const owned of record.ownedPaths) {
       throwIfCancelled(signal);
-      const stats = await lstatOrNull(owned.path).catch(() => null);
-      if (owned.identity === null) {
-        if (stats !== null) return false;
-        continue;
-      }
+      const stats = await lstatOrNull(owned.path);
+      // A quarantine move vacates the recorded path. Only an occupant
+      // can be a replacement. I/O failures still refuse the retry.
+      if (!stats) continue;
       if (
-        !stats ||
+        owned.identity === null ||
         !stats.isDirectory() ||
         stats.isSymbolicLink() ||
-        !matchesDiscardDirectoryIdentity(
+        !matchesRecordedDirectoryIdentity(
           owned.identity,
           statIdentity(stats),
           os,
@@ -2608,35 +2716,75 @@ export function createWorktreeDiscardService(
       .filter((record) => record.workspaceId === workspaceId);
   }
 
+  // A pre-UUID lifecycle is stored under the row's storage key. Only the
+  // canonical slots count. A second slot or mismatched identity is ambiguous.
   async function readWorktreeJournal(
     workspaceId: string,
-    worktreeId: string,
+    references: readonly string[],
     signal?: AbortSignal,
   ): Promise<DestructiveRecoveryRecord | null> {
     throwIfCancelled(signal);
-    const slotPath = join(
-      dataRoot,
-      'w5',
-      'destructive-lifecycles',
-      lifecycleJournalSlotName(workspaceId, worktreeId),
-    );
     const inspected = await inspectDestructiveJournals(dataRoot);
-    const slotName = basename(slotPath);
-    if (
-      inspected.issues.some(
-        (issue) =>
-          issue.path === 'w5/destructive-lifecycles' ||
-          issue.path === `w5/destructive-lifecycles/${slotName}`,
+    let found: DestructiveRecoveryRecord | null = null;
+    for (const reference of references) {
+      const slot = lifecycleJournalSlotName(workspaceId, reference);
+      if (
+        inspected.issues.some(
+          ({ path }) =>
+            path === 'w5/destructive-lifecycles' ||
+            path === `w5/destructive-lifecycles/${slot}`,
+        )
       )
-    ) {
-      throw new Error('Destructive lifecycle journal entry is unreadable');
+        throw new Error('Destructive lifecycle journal entry is unreadable');
+      const record = inspected.records.find(
+        (entry) => entry.name === slot,
+      )?.record;
+      if (!record) continue;
+      if (
+        found ||
+        record.workspaceId !== workspaceId ||
+        record.worktreeId !== reference
+      )
+        throw new Error('Ambiguous worktree journal identity');
+      found = record;
     }
-    const exact = inspected.records.find(
-      (entry) =>
-        entry.record.workspaceId === workspaceId &&
-        entry.record.worktreeId === worktreeId,
-    );
-    return exact?.record ?? null;
+    return found;
+  }
+
+  async function discardContainerId(
+    workspaceId: string,
+    worktreeId: string,
+    storageKey: string,
+    createdAt: string | undefined,
+    unfinished: DestructiveRecoveryRecord | null,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (storageKey === worktreeId) return worktreeId;
+    const references = [worktreeId, storageKey];
+    if (unfinished) {
+      if (isWorktreeDiscardRecord(unfinished)) {
+        const owned = references.find((reference) =>
+          unfinished.ownedPaths.some(
+            (entry) =>
+              entry.path === archivedContainerDir(workspaceId, reference),
+          ),
+        );
+        if (owned) return owned;
+      } else if (
+        unfinished.worktreeId &&
+        references.includes(unfinished.worktreeId)
+      ) {
+        return unfinished.worktreeId;
+      }
+    }
+    if (await lstatOrNull(archivedContainerDir(workspaceId, worktreeId)))
+      return worktreeId;
+    if (!(await lstatOrNull(archivedContainerDir(workspaceId, storageKey))))
+      return worktreeId;
+    const legacy = await readArchivedManifest(workspaceId, storageKey, signal);
+    return legacy && createdAt !== undefined && legacy.createdAt !== createdAt
+      ? worktreeId
+      : storageKey;
   }
 
   async function hasUnfinishedWorkspaceDeletion(
@@ -3093,11 +3241,52 @@ export function createWorktreeDiscardService(
     return hasWorktreeRegistration(commonDir, repository.worktreePaths, signal);
   }
 
+  // A v3 finish can still remove a checkout or its quarantine. The
+  // confirmation must include that exact occupant, even across device drift.
+  async function retainedOccupant(
+    workspaceId: string,
+    manifest: ParsedArchivedManifest,
+    journal: ParsedRecoveryJournal,
+    config: Record<string, unknown>,
+  ): Promise<{
+    kind: 'live-checkout' | 'git-quarantine';
+    path: string;
+    identity: string;
+  } | null> {
+    if (journal.phase === 'removed') return null;
+    const name =
+      manifest.originalWorktree.uuid === manifest.id
+        ? (manifest.originalWorktree.displayName ?? manifest.id)
+        : manifest.id;
+    if (!isValidId(name)) throw new Error('Invalid recovery checkout name.');
+    const canonical = join(worktreesRootDir(workspaceId, config), name);
+    const quarantine = quarantinePathOf(canonical);
+    const source =
+      journal.phase === 'captured' ? await lstatOrNull(canonical) : null;
+    const aside = await lstatOrNull(quarantine);
+    const current = source ?? aside;
+    if (!current) return null;
+    if ((source && aside) || !current.isDirectory() || !journal.identity)
+      throw new Error('Unverified recovery occupant.');
+    const path = source ? canonical : quarantine;
+    await assertOwnedRecoveryPath(dataRoot, path);
+    const identity = directoryStatIdentity(journal.identity);
+    if (!matchesRecordedDirectoryIdentity(identity, statIdentity(current), os))
+      throw new Error('Recovery checkout identity changed.');
+    return {
+      kind: source ? 'live-checkout' : 'git-quarantine',
+      path,
+      identity,
+    };
+  }
+
   async function inspectRetainedArchiveBlockedRepos(
     workspaceId: string,
     manifest: ParsedArchivedManifest,
+    config: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<{
+    readonly occupant?: Awaited<ReturnType<typeof retainedOccupant>>;
     readonly blocked: readonly string[];
     readonly unverified: boolean;
     readonly journal: ParsedRecoveryJournal | null;
@@ -3113,17 +3302,33 @@ export function createWorktreeDiscardService(
     ) {
       return { blocked: [], unverified: true, journal: null };
     }
+    const occupant = await retainedOccupant(
+      workspaceId,
+      manifest,
+      journal,
+      config,
+    );
     let unverified = false;
-    if (journal.phase === 'captured') {
+    if (occupant) {
       const payloadDir = join(
         archivedContainerDir(workspaceId, manifest.id),
         'recovery-files',
         journal.recovery.payloadId,
       );
-      const payloadStat = await lstatOrNull(payloadDir);
-      if (!payloadStat || !payloadStat.isDirectory()) {
-        unverified = true;
-      }
+      unverified =
+        !(await retainedPayloadMatches(
+          dataRoot,
+          payloadDir,
+          journal.recovery.digest,
+          signal,
+        )) ||
+        (journal.phase === 'captured' &&
+          !(await retainedPayloadMatches(
+            dataRoot,
+            occupant.path,
+            journal.sourceDigest ?? journal.recovery.digest,
+            signal,
+          )));
     }
     const blocked: string[] = [];
     for (const repository of journal.repositories ?? []) {
@@ -3138,7 +3343,7 @@ export function createWorktreeDiscardService(
         blocked.push(repository.referenceRepoPath);
       }
     }
-    return { blocked, unverified, journal };
+    return { blocked, unverified, journal, occupant };
   }
 
   async function inspectRetainedArchiveDiscard(
@@ -3204,6 +3409,8 @@ export function createWorktreeDiscardService(
       return refuse('evidence-unreadable');
     }
     if (!manifest) return refuse('unsupported-workspace');
+    if (manifest.id !== worktreeId || manifest.projectId !== workspaceId)
+      return refuse('evidence-mismatch');
     if (manifest.version === 3 && manifest.restoreStaging !== undefined) {
       return refuse('busy', manifest);
     }
@@ -3267,6 +3474,7 @@ export function createWorktreeDiscardService(
     };
 
     let recoveryJournal: ParsedRecoveryJournal | null = null;
+    let occupant: Awaited<ReturnType<typeof retainedOccupant>> = null;
     if (manifest.version === 2) {
       for (const repo of manifest.gitState?.repositories ?? []) {
         throwIfCancelled(signal);
@@ -3300,11 +3508,6 @@ export function createWorktreeDiscardService(
       let staged: ParsedStagedDescriptor | null;
       try {
         staged = await readStagedDescriptor(workspaceId, worktreeId, signal);
-        recoveryJournal = await readRecoveryJournal(
-          workspaceId,
-          worktreeId,
-          signal,
-        );
       } catch (error) {
         rethrowIfCancelled(error, signal);
         return refuse('evidence-unreadable', manifest);
@@ -3313,8 +3516,16 @@ export function createWorktreeDiscardService(
         const inspected = await inspectRetainedArchiveBlockedRepos(
           workspaceId,
           manifest,
+          config,
           signal,
-        );
+        ).catch((error: unknown) => {
+          rethrowIfCancelled(error, signal);
+          return null;
+        });
+        if (!inspected) return refuse('unverifiable-target', manifest);
+        if (!inspected.journal) return refuse('evidence-mismatch', manifest);
+        recoveryJournal = inspected.journal;
+        occupant = inspected.occupant ?? null;
         if (inspected.unverified) {
           causes.push('archive-recovery-unverified');
         }
@@ -3458,6 +3669,41 @@ export function createWorktreeDiscardService(
         reason: causes[0],
       },
     ];
+    if (occupant) {
+      const repositories = [];
+      for (const entry of recoveryJournal?.repositories ?? []) {
+        const relativePath = entry.relativePath || '.';
+        const path = join(occupant.path, relativePath);
+        if (path !== occupant.path && !isPathInside(occupant.path, path))
+          return refuse('unverifiable-target', manifest);
+        if (!(await lstatOrNull(path))?.isDirectory()) continue;
+        await assertOwnedRecoveryPath(dataRoot, path);
+        const source = sources.find(
+          (item) => item.relativePath === relativePath,
+        );
+        repositories.push({
+          repoId: source?.repoId ?? relativePath,
+          relativePath,
+          ...(source?.state === 'available'
+            ? {
+                uncommittedChanges: await git.readUncommittedChanges(
+                  path,
+                  signal,
+                ),
+              }
+            : {}),
+        });
+      }
+      targets.unshift({ kind: occupant.kind, path: occupant.path });
+      describedTargets.unshift({
+        ...occupant,
+        identityVerified: false,
+        reason: causes.includes('archive-recovery-unverified')
+          ? 'archive-recovery-unverified'
+          : causes[0],
+        repositories,
+      });
+    }
     const mayRemain: WorktreeDiscardDescription['mayRemain'] = sources
       .filter((source) => source.state !== 'available')
       .flatMap((source) => [
@@ -3523,14 +3769,9 @@ export function createWorktreeDiscardService(
     };
   }
 
-  async function inspectWorktreeDiscard(params: {
-    readonly workspaceId: string;
-    readonly worktreeId: string;
-    readonly retainedArchives?: boolean;
-    readonly ignoreInterruptedDeletion?: boolean;
-    readonly inFlightOperationIds?: readonly string[];
-    readonly signal?: AbortSignal;
-  }): Promise<DiscardInspection> {
+  async function inspectWorktreeDiscard(
+    params: Parameters<WorktreeDiscardService['describeWorktreeDiscard']>[0],
+  ): Promise<DiscardInspection> {
     const { workspaceId, worktreeId, signal } = params;
     throwIfCancelled(signal);
     const inFlightIds = new Set(params.inFlightOperationIds ?? []);
@@ -3563,16 +3804,6 @@ export function createWorktreeDiscardService(
       return refuse('not-found');
     }
 
-    let journal: DestructiveRecoveryRecord | null;
-    try {
-      journal = await readWorktreeJournal(workspaceId, worktreeId, signal);
-    } catch (error) {
-      rethrowIfCancelled(error, signal);
-      return refuse('evidence-unreadable');
-    }
-    const unfinished =
-      journal !== null && journal.state !== 'completed' ? journal : null;
-
     const listRead = readWorktreeList(
       await readFileState(join(workspaceDir(workspaceId), 'worktrees.json')),
       workspaceId,
@@ -3582,6 +3813,20 @@ export function createWorktreeDiscardService(
     }
     const worktrees = listRead.authority === 'ok' ? listRead.worktrees : [];
     const row = worktrees.find((entry) => entry.uuid === worktreeId) ?? null;
+    let journal: DestructiveRecoveryRecord | null;
+    try {
+      journal = await readWorktreeJournal(
+        workspaceId,
+        row ? worktreeSavedReferencesOfRow(row) : [worktreeId],
+        signal,
+      );
+    } catch (error) {
+      rethrowIfCancelled(error, signal);
+      return refuse('evidence-unreadable');
+    }
+    const unfinished =
+      journal !== null && journal.state !== 'completed' ? journal : null;
+
     const interrupted =
       unfinished !== null && isWorktreeDiscardRecord(unfinished)
         ? unfinished
@@ -3647,8 +3892,27 @@ export function createWorktreeDiscardService(
       return refuse('unverifiable-target', known);
     }
     const quarantinePath = quarantinePathOf(canonicalPath);
-    const containerId = captured.storageKey;
+    let containerId: string;
+    try {
+      containerId = await discardContainerId(
+        workspaceId,
+        worktreeId,
+        captured.storageKey,
+        row?.createdAt,
+        unfinished,
+        signal,
+      );
+    } catch (error) {
+      rethrowIfCancelled(error, signal);
+      return refuse('evidence-unreadable', known);
+    }
 
+    if (params.review) {
+      if (params.review.expectedCreatedAt !== createdAt)
+        return refuse('other-incarnation', known);
+      if (params.review.operationId !== journal?.operationId)
+        return refuse('evidence-mismatch', known);
+    }
     if (unfinished && unfinished.createdAt !== createdAt) {
       return refuse('other-incarnation', known);
     }
@@ -4040,8 +4304,7 @@ export function createWorktreeDiscardService(
     let verifyAtDiscard: WorktreeDiscardDescription['verifyAtDiscard'];
     if (unfinished) {
       if (
-        canResumeInterruptedArchive(unfinished) &&
-        !isInterruptedArchiveGitCapture(unfinished) &&
+        canRetryRemovalInsteadOfDiscard(unfinished, descriptor) &&
         (await areOwnedPathsUnreplaced(unfinished, signal).catch(
           () => false,
         )) &&
@@ -4395,9 +4658,12 @@ export function createWorktreeDiscardService(
         });
         if (!manifest) continue;
         if (manifest.version === 3 && manifest.recovery?.gitCleanupPending) {
+          if (manifest.id !== entry.name || manifest.projectId !== workspaceId)
+            return refused;
           const check = await inspectRetainedArchiveBlockedRepos(
             workspaceId,
             manifest,
+            configRead.document,
             signal,
           );
           if (check.unverified || check.blocked.length > 0) {
@@ -4629,17 +4895,20 @@ export function createWorktreeDiscardService(
     }
   }
 
-  async function discardWorktree(params: {
-    readonly workspaceId: string;
-    readonly worktreeId: string;
-    readonly confirmation: string;
-    readonly retainedArchives?: boolean;
-    readonly inFlightOperationIds?: readonly string[];
-    readonly signal?: AbortSignal;
-  }): Promise<WorktreeDiscardResult> {
+  async function discardWorktree(
+    params: {
+      readonly workspaceId: string;
+      readonly worktreeId: string;
+      readonly confirmation: string;
+      readonly retainedArchives?: boolean;
+      readonly inFlightOperationIds?: readonly string[];
+      readonly signal?: AbortSignal;
+    },
+    desktopEffect?: () => Promise<WorktreeDiscardResult>,
+  ): Promise<WorktreeDiscardResult> {
     throwIfCancelled(params.signal);
     const executeDiscard = options.executeDiscard;
-    if (!executeDiscard) {
+    if (!executeDiscard && !desktopEffect) {
       throw new CanopyOperationError({
         kind: 'unavailable',
         message:
@@ -4647,11 +4916,24 @@ export function createWorktreeDiscardService(
         retry: { kind: 'never' },
       });
     }
-    return workspaceLocks.run(
+    return workspaceLocks.run<WorktreeDiscardResult>(
       params.workspaceId,
       async () => {
         throwIfCancelled(params.signal);
-        return executeDiscard(params);
+        if (executeDiscard) return executeDiscard(params);
+        if (!desktopEffect) throw new Error('Missing discard effect.');
+        const { description, plan, retained } =
+          await inspectWorktreeDiscard(params);
+        if (description.status !== 'discardable' || (!plan && !retained))
+          return {
+            status: 'refused',
+            reason: description.refusal?.reason ?? 'no-broken-removal',
+            description,
+          };
+        if (description.confirmation !== params.confirmation)
+          return { status: 'refused', reason: 'changed', description };
+        throwIfCancelled(params.signal);
+        return desktopEffect();
       },
       params.signal,
     );

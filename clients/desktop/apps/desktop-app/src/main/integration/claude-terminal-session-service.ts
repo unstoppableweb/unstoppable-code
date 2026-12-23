@@ -1,11 +1,19 @@
-import type { CoreClaudeTerminalEvent } from '@canopy/protocol/canopy-core';
+import { projectClaudeTerminalState } from '@canopy/core-runtime';
+import type {
+  CoreClaudeTerminalEvent,
+  CoreClaudeTerminalState,
+} from '@canopy/protocol/canopy-core';
 import {
   admitClaudeTerminalCleanup,
   admitClaudeTerminalInterrupt,
+  admitClaudeTerminalTranscriptSync,
   transitionClaudeTerminal,
   type ClaudeTerminalPeerSession,
 } from '../canopy-runtime/daemon-claude-terminal-route';
-import { botModeToolRefusal } from '../app-advisor/bot-mode-gate';
+import {
+  botModeGovernsTerminalTurns,
+  botModeToolRefusal,
+} from '../app-advisor/bot-mode-gate';
 import type { AgentTurnSource } from '@canopy/protocol/observability';
 import { classifyTurnSource } from '@canopy/desktop-shared/lib/input-request-kind';
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
@@ -19,7 +27,7 @@ import {
   takeTerminalPromptOrigin,
   type TerminalLaunchPromptOrigin,
 } from '../remote-control/host/terminal-input-origin';
-import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
+import { terminalRootTurns } from '@canopy/core-runtime/node/chat/state/lib/terminal-transcript-merge';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { isRetiredPlanChatScope } from '@canopy/desktop-shared/lib/retired-chat-scopes';
 import { RetiredChatScopeError } from '../lib/retired-chat-scope-guard';
@@ -32,6 +40,8 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { isBotModesEnabled } from '../bots/bot-modes-rollout';
 import { botMemoryPromptFor } from '../bots/memory-prompt';
+import { isBotWorkEnabled } from '../bots/bot-work-rollout';
+import { BOT_WORK_PROMPT } from '../bots/work-prompt';
 import {
   botChatTurnGetsMemoryBlock,
   captureBotChatMemorySession,
@@ -76,7 +86,31 @@ import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import { WORKER_TERMINAL_LOST_SIGNAL } from '@canopy/protocol/canopy-core';
+import {
+  WORKER_TERMINAL_LOST_SIGNAL,
+  type CoreTerminalClaudeHookScope,
+  type CoreTerminalClaudePromptOrigin,
+  type CoreTerminalClaudeRuntimeState,
+  type WorkerAgentHostActionRequest,
+  type WorkerAgentHostResult,
+} from '@canopy/protocol/canopy-core';
+import {
+  closeDaemonClaudeTerminalSession,
+  createClaudeTerminalHookForwarder,
+  openDaemonClaudeTerminalSession,
+  updateDaemonClaudeTerminalSession,
+  usesDaemonClaudeTerminalHooks,
+  vouchClaudeTerminalLaunch,
+  withdrawClaudeTerminalLaunch,
+} from '../terminal/daemon-claude-terminal-hook-route';
+import { toPortableLaunchSessionRules } from '../terminal/daemon-claude-terminal-launch-route';
+import { requestApprovalDecision } from '../approvals/prompt-bridge';
+import { cancelApproval } from '../approvals/pending-approvals';
+import {
+  approvalPolicyWorkspaceId,
+  protectedApprovalFileWritePaths,
+  protectedApprovalWriteOnlyPaths,
+} from '../approvals/approval-rule-sources';
 import {
   IPC_CHANNELS,
   ClaudeTerminalLaunchError,
@@ -89,6 +123,7 @@ import {
   getModelSource,
   type AgentAuditStatus,
   type ApprovalMode,
+  type ApprovalRule,
   type ChatEvent,
   type ChatInterfaceMode,
   type ChatModel,
@@ -106,6 +141,7 @@ import {
   type DeferredResourceSummary,
   type PersistedChatBlock,
   type PersistedChatMessage,
+  type ThinkingLevel,
   type TurnDiffData,
   type TranscriptSyncResult,
 } from '@canopy/desktop-shared/types';
@@ -166,12 +202,23 @@ import {
   readClaudeCodeGraphToolAnswer,
   recordClaudeCodeGraphOrientation,
 } from '../lib/claude-code-graph-orientation';
-import { spawnPlacedManagedTerminal } from '../services/terminal-service';
+import {
+  spawnDaemonOwnedClaudeTerminal,
+  spawnPlacedManagedTerminal,
+} from '../services/terminal-service';
+import type { ClaudeTerminalRuntimeFile } from '@canopy/desktop-shared/node/claude/claude-worker/claude-terminal-launch-config';
 import type {
   TerminalStatusTarget,
   WorkerTerminalEvent,
 } from '@canopy/core-runtime/node/terminal';
 import { workerTerminal } from '../terminal/worker-terminal';
+import {
+  fromPortableLaunchSessionRules,
+  prepareClaudeTerminalLaunchOnDaemon,
+  resolveClaudeTerminalLaunchRoute,
+  settleClaudeTerminalLaunchOnDaemon,
+  toClaudeTerminalLaunchSeedTab,
+} from '../terminal/daemon-claude-terminal-launch-route';
 import type { TerminalRunningChangedEvent } from '@canopy/desktop-shared/types';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getDesktopIntegrationServer } from './desktop-integration-server';
@@ -183,7 +230,7 @@ import { ensureClaudeWorkspaceTrust } from './claude-workspace-trust';
 import { isLiveClaudeTerminal } from './claude-terminal-liveness';
 import type { AppAdvisorToolRuntime } from '../app-advisor/runtime';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
-import { APP_ADVISOR_SYSTEM_PROMPT } from '../app-advisor/system-prompt';
+import { orchestratorPrompts } from '../app-advisor/system-prompt-lazy';
 import {
   isAllowedClaudeTerminalTranscriptPath,
   syncClaudeTerminalTranscript,
@@ -209,6 +256,7 @@ import {
   type PlanTurnLease,
 } from '../lib/plan-file-sync';
 import { getChatStateService } from '../services/chat-state-service';
+import { routesTerminalTranscriptToDaemon } from '../canopy-runtime/daemon-chat-terminal-transcript-route';
 import { ingestTerminalChatEventIfAdmitted } from '../lib/admitted-chat-state-guards';
 import {
   approvalDefaultsFromPreferences,
@@ -273,6 +321,13 @@ interface RuntimeRecord {
   /** Last daemon reply for synchronous hook, approval and watcher consumers. */
   state: ClaudeTerminalRuntimeState;
   sequence?: number;
+  /**
+   * Includes each observation through sequence until the daemon replies.
+   * Null means the observations cannot form a safe recovery snapshot.
+   */
+  pendingState?: CoreClaudeTerminalState | null;
+  /** Teardown can wait on hooks before publishing cleaning_up. */
+  closing?: boolean;
   transcriptPath?: string;
   cwd?: string;
   /** Interface mode of the owning tab at launch time. */
@@ -327,6 +382,16 @@ interface RuntimeRecord {
   };
   suppressDeferredToolsReloadContinuation?: boolean;
   approvalSession?: ApprovalSessionHandle;
+  /**
+   * CAN-9905: core-daemon owns this terminal's hooks, approvals and CLI start;
+   * main's listener only forwards (daemon-claude-terminal-hook-route.ts).
+   */
+  daemonHooks?: {
+    readonly scope: CoreTerminalClaudeHookScope;
+    readonly sessionKey: string;
+    /** The window the session's approval cards show in. */
+    readonly cardWindow: () => BrowserWindow | null;
+  };
   /** Approval posture materialized into the running CLI process. */
   approvalMode?: ApprovalMode;
   /** Latest mode selected while launch is still creating the approval session. */
@@ -407,6 +472,11 @@ export interface HookStateUpdate {
   sessionKey: string;
   hookEventName: ClaudeTerminalHookEventName;
   hookPayload: unknown;
+  /**
+   * Who wrote a submitted prompt, as main's listener read it when it
+   * forwarded the hook to core-daemon (CAN-9905). Absent, it is read here.
+   */
+  origin?: CoreTerminalClaudePromptOrigin;
 }
 
 /**
@@ -507,7 +577,48 @@ export interface ClaudeTerminalSessionService {
   syncTranscriptForChat(
     request: ClaudeTerminalSyncTranscriptRequest,
   ): Promise<ClaudeTerminalSyncTranscriptResponse>;
+  /** A window's sync, admitted by core-daemon before main reads anything. */
+  syncTranscriptForWindow(
+    request: ClaudeTerminalSyncTranscriptRequest,
+  ): Promise<ClaudeTerminalSyncTranscriptResponse>;
   markHookState(input: HookStateUpdate): Promise<void>;
+  /** CAN-9905: owner answers for a daemon-owned session (see the class). */
+  presentDaemonApprovalCard(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.approval.card' }
+    >,
+    signal: AbortSignal,
+  ): Promise<
+    Extract<
+      WorkerAgentHostResult,
+      { status: 'claudeTerminal.approval.answer' }
+    >['decision']
+  >;
+  daemonCodeGraphFacts(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.codeGraph.context' }
+    >,
+  ): Promise<{ context: string | null; orientationCurrent: boolean }>;
+  daemonPromptFacts(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.prompt.facts' }
+    >,
+  ): Promise<{ ledgerHint: string | null; botModesGovern: boolean }>;
+  daemonBotModeCheck(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.botMode.check' }
+    >,
+  ): Promise<string | null>;
+  projectDaemonHook(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.hook.observed' }
+    >,
+  ): Promise<void>;
   runningAutomationTurn(target: ChatLifecycleTarget): boolean;
   /** The id of the terminal turn the chat is running, if any. */
   runningTurnUserMessageId(
@@ -522,6 +633,40 @@ export interface ClaudeTerminalSessionService {
   shutdown(options?: { recordInterrupted?: boolean }): Promise<void>;
   setEventSender(sender: EventSender): void;
   setChatSummaryScheduler(scheduler: ClaudeTerminalChatSummaryScheduler): void;
+}
+
+function hostedState(record: RuntimeRecord): CoreClaudeTerminalState | null {
+  if (record.pendingState !== undefined) return record.pendingState;
+  const {
+    sessionKey,
+    sdkSessionId,
+    startedAt,
+    terminalId,
+    turnState,
+    readyForInput,
+    firstOutputAt,
+    lastHookAt,
+    lastSyncAt,
+  } = record.state;
+  if (
+    !sessionKey ||
+    !sdkSessionId ||
+    startedAt === undefined ||
+    turnState === 'uninitialized'
+  )
+    return null;
+  // Only portable lifecycle facts can cross the admission boundary.
+  return {
+    sessionKey,
+    sdkSessionId,
+    startedAt,
+    terminalId,
+    turnState,
+    readyForInput,
+    firstOutputAt,
+    lastHookAt,
+    lastSyncAt,
+  };
 }
 
 /** What this PTY host reports to the daemon for an admission. */
@@ -731,6 +876,54 @@ function messageToHandoffText(message: PersistedChatMessage): string | null {
   return `${message.role.toUpperCase()}:\n${body}`;
 }
 
+/** The runtime state in the bounded portable shape the daemon settle accepts. */
+function toPortableClaudeTerminalState(
+  state: ClaudeTerminalRuntimeState,
+): CoreTerminalClaudeRuntimeState {
+  return {
+    turnState: state.turnState,
+    ...(state.terminalId !== undefined ? { terminalId: state.terminalId } : {}),
+    ...(state.sessionKey !== undefined ? { sessionKey: state.sessionKey } : {}),
+    ...(state.sdkSessionId !== undefined
+      ? { sdkSessionId: state.sdkSessionId }
+      : {}),
+    ...(state.readyForInput !== undefined
+      ? { readyForInput: state.readyForInput }
+      : {}),
+    ...(state.firstOutputAt !== undefined
+      ? { firstOutputAt: state.firstOutputAt }
+      : {}),
+    ...(state.startedAt !== undefined ? { startedAt: state.startedAt } : {}),
+    ...(state.lastHookAt !== undefined ? { lastHookAt: state.lastHookAt } : {}),
+    ...(state.lastSyncAt !== undefined ? { lastSyncAt: state.lastSyncAt } : {}),
+    ...(state.lastError !== undefined
+      ? { lastError: boundedLaunchError(state.lastError) }
+      : {}),
+  };
+}
+
+function boundedLaunchError(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : String(error);
+  const trimmed = raw.trim();
+  return (trimmed || 'Claude terminal launch failed.').slice(0, 4096);
+}
+
+function wrapClaudeTerminalHandoffPrompt(
+  clippedText: string,
+  sdkSessionId: string,
+): string {
+  return `<${BRAND.tools.namespace}_terminal_session_handoff>
+Claude Code could not find a local Claude Code transcript file for ${BRAND.displayName} session ${sdkSessionId}. Continue from the ${BRAND.displayName}-native transcript context below. Do not mention this handoff unless it is directly relevant.
+
+${clippedText}
+</${BRAND.tools.namespace}_terminal_session_handoff>`;
+}
+
 function buildClaudeTerminalHandoffPrompt(
   messages: PersistedChatMessage[],
   sdkSessionId: string,
@@ -747,11 +940,7 @@ function buildClaudeTerminalHandoffPrompt(
     transcriptText.length > CLAUDE_TERMINAL_HANDOFF_CHAR_LIMIT
       ? transcriptText.slice(-CLAUDE_TERMINAL_HANDOFF_CHAR_LIMIT)
       : transcriptText;
-  return `<${BRAND.tools.namespace}_terminal_session_handoff>
-Claude Code could not find a local Claude Code transcript file for ${BRAND.displayName} session ${sdkSessionId}. Continue from the ${BRAND.displayName}-native transcript context below. Do not mention this handoff unless it is directly relevant.
-
-${clippedText}
-</${BRAND.tools.namespace}_terminal_session_handoff>`;
+  return wrapClaudeTerminalHandoffPrompt(clippedText, sdkSessionId);
 }
 
 function joinSystemPromptSegments(
@@ -942,20 +1131,14 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       )
     )
       return;
-    return getChatStateService()
-      .recordTerminalPlanImplementation(
-        {
-          projectId: record.projectId,
-          worktreeId: record.worktreeId,
-          chatId: record.chatId,
-          userMessageId,
-        },
-        'failed',
-      )
-      .then(() => {
-        if (record.pendingPlanImplementationUserMessageId === userMessageId)
-          delete record.pendingPlanImplementationUserMessageId;
-      });
+    return this.recordPlanImplementationPhase(
+      record,
+      userMessageId,
+      'failed',
+    ).then(() => {
+      if (record.pendingPlanImplementationUserMessageId === userMessageId)
+        delete record.pendingPlanImplementationUserMessageId;
+    });
   }
 
   /** Core policy for delayed managed-terminal input; ordinary writes keep their synchronous path. */
@@ -1228,10 +1411,17 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       record.sequence === undefined
     )
       return false;
+    // Pair every reserved sequence with its projection before delivery.
+    // A lost reply must not publish that projection or lose it on restart.
+    const previous = hostedState(record);
+    const sequence = ++record.sequence;
+    record.pendingState = previous
+      ? (projectClaudeTerminalState(previous, event) ?? null)
+      : null;
     const state = await transitionClaudeTerminal(
       record,
       record.state.sessionKey,
-      ++record.sequence,
+      sequence,
       event,
     );
     if (this.records.get(key) !== record) return false;
@@ -1241,7 +1431,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         record.state = { ...record.state, turnState: 'exited' };
       return false;
     }
-    record.state = state;
+    if (record.sequence === sequence) delete record.pendingState;
+    // A partial daemon reply cannot detach the PTY this host must kill.
+    const terminalId = record.state.terminalId;
+    record.state =
+      terminalId && !state.terminalId ? { ...state, terminalId } : state;
     return true;
   }
 
@@ -1334,6 +1528,21 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       record.approvalSession.setMode(mode);
       return;
     }
+    if (record.daemonHooks) {
+      // core-daemon evaluates the session's tool calls under this mode.
+      await updateDaemonClaudeTerminalSession({
+        scope: record.daemonHooks.scope,
+        sessionKey: record.daemonHooks.sessionKey,
+        approvalMode: mode,
+      }).catch((error: unknown) => {
+        logMainProcessWarn(
+          '[claude-terminal] Failed to update the daemon session mode; relaunching:',
+          error instanceof Error ? error.name : 'error',
+        );
+        return this.cleanupRecord(record, 'settings-change');
+      });
+      return;
+    }
     record.pendingApprovalMode = mode;
   }
 
@@ -1392,14 +1601,52 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       request.worktreeId,
       request.chatId,
     );
+    const launchRoute = resolveClaudeTerminalLaunchRoute()();
     const pending = this.inflightLaunches.get(key);
     if (pending) {
       return pending;
     }
-    const launchPromise = this.launchInternal(request, key, options)
+    const settledFailure: {
+      planSettled: boolean;
+      sessionKey?: string;
+      planImplementationUserMessageId?: string;
+    } = { planSettled: false };
+    const launchPromise = this.launchInternal(
+      request,
+      key,
+      options,
+      launchRoute,
+      settledFailure,
+    )
       .catch(async (error: unknown) => {
-        const userMessageId = terminalPresentationTurnId(request.initialPrompt);
-        if (userMessageId) {
+        const userMessageId =
+          settledFailure.planImplementationUserMessageId ??
+          terminalPresentationTurnId(request.initialPrompt);
+        if (launchRoute === 'daemon') {
+          if (
+            settledFailure.sessionKey !== undefined ||
+            (userMessageId !== undefined && !settledFailure.planSettled)
+          ) {
+            await settleClaudeTerminalLaunchOnDaemon({
+              scope: {
+                workspaceId: request.projectId,
+                worktreeId: request.worktreeId,
+              },
+              chatId: request.chatId,
+              sessionKey: settledFailure.sessionKey ?? randomUUID(),
+              outcome: {
+                kind: 'failed',
+                lastError: boundedLaunchError(error),
+                ...(userMessageId !== undefined && !settledFailure.planSettled
+                  ? { planImplementationUserMessageId: userMessageId }
+                  : {}),
+                ...(settledFailure.sessionKey === undefined
+                  ? { preserveExistingState: true }
+                  : {}),
+              },
+            }).catch(() => undefined);
+          }
+        } else if (userMessageId && !settledFailure.planSettled) {
           await getChatStateService().recordTerminalPlanImplementation(
             {
               projectId: request.projectId,
@@ -1423,6 +1670,12 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     request: ClaudeTerminalLaunchRequest,
     key: string,
     options: ClaudeTerminalLaunchRuntimeOptions,
+    launchRoute: 'daemon' | 'in_process',
+    settledFailure: {
+      planSettled: boolean;
+      sessionKey?: string;
+      planImplementationUserMessageId?: string;
+    },
   ): Promise<ClaudeTerminalLaunchResponse> {
     if (!isClaudeTuiChatsEnabled()) {
       throw new ClaudeTerminalLaunchError(
@@ -1465,165 +1718,309 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     }
 
     const initialPromptId = terminalPresentationTurnId(request.initialPrompt);
-    let initialPlanImplementationId: string | undefined;
-    const tab = await enqueueChatTabMutation(
-      request.projectId,
-      request.worktreeId,
-      async () => {
-        let currentTabsFile = await readChatTabsFile(
-          request.projectId,
-          request.worktreeId,
-          { chatIds: [request.chatId] },
-        );
-        let currentTab = currentTabsFile.tabs.find(
-          (candidate) => candidate.id === request.chatId,
-        );
-        // Only main's existing admitted link can bind this pending delivery;
-        // a renderer fallback snapshot is not admission evidence.
-        const link = currentTab?.trackedPlanImplementation;
-        if (link && !link.outcome && link.userMessageId === initialPromptId) {
-          initialPlanImplementationId = initialPromptId;
-        }
-        if (!currentTab && request.tabSnapshot?.id === request.chatId) {
-          assertUntrustedChatInput(request.tabSnapshot);
-          currentTab = request.tabSnapshot;
-          currentTabsFile = {
-            version: currentTabsFile.version,
-            tabs: [...currentTabsFile.tabs, request.tabSnapshot],
-            activeTabId: request.chatId,
-          };
-          await writeChatTabsFile(
-            request.projectId,
-            request.worktreeId,
-            currentTabsFile,
-          );
-        }
-        return currentTab;
-      },
-    );
-    if (!tab) {
-      throw new ClaudeTerminalLaunchError(
-        'chat_not_found',
-        'Claude Code terminal chat not found.',
-      );
-    }
-    // core.chat.update commits thinking to modelConfig; the renderer keeps both.
-    const tabThinkingLevel =
-      tab.modelConfig?.thinkingLevel ?? tab.thinkingLevel;
-    if (
-      request.initialPromptIdempotencyKey &&
-      isInputLedger(tab.inputDelivery) &&
-      tab.inputDelivery.rows.some(
-        (row) =>
-          row.id === request.initialPromptIdempotencyKey &&
-          row.attempts.some(
-            (attempt) => attempt.generation === 'managed-terminal',
-          ),
-      )
-    ) {
-      await this.authorizeRetainedPaste(
-        {
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          chatId: request.chatId,
-        },
-        request.initialPromptIdempotencyKey,
-      );
-    }
-    if (existing) {
-      await this.cleanupRecord(existing, 'manual');
-    }
-    captureSessionWorkOwner({
-      projectId: request.projectId,
-      worktreeId: request.worktreeId,
-      chatId: request.chatId,
-      ...(options.executionContext !== undefined
-        ? { executionContext: options.executionContext }
-        : {}),
-    });
-    const provider =
-      tab.providerType ??
-      (tab.model ? getProviderForModel(tab.model) : 'claude');
-    const source =
-      (tab.model ? getModelSource(tab.model) : undefined) ??
-      (provider === 'codex'
-        ? 'codex-managed'
-        : provider === 'ollama'
-          ? 'ollama'
-          : 'claude-managed');
-    if (source !== 'claude-managed') {
-      throw new ClaudeTerminalLaunchError(
-        'unsupported_provider',
-        'Claude Code terminal mode is only available for Claude chats.',
-      );
-    }
-    const pluginSelections = options.pluginSelections ?? tab.pluginSelections;
-    const deferredToolsAllowed = tab.deferredToolsAllowed !== false;
-    if (options.appAdvisorRuntime?.deferredToolsRuntime) {
-      options.appAdvisorRuntime.deferredToolsRuntime.providerType = provider;
-      options.appAdvisorRuntime.deferredToolsRuntime.pluginSelections =
-        pluginSelections;
-      options.appAdvisorRuntime.deferredToolsRuntime.allowed =
-        deferredToolsAllowed;
-    }
-    const authStatus = await getCachedClaudeAuthStatusObserved(
-      'claude-terminal-launch',
-      { forceRefresh: true },
-    );
-    const authRefusal = claudeTerminalAuthRefusal(authStatus);
-    if (authRefusal) throw authRefusal;
-
-    // Interactive Claude Code supports only whole-session `--resume`; it
-    // cannot honor the point-in-time anchor required by a truncated fork.
-    // Move such a fork to a new terminal session and seed it from the kept
-    // transcript instead of exposing the discarded source-session tail.
-    const requiresPointInTimeForkHandoff =
-      tab.forkedFrom?.resumePointRequired === true &&
-      tab.claudeForkSessionOnNextSend === true;
-    const existingSdkSessionId = requiresPointInTimeForkHandoff
-      ? undefined
-      : tab.sdkSessionId;
-    const sdkSessionId = existingSdkSessionId ?? randomUUID();
-    const persistForkHandoffAfterSpawn =
-      !existingSdkSessionId && requiresPointInTimeForkHandoff;
-    if (!existingSdkSessionId && !persistForkHandoffAfterSpawn) {
-      await this.persistTabState(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        {
-          sdkSessionId,
-        },
-      );
-    }
-
     const appAdvisorMode = isAppAdvisorTerminalRequest(request);
     const botId =
       botIdForProjectId(request.projectId) ??
       (request.assistantMode === 'app-advisor' ? APP_ADVISOR_BOT_ID : null);
-    // Preserve the tab's auto mode instead of forcing `'claude-code'` —
-    // the renderer derives the rendered surface from this value.
-    const interfaceMode: ChatInterfaceMode =
-      request.interfaceMode === 'auto' ? 'auto' : 'claude-code';
-    const sessionKey = randomUUID();
     const authToken = randomBytes(32).toString('base64url');
     const runtimeDir = getClaudeTerminalRuntimeDir(
       request.projectId,
       request.worktreeId,
       request.chatId,
     );
+
+    let initialPlanImplementationId: string | undefined;
+    let tabModel: ChatModel | undefined;
+    let tabThinkingLevel: ThinkingLevel | undefined;
+    let tabPlanMode = false;
+    let tabApprovalMode: ApprovalMode | undefined;
+    let tabSessionApprovalRules:
+      | NonNullable<Parameters<typeof createApprovalSession>[0]['sessionRules']>
+      | undefined;
+    let pluginSelections: ChatTabPluginSelections | undefined;
+    let deferredToolsAllowed = true;
+    let existingSdkSessionId: string | undefined;
+    let sdkSessionId: string;
+    let persistForkHandoffAfterSpawn: boolean;
+    let interfaceMode: ChatInterfaceMode;
+    let sessionKey: string;
+    let startedAt: number | undefined;
+    let isNativeAutomationInput = false;
+    let daemonHandoffTranscriptText: string | undefined;
+    let legacyTab:
+      | Awaited<ReturnType<typeof readChatTabsFile>>['tabs'][number]
+      | undefined;
+    let requiresPointInTimeForkHandoff = false;
+
+    if (launchRoute === 'daemon') {
+      sessionKey = randomUUID();
+      // Run the Claude auth check before committing starting state so an auth
+      // refusal writes nothing to chat storage while still preserving provider
+      // and chat-not-found error precedence inside core-daemon.
+      const authStatus = await getCachedClaudeAuthStatusObserved(
+        'claude-terminal-launch',
+        { forceRefresh: true },
+      );
+      const authRefusal = claudeTerminalAuthRefusal(authStatus);
+      const baseParams = {
+        scope: {
+          workspaceId: request.projectId,
+          worktreeId: request.worktreeId,
+        },
+        chatId: request.chatId,
+        sessionKey,
+        assistantMode:
+          request.assistantMode === 'app-advisor'
+            ? ('app-advisor' as const)
+            : ('default' as const),
+        interfaceMode:
+          request.interfaceMode === 'auto'
+            ? ('auto' as const)
+            : ('claude-code' as const),
+        initialPromptPresent: Boolean(request.initialPrompt),
+        ...(initialPromptId !== undefined
+          ? { initialPromptTurnId: initialPromptId }
+          : {}),
+        ...(request.initialPromptIdempotencyKey !== undefined
+          ? {
+              initialPromptIdempotencyKey: request.initialPromptIdempotencyKey,
+            }
+          : {}),
+        preflightAuthReady: authRefusal === null,
+      };
+      // Send without the fallback snapshot first; only validate and project
+      // `tabSnapshot` when the canonical tab is absent.
+      // Owned before the first send: once core-daemon may have committed this
+      // key's starting state (including an unknown outcome or a later cleanup
+      // failure), any failure settles it to error. A key it never committed
+      // settles as a guarded no-op.
+      settledFailure.sessionKey = sessionKey;
+      let prepared = await prepareClaudeTerminalLaunchOnDaemon(baseParams);
+      if (
+        prepared?.status === 'rejected' &&
+        prepared.code === 'chat_not_found' &&
+        request.tabSnapshot?.id === request.chatId
+      ) {
+        assertUntrustedChatInput(request.tabSnapshot);
+        prepared = await prepareClaudeTerminalLaunchOnDaemon({
+          ...baseParams,
+          seedTab: toClaudeTerminalLaunchSeedTab(request.tabSnapshot),
+        });
+      }
+      if (!prepared) {
+        throw new Error(
+          'Claude Code terminal launch requires the background service.',
+        );
+      }
+      if (prepared.status === 'rejected') {
+        if (prepared.code === 'auth_unavailable' && authRefusal) {
+          throw authRefusal;
+        }
+        if (
+          prepared.code === 'chat_not_found' ||
+          prepared.code === 'unsupported_provider'
+        ) {
+          throw new ClaudeTerminalLaunchError(prepared.code, prepared.message);
+        }
+        throw new Error(prepared.message);
+      }
+      if (existing) {
+        await this.cleanupRecord(existing, 'manual');
+      }
+      settledFailure.planImplementationUserMessageId =
+        prepared.initialPlanImplementationId;
+      initialPlanImplementationId = prepared.initialPlanImplementationId;
+      tabModel = prepared.tab.model;
+      tabThinkingLevel = prepared.tab.thinkingLevel;
+      tabPlanMode = prepared.tab.planMode;
+      tabApprovalMode = prepared.tab.approvalMode;
+      tabSessionApprovalRules = fromPortableLaunchSessionRules(
+        prepared.tab.sessionApprovalRules,
+      );
+      pluginSelections =
+        options.pluginSelections ?? prepared.tab.pluginSelections;
+      deferredToolsAllowed = prepared.tab.deferredToolsAllowed;
+      existingSdkSessionId = prepared.existingSdkSessionId;
+      sdkSessionId = prepared.sdkSessionId;
+      persistForkHandoffAfterSpawn = prepared.persistForkHandoffAfterSpawn;
+      interfaceMode = prepared.interfaceMode;
+      startedAt = prepared.state.startedAt;
+      isNativeAutomationInput = prepared.isNativeAutomationInput;
+      daemonHandoffTranscriptText = prepared.handoffTranscriptText;
+
+      captureSessionWorkOwner({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+        ...(options.executionContext !== undefined
+          ? { executionContext: options.executionContext }
+          : {}),
+      });
+      if (options.appAdvisorRuntime?.deferredToolsRuntime) {
+        options.appAdvisorRuntime.deferredToolsRuntime.providerType =
+          prepared.tab.providerType ?? 'claude';
+        options.appAdvisorRuntime.deferredToolsRuntime.pluginSelections =
+          pluginSelections;
+        options.appAdvisorRuntime.deferredToolsRuntime.allowed =
+          deferredToolsAllowed;
+      }
+    } else {
+      const tab = await enqueueChatTabMutation(
+        request.projectId,
+        request.worktreeId,
+        async () => {
+          let currentTabsFile = await readChatTabsFile(
+            request.projectId,
+            request.worktreeId,
+            { chatIds: [request.chatId] },
+          );
+          let currentTab = currentTabsFile.tabs.find(
+            (candidate) => candidate.id === request.chatId,
+          );
+          // Only main's existing admitted link can bind this pending delivery;
+          // a renderer fallback snapshot is not admission evidence.
+          const link = currentTab?.trackedPlanImplementation;
+          if (link && !link.outcome && link.userMessageId === initialPromptId) {
+            initialPlanImplementationId = initialPromptId;
+          }
+          if (!currentTab && request.tabSnapshot?.id === request.chatId) {
+            assertUntrustedChatInput(request.tabSnapshot);
+            currentTab = request.tabSnapshot;
+            currentTabsFile = {
+              version: currentTabsFile.version,
+              tabs: [...currentTabsFile.tabs, request.tabSnapshot],
+              activeTabId: request.chatId,
+            };
+            await writeChatTabsFile(
+              request.projectId,
+              request.worktreeId,
+              currentTabsFile,
+            );
+          }
+          return currentTab;
+        },
+      );
+      if (!tab) {
+        throw new ClaudeTerminalLaunchError(
+          'chat_not_found',
+          'Claude Code terminal chat not found.',
+        );
+      }
+      legacyTab = tab;
+      // core.chat.update commits thinking to modelConfig; the renderer keeps both.
+      tabModel = tab.model;
+      tabThinkingLevel = tab.modelConfig?.thinkingLevel ?? tab.thinkingLevel;
+      tabPlanMode = tab.planMode === true;
+      tabApprovalMode = tab.approvalMode;
+      tabSessionApprovalRules = tab.sessionApprovalRules;
+      if (
+        request.initialPromptIdempotencyKey &&
+        isInputLedger(tab.inputDelivery) &&
+        tab.inputDelivery.rows.some(
+          (row) =>
+            row.id === request.initialPromptIdempotencyKey &&
+            row.attempts.some(
+              (attempt) => attempt.generation === 'managed-terminal',
+            ),
+        )
+      ) {
+        await this.authorizeRetainedPaste(
+          {
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            chatId: request.chatId,
+          },
+          request.initialPromptIdempotencyKey,
+        );
+      }
+      if (existing) {
+        await this.cleanupRecord(existing, 'manual');
+      }
+      captureSessionWorkOwner({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+        ...(options.executionContext !== undefined
+          ? { executionContext: options.executionContext }
+          : {}),
+      });
+      const provider =
+        tab.providerType ??
+        (tab.model ? getProviderForModel(tab.model) : 'claude');
+      const source =
+        (tab.model ? getModelSource(tab.model) : undefined) ??
+        (provider === 'codex'
+          ? 'codex-managed'
+          : provider === 'ollama'
+            ? 'ollama'
+            : 'claude-managed');
+      if (source !== 'claude-managed') {
+        throw new ClaudeTerminalLaunchError(
+          'unsupported_provider',
+          'Claude Code terminal mode is only available for Claude chats.',
+        );
+      }
+      pluginSelections = options.pluginSelections ?? tab.pluginSelections;
+      deferredToolsAllowed = tab.deferredToolsAllowed !== false;
+      if (options.appAdvisorRuntime?.deferredToolsRuntime) {
+        options.appAdvisorRuntime.deferredToolsRuntime.providerType = provider;
+        options.appAdvisorRuntime.deferredToolsRuntime.pluginSelections =
+          pluginSelections;
+        options.appAdvisorRuntime.deferredToolsRuntime.allowed =
+          deferredToolsAllowed;
+      }
+      const authStatus = await getCachedClaudeAuthStatusObserved(
+        'claude-terminal-launch',
+        { forceRefresh: true },
+      );
+      const authRefusal = claudeTerminalAuthRefusal(authStatus);
+      if (authRefusal) throw authRefusal;
+
+      // Interactive Claude Code supports only whole-session `--resume`; it
+      // cannot honor the point-in-time anchor required by a truncated fork.
+      // Move such a fork to a new terminal session and seed it from the kept
+      // transcript instead of exposing the discarded source-session tail.
+      requiresPointInTimeForkHandoff =
+        tab.forkedFrom?.resumePointRequired === true &&
+        tab.claudeForkSessionOnNextSend === true;
+      existingSdkSessionId = requiresPointInTimeForkHandoff
+        ? undefined
+        : tab.sdkSessionId;
+      sdkSessionId = existingSdkSessionId ?? randomUUID();
+      persistForkHandoffAfterSpawn =
+        !existingSdkSessionId && requiresPointInTimeForkHandoff;
+      if (!existingSdkSessionId && !persistForkHandoffAfterSpawn) {
+        await this.persistTabState(
+          request.projectId,
+          request.worktreeId,
+          request.chatId,
+          {
+            sdkSessionId,
+          },
+        );
+      }
+      // Preserve the tab's auto mode instead of forcing `'claude-code'` —
+      // the renderer derives the rendered surface from this value.
+      interfaceMode = request.interfaceMode === 'auto' ? 'auto' : 'claude-code';
+      sessionKey = randomUUID();
+      const initialAutomationInput =
+        initialPromptId &&
+        initialPromptId === request.initialPromptIdempotencyKey
+          ? retainedTerminalInput(tab, initialPromptId)
+          : undefined;
+      isNativeAutomationInput =
+        initialAutomationInput !== undefined &&
+        isAutomationRunInput(initialAutomationInput);
+    }
+
     const state = await transitionClaudeTerminal(request, sessionKey, 1, {
       kind: 'open',
       sdkSessionId,
-      at: Date.now(),
+      at: startedAt ?? Date.now(),
     });
     if (!state) throw new Error('Missing terminal state after launch.');
     const pendingPlanMode = this.pendingPlanModes.get(key);
     const pendingApprovalMode = this.pendingApprovalModes.get(key);
-    const initialAutomationInput =
-      initialPromptId && initialPromptId === request.initialPromptIdempotencyKey
-        ? retainedTerminalInput(tab, initialPromptId)
-        : undefined;
     const record: RuntimeRecord = {
       projectId: request.projectId,
       worktreeId: request.worktreeId,
@@ -1634,11 +2031,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       state,
       sequence: 1,
       interfaceMode,
-      model: tab.model,
+      model: tabModel,
       assistantMode: appAdvisorMode ? 'app-advisor' : 'default',
-      planMode: pendingPlanMode ?? tab.planMode === true,
+      planMode: pendingPlanMode ?? tabPlanMode,
       auditTurnOpen: false,
-      ...(initialAutomationInput && isAutomationRunInput(initialAutomationInput)
+      ...(isNativeAutomationInput && initialPromptId
         ? { automationTurnInputId: initialPromptId }
         : {}),
       ...(initialPlanImplementationId
@@ -1847,25 +2244,27 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       unsubscribeResume();
       unsubscribeReloadOutcome();
     };
-    try {
-      await this.persistTabState(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        {
-          claudeTerminal: state,
-          interfaceMode,
-          ...(persistForkHandoffAfterSpawn ? {} : { sdkSessionId }),
-        },
-      );
-    } catch (error) {
-      record.resumeHandlerUnsubscribe?.();
-      await this.advance(record, { kind: 'exit' }).catch(() => undefined);
-      if (this.records.get(key) === record) this.records.delete(key);
-      this.recordDiagnostic(record, 'claude_terminal_process_error', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
+    if (launchRoute === 'in_process') {
+      try {
+        await this.persistTabState(
+          request.projectId,
+          request.worktreeId,
+          request.chatId,
+          {
+            claudeTerminal: state,
+            interfaceMode,
+            ...(persistForkHandoffAfterSpawn ? {} : { sdkSessionId }),
+          },
+        );
+      } catch (error) {
+        record.resumeHandlerUnsubscribe?.();
+        await this.advance(record, { kind: 'exit' }).catch(() => undefined);
+        if (this.records.get(key) === record) this.records.delete(key);
+        this.recordDiagnostic(record, 'claude_terminal_process_error', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
     }
     this.emitState(record);
 
@@ -1890,6 +2289,14 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         request.projectId,
         request.worktreeId,
       );
+      // CAN-9905: an ordinary worktree chat under the daemon agent host route
+      // is core-daemon's: it answers the hooks (main's listener forwards
+      // them), decides tool approvals and starts the CLI with the route token.
+      // A standalone or code review chat joins it only when its policy
+      // target resolves here too; core-daemon verifies the same binding.
+      const daemonHooks =
+        approvalTarget !== null &&
+        usesDaemonClaudeTerminalHooks(request, launchRoute);
       const approvalSurface = approvalTarget
         ? surfaceForChat(approvalTarget.projectId)
         : undefined;
@@ -1915,7 +2322,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         ]);
       const approvalMode = approvalTarget
         ? resolveApprovalMode({
-            tabMode: tab.approvalMode,
+            tabMode: tabApprovalMode,
             workspaceDefault: workspaceApprovals?.defaultMode,
             canopyJsonDefault: manifestApprovals?.defaultMode,
             surface: surfaceForChat(approvalTarget.projectId),
@@ -1927,22 +2334,25 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         : 'ask';
       const preferences = approvalPreferences.preferences;
       record.approvalMode = effectiveApprovalMode;
-      record.approvalSession = createApprovalSession({
-        sessionKey,
-        getTurnUserMessageId: () => record.auditUserMessageId,
-        // Policy reads use the resolved target above, while renderer events
-        // retain the owning sentinel identity subscribed by the approval dock.
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-        chatTurn: TERMINAL_CHAT_TURN,
-        provider: 'claude',
-        workspaceRoot: cwd,
-        mode: effectiveApprovalMode,
-        sessionRules: tab.sessionApprovalRules ?? [],
-        getWindow: options.getWindow ?? ((): BrowserWindow | null => null),
-        promptTimeoutMs: CLAUDE_TERMINAL_APPROVAL_PROMPT_TIMEOUT_MS,
-      });
+      // A daemon-owned session's approvals are core-daemon's; main only shows
+      // the cards it asks for (presentDaemonApprovalCard).
+      if (!daemonHooks)
+        record.approvalSession = createApprovalSession({
+          sessionKey,
+          getTurnUserMessageId: () => record.auditUserMessageId,
+          // Policy reads use the resolved target above, while renderer events
+          // retain the owning sentinel identity subscribed by the approval dock.
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: request.chatId,
+          chatTurn: TERMINAL_CHAT_TURN,
+          provider: 'claude',
+          workspaceRoot: cwd,
+          mode: effectiveApprovalMode,
+          sessionRules: tabSessionApprovalRules ?? [],
+          getWindow: options.getWindow ?? ((): BrowserWindow | null => null),
+          promptTimeoutMs: CLAUDE_TERMINAL_APPROVAL_PROMPT_TIMEOUT_MS,
+        });
       record.pendingApprovalMode = undefined;
       const codeGraphToolsAdvertised =
         !appAdvisorMode &&
@@ -1977,7 +2387,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       // The effort the CLI runs at (see buildClaudeTerminalLaunchConfig).
       const ledgerThinkingEffort = clampThinkingLevelForModel(
         tabThinkingLevel ?? 'high',
-        tab.model,
+        tabModel,
         'claude',
       );
       record.ledgerTools =
@@ -2018,6 +2428,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         executionHarness: CLAUDE_TERMINAL_EXECUTION_HARNESS,
       });
       const botMemoryPrompt = botMemoryPromptFor(botMemorySession);
+      // Bot work rides on the Bot chat session's tools and its switch, as
+      // RecordDecision does.
+      const botWorkTools = botMemorySession.tools && isBotWorkEnabled();
       await server.ensureStarted(preferences?.mcpProxyPort);
       await server.registerCanopyWorktreeSessionRoute({
         get turnSignal(): AbortSignal | undefined {
@@ -2041,8 +2454,19 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         deferredToolsAllowed,
         authToken,
         createdAt: Date.now(),
-        hookHandler: (body): Promise<unknown> =>
-          this.handleHookCallback(sessionKey, body),
+        // A daemon-owned session's listener only forwards: each hook is one
+        // core.terminal.claude.hook, and this service is not called.
+        hookHandler: daemonHooks
+          ? createClaudeTerminalHookForwarder(
+              {
+                projectId: request.projectId,
+                worktreeId: request.worktreeId,
+                chatId: request.chatId,
+              },
+              sessionKey,
+            )
+          : (body): Promise<unknown> =>
+              this.handleHookCallback(sessionKey, body),
         codeGraphToolsAdvertised,
         ...(record.ledgerTools ? { ledgerTools: record.ledgerTools } : {}),
         autoArchiveAvailable: true,
@@ -2055,6 +2479,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         ...(botMemorySession.tools && isBotModesEnabled()
           ? { appAdvisorDecisionTool: true }
           : {}),
+        ...(botWorkTools ? { appAdvisorWorkTools: true } : {}),
       });
       routeRegistered = true;
 
@@ -2080,30 +2505,51 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           );
         }
       }
-      // Another computer's prompt reaches Claude only once its turn was
-      // accepted; one still in flight or refused at delivery never ran, so
-      // it stays out (fail closed, CAN-8775). Local prompts are unchanged.
-      const acceptedRemotely = (id: string): boolean =>
-        tab.lastAcceptedUserMessageId === id ||
-        (tab.turnEnds?.[id] !== undefined &&
-          tab.unacceptedTurnEnds?.[id] === undefined);
-      const tabMessages = (
-        Array.isArray(tab.messages) ? tab.messages : []
-      ).filter(
-        (message) =>
-          message.role !== 'user' ||
-          message.remoteInput !== true ||
-          acceptedRemotely(message.id),
-      );
-      const terminalHandoffPrompt =
-        !canResumeExistingSession &&
-        (requiresPointInTimeForkHandoff || !request.initialPrompt)
-          ? buildClaudeTerminalHandoffPrompt(tabMessages, sdkSessionId)
-          : undefined;
+      let terminalHandoffPrompt: string | undefined;
+      if (launchRoute === 'daemon') {
+        terminalHandoffPrompt =
+          !canResumeExistingSession && daemonHandoffTranscriptText !== undefined
+            ? wrapClaudeTerminalHandoffPrompt(
+                daemonHandoffTranscriptText,
+                sdkSessionId,
+              )
+            : undefined;
+      } else if (legacyTab) {
+        // Another computer's prompt reaches Claude only once its turn was
+        // accepted; one still in flight or refused at delivery never ran, so
+        // it stays out (fail closed, CAN-8775). Local prompts are unchanged.
+        const acceptedRemotely = (id: string): boolean =>
+          legacyTab.lastAcceptedUserMessageId === id ||
+          (legacyTab.turnEnds?.[id] !== undefined &&
+            legacyTab.unacceptedTurnEnds?.[id] === undefined);
+        const tabMessages = (
+          Array.isArray(legacyTab.messages) ? legacyTab.messages : []
+        ).filter(
+          (message) =>
+            message.role !== 'user' ||
+            message.remoteInput !== true ||
+            acceptedRemotely(message.id),
+        );
+        terminalHandoffPrompt =
+          !canResumeExistingSession &&
+          (requiresPointInTimeForkHandoff || !request.initialPrompt)
+            ? buildClaudeTerminalHandoffPrompt(tabMessages, sdkSessionId)
+            : undefined;
+      }
+      // A daemon-owned launch's files go to core-daemon, which writes them;
+      // none of them, nor the env main sends, carries the route token.
+      let daemonFiles: readonly ClaudeTerminalRuntimeFile[] = [];
       const buildLaunchConfig = (
         approvalModeForLaunch: ApprovalMode,
       ): ReturnType<typeof buildClaudeTerminalLaunchConfig> =>
         buildClaudeTerminalLaunchConfig({
+          ...(daemonHooks && {
+            authTokenByReference: true,
+            writeRuntimeFiles: (files): Promise<void> => {
+              daemonFiles = files;
+              return Promise.resolve();
+            },
+          }),
           projectId: request.projectId,
           worktreeId: request.worktreeId,
           chatId: request.chatId,
@@ -2115,11 +2561,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           resumeExistingSession: canResumeExistingSession,
           planMode: record.planMode,
           approvalMode: approvalModeForLaunch,
-          model: tab.model,
+          model: tabModel,
           thinkingLevel: tabThinkingLevel,
           systemPromptAppend: joinSystemPromptSegments([
             appAdvisorMode
-              ? APP_ADVISOR_SYSTEM_PROMPT
+              ? orchestratorPrompts().APP_ADVISOR_SYSTEM_PROMPT
               : buildWorktreeInjectedToolPrompt(
                   'claude',
                   codeGraphToolsAdvertised,
@@ -2127,6 +2573,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
                   false,
                 ),
             botMemoryPrompt ?? undefined,
+            botWorkTools ? BOT_WORK_PROMPT : undefined,
             chatAddressPrompt(
               botId
                 ? {
@@ -2191,7 +2638,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         }
       }
 
-      if (request.initialPromptIdempotencyKey) {
+      if (launchRoute === 'in_process' && request.initialPromptIdempotencyKey) {
         await this.authorizeRetainedPaste(
           record,
           request.initialPromptIdempotencyKey,
@@ -2213,27 +2660,43 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           localPersonInput: options.fromLocalPersonWindow === true,
         });
       }
-      const placedTerminal = await spawnPlacedManagedTerminal(
-        {
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          selectedRepoId: appAdvisorMode ? undefined : request.selectedRepoId,
-          cwd,
-          cols: request.cols,
-          rows: request.rows,
-          managedCommand: {
-            executable: config.executable,
-            args: config.args,
-            env: config.env,
-            pathPrepend: config.pathPrepend,
-            title: 'Claude Code',
-            kind: 'claude-code',
-            chatId: request.chatId,
-            sessionKey,
-          },
+      const spawnRequest = {
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        selectedRepoId: appAdvisorMode ? undefined : request.selectedRepoId,
+        cwd,
+        cols: request.cols,
+        rows: request.rows,
+        managedCommand: {
+          executable: config.executable,
+          args: config.args,
+          env: config.env,
+          pathPrepend: config.pathPrepend,
+          title: 'Claude Code' as const,
+          kind: 'claude-code' as const,
+          chatId: request.chatId,
+          sessionKey,
         },
-        { fromRemoteBridge: options.fromRemoteBridge === true },
-      );
+      };
+      const placement = { fromRemoteBridge: options.fromRemoteBridge === true };
+      if (daemonHooks) {
+        await this.openDaemonHookSession(record, {
+          sessionKey,
+          authToken,
+          runtimeDir,
+          files: daemonFiles,
+          env: config.env,
+          cwd,
+          sessionRules: tabSessionApprovalRules ?? [],
+          codeGraph: codeGraphToolsAdvertised,
+          cardWindow: options.getWindow ?? ((): BrowserWindow | null => null),
+        });
+      }
+      // Bot, App Advisor and app-scope terminals: main stages and places the
+      // CLI with the token in its env and answers its hooks itself.
+      const placedTerminal = daemonHooks
+        ? await spawnDaemonOwnedClaudeTerminal(spawnRequest, placement)
+        : await spawnPlacedManagedTerminal(spawnRequest, placement);
       // The terminal starts asynchronously in the daemon; a cleanup or a
       // newer launch in the meantime owns the chat now (CAN-5097).
       if (
@@ -2315,6 +2778,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       record.ledgerTools = undefined;
       record.approvalSession?.dispose();
       record.approvalSession = undefined;
+      this.closeDaemonHooks(record);
       await this.advance(record, { kind: 'failed' }).catch(() => undefined);
       record.state = {
         ...record.state,
@@ -2324,14 +2788,42 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       await rm(record.runtimeDir, { recursive: true, force: true }).catch(
         () => undefined,
       );
-      await this.persistTabState(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        {
-          claudeTerminal: record.state,
-        },
-      );
+      if (launchRoute === 'daemon') {
+        try {
+          await settleClaudeTerminalLaunchOnDaemon({
+            scope: {
+              workspaceId: request.projectId,
+              worktreeId: request.worktreeId,
+            },
+            chatId: request.chatId,
+            sessionKey,
+            outcome: {
+              kind: 'failed',
+              lastError: boundedLaunchError(error),
+              ...(initialPlanImplementationId !== undefined
+                ? {
+                    planImplementationUserMessageId:
+                      initialPlanImplementationId,
+                  }
+                : {}),
+            },
+          });
+          settledFailure.planSettled = true;
+          settledFailure.sessionKey = undefined;
+        } catch {
+          // Leave planSettled=false and sessionKey intact so the outer catch
+          // can retry settlement once.
+        }
+      } else {
+        await this.persistTabState(
+          request.projectId,
+          request.worktreeId,
+          request.chatId,
+          {
+            claudeTerminal: record.state,
+          },
+        );
+      }
       this.emitState(record);
       this.recordDiagnostic(record, 'claude_terminal_process_error', {
         error: record.state.lastError,
@@ -2343,35 +2835,67 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     this.recordsByTerminalId.set(terminalId, record);
     this.reconcilePlacedTerminalEvents(record, terminalId);
     try {
-      await this.persistTabState(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        {
-          claudeTerminal: record.state,
-          ...(persistForkHandoffAfterSpawn
-            ? {
-                sdkSessionId,
-                claudeForkSessionOnNextSend: undefined,
-                forkedFrom: {
-                  ...tab.forkedFrom,
-                  resumePointRequired: undefined,
-                  modelContext: 'fresh',
-                },
-              }
-            : {}),
-        },
-      );
+      if (launchRoute === 'daemon') {
+        const settled = await settleClaudeTerminalLaunchOnDaemon({
+          scope: {
+            workspaceId: request.projectId,
+            worktreeId: request.worktreeId,
+          },
+          chatId: request.chatId,
+          sessionKey,
+          outcome: {
+            kind: 'spawned',
+            terminalId,
+            lastHookAt: record.state.lastHookAt ?? Date.now(),
+            persistForkHandoff: persistForkHandoffAfterSpawn,
+            sdkSessionId,
+            ...(request.initialPrompt &&
+            !options.deferredToolsReloadContinuation &&
+            isNativeAutomationInput &&
+            initialPromptId !== undefined
+              ? { nativeAutomationInputId: initialPromptId }
+              : {}),
+          },
+        });
+        if (!settled?.applied || settled.superseded) {
+          throw new Error(
+            'Terminal launch was superseded while its terminal started.',
+          );
+        }
+        settledFailure.sessionKey = undefined;
+        settledFailure.planSettled = true;
+      } else {
+        await this.persistTabState(
+          request.projectId,
+          request.worktreeId,
+          request.chatId,
+          {
+            claudeTerminal: record.state,
+            ...(persistForkHandoffAfterSpawn
+              ? {
+                  sdkSessionId,
+                  claudeForkSessionOnNextSend: undefined,
+                  forkedFrom: {
+                    ...legacyTab?.forkedFrom,
+                    resumePointRequired: undefined,
+                    modelContext: 'fresh',
+                  },
+                }
+              : {}),
+          },
+        );
+      }
     } catch (error) {
       await this.cleanupRecord(record, 'chat-closed').catch(() => undefined);
       throw error;
     }
     this.emitState(record);
-    if (request.initialPrompt && !options.deferredToolsReloadContinuation) {
-      if (
-        initialPromptId &&
-        initialAutomationInput?.nativeAutomationRunInputId === initialPromptId
-      ) {
+    if (
+      launchRoute === 'in_process' &&
+      request.initialPrompt &&
+      !options.deferredToolsReloadContinuation
+    ) {
+      if (initialPromptId && isNativeAutomationInput) {
         await getChatStateService()
           .observeNativeAutomationTerminalInput(
             record,
@@ -2501,6 +3025,93 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     await this.settleUserInterruptedTurn(record, 'renderer-escape');
   }
 
+  /**
+   * CAN-9909: core-daemon owns a window's transcript sync. It admits the
+   * request only for the launching desktop's live session generation, at or
+   * after the last observation it committed (adopting main's sequence when
+   * it refused or lost one); anything else is dropped before main reads the
+   * transcript. Main stays the terminal's host: it reads the JSONL and
+   * imports it as before. An unreachable daemon fails the sync.
+   */
+  public async syncTranscriptForWindow(
+    request: ClaudeTerminalSyncTranscriptRequest,
+  ): Promise<ClaudeTerminalSyncTranscriptResponse> {
+    const key = runtimeKey(
+      request.projectId,
+      request.worktreeId,
+      request.chatId,
+    );
+    const record = this.records.get(key);
+    const sessionKey = record?.state.sessionKey;
+    const sequence = record?.sequence;
+    const dropped = (error: string): ClaudeTerminalSyncTranscriptResponse => ({
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+      importedEventCount: 0,
+      errors: [error],
+    });
+    if (!record || !sessionKey || sequence === undefined)
+      return dropped('Claude Code terminal session is not running.');
+    const admitted = await admitClaudeTerminalTranscriptSync(
+      record,
+      sessionKey,
+      sequence,
+      () => {
+        if (
+          this.records.get(key) !== record ||
+          record.closing ||
+          record.state.sessionKey !== sessionKey ||
+          record.sequence !== sequence
+        )
+          return null;
+        const { turnState } = record.state;
+        if (turnState === 'cleaning_up') return null;
+        if (turnState === 'exited' || turnState === 'error') return undefined;
+        const snapshot = hostedState(record);
+        if (!snapshot || snapshot.turnState === 'cleaning_up') return null;
+        if (snapshot.turnState === 'exited' || snapshot.turnState === 'error')
+          return undefined;
+        return {
+          sdkSessionId: snapshot.sdkSessionId,
+          startedAt: snapshot.startedAt,
+          terminalId: snapshot.terminalId,
+          turnState: snapshot.turnState,
+          readyForInput: snapshot.readyForInput,
+          firstOutputAt: snapshot.firstOutputAt,
+          lastHookAt: snapshot.lastHookAt,
+          lastSyncAt: snapshot.lastSyncAt,
+        };
+      },
+    );
+    // The same record and generation must still be current. A hook that
+    // lands after admission is not a reason to drop the sync: the import
+    // reads the transcript as it then stands.
+    if (
+      !admitted ||
+      record.closing ||
+      this.records.get(key) !== record ||
+      record.state.sessionKey !== sessionKey
+    )
+      return dropped('Claude Code terminal session has changed.');
+    if (
+      record.sequence === sequence &&
+      record.pendingState &&
+      admitted.sessionKey === sessionKey &&
+      record.state.turnState !== 'exited' &&
+      record.state.turnState !== 'error'
+    ) {
+      // Only a daemon reply can update the public projection.
+      record.state = {
+        ...admitted,
+        terminalId: admitted.terminalId ?? record.state.terminalId,
+      };
+      delete record.pendingState;
+      this.emitState(record);
+    }
+    return this.syncTranscriptForChat(request);
+  }
+
   public async syncTranscriptForChat(
     request: ClaudeTerminalSyncTranscriptRequest,
   ): Promise<ClaudeTerminalSyncTranscriptResponse> {
@@ -2562,7 +3173,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record: RuntimeRecord,
     reason: ClaudeTerminalCleanupReason,
   ): Promise<void> {
+    record.closing = true;
     const key = runtimeKey(record.projectId, record.worktreeId, record.chatId);
+    const isDaemonRoute = resolveClaudeTerminalLaunchRoute()() === 'daemon';
     const trailingSyncTimer = this.trailingSyncTimers.get(key);
     if (trailingSyncTimer) {
       clearTimeout(trailingSyncTimer);
@@ -2573,81 +3186,103 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record.resumeHandlerUnsubscribe = undefined;
     record.approvalSession?.dispose();
     record.approvalSession = undefined;
+    this.closeDaemonHooks(record);
     record.turnCalls?.abort();
     if (record.state.terminalId) {
       this.pendingFirstOutputTerminalIds.delete(record.state.terminalId);
       this.recordsByTerminalId.delete(record.state.terminalId);
     }
+    let released = false;
     let settlementFailure: { error: unknown } | undefined;
-    if (reason !== 'deferred-tools-reload') {
-      try {
-        const receivedHooks = record.state.sessionKey
-          ? this.hookTails.get(record.state.sessionKey)
-          : undefined;
-        await receivedHooks?.catch(() => undefined);
-        await this.settlePlanImplementation(record, 'cancelled');
-      } catch (error: unknown) {
-        settlementFailure = { error };
-        this.recordDiagnostic(record, 'terminal_transcript_sync_failure', {
-          error: error instanceof Error ? error.message : String(error),
-        });
+    try {
+      if (reason !== 'deferred-tools-reload') {
+        try {
+          const receivedHooks = record.state.sessionKey
+            ? this.hookTails.get(record.state.sessionKey)
+            : undefined;
+          await receivedHooks?.catch(() => undefined);
+          if (!isDaemonRoute) {
+            await this.settlePlanImplementation(record, 'cancelled');
+          } else {
+            await this.settleDaemonPlanImplementationCancelled(record);
+          }
+        } catch (error: unknown) {
+          settlementFailure = { error };
+          this.recordDiagnostic(record, 'terminal_transcript_sync_failure', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        this.closeAuditTurn(
+          record,
+          'cancelled',
+          `Claude Code terminal cleaned up (${reason}).`,
+        );
       }
-      this.closeAuditTurn(
-        record,
-        'cancelled',
-        `Claude Code terminal cleaned up (${reason}).`,
-      );
-    }
-    // A deferred-tools reload detaches the running turn's lease before this
-    // cleanup, so whatever lease the record still holds ends with it.
-    this.endPlanTurn(record);
-    // A reload continues the same turn and its Bot memory admission.
-    if (reason !== 'deferred-tools-reload') {
-      this.endBotTerminalTurn(record);
-      forgetBotTerminalInput(record);
-      forgetTerminalInput(record.chatId);
-    }
-    // Never leave a PTY or its integration routes alive on connection loss.
-    const cleaning = await this.advance(record, { kind: 'cleanup' }).catch(
-      (error: unknown) => {
-        settlementFailure ??= { error };
-        return false;
-      },
-    );
-    if (cleaning) this.emitState(record);
-    if (record.state.terminalId) {
-      workerTerminal.kill(record.state.terminalId, {
-        signal: TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
-      });
-    }
-    if (record.state.sessionKey) {
-      const server = getDesktopIntegrationServer();
-      server.unregisterCanopyWorktreeSessionRoute(record.state.sessionKey);
-      server.unregisterMcpProxyRoutesForSession(record.state.sessionKey);
-      clearClaudeModAdmissionSessionRecords(record.state.sessionKey);
-    }
-    // The Ledger binding lives exactly as long as the route that carried it.
-    record.ledgerTools?.dispose();
-    record.ledgerTools = undefined;
-    await this.removeRuntimeArtifacts(record, reason);
-    await this.advance(record, { kind: 'exit' }).catch((error: unknown) => {
-      // The PTY and host bindings have already gone. Never persist a live
-      // tab projection just because the release acknowledgement was lost.
-      record.state = { ...record.state, turnState: 'exited' };
-      settlementFailure ??= { error };
-    });
-    if (CLEANUP_REASONS_THAT_PERSIST_EXIT_STATE.has(reason)) {
-      await this.persistTabState(
-        record.projectId,
-        record.worktreeId,
-        record.chatId,
-        {
-          claudeTerminal: record.state,
+      // A deferred-tools reload detaches the running turn's lease before this
+      // cleanup, so whatever lease the record still holds ends with it.
+      this.endPlanTurn(record);
+      // A reload continues the same turn and its Bot memory admission.
+      if (reason !== 'deferred-tools-reload') {
+        this.endBotTerminalTurn(record);
+        forgetBotTerminalInput(record);
+        forgetTerminalInput(record.chatId);
+      }
+      // Never leave a PTY or its integration routes alive on connection loss.
+      const cleaning = await this.advance(record, { kind: 'cleanup' }).catch(
+        (error: unknown) => {
+          settlementFailure ??= { error };
+          return false;
         },
       );
+      if (cleaning) this.emitState(record);
+      if (record.state.terminalId) {
+        workerTerminal.kill(record.state.terminalId, {
+          signal: TERMINAL_CANOPY_MANAGED_CLEANUP_SIGNAL,
+        });
+      }
+      if (record.state.sessionKey) {
+        const server = getDesktopIntegrationServer();
+        server.unregisterCanopyWorktreeSessionRoute(record.state.sessionKey);
+        server.unregisterMcpProxyRoutesForSession(record.state.sessionKey);
+        clearClaudeModAdmissionSessionRecords(record.state.sessionKey);
+      }
+      // The Ledger binding lives exactly as long as the route that carried it.
+      record.ledgerTools?.dispose();
+      record.ledgerTools = undefined;
+      // A file removal error must not strand the daemon in cleaning_up.
+      try {
+        await this.removeRuntimeArtifacts(record, reason);
+      } catch (error) {
+        settlementFailure ??= { error };
+      }
+      try {
+        await this.advance(record, { kind: 'exit' });
+        released = true;
+      } catch (error) {
+        // The PTY and host bindings have already gone. Never persist a live
+        // tab projection just because the release acknowledgement was lost.
+        record.state = { ...record.state, turnState: 'exited' };
+        settlementFailure ??= { error };
+      }
+      if (CLEANUP_REASONS_THAT_PERSIST_EXIT_STATE.has(reason)) {
+        if (isDaemonRoute) {
+          await this.settleDaemonExitState(record);
+        } else {
+          await this.persistTabState(
+            record.projectId,
+            record.worktreeId,
+            record.chatId,
+            {
+              claudeTerminal: record.state,
+            },
+          );
+        }
+      }
+    } finally {
+      if (released && this.records.get(key) === record)
+        this.records.delete(key);
+      this.emitState(record);
     }
-    if (this.records.get(key) === record) this.records.delete(key);
-    this.emitState(record);
     if (settlementFailure) throw settlementFailure.error;
   }
 
@@ -2714,8 +3349,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
               userMessageId: submittedTurnId,
             };
             if (
-              await getChatStateService().recordTerminalPlanImplementation(
-                target,
+              await this.recordPlanImplementationPhase(
+                record,
+                target.userMessageId,
                 'started',
               )
             ) {
@@ -2808,13 +3444,15 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     promptId: string,
     startsTurn: boolean,
     input: 'typed' | 'injected' | { retained: ChatSendMessageRequest },
+    /** The origin main's listener already took when it forwarded the hook. */
+    forwarded?: CoreTerminalClaudePromptOrigin,
   ): Promise<void> {
     // Every submitted prompt consults who typed: a marker in the prompt's
     // text never decides by itself, so a forged one can't hide another
     // computer's typing.
     const reload = record.deferredToolsReloadContinuation !== undefined;
     const typed = input === 'typed' && !reload;
-    const writes = takeTerminalPromptOrigin(record.chatId, typed);
+    const writes = forwarded ?? takeTerminalPromptOrigin(record.chatId, typed);
     // A typed prompt with none recorded fails closed; a retained input also
     // keeps its A1 mark.
     const remote =
@@ -2990,6 +3628,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           : retainedInput
             ? { retained: retainedInput }
             : 'injected',
+        input.origin,
       );
       record.approvalTurnCancelled = false;
       if (
@@ -3438,8 +4077,13 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     result?: TranscriptSyncResultWithMessages,
   ): Promise<void> {
     const observations = record.watcherObservations ?? [];
-    const messages =
-      result?.lifecycleMessages ?? result?.importedMessages ?? [];
+    // The chat's root turns: core-daemon answers them under the daemon route
+    // (CAN-6995); otherwise they come from the sync's lifecycle messages.
+    const roots =
+      result?.rootTurns ??
+      terminalRootTurns(
+        result?.lifecycleMessages ?? result?.importedMessages ?? [],
+      );
     const assigned = new Set(
       observations.flatMap((item) =>
         item.sourceInputId ? [item.sourceInputId] : [],
@@ -3452,23 +4096,19 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           record.watcherObservationsDirty = true;
         }
         if (!observation.sourceInputId) {
-          // Canonical lifecycle messages contain the full ordered root history.
-          // One stable last-root marker excludes that history without copying it.
+          // The root turns are the chat's full ordered root history. One
+          // stable last-root marker excludes that history without copying it.
           const boundaryIndex = observation.previousRootId
-            ? messages.findIndex(
-                (message) => message.id === observation.previousRootId,
-              )
+            ? roots.findIndex((root) => root.id === observation.previousRootId)
             : -1;
           if (observation.previousRootId && boundaryIndex < 0) continue;
-          const root = messages.find(
-            (message, index) =>
-              message.role === 'user' &&
-              !message.parentToolUseId &&
-              !(observation.previousRootIds ?? []).includes(message.id) &&
+          const root = roots.find(
+            (candidate, index) =>
+              !(observation.previousRootIds ?? []).includes(candidate.id) &&
               index > boundaryIndex &&
               (!observation.terminalAt ||
-                message.timestamp <= Date.parse(observation.terminalAt)) &&
-              !assigned.has(message.id),
+                candidate.timestamp <= Date.parse(observation.terminalAt)) &&
+              !assigned.has(candidate.id),
           );
           if (root) {
             observation.sourceInputId = root.id;
@@ -3516,34 +4156,13 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           result.transcriptReadComplete === false
         )
           continue;
-        const rootIndex = messages.findIndex(
-          (message) => message.id === sourceInputId,
-        );
-        if (rootIndex < 0) continue;
-        const nextRoot = messages.findIndex(
-          (message, index) =>
-            index > rootIndex &&
-            message.role === 'user' &&
-            !message.parentToolUseId,
-        );
-        const turn = messages.slice(
-          rootIndex + 1,
-          nextRoot < 0 ? undefined : nextRoot,
-        );
-        const timer = turn.some((message) =>
-          message.blocks.some(
-            (block) =>
-              block.type === 'turn_timer' &&
-              typeof block.completedAt === 'number',
-          ),
-        );
+        const sourceTurn = roots.find((root) => root.id === sourceInputId);
+        if (!sourceTurn) continue;
         // Stop precedes Claude's duration write; SessionEnd, failure and explicit
         // interrupt are independently terminal once their root imports successfully.
-        if (!timer && observation.waitForDuration !== false) continue;
-        const visibleOutput = turn.some(
-          (message) =>
-            serializeVisibleReadMessage(message)?.role === 'assistant',
-        );
+        if (!sourceTurn.turnCompleted && observation.waitForDuration !== false)
+          continue;
+        const visibleOutput = sourceTurn.visibleOutput;
         const disposition =
           observation.disposition === 'completed' && !visibleOutput
             ? 'no_output'
@@ -3713,6 +4332,133 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     return lease;
   }
 
+  /**
+   * Daemon route: cancels the tracked plan implementation turn on core-daemon,
+   * the same commit main's `settlePlanImplementation(record, 'cancelled')`
+   * makes in process. A record without a session key never launched there.
+   */
+  private async settleDaemonPlanImplementationCancelled(
+    record: RuntimeRecord,
+  ): Promise<void> {
+    const userMessageId =
+      record.planImplementationUserMessageId ??
+      record.pendingPlanImplementationUserMessageId;
+    const sessionKey = record.state.sessionKey;
+    if (userMessageId && sessionKey) {
+      await settleClaudeTerminalLaunchOnDaemon({
+        scope: { workspaceId: record.projectId, worktreeId: record.worktreeId },
+        chatId: record.chatId,
+        sessionKey,
+        outcome: {
+          kind: 'exited',
+          planImplementationUserMessageId: userMessageId,
+        },
+      });
+    }
+    if (record.planImplementationUserMessageId === userMessageId)
+      delete record.planImplementationUserMessageId;
+    if (record.pendingPlanImplementationUserMessageId === userMessageId)
+      delete record.pendingPlanImplementationUserMessageId;
+  }
+
+  /**
+   * Daemon route: records the exited terminal state on core-daemon while this
+   * launch's session key still owns the tab (in process: `persistTabState`).
+   */
+  private async settleDaemonExitState(record: RuntimeRecord): Promise<void> {
+    const sessionKey = record.state.sessionKey;
+    if (!sessionKey) return;
+    await settleClaudeTerminalLaunchOnDaemon({
+      scope: { workspaceId: record.projectId, worktreeId: record.worktreeId },
+      chatId: record.chatId,
+      sessionKey,
+      outcome: {
+        kind: 'exited',
+        exitState: toPortableClaudeTerminalState(record.state),
+      },
+    });
+  }
+
+  /**
+   * Records one tracked plan implementation phase with the chat authority:
+   * core-daemon on the daemon route (`core.terminal.claude.launch.settle`
+   * with a `plan` outcome, fenced to this launch's session key), else the
+   * in-process `ChatStateService`. Resolves whether the tab still tracks that
+   * turn unsettled.
+   */
+  private async recordPlanImplementationPhase(
+    record: RuntimeRecord,
+    userMessageId: string,
+    phase: 'started' | 'completed' | 'failed' | 'cancelled',
+  ): Promise<boolean> {
+    if (resolveClaudeTerminalLaunchRoute()() !== 'daemon') {
+      return getChatStateService().recordTerminalPlanImplementation(
+        {
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+          chatId: record.chatId,
+          userMessageId,
+        },
+        phase,
+      );
+    }
+    const sessionKey = record.state.sessionKey;
+    if (!sessionKey) return false;
+    const settled = await settleClaudeTerminalLaunchOnDaemon({
+      scope: { workspaceId: record.projectId, worktreeId: record.worktreeId },
+      chatId: record.chatId,
+      sessionKey,
+      outcome: {
+        kind: 'plan',
+        phase,
+        planImplementationUserMessageId: userMessageId,
+      },
+    });
+    return settled?.planMatched === true;
+  }
+
+  /**
+   * Daemon route: the terminal process exited on its own. One settle ends the
+   * tracked plan implementation turn (cancelled on a clean exit, failed
+   * otherwise) and records the exited state while this launch's session key
+   * still owns the tab, as the in-process exit path does with
+   * `settlePlanImplementation` and `persistTabState`. It waits for the hooks
+   * already received, so a plan that completed is not reported as ended here.
+   */
+  private async settleDaemonTerminalExit(
+    record: RuntimeRecord,
+    exitCode: number | null,
+  ): Promise<void> {
+    const sessionKey = record.state.sessionKey;
+    if (!sessionKey) return;
+    await (this.hookTails.get(sessionKey) ?? Promise.resolve()).catch(
+      () => undefined,
+    );
+    const exitState = toPortableClaudeTerminalState(record.state);
+    const userMessageId =
+      record.planImplementationUserMessageId ??
+      record.pendingPlanImplementationUserMessageId;
+    await settleClaudeTerminalLaunchOnDaemon({
+      scope: { workspaceId: record.projectId, worktreeId: record.worktreeId },
+      chatId: record.chatId,
+      sessionKey,
+      outcome: {
+        kind: 'exited',
+        exitState,
+        ...(userMessageId !== undefined
+          ? {
+              planImplementationUserMessageId: userMessageId,
+              planOutcome: exitCode === 0 ? 'cancelled' : 'failed',
+            }
+          : {}),
+      },
+    });
+    if (record.planImplementationUserMessageId === userMessageId)
+      delete record.planImplementationUserMessageId;
+    if (record.pendingPlanImplementationUserMessageId === userMessageId)
+      delete record.pendingPlanImplementationUserMessageId;
+  }
+
   private async settlePlanImplementation(
     record: RuntimeRecord,
     outcome: 'completed' | 'failed' | 'cancelled',
@@ -3723,15 +4469,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         ? undefined
         : record.pendingPlanImplementationUserMessageId);
     if (!userMessageId) return;
-    await getChatStateService().recordTerminalPlanImplementation(
-      {
-        projectId: record.projectId,
-        worktreeId: record.worktreeId,
-        chatId: record.chatId,
-        userMessageId,
-      },
-      outcome,
-    );
+    await this.recordPlanImplementationPhase(record, userMessageId, outcome);
     if (record.planImplementationUserMessageId === userMessageId)
       delete record.planImplementationUserMessageId;
     if (record.pendingPlanImplementationUserMessageId === userMessageId)
@@ -4026,6 +4764,9 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       )
     )
       return;
+    // CAN-6995: under the daemon agent host route main holds no chat state to
+    // read the naming check from; the transcript import is the daemon's.
+    if (routesTerminalTranscriptToDaemon()) return;
     void getChatStateService()
       .getInitialChatTitlePrompt(
         { projectId: record.projectId, worktreeId: record.worktreeId },
@@ -4059,11 +4800,13 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       importedMessages,
       importedEvents: _importedEvents,
       lifecycleMessages: _lifecycleMessages,
+      rootTurns: _rootTurns,
       transcriptReadComplete: _transcriptReadComplete,
       ...publicResult
     } = result;
     void _importedEvents;
     void _lifecycleMessages;
+    void _rootTurns;
     void _transcriptReadComplete;
     let eventData: ClaudeTerminalTranscriptSyncEventData | undefined;
     if (
@@ -4088,19 +4831,23 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         ...(result.turnDiffs ? { turnDiffs: result.turnDiffs } : {}),
         ...(result.errors ? { errors: result.errors } : {}),
       };
-      await getChatStateService().ingestProviderEvent({
-        projectId: record.projectId,
-        worktreeId: record.worktreeId,
-        chatId: record.chatId,
-        data: eventData,
-        source: 'terminal',
-      });
-      this.eventSender(IPC_CHANNELS.chatEvent, {
-        projectId: record.projectId,
-        worktreeId: record.worktreeId,
-        chatId: record.chatId,
-        data: eventData,
-      });
+      // CAN-6995: under the daemon agent host route the daemon committed the
+      // import and publishes its chat events; main holds no chat state.
+      if (!routesTerminalTranscriptToDaemon()) {
+        await getChatStateService().ingestProviderEvent({
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+          chatId: record.chatId,
+          data: eventData,
+          source: 'terminal',
+        });
+        this.eventSender(IPC_CHANNELS.chatEvent, {
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+          chatId: record.chatId,
+          data: eventData,
+        });
+      }
     }
     this.eventSender(IPC_CHANNELS.claudeTerminalSyncCompleted, publicResult);
     return eventData;
@@ -4619,10 +5366,12 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     this.pendingFirstOutputTerminalIds.delete(payload.terminalId);
     const record = this.recordsByTerminalId.get(payload.terminalId);
     if (!record) return;
+    const isDaemonRoute = resolveClaudeTerminalLaunchRoute()() === 'daemon';
     if (
-      record.planImplementationUserMessageId ||
-      record.pendingPlanImplementationUserMessageId ||
-      record.watcherObservations?.some((item) => !item.terminalAt)
+      !isDaemonRoute &&
+      (record.planImplementationUserMessageId ||
+        record.pendingPlanImplementationUserMessageId ||
+        record.watcherObservations?.some((item) => !item.terminalAt))
     ) {
       const receivedHooks = record.state.sessionKey
         ? this.hookTails.get(record.state.sessionKey)
@@ -4687,6 +5436,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record.ledgerTools = undefined;
     record.approvalSession?.dispose();
     record.approvalSession = undefined;
+    this.closeDaemonHooks(record);
     record.turnCalls?.abort();
     const key = runtimeKey(record.projectId, record.worktreeId, record.chatId);
     this.clearIdleTtl(key);
@@ -4695,14 +5445,20 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
         error: error instanceof Error ? error.message : String(error),
       });
     });
-    void this.persistTabState(
-      record.projectId,
-      record.worktreeId,
-      record.chatId,
-      {
-        claudeTerminal: record.state,
-      },
-    ).catch((error) => {
+    // Daemon route: core-daemon owns the chat, so the exit (and the plan turn
+    // it ends) settles there; stored watcher input never launches on it.
+    void (
+      isDaemonRoute
+        ? this.settleDaemonTerminalExit(record, payload.exitCode)
+        : this.persistTabState(
+            record.projectId,
+            record.worktreeId,
+            record.chatId,
+            {
+              claudeTerminal: record.state,
+            },
+          )
+    ).catch((error: unknown) => {
       this.recordDiagnostic(record, 'claude_terminal_process_error', {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -4860,6 +5616,13 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     record.interruptSettling = true;
     record.approvalTurnCancelled = true;
     record.approvalSession?.invalidatePending?.();
+    if (record.daemonHooks)
+      // core-daemon denies the turn's later tool calls and withdraws its cards.
+      void updateDaemonClaudeTerminalSession({
+        scope: record.daemonHooks.scope,
+        sessionKey: record.daemonHooks.sessionKey,
+        turnCancelled: true,
+      }).catch(() => undefined);
     record.turnCalls?.abort();
     this.endBotTerminalTurn(record);
     try {
@@ -5003,6 +5766,361 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
     }
     await rm(path.join(record.runtimeDir, `${BRAND.internalName}-mcp.json`), {
       force: true,
+    });
+  }
+
+  /**
+   * CAN-9905: opens core-daemon's session for a launch it starts. Main vouches
+   * for the launch once; the daemon redeems the token, writes the staged
+   * files and puts the token into the CLI's environment at its start.
+   */
+  private async openDaemonHookSession(
+    record: RuntimeRecord,
+    launch: {
+      readonly sessionKey: string;
+      readonly authToken: string;
+      readonly runtimeDir: string;
+      readonly files: readonly ClaudeTerminalRuntimeFile[];
+      readonly env: Readonly<Record<string, string>>;
+      readonly cwd: string;
+      readonly sessionRules: readonly ApprovalRule[];
+      readonly codeGraph: boolean;
+      readonly cardWindow: () => BrowserWindow | null;
+    },
+  ): Promise<void> {
+    const scope = {
+      projectId: record.projectId,
+      worktreeId: record.worktreeId,
+      chatId: record.chatId,
+    };
+    // The token reaches the CLI through core-daemon only.
+    if (
+      Object.values(launch.env).includes(launch.authToken) ||
+      launch.files.some((file) => file.content.includes(launch.authToken))
+    )
+      throw new Error('The terminal launch carried its route token.');
+    // core-daemon checks only the paths sent here: name the files of the
+    // workspace whose policy governs the chat, never a sentinel's.
+    const policyWorkspaceId = approvalPolicyWorkspaceId(scope);
+    const [fileWrite, writeOnly] = await Promise.all([
+      protectedApprovalFileWritePaths(policyWorkspaceId, launch.cwd),
+      protectedApprovalWriteOnlyPaths(policyWorkspaceId, launch.cwd),
+    ]);
+    const launchId = randomUUID();
+    const sentMode = record.approvalMode ?? 'ask';
+    vouchClaudeTerminalLaunch(launchId, {
+      sessionKey: launch.sessionKey,
+      scope,
+      token: launch.authToken,
+    });
+    try {
+      await openDaemonClaudeTerminalSession({
+        scope,
+        sessionKey: launch.sessionKey,
+        launchId,
+        runtimeDir: launch.runtimeDir,
+        files: launch.files.map(({ path: name, content, mode }) => ({
+          path: name,
+          content,
+          mode,
+        })),
+        approval: {
+          mode: sentMode,
+          planMode: record.planMode,
+          sessionRules: toPortableLaunchSessionRules(launch.sessionRules),
+          workspaceRoot: launch.cwd,
+          protectedPaths: { fileWrite, writeOnly },
+        },
+        advisories: {
+          codeGraph: launch.codeGraph,
+          ledger: record.ledgerTools !== undefined,
+        },
+      });
+    } finally {
+      // Redeemed once or never: a voucher never outlives its launch.
+      withdrawClaudeTerminalLaunch(launchId);
+    }
+    record.daemonHooks = {
+      scope,
+      sessionKey: launch.sessionKey,
+      cardWindow: launch.cardWindow,
+    };
+    // A mode chosen while the session opened reached no session: send it now.
+    // Later changes find `daemonHooks` and are sent as they happen.
+    if ((record.approvalMode ?? 'ask') !== sentMode)
+      await updateDaemonClaudeTerminalSession({
+        scope,
+        sessionKey: launch.sessionKey,
+        approvalMode: record.approvalMode ?? 'ask',
+      });
+  }
+
+  /** Ends core-daemon's session: its token and open cards go with it. */
+  private closeDaemonHooks(record: RuntimeRecord): void {
+    const hooks = record.daemonHooks;
+    if (!hooks) return;
+    record.daemonHooks = undefined;
+    void closeDaemonClaudeTerminalSession(hooks.scope, hooks.sessionKey).catch(
+      () => undefined,
+    );
+  }
+
+  /** The daemon-owned record a request names, when every field matches. */
+  private daemonHookRecord(request: {
+    readonly sessionKey: string;
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  }): RuntimeRecord | undefined {
+    const record = Array.from(this.records.values()).find(
+      (candidate) => candidate.daemonHooks?.sessionKey === request.sessionKey,
+    );
+    return record &&
+      record.projectId === request.projectId &&
+      record.worktreeId === request.worktreeId &&
+      record.chatId === request.chatId
+      ? record
+      : undefined;
+  }
+
+  /**
+   * Shows the card core-daemon asked for and returns the click (CAN-9905).
+   * Main's approval policy is not consulted: the daemon decided to ask.
+   * Null when the card ended unanswered, which the daemon takes as a deny.
+   */
+  public async presentDaemonApprovalCard(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.approval.card' }
+    >,
+    signal: AbortSignal,
+  ): Promise<
+    Extract<
+      WorkerAgentHostResult,
+      { status: 'claudeTerminal.approval.answer' }
+    >['decision']
+  > {
+    const { presentation } = request;
+    const record = this.daemonHookRecord({
+      sessionKey: request.sessionKey,
+      projectId: presentation.projectId,
+      worktreeId: presentation.worktreeId,
+      chatId: presentation.chatId,
+    });
+    if (!record?.daemonHooks || signal.aborted) return null;
+    let requestId: string | undefined;
+    const withdraw = (): void => {
+      if (requestId !== undefined)
+        cancelApproval(requestId, 'approval_withdrawn');
+    };
+    signal.addEventListener('abort', withdraw, { once: true });
+    try {
+      const bridged = await requestApprovalDecision({
+        sessionKey: request.sessionKey,
+        event: {
+          surface: 'chat',
+          projectId: presentation.projectId,
+          worktreeId: presentation.worktreeId,
+          chatId: presentation.chatId,
+          provider: 'claude',
+          title: presentation.title,
+          ...(presentation.description !== undefined && {
+            description: presentation.description,
+          }),
+          details: presentation.details,
+          ...(request.suggestedTarget !== undefined && {
+            suggestedTarget: request.suggestedTarget,
+          }),
+          ...(presentation.toolUseId !== undefined && {
+            toolUseId: presentation.toolUseId,
+          }),
+        },
+        getWindow: record.daemonHooks.cardWindow,
+        // Policy is core-daemon's: a card stays a card until clicked.
+        revalidate: () => Promise.resolve('prompt'),
+        onRegistered: (id) => {
+          requestId = id;
+          if (signal.aborted) withdraw();
+        },
+        timeoutMs: CLAUDE_TERMINAL_APPROVAL_PROMPT_TIMEOUT_MS,
+      });
+      if (bridged.kind !== 'decision') return null;
+      const { decision } = bridged;
+      const target =
+        decision.target !== undefined &&
+        decision.target.kind !== 'browser-upload'
+          ? decision.target
+          : undefined;
+      return {
+        behavior: decision.behavior,
+        scope: target === undefined ? 'once' : decision.scope,
+        ...(target !== undefined && { target }),
+        ...(decision.message !== undefined && {
+          message: decision.message.slice(0, 4_096),
+        }),
+        ...(decision.stopTurn === true && { stopTurn: true }),
+      };
+    } catch {
+      return null;
+    } finally {
+      signal.removeEventListener('abort', withdraw);
+    }
+  }
+
+  /** Code Graph steering text for a daemon-owned session's hook: data only. */
+  public async daemonCodeGraphFacts(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.codeGraph.context' }
+    >,
+  ): Promise<{ context: string | null; orientationCurrent: boolean }> {
+    const record = this.daemonHookRecord(request);
+    const none = { context: null, orientationCurrent: true };
+    if (!record) return none;
+    if (request.hookEventName === 'SubagentStart')
+      return record.codeGraphAvailableThisTurn
+        ? {
+            context: CLAUDE_CODE_GRAPH_STEERING_CONTEXT,
+            orientationCurrent: false,
+          }
+        : none;
+    const toolName = request.toolName;
+    const toolInput = request.toolInput;
+    if (toolName === undefined || !isUnknownRecord(toolInput)) return none;
+    if (
+      (toolName === 'Read' ||
+        toolName === 'Grep' ||
+        toolName === 'Glob' ||
+        toolName === 'Bash') &&
+      record.codeGraphAvailableThisTurn === true &&
+      record.codeGraphCustomSourceExtensionsThisTurn === undefined
+    ) {
+      record.codeGraphCustomSourceExtensionsThisTurn =
+        await loadConfiguredClaudeCodeGraphSourceExtensions({
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+        });
+    }
+    const steering = buildClaudeCodeGraphPreToolUseContext({
+      toolName,
+      toolInput,
+      cwd: record.cwd ?? '',
+      graphAvailable: record.codeGraphAvailableThisTurn === true,
+      customSourceExtensions: record.codeGraphCustomSourceExtensionsThisTurn,
+    });
+    if (!steering) return none;
+    return {
+      context: steering,
+      orientationCurrent: await isClaudeCodeGraphOrientationCurrent({
+        projectId: record.projectId,
+        worktreeId: record.worktreeId,
+        chatId: record.chatId,
+        cwd: record.cwd ?? '',
+        turn: record.codeGraphOrientationTurn,
+      }),
+    };
+  }
+
+  /**
+   * A submitted prompt's facts for a daemon-owned session: the Ledger hint,
+   * and whether Bot modes check the turn's tool calls. Data only.
+   */
+  public async daemonPromptFacts(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.prompt.facts' }
+    >,
+  ): Promise<{ ledgerHint: string | null; botModesGovern: boolean }> {
+    const record = this.daemonHookRecord(request);
+    const hint = record?.ledgerTools
+      ? await record.ledgerTools.assignmentHint().catch(() => undefined)
+      : undefined;
+    return {
+      ledgerHint: hint ? hint.slice(0, 65_536) : null,
+      botModesGovern: botModeGovernsTerminalTurns(),
+    };
+  }
+
+  /**
+   * Main's Bot mode gate for a governed turn's tool call (CAN-10155): Bot
+   * modes stay main's. Its refusal text, or null to proceed.
+   */
+  public async daemonBotModeCheck(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.botMode.check' }
+    >,
+  ): Promise<string | null> {
+    const record = this.daemonHookRecord(request);
+    if (!record) return 'Approval session is unavailable.';
+    const refusal = await botModeToolRefusal(
+      {
+        projectId: record.projectId,
+        worktreeId: record.worktreeId,
+        chatId: record.chatId,
+        chatTurn: TERMINAL_CHAT_TURN,
+        cwd: record.cwd,
+        terminal: true,
+        ...(request.toolUseId !== undefined && {
+          toolUseId: request.toolUseId,
+        }),
+      },
+      request.toolName,
+      request.toolInput,
+    );
+    return refusal === null ? null : refusal.slice(0, 4_096);
+  }
+
+  /**
+   * Presents a hook core-daemon already answered (CAN-9905): the window's
+   * terminal state, transcript import, turn diffs, plan file sync, watchers,
+   * audit and Code Graph orientation records. It decides nothing.
+   */
+  public async projectDaemonHook(
+    request: Extract<
+      WorkerAgentHostActionRequest,
+      { kind: 'claudeTerminal.hook.observed' }
+    >,
+  ): Promise<void> {
+    const record = this.daemonHookRecord(request);
+    if (!record) return;
+    const payload = request.hookPayload;
+    const toolName = isUnknownRecord(payload)
+      ? getStringField(payload, 'tool_name')
+      : undefined;
+    const toolUseId = isUnknownRecord(payload)
+      ? getStringField(payload, 'tool_use_id')
+      : undefined;
+    const graphScope = {
+      projectId: record.projectId,
+      worktreeId: record.worktreeId,
+      chatId: record.chatId,
+      cwd: record.cwd ?? '',
+      turn: record.codeGraphOrientationTurn,
+    };
+    if (
+      request.hookEventName === 'PreToolUse' &&
+      toolName !== undefined &&
+      toolUseId !== undefined &&
+      isClaudeCodeGraphToolName(toolName)
+    )
+      await beginClaudeCodeGraphToolCall(graphScope, toolUseId, toolName);
+    if (isClaudeCodeGraphPostToolUse(request.hookEventName, toolName)) {
+      const answer = readClaudeCodeGraphToolAnswer(
+        isUnknownRecord(payload) ? payload.tool_response : undefined,
+      );
+      if (!answer.failed && toolName !== undefined)
+        await recordClaudeCodeGraphOrientation(graphScope, {
+          toolUseId,
+          rebuildsGraph: isClaudeCodeGraphBuildToolName(toolName),
+          answeredBuildAt: answer.lastBuildAt,
+        });
+    }
+    await this.markHookState({
+      sessionKey: request.sessionKey,
+      hookEventName: request.hookEventName,
+      hookPayload: payload,
+      ...(request.origin !== undefined && { origin: request.origin }),
     });
   }
 

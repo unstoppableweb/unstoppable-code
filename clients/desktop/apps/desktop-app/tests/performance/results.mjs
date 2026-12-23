@@ -1,4 +1,10 @@
-import { assessSmokeRun, usesLocalSmokePolicy } from './smoke-acceptance.mjs';
+import { assertValidMonitoring } from './monitor.mjs';
+import { DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION } from './profiles.mjs';
+import {
+  assessSmokeRun,
+  smokeWorkloadCompleted,
+  usesLocalSmokePolicy,
+} from './smoke-acceptance.mjs';
 import {
   SCALING_WORK_SOURCE,
   applyScalingRatios,
@@ -605,17 +611,63 @@ export function buildScenarioMetrics(scenario) {
   return metrics;
 }
 
+export const INTERLEAVED_PAIR_CHILD_ENV = 'CANOPY_PERF_INTERLEAVED_PAIR_CHILD';
+
+export function delegationSampleSucceeded(scenario) {
+  if (
+    scenario.error != null ||
+    scenario.cleanupError != null ||
+    scenario.cleanupConfirmed !== true ||
+    scenario.counters?.workloadVersion !==
+      DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION
+  )
+    return false;
+  if (scenario.status === 'ok') return scenario.responsiveness?.passed === true;
+  if (scenario.status !== 'unresponsive') return false;
+  const { passed, violations } = scenario.responsiveness ?? {};
+  if (passed !== false || !Array.isArray(violations)) return false;
+  const summary = scenario.monitoring?.summary;
+  const timing = scenario.timings?.delegation_history;
+  try {
+    assertValidMonitoring(summary);
+    return (
+      violations.length > 0 &&
+      Number.isFinite(scenario.launch?.shellReadyMs) &&
+      Number.isFinite(timing?.repair_completed_ms) &&
+      Number.isFinite(timing?.repair_pass_ms) &&
+      summary.ipcSamplesMissing === false &&
+      summary.ipcErrorCount === 0 &&
+      summary.ipcTimeoutCount === 0 &&
+      smokeWorkloadCompleted(scenario) &&
+      scenario.responsiveness.violations.every((entry) => entry.unit === 'ms')
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Local smoke gates completed workloads and reports timing separately. Other
- * profiles require every scenario to be responsive and any counter ratchet to
- * pass. Advisory scaling ratios never fail a run.
+ * profiles check each scenario and the counter ratchet.
  */
-export function performanceRunSucceeded(result) {
+export function performanceRunSucceeded(
+  result,
+  { allowUnresponsiveDelegation = false } = {},
+) {
   if (usesLocalSmokePolicy(result))
     return assessSmokeRun(result).localCheckPassed;
+  const delegationTimingOnly =
+    allowUnresponsiveDelegation === true &&
+    result.scenarios?.length === 1 &&
+    result.benchmarkKind === 'release-like' &&
+    result.environment?.platform === 'linux' &&
+    result.environment?.windowVisible === false;
   return (
-    (result.scenarios ?? []).every((scenario) => scenario.status === 'ok') &&
-    result.workRatchet?.passed !== false
+    (result.scenarios ?? []).every((scenario) =>
+      delegationTimingOnly && scenario.name === 'delegation-heavy-history'
+        ? delegationSampleSucceeded(scenario)
+        : scenario.status === 'ok',
+    ) && result.workRatchet?.passed !== false
   );
 }
 

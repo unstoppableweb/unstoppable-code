@@ -19,8 +19,10 @@ import {
   type AdvisorChatTab,
   type AdvisorPluginInventories,
   type ChatHistoryMode,
+  type PluginRowKind,
 } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
 import { sidebarItemGroupIds } from '@canopy/desktop-shared/lib/sidebar-item-group-actions';
+import { noteContentShared } from '../agent-secrets/content-lineage';
 import {
   COWORK_HOME_WORKTREE_ID,
   isDefaultCoworkWorkspaceId,
@@ -125,7 +127,10 @@ export interface AdvisorChatReadHost {
    * Library scope. Rejects when the owner changes during resolution.
    */
   pipelineAssistantScope(chatId?: string): Promise<ScopeTarget>;
-  readPluginInventories(): Promise<AdvisorPluginInventories>;
+  /** Leaves out the MCP inventory when `kind` filters it out. */
+  readPluginInventories(
+    kind: PluginRowKind | undefined,
+  ): Promise<AdvisorPluginInventories>;
   listChatProjects(): Promise<ChatProjectData[]>;
   /** Prepares a Cowork project for reads, as the window's init does. */
   prepareCoworkProject(projectId: string): Promise<void>;
@@ -372,7 +377,7 @@ async function pluginList(
 ): Promise<Outcome> {
   return ok(
     availablePluginListResult(
-      await host.readPluginInventories(),
+      await host.readPluginInventories(action.kind),
       selections ?? null,
       targetMeta,
       action,
@@ -915,6 +920,18 @@ function invalidPayload(action: AdvisorChatReadAction): Outcome | null {
   return null;
 }
 
+/**
+ * The read carries the chat's transcript to the Orchestrator, so a loss
+ * there must reach every chat (CAN-10777). Recorded before it is read.
+ */
+async function noteTranscriptRead(target: ChatTarget): Promise<void> {
+  await noteContentShared({
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    chatId: target.chatId,
+  });
+}
+
 async function run(
   action: AdvisorChatReadAction,
   host: AdvisorChatReadHost,
@@ -932,6 +949,7 @@ async function run(
       if ('error' in scope) return failure(scope.error);
       const target = await resolveChatTarget(scope, action.chatId, host);
       if ('error' in target) return failure(target.error);
+      await noteTranscriptRead(target);
       return historyResult(action, await withTranscript(target, host));
     }
     case 'worktree-chat.list_plugins':
@@ -959,6 +977,7 @@ async function run(
         host,
       );
       if ('error' in target) return failure(target.error);
+      await noteTranscriptRead(target);
       return historyResult(action, target);
     }
     default:

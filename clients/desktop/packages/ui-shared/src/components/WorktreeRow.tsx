@@ -29,7 +29,7 @@ import {
 } from 'react';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
-import { ControlButton, Button } from '../primitives/Button';
+import { Button } from '../primitives/Button';
 import { GroupedDiffStats } from './GroupedDiffStats';
 import {
   ITEM_PREVIEW_OPEN_DELAY_MS,
@@ -1378,6 +1378,91 @@ function classicPrStatusColor(status: WorktreeRowPrStatus): WorktreePrLinkTone {
   return 'fg-secondary';
 }
 
+/**
+ * A worktree's pull request as its sidebar row shows it on the identity
+ * line: the label tinted by CI (green passing, red failing, amber pending or
+ * queued), the approval check or merge queue glyph, and the PR hover card.
+ * With a URL the label opens the PR; without one it is read-only text. The
+ * live share viewer's bar shows the owner's row with it (CAN-10739).
+ */
+export function WorktreePrMetadata({
+  status,
+  textScale = 'default',
+  focused = false,
+  testIdSuffix,
+}: {
+  status: WorktreeRowPrStatus;
+  textScale?: 'default' | 'sidebar';
+  /** A focused row tints only what needs action and keeps glyphs plain. */
+  focused?: boolean;
+  testIdSuffix?: string;
+}): JSX.Element {
+  const label = status.label ?? 'PR';
+  const tone = focused
+    ? focusedPrStatusColor(status)
+    : classicPrStatusColor(status);
+  // A queued PR swaps the approval check for the merge queue glyph: it is
+  // past approval, and "not ready to merge" would misdescribe it.
+  const showMergeQueue =
+    status.hasConflicts !== true && isPrStatusInMergeQueue(status);
+  const showApproval =
+    status.reviewStatus === 'approved' &&
+    status.state === 'open' &&
+    !showMergeQueue;
+  const content = (
+    <>
+      <span
+        data-testid={withTestIdSuffix('worktree-row-pr-label', testIdSuffix)}
+      >
+        {label}
+      </span>
+      {showMergeQueue && (
+        <ClassicMergeQueueIndicator
+          status={status}
+          testIdSuffix={testIdSuffix}
+        />
+      )}
+      {showApproval && (
+        <ClassicReviewApprovalIndicator
+          testIdSuffix={testIdSuffix}
+          plain={focused}
+          isMergeReady={status.isMergeReady === true}
+          hasUnresolvedComments={(status.unresolvedCommentCount ?? 0) > 0}
+        />
+      )}
+    </>
+  );
+  return (
+    <HoverCard
+      surfaceClassName="min-w-65 max-w-85"
+      surfacePadding="card"
+      preferRightPlacement
+      content={<PrBadgeTooltipContent pr={status} textScale={textScale} />}
+    >
+      {status.url ? (
+        <TextLink
+          href={status.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(event) => event.stopPropagation()}
+          variant="worktree-pr-metadata"
+          tone={tone}
+          data-testid={withTestIdSuffix('worktree-row-pr-badge', testIdSuffix)}
+        >
+          {content}
+        </TextLink>
+      ) : (
+        <span
+          className={`inline-flex h-4 items-center gap-1 whitespace-nowrap align-bottom font-normal leading-4 ${tone}`}
+          data-testid={withTestIdSuffix('worktree-row-pr-badge', testIdSuffix)}
+        >
+          {content}
+        </span>
+      )}
+    </HoverCard>
+  );
+}
+
 function prStatusAriaLabel(status: WorktreeRowPrStatus): string {
   const prLabel = status.label ?? 'Pull request';
   // The name carries the state the glyph draws.
@@ -2182,16 +2267,6 @@ function WorktreeRowImpl(
     : 'pull-request';
   const PrStatusIcon = PR_STATUS_ICONS[prIconKind];
   const isPrApproved = lastKnownPrStatus?.reviewStatus === 'approved';
-  // A queued PR swaps the approval check for the merge queue glyph: it is
-  // past approval, and "not ready to merge" would misdescribe it.
-  const showClassicMergeQueueIcon =
-    lastKnownPrStatus !== undefined &&
-    lastKnownPrStatus.hasConflicts !== true &&
-    isPrStatusInMergeQueue(lastKnownPrStatus);
-  const showClassicApprovalIcon =
-    isPrApproved &&
-    lastKnownPrStatus?.state === 'open' &&
-    !showClassicMergeQueueIcon;
   const pipelineDisclosureEnabled =
     onPipelineIconMouseEnter !== undefined ||
     onPipelineIconClick !== undefined ||
@@ -2315,14 +2390,19 @@ function WorktreeRowImpl(
   const leadingMetadataIndicator = showHealthWarning ? (
     withStatusTooltip(
       healthIssue?.reason ?? 'Worktree issue',
-      <ControlButton
-        type="button"
+      <Button
+        variant="ghost"
+        size="2xs"
+        iconOnly
+        ink="warning"
+        touchArea="contained"
+        // The 20px button keeps the 16px slot the row's other badges take.
+        className="-m-0.5"
         onClick={onWarningClick}
-        presentation="worktree-health-badge"
         aria-label="Worktree issue - click for details"
       >
         <WarningIcon size="xs" />
-      </ControlButton>,
+      </Button>,
     )
   ) : showPrBadge ? (
     <span
@@ -2824,98 +2904,17 @@ function WorktreeRowImpl(
       subtitleBody
     );
 
-  const prMetadataColor: WorktreePrLinkTone =
-    lastKnownPrStatus === undefined
-      ? ''
-      : focusedStatus
-        ? focusedPrStatusColor(lastKnownPrStatus)
-        : classicPrStatusColor(lastKnownPrStatus);
   const classicPrMetadata =
     isClassicSidebar &&
     showPrBadge &&
     prLabel !== undefined &&
     lastKnownPrStatus !== undefined ? (
-      <HoverCard
-        surfaceClassName="min-w-65 max-w-85"
-        surfacePadding="card"
-        preferRightPlacement
-        content={
-          <PrBadgeTooltipContent pr={lastKnownPrStatus} textScale={textScale} />
-        }
-      >
-        {lastKnownPrStatus.url ? (
-          <TextLink
-            href={lastKnownPrStatus.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(event) => event.stopPropagation()}
-            variant="worktree-pr-metadata"
-            tone={prMetadataColor}
-            data-testid={withTestIdSuffix(
-              'worktree-row-pr-badge',
-              testIdSuffix,
-            )}
-          >
-            <span
-              data-testid={withTestIdSuffix(
-                'worktree-row-pr-label',
-                testIdSuffix,
-              )}
-            >
-              {prLabel}
-            </span>
-            {showClassicMergeQueueIcon && (
-              <ClassicMergeQueueIndicator
-                status={lastKnownPrStatus}
-                testIdSuffix={testIdSuffix}
-              />
-            )}
-            {showClassicApprovalIcon && (
-              <ClassicReviewApprovalIndicator
-                testIdSuffix={testIdSuffix}
-                plain={focusedStatus}
-                isMergeReady={lastKnownPrStatus.isMergeReady === true}
-                hasUnresolvedComments={
-                  (lastKnownPrStatus.unresolvedCommentCount ?? 0) > 0
-                }
-              />
-            )}
-          </TextLink>
-        ) : (
-          <span
-            className={`inline-flex h-4 items-center gap-1 whitespace-nowrap align-bottom font-normal leading-4 ${prMetadataColor}`}
-            data-testid={withTestIdSuffix(
-              'worktree-row-pr-badge',
-              testIdSuffix,
-            )}
-          >
-            <span
-              data-testid={withTestIdSuffix(
-                'worktree-row-pr-label',
-                testIdSuffix,
-              )}
-            >
-              {prLabel}
-            </span>
-            {showClassicMergeQueueIcon && (
-              <ClassicMergeQueueIndicator
-                status={lastKnownPrStatus}
-                testIdSuffix={testIdSuffix}
-              />
-            )}
-            {showClassicApprovalIcon && (
-              <ClassicReviewApprovalIndicator
-                testIdSuffix={testIdSuffix}
-                plain={focusedStatus}
-                isMergeReady={lastKnownPrStatus.isMergeReady === true}
-                hasUnresolvedComments={
-                  (lastKnownPrStatus.unresolvedCommentCount ?? 0) > 0
-                }
-              />
-            )}
-          </span>
-        )}
-      </HoverCard>
+      <WorktreePrMetadata
+        status={lastKnownPrStatus}
+        textScale={textScale}
+        focused={focusedStatus}
+        testIdSuffix={testIdSuffix}
+      />
     ) : null;
 
   if (isClassicSidebar) {
@@ -3838,24 +3837,28 @@ function WorktreeRowImpl(
           >
             {/* No overflow-hidden here: the text child truncates on its own,
                 and clipping would cut the warning button's hover background
-                (its click padding extends 2px past the track via -m-0.5). */}
+                (it extends 2px past the track above and below via -m-1). */}
             <span className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap">
               {showHealthWarning &&
                 withStatusTooltip(
                   healthIssue?.reason ?? 'Worktree issue',
-                  <ControlButton
-                    type="button"
-                    onClick={onWarningClick}
-                    // fg-warning: the fallback triangle must still read as a
-                    // warning instead of blending into the fg-tertiary subtitle.
-                    // -m-0.5 cancels the click padding visually, so the glyph
-                    // sits exactly in the shared subtitle icon column with the
+                  <Button
+                    variant="ghost"
+                    size="2xs"
+                    iconOnly
+                    // The fallback triangle must still read as a warning
+                    // instead of blending into the fg-tertiary subtitle.
+                    ink="warning"
+                    touchArea="contained"
+                    // -m-1 leaves the 12px glyph's own slot, so it sits
+                    // exactly in the shared subtitle icon column with the
                     // plain-span badges (terminal, script, hook, …).
-                    presentation="worktree-health-warning"
+                    className="-m-1"
+                    onClick={onWarningClick}
                     aria-label="Worktree issue - click for details"
                   >
                     <WarningIcon size="xs" />
-                  </ControlButton>,
+                  </Button>,
                 )}
 
               {/* Subject badges: one glyph per subsystem, tinted by its
@@ -3987,7 +3990,7 @@ function WorktreeRowImpl(
                   so the glyph follows the line changes; it still truncates
                   first when the line runs out. */}
               <span
-                className={`block min-w-0 truncate-fade ${
+                className={`block min-w-0 truncate-fade focus-rings-inset ${
                   focusedPrKind === null ? 'flex-1' : ''
                 }`}
               >
@@ -4004,7 +4007,7 @@ function WorktreeRowImpl(
                       <span
                         tabIndex={0}
                         role="status"
-                        className="min-w-0 truncate-fade fg-secondary"
+                        className="focus-ring min-w-0 truncate-fade rounded-sm fg-secondary"
                         data-testid={withTestIdSuffix(
                           'worktree-row-creation-failure',
                           testIdSuffix,
@@ -4368,7 +4371,7 @@ function WorktreeRowImpl(
         >
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
-              className="block min-w-0 truncate-fade"
+              className="block min-w-0 truncate-fade focus-rings-inset"
               title={nativeTitles ? nativeSubtitleTitle : undefined}
             >
               {subtitleContent}

@@ -18,9 +18,9 @@ import {
   type PanelGridSurfaceServices,
 } from '@canopy/ui-app/panel-grid-surface';
 import { EmptyStateRow } from '@canopy/ui-shared/components';
+import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import {
   ChatIcon,
-  FileIcon,
   FilesIcon,
   GlobeIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -236,11 +236,19 @@ export function LiveShareFollowGrid({
       }
     };
     const icon = (tab: PanelTabModel): ReactNode => {
-      switch (tabOf(tab.panelId)?.kind) {
+      const shown = tabOf(tab.panelId);
+      switch (shown?.kind) {
         case 'chat':
           return <ChatIcon size="sm" aria-hidden="true" />;
         case 'file':
-          return <FileIcon size="sm" aria-hidden="true" />;
+          // The owner's file tabs show the file type's icon (CAN-10739).
+          return (
+            <FileTypeIcon
+              filename={baseName(shown.relativePath)}
+              size="sm"
+              className="shrink-0"
+            />
+          );
         case 'file-explorer':
           return <FilesIcon size="sm" aria-hidden="true" />;
         case 'browser':

@@ -3,6 +3,7 @@ import { CustomizeDiscoveryProvider } from '@canopy/ui-app/customize-discovery';
 import { brand } from '@/lib/brand';
 import {
   StandardPresentationProvider,
+  AlignmentFeedbackContext,
   ChatAppNameProvider,
   ChatDetailProvider,
   ContextMenuPlacementProvider,
@@ -11,6 +12,7 @@ import {
   HostTooltipProvider,
 } from '@canopy/ui-shared/components';
 import { PanelTabLiveReorderContext } from '@canopy/ui-shared/components/panels/panel-tab-live-reorder-context';
+import { isMacPlatform } from '@canopy/ui-shared/lib/shortcut-platform';
 import { usePanelTabLiveReorder } from '@canopy/ui-shared/components/panels/use-panel-tab-live-reorder';
 import type { JSX, ReactNode } from 'react';
 
@@ -32,7 +34,15 @@ export function EarlyAccessUiProviders({
                 <ChatDetailProvider value={chatDetail}>
                   <ChatAppNameProvider value={brand.displayName}>
                     <CustomizeDiscoveryProvider>
-                      {children}
+                      <AlignmentFeedbackContext.Provider
+                        value={
+                          isMacPlatform()
+                            ? window.api.requestAlignmentFeedback
+                            : null
+                        }
+                      >
+                        {children}
+                      </AlignmentFeedbackContext.Provider>
                     </CustomizeDiscoveryProvider>
                   </ChatAppNameProvider>
                 </ChatDetailProvider>

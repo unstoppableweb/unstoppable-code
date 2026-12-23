@@ -24,7 +24,10 @@ import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
 
 /** The activity cards the open add menu offers, by section id. */
 async function offeredCards(window) {
-  await window.locator('[data-testid^="panel-add-tab-"]').first().click();
+  await window
+    .locator('[data-testid^="panel-add-tab-"]')
+    .first()
+    .click({ button: 'right' });
   const items = window.locator(
     '[data-testid^="panel-add-menu-item-activity-card-"]',
   );

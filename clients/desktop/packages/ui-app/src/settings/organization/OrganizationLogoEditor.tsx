@@ -70,7 +70,8 @@ export function OrganizationLogoEditor({
           disabled={busy}
           aria-busy={busy || undefined}
           aria-label="Change organization logo"
-          presentation="organization-logo-replace"
+          presentation="message-attachment-tile"
+          appearance={{ kind: 'picture' }}
           style={{ width: px, height: px }}
         >
           <OrganizationLogo name={name} logoUrl={logoUrl} size={size} />

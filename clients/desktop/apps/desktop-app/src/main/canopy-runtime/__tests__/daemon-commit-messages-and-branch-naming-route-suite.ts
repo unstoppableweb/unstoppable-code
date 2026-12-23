@@ -28,7 +28,9 @@ export function registerDaemonCommitMessagesAndBranchNamingRouteSuite(): void {
     >();
     const manifestHas = jest.fn<boolean, [string, string]>();
     const getConnection = jest.fn();
-    const ensureSettlement = jest.fn(() => Promise.resolve());
+    const ensureSettlement = jest.fn<Promise<void>, unknown[]>(() =>
+      Promise.resolve(),
+    );
     const recordBranchChange = jest.fn(() => Promise.resolve());
     const resolveInvocation = jest.fn<
       Promise<Record<string, unknown>>,
@@ -114,6 +116,33 @@ export function registerDaemonCommitMessagesAndBranchNamingRouteSuite(): void {
           instruction,
         },
       });
+    });
+
+    it('says why commit messages and branch names are unavailable on a daemon in daemon custody, and sends neither (CAN-10760)', async () => {
+      const { commitRoute, branchRoute } = await loadRoutes();
+      const { DaemonSelfCustodyHelperError } =
+        await import('../daemon-agent-custody');
+      ensureSettlement
+        .mockRejectedValueOnce(new DaemonSelfCustodyHelperError())
+        .mockRejectedValueOnce(new DaemonSelfCustodyHelperError());
+      const reason = 'while the background service runs on its own';
+      const request = { projectId: 'ws-1', worktreeId: 'wt-1' };
+      await expect(
+        commitRoute.routeCommitMessagesToDaemon({
+          request: { ...request, operationId: 'op-1' },
+          model: 'claude-haiku',
+        }),
+      ).rejects.toThrow(reason);
+      await expect(
+        branchRoute.routeBranchNamingToDaemon({
+          request: { ...request, text: 'Fix the login page' },
+        }),
+      ).rejects.toThrow(reason);
+      expect(ensureSettlement.mock.calls).toEqual([
+        [expect.any(Function), { forHelper: true }],
+        [expect.any(Function), { forHelper: true }],
+      ]);
+      expect(instruction).not.toHaveBeenCalled();
     });
 
     it.each(PLATFORMS)(

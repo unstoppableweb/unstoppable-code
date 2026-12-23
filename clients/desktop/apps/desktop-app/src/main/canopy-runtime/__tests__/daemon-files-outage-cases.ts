@@ -1,5 +1,8 @@
 import { CanopyClientError } from '@canopy/core-client';
-import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
+import {
+  DAEMON_LEASE_FENCED_MESSAGES,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import { WORKTREE_IDS } from '../../../../../core-daemon/src/__tests__/filesystem-fixtures';
 import type { DaemonFilesOperation } from '../daemon-files-route';
@@ -17,6 +20,7 @@ const outages = [
   'connection dropped',
   'session closed',
   'lease lapsed',
+  'lease expired',
 ] as const;
 
 const operations: readonly DaemonFilesOperation[] = [
@@ -27,6 +31,18 @@ const operations: readonly DaemonFilesOperation[] = [
   'link',
 ];
 
+/** Refused before the read, or while it ran because its lease expired. */
+const LEASE_REFUSALS = {
+  'lease lapsed': {
+    kind: 'not_found',
+    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+  },
+  'lease expired': {
+    kind: 'not_found',
+    message: DAEMON_LEASE_FENCED_MESSAGES.evicted,
+  },
+} as const;
+
 export const filesOutageCases = operations.flatMap((operation) =>
   outages.map((outage) => ({
     operation,
@@ -35,7 +51,7 @@ export const filesOutageCases = operations.flatMap((operation) =>
     queries:
       outage === 'connection dropped' ||
       outage === 'session closed' ||
-      outage === 'lease lapsed'
+      outage in LEASE_REFUSALS
         ? 1
         : 0,
   })),
@@ -81,10 +97,10 @@ export function readDuringOutage(
       };
       break;
     case 'lease lapsed':
+    case 'lease expired':
       h.daemon.fail = (): CanopyClientError =>
         new CanopyClientError({
-          kind: 'not_found',
-          message: DAEMON_LEASE_REQUIRED_MESSAGE,
+          ...LEASE_REFUSALS[outage],
           retry: { kind: 'never' },
         });
       break;

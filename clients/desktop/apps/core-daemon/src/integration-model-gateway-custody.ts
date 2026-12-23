@@ -5,12 +5,11 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import type { CloudAccountAuthority } from '@canopy/core-runtime/node/cloud-account/daemon';
 import {
-  accountModelGatewayBaseUrls,
-  modelGatewayOwnerFields,
+  localModelGatewayBindingMatches,
   type ModelGatewayCustody,
   type ModelGatewayCustodyFailure,
+  type ModelGatewayEgressAllowance,
   type ModelGatewayMutationFence,
 } from '@canopy/core-runtime/node/vault';
 import {
@@ -21,17 +20,21 @@ import {
   CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS,
   CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS,
   MODEL_GATEWAY_CUSTODY_ERROR_CODES,
+  MODEL_GATEWAY_OUTSIDE_ACCOUNT_POLICY_CODE,
   type CanopyErrorPayload,
   type CoreIntegrationModelGatewayCredentialSaveParams,
   type ModelGatewayCredentialClearParams,
   type ModelGatewayCredentialClearResult,
   type ModelGatewayCredentialLeaseResult,
+  type ModelGatewayCredentialProbeParams,
   type ModelGatewayCredentialSaveResult,
+  type ModelGatewayDeviceAdoptResult,
 } from '@canopy/protocol/canopy-core';
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import type { AiGatewayConnectionResult } from '@canopy/protocol/model-gateway/discovery';
-import type { DaemonBuildProfile } from './egress-policy';
+import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
+import type { GatewayEgressDecision } from './model-gateway-egress';
 import type { ModelGatewayProbe } from './model-gateway-probe';
 
 /**
@@ -39,7 +42,8 @@ import type { ModelGatewayProbe } from './model-gateway-probe';
  * gateway custody's peer-only operations, thin wrappers over
  * `createModelGatewayCustody`. Inert while the rows are reserved: the save
  * answers `notServed` before it reads, probes or sends the key, and so does
- * every other operation.
+ * every other operation. CAN-10598 (G-2a) adds the re-probe, inert the
+ * same way.
  */
 export const CORE_INTEGRATION_MODEL_GATEWAY_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_SAVE_DEFINITIONS),
@@ -106,8 +110,25 @@ function custodyError(
         message: 'The operation was cancelled.',
         retry: { kind: 'never' },
       });
+    case 'notSeeded':
+      return error({
+        kind: 'unavailable',
+        code: C.notSeeded,
+        message: 'The AI gateway keys have not been moved to this core yet.',
+        retry: { kind: 'same_request' },
+      });
   }
 }
+
+const NOT_SERVED = Object.freeze({ kind: 'notServed' } as const);
+
+/** The CAN-8794 refusal; the probe answers the same policy the same way. */
+const OUTSIDE_ACCOUNT_POLICY: CanopyErrorPayload = {
+  kind: 'permission_denied',
+  code: MODEL_GATEWAY_OUTSIDE_ACCOUNT_POLICY_CODE,
+  message: 'AI gateway authorization is unavailable',
+  retry: { kind: 'never' },
+};
 
 /** The CAN-8794 codes, for the save. */
 function saveFailure(
@@ -118,6 +139,14 @@ function saveFailure(
   switch (failure.kind) {
     case 'notServed':
       return custodyFailure(failure);
+    case 'notSeeded':
+      // A keyed save replays only with its key: the failed save frees it.
+      return fail({
+        kind: 'unavailable',
+        code: C.notSeeded,
+        message: 'The AI gateway keys have not been moved to this core yet.',
+        retry: { kind: 'same_idempotency_key' },
+      });
     case 'accountChanged':
       return fail({
         kind: 'conflict',
@@ -148,12 +177,7 @@ function saveFailure(
         retry: { kind: 'never' },
       });
     case 'outsideAccountPolicy':
-      return fail({
-        kind: 'permission_denied',
-        code: 'core.integration.modelGatewayCredential.outsideAccountPolicy',
-        message: 'AI gateway authorization is unavailable',
-        retry: { kind: 'never' },
-      });
+      return fail(OUTSIDE_ACCOUNT_POLICY);
     case 'cancelled':
       return fail({
         kind: 'cancelled',
@@ -194,7 +218,8 @@ function isFailure<T extends { readonly kind: string }>(
     result.kind === 'storageUnavailable' ||
     result.kind === 'writeFailed' ||
     result.kind === 'outcomeUnknown' ||
-    result.kind === 'cancelled'
+    result.kind === 'cancelled' ||
+    result.kind === 'notSeeded'
   );
 }
 
@@ -226,6 +251,16 @@ function unwrapUnsafeReplay<T extends { readonly kind: string }>(
       code: CANOPY_OUTCOME_UNKNOWN_CODE,
       message: 'The outcome is unknown.',
       retry: { kind: 'never' },
+    });
+  // CAN-10598: refused before any put, but the client reads `same_request`
+  // on an operation that declares outcome-unknown as outcome-unknown, which
+  // drops the code main seeds on. Retry after the seed instead.
+  if (isFailure(result) && result.kind === 'notSeeded')
+    return fail({
+      kind: 'unavailable',
+      code: C.notSeeded,
+      message: 'The AI gateway keys have not been moved to this core yet.',
+      retry: { kind: 'after_refresh', resource: VAULT_STATUS },
     });
   return unwrap(result);
 }
@@ -278,52 +313,107 @@ const SAVE_FINGERPRINT_FIELDS: {
   expectedAccountId: 'expectedAccountId',
 };
 
-/** A gateway URL's exact https origin, or null for an unusable URL. */
-function gatewayOrigin(baseUrl: string): string | null {
+export interface DaemonModelGatewayProbePorts {
+  readonly probe: ModelGatewayProbe;
+  /**
+   * A local-only or self-host build's egress refusal for this URL, in two
+   * halves: what needs no account is awaited before the custody decides,
+   * and the returned decision runs synchronously over the egress sources the
+   * custody read with its key or grant. A refusal never sends the key, and
+   * the probe reads `unreachable`; a source's custody failure (CAN-10598)
+   * is that operation's failure.
+   */
+  readonly blockedByEgress: (baseUrl: string) => Promise<GatewayEgressDecision>;
+}
+
+/** Never consulted: `probeDecided` answers such a URL `invalid_url` first. */
+const UNNORMALIZED_URL: GatewayEgressDecision = () => true;
+
+/**
+ * The egress check's awaited half, for the normalized URL the probe will
+ * reach. Main's probe order: a URL that doesn't normalize is `invalid_url`
+ * before any egress check, so it never reaches the port.
+ */
+function egressFor(
+  ports: DaemonModelGatewayProbePorts,
+  baseUrl: string,
+): Promise<GatewayEgressDecision> {
   const normalized = normalizeModelGatewayBaseUrl(baseUrl);
-  if (normalized === null) return null;
-  const url = new URL(normalized);
-  return `${url.hostname.replace(/\.$/, '')}:${url.port || '443'}`;
+  return normalized === null
+    ? Promise.resolve(UNNORMALIZED_URL)
+    : ports.blockedByEgress(normalized);
 }
 
 /**
- * The save probe's egress refusal: `blockedByHost`'s (loopback and
- * `allowedHosts`), except that a self-host build also reaches the exact
- * origins the daemon's Cloud account names, as main's `model-gateway`
- * origin source allows (local-only/gateway-egress-origin.ts). Any other
- * host still needs `allowedHosts`; an unreadable account allows nothing more.
+ * One probe of a key the custody just decided on, with nothing awaited
+ * between that decision and the send: a URL or key the probe can't send
+ * reads as it would, as main's probe answers them before its guard is
+ * asked, then the egress decision over the custody's own sources; never a
+ * socket when refused. `baseUrl` is the value the custody decided with (its
+ * endpoint named as the lease names it); the probe normalizes it once, as
+ * main's connect does, unless `asStored` names a stored device endpoint,
+ * which is probed as stored (CAN-10670).
  */
-export function createModelGatewayEgressCheck(options: {
-  readonly profile: DaemonBuildProfile;
-  readonly blockedByHost: (baseUrl: string) => Promise<boolean>;
-  readonly cloudAccount: Pick<CloudAccountAuthority, 'read'> | null;
-}): (baseUrl: string) => Promise<boolean> {
-  const { profile, blockedByHost, cloudAccount } = options;
-  return async (baseUrl) => {
-    if (!(await blockedByHost(baseUrl))) return false;
-    if (profile !== 'self-host' || cloudAccount === null) return true;
-    const origin = gatewayOrigin(baseUrl);
-    if (origin === null) return true;
-    const read = await cloudAccount.read().catch(() => null);
-    if (read?.kind !== 'ok' || read.record === null) return true;
-    return !accountModelGatewayBaseUrls(
-      modelGatewayOwnerFields(read.record),
-    ).some((named) => gatewayOrigin(named) === origin);
+function probeDecided(
+  ports: DaemonModelGatewayProbePorts,
+  egress: GatewayEgressDecision,
+  input: {
+    readonly baseUrl: string;
+    readonly asStored?: boolean;
+    readonly apiKey: string;
+    readonly kind: AiGatewayKind | undefined;
+    readonly allowance: ModelGatewayEgressAllowance;
+    readonly signal: AbortSignal;
+  },
+): Promise<AiGatewayConnectionResult | ModelGatewayCustodyFailure> {
+  if (normalizeModelGatewayBaseUrl(input.baseUrl) === null)
+    return Promise.resolve({ status: 'invalid_url' });
+  if (!input.apiKey.trim()) return Promise.resolve({ status: 'key_required' });
+  const blocked = egress(input.allowance);
+  if (typeof blocked !== 'boolean') return Promise.resolve(blocked);
+  if (blocked) return Promise.resolve({ status: 'unreachable' });
+  // Aborted while the custody decided: the key is never sent.
+  if (input.signal.aborted) return Promise.resolve({ kind: 'cancelled' });
+  return ports
+    .probe({
+      baseUrl: input.baseUrl,
+      ...(input.asStored === true && { asStored: true }),
+      apiKey: input.apiKey,
+      ...(input.kind !== undefined && { kind: input.kind }),
+      signal: input.signal,
+    })
+    .then((result) => withoutEchoedKey(result, input.apiKey));
+}
+
+/**
+ * The gateway's catalog minus any model whose ID or label echoes the key it
+ * was sent (the probe sends it trimmed), so no result carries the key. A key
+ * under 8 characters is a local gateway's placeholder (`ollama`, `x`), not a
+ * secret, and would drop real models, so it is left alone, as
+ * `cleanUpstreamMessage` leaves it.
+ */
+function withoutEchoedKey(
+  result: AiGatewayConnectionResult,
+  apiKey: string,
+): AiGatewayConnectionResult {
+  const key = apiKey.trim();
+  if (result.status !== 'connected' || key.length < 8) return result;
+  return {
+    ...result,
+    models: result.models.filter(
+      (model) => !model.id.includes(key) && !model.label.includes(key),
+    ),
   };
 }
 
-export function createDaemonModelGatewayCustodyModule(options: {
-  readonly custody: ModelGatewayCustody;
-  readonly probe: ModelGatewayProbe;
-  /**
-   * A local-only or self-host build's egress refusal for this URL: the key
-   * never leaves, and the probe reads `unreachable`.
-   */
-  readonly blockedByEgress: (baseUrl: string) => Promise<boolean>;
-  /** Tests only. */
-  readonly now?: () => Date;
-}): RuntimeModule {
-  const { custody, probe } = options;
+export function createDaemonModelGatewayCustodyModule(
+  options: DaemonModelGatewayProbePorts & {
+    readonly custody: ModelGatewayCustody;
+    /** Tests only. */
+    readonly now?: () => Date;
+  },
+): RuntimeModule {
+  const { custody } = options;
   const now = options.now ?? ((): Date => new Date());
   /**
    * Main's `enqueueModelGatewayCredentialSave`: one organization's saves,
@@ -452,8 +542,14 @@ export function createDaemonModelGatewayCustodyModule(options: {
     // `markDispatched` runs in the custody just before its put: an abort
     // after it answers the keyed outcome-unknown, for every joined request
     // too, and a retry replays this save's answer.
+    // Inert: refused before the egress check reads anything.
+    if (!custody.served) return saveFailure(NOT_SERVED);
     const normalizedBaseUrl = normalizeModelGatewayBaseUrl(params.baseUrl);
-    const baseUrl = normalizedBaseUrl ?? params.baseUrl;
+    // The egress check's awaited half: the host and origin it compares are
+    // the same for every URL the custody may pick below.
+    const egress = params.apiKey.trim()
+      ? await egressFor(options, normalizedBaseUrl ?? params.baseUrl)
+      : null;
     const target = {
       ...(params.expectedAccountId !== undefined && {
         expectedAccountId: params.expectedAccountId,
@@ -463,16 +559,36 @@ export function createDaemonModelGatewayCustodyModule(options: {
         gatewayId: params.gatewayId,
       }),
     };
-    // The policy check runs first: an unserved custody or an account
-    // that may not hold this key never reaches the probe.
-    const authorized = await custody.authorize({ ...target, baseUrl });
+    // The policy and seed checks run first: an unserved or unseeded
+    // custody, or an account that may not hold this key, never probes.
+    const authorized = await custody.authorize({
+      ...target,
+      baseUrl: params.baseUrl,
+      forSave: true,
+    });
     if (authorized.kind !== 'authorized') return saveFailure(authorized);
+    // The caller's URL normalized once, as main's IPC does, or a stored
+    // device endpoint as stored: the probe and the save both name it.
+    const baseUrl = authorized.baseUrl ?? normalizedBaseUrl ?? params.baseUrl;
+    // A device grant carries what its probe relies on, which both outcomes
+    // re-check; the config's preset only when the caller sent no kind.
+    const device = authorized.device;
     const grant = {
       accountId: authorized.accountId,
       slotKey: authorized.slotKey,
       gatewayId: authorized.gatewayId,
+      ...(device && {
+        device:
+          params.kind === undefined
+            ? device
+            : {
+                endpoint: device.endpoint,
+                config: device.config,
+                credentialGeneration: device.credentialGeneration,
+              },
+      }),
     };
-    if (!params.apiKey.trim()) {
+    if (!egress) {
       const cleared = await custody.save({
         ...target,
         baseUrlAtSave: baseUrl,
@@ -488,28 +604,29 @@ export function createDaemonModelGatewayCustodyModule(options: {
     }
     if (signal.aborted) return saveFailure({ kind: 'cancelled' });
     // Main's probe kind: the caller's, else the routed gateway's preset.
-    const kind = params.kind ?? authorized.gatewayKind;
-    // Main's probe order: a URL that doesn't normalize is `invalid_url`
-    // before any egress check, and the key never leaves for it.
-    const status: AiGatewayConnectionResult['status'] = !normalizedBaseUrl
-      ? 'invalid_url'
-      : (await options.blockedByEgress(normalizedBaseUrl))
-        ? 'unreachable'
-        : (
-            await probe({
-              baseUrl,
-              apiKey: params.apiKey,
-              ...(kind !== undefined && { kind }),
-              signal,
-            })
-          ).status;
+    const probed = await probeDecided(options, egress, {
+      // The device key's endpoint, as the store files it, probed as stored:
+      // a stored URL is never normalized again.
+      ...(authorized.endpoint === undefined
+        ? { baseUrl }
+        : { baseUrl: authorized.endpoint, asStored: true }),
+      apiKey: params.apiKey,
+      kind: params.kind ?? authorized.gatewayKind,
+      allowance: authorized.egress,
+      signal,
+    });
+    if ('kind' in probed) return saveFailure(probed);
     if (signal.aborted) return saveFailure({ kind: 'cancelled' });
-    const validation = gatewayVerdict(status);
+    const validation = gatewayVerdict(probed.status);
     // A failed replacement never destroys a working key or its URL. Its
-    // verdict holds only for the grant it probed under, as a commit does; an
-    // unreadable recheck keeps main's verdict.
+    // verdict holds only for the grant it probed under, a device binding
+    // included, as a commit's does; a refusal is never retained, so a retry
+    // probes again. An unreadable recheck keeps main's verdict.
     if (validation.valid === false) {
-      const current = await custody.authorize({ ...target, baseUrl });
+      const current = await custody.authorize({
+        ...target,
+        baseUrl: params.baseUrl,
+      });
       if (
         current.kind === 'accountChanged' ||
         current.kind === 'outsideAccountPolicy' ||
@@ -517,7 +634,13 @@ export function createDaemonModelGatewayCustodyModule(options: {
         (current.kind === 'authorized' &&
           (current.accountId !== grant.accountId ||
             current.slotKey !== grant.slotKey ||
-            current.gatewayId !== grant.gatewayId))
+            current.gatewayId !== grant.gatewayId ||
+            (grant.device !== undefined &&
+              (current.device === undefined ||
+                !localModelGatewayBindingMatches(
+                  current.device,
+                  grant.device,
+                )))))
       )
         return saveFailure({ kind: 'accountChanged' });
       return {
@@ -546,6 +669,47 @@ export function createDaemonModelGatewayCustodyModule(options: {
       action: 'saved',
       validation: { valid: true },
     };
+  }
+
+  /**
+   * CAN-10598 (G-2a): the Settings re-probe, main's connect minus its write.
+   * The custody decides once (the candidate, else the saved key after the
+   * policy check) and returns the egress sources of that same read; the
+   * egress decision and the send follow with nothing awaited. Stores nothing.
+   */
+  async function probeKey(
+    params: ModelGatewayCredentialProbeParams,
+    context: CanopyHandlerContext,
+  ): Promise<AiGatewayConnectionResult> {
+    if (!custody.served) return custodyFailure(NOT_SERVED);
+    // Aborted while it waited in its organization's queue: no read, no send.
+    if (context.signal.aborted) return custodyFailure({ kind: 'cancelled' });
+    // As sent, to the custody and the probe alike: the custody names its
+    // endpoint by its family's re-probe rule; the probe normalizes it once,
+    // as main's, unless it names a stored device endpoint (CAN-10670).
+    const egress = await egressFor(options, params.baseUrl);
+    const key = await custody.probeKey({
+      ...(params.expectedAccountId !== undefined && {
+        expectedAccountId: params.expectedAccountId,
+      }),
+      organizationId: params.organizationId,
+      ...(params.gatewayId !== undefined && { gatewayId: params.gatewayId }),
+      baseUrl: params.baseUrl,
+      ...(params.apiKey !== undefined && { apiKey: params.apiKey }),
+    });
+    if (key.kind === 'outsideAccountPolicy')
+      return fail(OUTSIDE_ACCOUNT_POLICY);
+    if (isFailure(key)) return custodyFailure(key);
+    if (key.kind === 'noKey') return { status: 'key_required' };
+    const probed = await probeDecided(options, egress, {
+      baseUrl: params.baseUrl,
+      ...(key.asStored && { asStored: true }),
+      apiKey: key.apiKey,
+      kind: params.kind ?? key.gatewayKind,
+      allowance: key.egress,
+      signal: context.signal,
+    });
+    return 'kind' in probed ? custodyFailure(probed) : probed;
   }
 
   /**
@@ -620,6 +784,9 @@ export function createDaemonModelGatewayCustodyModule(options: {
               retry: { kind: 'never' },
             });
           return {
+            ...(status.connectionFingerprint !== undefined && {
+              connectionFingerprint: status.connectionFingerprint,
+            }),
             hasKey: status.hasKey,
             maskedSuffix: status.maskedSuffix,
             baseUrlAtSave: status.baseUrlAtSave,
@@ -657,6 +824,26 @@ export function createDaemonModelGatewayCustodyModule(options: {
             ...unwrap(await custody.listGatewayIds(params)).gatewayIds,
           ],
         }),
+        'core.integration.modelGateway.device.get': async (params) => {
+          // One queued read: the config and the kept-account choice agree.
+          const device = unwrap(
+            await custody.readDevice(
+              params.accountId === undefined
+                ? {}
+                : { accountId: params.accountId },
+            ),
+          );
+          return {
+            organizationId: device.organizationId,
+            gateway: device.gateway,
+            gatewayKind: device.gatewayKind,
+            revision: device.revision,
+            endpointHosts: [...device.endpointHosts],
+            ...(device.keptAccountRevision !== undefined && {
+              keptAccountRevision: device.keptAccountRevision,
+            }),
+          };
+        },
       },
       instructions: {
         'core.integration.modelGatewayCredential.save': (params, context) =>
@@ -668,6 +855,9 @@ export function createDaemonModelGatewayCustodyModule(options: {
           context,
         ): Promise<ModelGatewayCredentialClearResult> =>
           inOrder(params.organizationId, () => clear(params, fenceOf(context))),
+        // In order with the organization's saves and clears, as main's connect.
+        'core.integration.modelGateway.credential.probe': (params, context) =>
+          inOrder(params.organizationId, () => probeKey(params, context)),
         'core.integration.modelGateway.credential.claimLegacy': async (
           params,
           context,
@@ -684,6 +874,69 @@ export function createDaemonModelGatewayCustodyModule(options: {
             await custody.reject({ ...params, ...fenceOf(context) }),
           ).kind,
         }),
+        'core.integration.modelGateway.device.adopt': async (
+          params,
+          context,
+        ): Promise<ModelGatewayDeviceAdoptResult> => {
+          const adopted = unwrapUnsafeReplay(
+            await custody.adoptDevice({ ...params, ...fenceOf(context) }),
+          );
+          return {
+            key: adopted.key === 'no-key' ? 'noKey' : adopted.key,
+            deviceCleared: adopted.deviceCleared,
+          };
+        },
+        'core.integration.modelGateway.device.update': async (
+          params,
+          context,
+        ) => {
+          const updated = unwrapUnsafeReplay(
+            await custody.updateDevice(params.patch, fenceOf(context)),
+          );
+          if (updated.kind === 'ok') return { gateway: updated.gateway };
+          if (updated.kind === 'invalid')
+            return fail({
+              kind: 'invalid_argument',
+              code: C.invalidConfig,
+              message: 'AI gateway configuration is invalid.',
+              retry: { kind: 'never' },
+            });
+          return fail({
+            kind: 'conflict',
+            code: C.staleConfig,
+            message: 'AI gateway settings changed. Reload before saving.',
+            retry: {
+              kind: 'after_refresh',
+              resource: 'core.integration.modelGateway.device.get',
+            },
+          });
+        },
+        'core.integration.modelGateway.device.clear': async (
+          params,
+          context,
+        ) => ({
+          cleared: unwrapUnsafeReplay(
+            await custody.clearDevice({ ...params, ...fenceOf(context) }),
+          ).cleared,
+        }),
+        'core.integration.modelGateway.device.choice.record': async (
+          params,
+          context,
+        ) => {
+          const input = {
+            accountId: params.accountId,
+            revision: params.revision,
+            ...fenceOf(context),
+          };
+          if (params.choice === 'conflictNotice')
+            return {
+              recorded: unwrapUnsafeReplay(
+                await custody.recordConflictNotice(input),
+              ).recorded,
+            };
+          unwrapUnsafeReplay(await custody.recordKeptAccountChoice(input));
+          return { recorded: true };
+        },
       },
       streams: {
         'core.integration.modelGateway.events': (_params, _context, sink) => {

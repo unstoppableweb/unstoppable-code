@@ -16,8 +16,11 @@ import {
 } from '../mcp/account-routing';
 import {
   deviceIndexOnce,
+  readMcpServerViewFromDaemon,
   type McpDeviceIndex,
+  type McpServerViewRead,
 } from '../lib/daemon-mcp-server-route';
+import { hasSecretValue } from '@canopy/execution-engine/types/stored-secrets';
 import {
   CURATED_PLUGIN_MCP_AMBIGUOUS,
   CURATED_PLUGIN_MCP_LIST_UNAVAILABLE,
@@ -59,6 +62,7 @@ import type {
   DetectedMcpServerInfo,
   ListDetectedMcpServersResponse,
   McpServerAuthStatus,
+  McpServerConfigData,
   McpServerFile,
   McpServerRef,
 } from '@canopy/execution-engine/types/mcp-servers';
@@ -71,7 +75,7 @@ import type {
 import { probeMcpHttpOAuthRequirement } from '../mcp/oauth-probe';
 import {
   pluginMcpOAuthProbeInputs,
-  standaloneMcpOAuthProbeInputs,
+  standaloneMcpOAuthProbeCacheLookup,
 } from '../mcp/oauth-probe-inputs';
 import { getMcpOAuthAuthStatusForDefinition } from '../mcp/oauth-token-store';
 import { readPreferencesFile } from '../lib/preferences-store';
@@ -103,10 +107,12 @@ async function probeMcpHttpOAuthRequirementForInventory(
   mcpUrl: string,
   headers: Record<string, string>,
   context: Record<string, string>,
+  cacheKey?: string,
 ): Promise<McpHttpOAuthProbeResult | null> {
   try {
     return await probeMcpHttpOAuthRequirement(mcpUrl, headers, undefined, {
       cacheOnly: true,
+      ...(cacheKey === undefined ? {} : { cacheKey }),
     });
   } catch (error) {
     // eslint-disable-next-line no-console
@@ -213,6 +219,43 @@ async function buildAccountEntry(
   };
 }
 
+type McpServerViews = (serverId: string) => Promise<McpServerViewRead>;
+
+/**
+ * Each server's daemon view read once, on first use, for one inventory build,
+ * so several configs on one server cost one round trip. A refusal stays
+ * refused for that build, as the device index's does.
+ */
+function serverViewsOnce(): McpServerViews {
+  const reads = new Map<string, Promise<McpServerViewRead>>();
+  return (serverId) => {
+    const cached = reads.get(serverId);
+    if (cached !== undefined) return cached;
+    const read = readMcpServerViewFromDaemon(serverId);
+    reads.set(serverId, read);
+    return read;
+  };
+}
+
+/**
+ * Whether a device config holds a bearer token. A non-empty file value always
+ * wins the daemon's vault merge; an empty one may be a stripped slot, which
+ * only the daemon's view resolves (CAN-10797). Throws the view read's refusal.
+ */
+async function standaloneConfigHasAuthToken(
+  serverId: string,
+  config: Pick<McpServerConfigData, 'id' | 'authToken'>,
+  serverViews: McpServerViews,
+): Promise<boolean> {
+  if (config.authToken === undefined) return false;
+  if (config.authToken.length > 0) return true;
+  const read = await serverViews(serverId);
+  if (read.kind !== 'found') return false;
+  return hasSecretValue(
+    read.file.server.configs.find((entry) => entry.id === config.id)?.authToken,
+  );
+}
+
 async function buildStandaloneEntry(
   ref: StandaloneInventoryRef,
   selections: ChatTabPluginSelections,
@@ -220,6 +263,7 @@ async function buildStandaloneEntry(
   warnings: string[],
   accountConnections: () => Promise<AccountMcpConnection[] | null>,
   deviceIndex: McpDeviceIndex,
+  serverViews: McpServerViews,
 ): Promise<DetectedMcpServerInfo | null> {
   const accountOnly =
     legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
@@ -350,7 +394,10 @@ async function buildStandaloneEntry(
     };
   }
 
-  if (definition.type === 'http' && config.authToken) {
+  if (
+    definition.type === 'http' &&
+    (await standaloneConfigHasAuthToken(definition.id, config, serverViews))
+  ) {
     return {
       ...withHandler,
       authStatus: 'connected',
@@ -358,16 +405,18 @@ async function buildStandaloneEntry(
     };
   }
 
-  const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
-  const probe = probeInputs
+  // Keyed without header values, which the file may hold stripped.
+  const probeLookup = standaloneMcpOAuthProbeCacheLookup(definition, config);
+  const probe = probeLookup
     ? await probeMcpHttpOAuthRequirementForInventory(
-        probeInputs.url,
-        probeInputs.headers,
+        probeLookup.url,
+        {},
         {
           source: ref.source,
           serverId: definition.id,
           configId: config.id,
         },
+        probeLookup.cacheKey,
       )
     : null;
   const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
@@ -398,7 +447,7 @@ async function buildStandaloneEntry(
   return {
     ...withHandler,
     authStatusLabel: probe?.requirement === 'none' ? 'No auth' : 'Not checked',
-    ...(probeInputs && config.enabled && probe?.requirement !== 'none'
+    ...(probeLookup && config.enabled && probe?.requirement !== 'none'
       ? { canConnect: true, connectLabel: 'Connect' as const }
       : {}),
   };
@@ -425,6 +474,7 @@ async function buildCuratedPluginEntry(args: {
   accountConnections: () => Promise<AccountMcpConnection[] | null>;
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>;
   deviceIndex: McpDeviceIndex;
+  serverViews: McpServerViews;
 }): Promise<DetectedMcpServerInfo> {
   const { base, curatedKey } = args;
   const unbound: DetectedMcpServerInfo = {
@@ -502,6 +552,7 @@ async function buildCuratedPluginEntry(args: {
       args.warnings,
       args.accountConnections,
       args.deviceIndex,
+      args.serverViews,
     );
     if (deviceEntry) {
       return {
@@ -585,6 +636,7 @@ async function buildPluginEntry(
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>,
   catalogServers: () => Promise<readonly CuratedMcpServerEntry[] | null>,
   deviceIndex: McpDeviceIndex,
+  serverViews: McpServerViews,
   provider?: 'claude' | 'codex',
 ): Promise<DetectedMcpServerInfo | null> {
   const url = readString(rawValue, 'url');
@@ -647,6 +699,7 @@ async function buildPluginEntry(
       accountConnections,
       desktopOnlyKeys,
       deviceIndex,
+      serverViews,
     });
   }
   // The same rule as the resolver: a third-party member whose URL names a
@@ -826,6 +879,7 @@ async function buildPluginEntries(
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>,
   catalogServers: () => Promise<readonly CuratedMcpServerEntry[] | null>,
   deviceIndex: McpDeviceIndex,
+  serverViews: McpServerViews,
   provider?: 'claude' | 'codex',
   primaryPluginPath?: string | null,
 ): Promise<DetectedMcpServerInfo[]> {
@@ -856,6 +910,7 @@ async function buildPluginEntries(
           desktopOnlyKeys,
           catalogServers,
           deviceIndex,
+          serverViews,
           provider,
         ),
     ),
@@ -919,7 +974,10 @@ export async function overlayDetectedStandaloneOAuthState(
         !entry.serverId ||
         !entry.configId ||
         entry.httpAuthHandler === 'provider' ||
-        entry.httpAuthHandler === 'account'
+        entry.httpAuthHandler === 'account' ||
+        // The daemon's list reports `connected` for these entries only when
+        // its view holds a bearer token, which the file may hold stripped.
+        entry.authStatus === 'connected'
       ) {
         return entry;
       }
@@ -934,18 +992,23 @@ export async function overlayDetectedStandaloneOAuthState(
       const config = file.server.configs.find(
         (candidate) => candidate.id === entry.configId,
       );
+      // A non-empty file value always wins the daemon's vault merge.
       if (!config || config.authToken) return entry;
       const definition = file.server.definition;
-      const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
-      const probe = probeInputs
+      const probeLookup = standaloneMcpOAuthProbeCacheLookup(
+        definition,
+        config,
+      );
+      const probe = probeLookup
         ? await probeMcpHttpOAuthRequirementForInventory(
-            probeInputs.url,
-            probeInputs.headers,
+            probeLookup.url,
+            {},
             {
               source: entry.source,
               serverId: definition.id,
               configId: config.id,
             },
+            probeLookup.cacheKey,
           )
         : null;
       const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
@@ -989,9 +1052,9 @@ export async function overlayDetectedStandaloneOAuthState(
         authStatusLabel:
           probe?.requirement === 'none' ? 'No auth' : 'Not checked',
         canConnect: Boolean(
-          probeInputs && config.enabled && probe?.requirement !== 'none',
+          probeLookup && config.enabled && probe?.requirement !== 'none',
         ),
-        ...(probeInputs && config.enabled && probe?.requirement !== 'none'
+        ...(probeLookup && config.enabled && probe?.requirement !== 'none'
           ? { connectLabel: 'Connect' as const }
           : {}),
       };
@@ -1022,6 +1085,8 @@ export async function listDetectedMcpServersForSelections(
   > => (catalogServers ??= readCachedCuratedMcpServerEntries());
   // One device index read for the whole list (CAN-10371).
   const deviceIndex = deviceIndexOnce();
+  // One view read per server, however many of its configs need one.
+  const serverViews = serverViewsOnce();
   const preferences = await readPreferencesFile();
   const defaultHandler = preferences.mcpHttpAuthDefaultHandler;
   const standaloneRefs = new Map<string, StandaloneInventoryRef>();
@@ -1084,6 +1149,7 @@ export async function listDetectedMcpServersForSelections(
       warnings,
       loadAccountConnections,
       deviceIndex,
+      serverViews,
     );
     if (entry) {
       servers.push(entry);
@@ -1144,6 +1210,7 @@ export async function listDetectedMcpServersForSelections(
         loadDesktopOnlyKeys,
         loadCatalogServers,
         deviceIndex,
+        serverViews,
         provider,
         primaryPath,
       )) {

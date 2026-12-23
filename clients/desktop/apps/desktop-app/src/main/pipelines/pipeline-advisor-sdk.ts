@@ -19,6 +19,7 @@ import {
   type HelperUsage,
 } from '@canopy/execution-engine/lib/helper-usage';
 import { runWithTransientAgentRetry } from '@canopy/execution-engine/agent-failures';
+import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '@canopy/execution-engine/node/claude-session-title';
 import type { AccountProxyQuotaWait } from '../account-proxy/quota-wait';
 import { parseStructuredJsonResult } from '@canopy/execution-engine/lib/claude-structured-output';
 import {
@@ -146,6 +147,7 @@ async function runClaudeAdvisorTurn(
   const env = {
     ...getEnhancedEnv({ environment }),
     ...input.envOverride,
+    ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
   };
 
   const observabilityService = getExecutionObservabilityIngest();

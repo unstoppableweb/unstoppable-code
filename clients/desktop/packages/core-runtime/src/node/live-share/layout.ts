@@ -25,8 +25,8 @@ import type { LiveShareFileScope } from './file-scope';
  *
  * The projection keeps chats, saved files a viewer may read (as a content
  * root and a relative path), the file explorer and followed browser pages
- * (`classifyLiveShareBrowserUrl`); everything else is left out, and a group
- * left empty goes. Ids are hashed with the share, so a viewer learns no
+ * (`classifyLiveShareBrowserUrl`), and the entry's context row; everything
+ * else is left out, and a group left empty goes. Ids are hashed with the share, so a viewer learns no
  * panel or group id of the owner's.
  */
 
@@ -35,13 +35,13 @@ export const LIVE_SHARE_LAYOUT_EMIT_INTERVAL_MS = 250;
 
 export interface LiveShareLayoutHub {
   /**
-   * Keeps `layout` for `scope`'s share and sends it to its watches, unless
+   * Resolves the share and sends its layout to its watches, unless
    * it is the same as the last one.
    */
   publish(
-    scope: LiveShareHostScope,
+    lookup: () => Promise<LiveShareHostScope | null>,
     layout: LiveShareOwnerLayout,
-  ): Promise<void>;
+  ): Promise<boolean>;
   /** Forgets an entry that is no longer shared. */
   forget(projectId: string, entryId: string): void;
   /** Forgets a share that ended or was removed. */
@@ -102,6 +102,13 @@ export function createLiveShareLayoutHub(options: {
   const ended = new Set<string>();
   const now = options.now ?? Date.now;
   const interval = options.emitIntervalMs ?? LIVE_SHARE_LAYOUT_EMIT_INTERVAL_MS;
+
+  // The share id isn't known until the grant lookup returns. Remember
+  // invalidations only for the lifetime of those outstanding lookups.
+  const lookups = new Set<Set<string>>();
+  const invalidate = (shareId: string): void => {
+    for (const invalidated of lookups) invalidated.add(shareId);
+  };
 
   const stateFor = (shareId: string): ShareLayout => {
     const existing = shares.get(shareId);
@@ -230,6 +237,9 @@ export function createLiveShareLayoutHub(options: {
         orientation: layout.orientation,
         activeGroupId: group(layout.activeGroupId),
         maximizedGroupId: group(layout.maximizedGroupId),
+        // The context row (CAN-10739): facts of the row only, as the schema
+        // admits them; main passes it on only to viewers that asked for it.
+        ...(layout.context !== undefined && { context: layout.context }),
       },
       () => true,
     );
@@ -269,16 +279,27 @@ export function createLiveShareLayoutHub(options: {
   };
 
   return {
-    publish: (scope, layout) => {
-      // A publish that read the share just before it ended keeps nothing.
-      if (ended.has(scope.shareId)) return Promise.resolve();
+    publish: async (lookup, layout) => {
+      const invalidated = new Set<string>();
+      lookups.add(invalidated);
+      let scope: LiveShareHostScope | null;
+      try {
+        scope = await lookup();
+      } finally {
+        lookups.delete(invalidated);
+      }
+      if (!scope || ended.has(scope.shareId) || invalidated.has(scope.shareId))
+        return false;
       const state = stateFor(scope.shareId);
       const generation = state.generation;
       const run = state.queue.then(() =>
         publishNow(scope, layout, state, generation),
       );
       state.queue = run.catch(() => undefined);
-      return run;
+      await run;
+      return (
+        shares.get(scope.shareId) === state && state.generation === generation
+      );
     },
     forget: (projectId, entryId) => {
       for (const [shareId, state] of Array.from(shares))
@@ -286,6 +307,7 @@ export function createLiveShareLayoutHub(options: {
           clear(shareId, state);
     },
     forgetShare: (shareId) => {
+      invalidate(shareId);
       // Bounded: a few shares end per run; the oldest are dropped first.
       ended.add(shareId);
       if (ended.size > 1_024)
@@ -305,15 +327,34 @@ export function createLiveShareLayoutHub(options: {
       state.watchers.add(onLayout);
       if (state.latest !== null) onLayout(state.latest);
       return (): void => {
-        state.watchers.delete(onLayout);
-        // Nothing kept and nobody watching. A first publish in flight now
-        // keeps nothing; the owner's window sends again with presence.
         if (
-          state.watchers.size === 0 &&
-          state.latest === null &&
-          shares.get(shareId) === state
+          !state.watchers.delete(onLayout) ||
+          state.watchers.size > 0 ||
+          shares.get(shareId) !== state
         )
+          return;
+        // A new watch can open before the owner's withdrawal arrives.
+        // Never replay pages from the previous session, including from
+        // a projection in flight or an emit waiting on the throttle.
+        invalidate(shareId);
+        state.generation += 1;
+        if (state.latest === null) {
           shares.delete(shareId);
+          return;
+        }
+        if (state.timer !== null) clearTimeout(state.timer);
+        state.timer = null;
+        state.pending = null;
+        const replay = pruneLiveShareLayout(
+          state.latest,
+          (tab) => tab.kind !== 'browser',
+        );
+        const signature = JSON.stringify({ ...replay, revision: 0 });
+        if (signature !== state.signature) {
+          state.signature = signature;
+          state.revision += 1;
+          state.latest = { ...replay, revision: state.revision };
+        }
       };
     },
   };

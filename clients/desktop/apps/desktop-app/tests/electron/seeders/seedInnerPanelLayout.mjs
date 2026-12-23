@@ -23,7 +23,7 @@ export function seedInnerPanelLayout(
         blocks: [
           {
             type: 'text',
-            text: 'B and C share a full edge. Collapse either panel to give its sibling more space. This chat remains mounted while collapsed.',
+            text: 'Use the side panel toggle to hide A and bring it back. The chat stays open.',
           },
         ],
       },
@@ -40,7 +40,8 @@ export function seedInnerPanelLayout(
   };
   const leaf = (id, size) => ({
     type: 'leaf',
-    groupId: `inner-${id}`,
+    // The full-height left panel uses the workspace's side panel toggle.
+    groupId: id === 'A' ? 'group-extras' : `inner-${id}`,
     panels: [
       {
         panelId: id === 'B' ? 'panel-chat-seed-chat' : `inner-panel-${id}`,

@@ -37,7 +37,11 @@ import {
   readFilesystemScopeFile,
   readFilesystemScopeFileRange,
 } from '../filesystem/scope-queries';
-import { readFilesystemScope } from '../filesystem/scope-reader';
+import {
+  readFilesystemScope,
+  readRecordedWorkEntryIds,
+  readRecordedWorktreeIds,
+} from '../filesystem/scope-reader';
 import type { FilesystemScopeResolver } from '../filesystem/scope-resolver';
 import type { WorkerFilesystemWatchHandler } from '../filesystem/watch-stream';
 
@@ -235,6 +239,14 @@ export interface LiveShareFileScope {
   ): Promise<(() => void) | void>;
   /** Whether the shared entry still exists on this computer. */
   exists(scope: LiveShareHostScope): Promise<boolean>;
+  /**
+   * Whether the shared entry is definitely gone (CAN-10738): missing from
+   * its workspace's present, fully read worktree or work entry list. False
+   * when it exists or its records can't be read now (an absent index,
+   * manifest or list reads as unknown, never as gone), so a workspace that
+   * is itself deleted is never swept.
+   */
+  entryGone(scope: LiveShareHostScope): Promise<boolean>;
   /**
    * The content root and relative path of one of the owner's own paths
    * (CAN-10565), or null when a viewer may not read it: outside every
@@ -618,6 +630,25 @@ export function createLiveShareFileScope(
         )
           return false;
         throw error;
+      }
+    },
+    entryGone: async (scope) => {
+      // A Cowork workspace's legacy `home` selector is never a registered
+      // row, so the list can't say it is gone.
+      if (scope.kind === 'coworkEntry' && scope.entryId === 'home')
+        return false;
+      const workspace = workspaceScope(scope);
+      try {
+        const dependencies = await options.resolveScope(workspace, 'roots');
+        // Gone only from a list that is present and read in full; a
+        // missing workspace, manifest or list reads as unknown.
+        const ids =
+          scope.kind === 'worktree'
+            ? await readRecordedWorktreeIds(scope.projectId, dependencies)
+            : await readRecordedWorkEntryIds(scope.projectId, dependencies);
+        return Array.isArray(ids) && !ids.includes(scope.entryId);
+      } catch {
+        return false;
       }
     },
   };

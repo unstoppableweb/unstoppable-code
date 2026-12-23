@@ -7,6 +7,7 @@ import {
   CORE_MANAGED_DELEGATION_CONTROL_EXTENSION_INSTRUCTION_DEFINITIONS,
   CORE_CODEX_SPEED_QUERIES,
   CORE_CODEX_SPEED_INSTRUCTIONS,
+  CORE_AGENT_SECRET_OPERATIONS,
   CORE_CLAUDE_TERMINAL_QUERY_DEFINITIONS,
   CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
   CORE_MANAGED_DELEGATION_INSTRUCTION_DEFINITIONS,
@@ -29,6 +30,11 @@ import type { DaemonRouteRegistryDomain } from './types';
 
 export const AGENT_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
   leaseBoundOperations: [
+    'worker.agent.subagent.run',
+    'worker.agent.turn.run',
+    'worker.agent.turn.steer',
+    'worker.agent.turn.control',
+    'worker.agent.turn.events',
     ...Object.keys(BROKERED_HELPER_INSTRUCTIONS),
     ...CORE_AGENT_DEFINITIONS_OPERATIONS,
     ...CORE_AGENT_SHARING_OPERATIONS,
@@ -38,6 +44,7 @@ export const AGENT_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     ...Object.keys(CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS),
     // CAN-9909: the usage-limited chats registry, main's proven peer only.
     ...daemonUsageLimitedChats.operations,
+    ...CORE_AGENT_SECRET_OPERATIONS,
     ...daemonCodexSeeds.operations,
     ...Object.keys(CORE_CODEX_SPEED_QUERIES),
     ...Object.keys(CORE_CODEX_SPEED_INSTRUCTIONS),

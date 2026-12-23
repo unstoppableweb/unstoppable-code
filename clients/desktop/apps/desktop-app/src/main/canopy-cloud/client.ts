@@ -644,9 +644,12 @@ export async function withDialogReadBound<T>(
   read: (bound: {
     readonly timeoutMs: number;
     readonly signal: AbortSignal;
+    /** When the signal fires, for a read another process retries. */
+    readonly deadlineAt: number;
   }) => Promise<T>,
 ): Promise<T> {
   const deadline = new AbortController();
+  const deadlineAt = Date.now() + DIALOG_READ_DEADLINE_MS;
   const timer = setTimeout(() => {
     deadline.abort();
   }, DIALOG_READ_DEADLINE_MS);
@@ -654,6 +657,7 @@ export async function withDialogReadBound<T>(
     return await read({
       timeoutMs: DIALOG_READ_ATTEMPT_TIMEOUT_MS,
       signal: deadline.signal,
+      deadlineAt,
     });
   } finally {
     clearTimeout(timer);

@@ -21,6 +21,7 @@ import type {
   WorkerAgentTurnRunParams,
   WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
+import type { DaemonParentDelegationPolicy } from './daemon-parent-delegation';
 
 /*
  * The daemon's chat turn approval-admission authority (CAN-9909 8-C AQ-5a).
@@ -85,6 +86,11 @@ export interface DaemonChatTurnApprovalAuthority extends CoreChatTurnApprovalAut
   /** Records the launch's admission; false when stale, unknown or taken. */
   admit(params: WorkerAgentTurnRunParams): boolean;
   /**
+   * CAN-9909 B5a: a Codex parent's managed delegation, as the daemon's own
+   * preferences and approval rules allow it; null delegates nothing.
+   */
+  parentDelegation?: DaemonParentDelegationPolicy;
+  /**
    * Whether this turn holds the admission at this revision, and not one
    * counter moved since it was admitted.
    */
@@ -98,11 +104,15 @@ export interface DaemonChatTurnApprovalAuthority extends CoreChatTurnApprovalAut
 export interface DaemonChatTurnApprovalAuthorityOptions {
   readonly revisions: DaemonTurnApprovalRevisions;
   /**
-   * The chat approval-state revision. The daemon has no owner for it yet
-   * (live modes stay in main), so absent, or null for a chat, every
-   * revision is unknown and every launch is refused as stale.
+   * From the same tracker as the daemon repository's approval mutations.
+   * Without a known chat revision every launch is refused as stale.
    */
   readonly chatStateRevision?: (scope: WorkerAgentTurnScope) => number | null;
+  /**
+   * CAN-9909 B5a: the daemon's delegation policy for Codex parents. Absent,
+   * no launch delegates.
+   */
+  readonly parentDelegation?: DaemonParentDelegationPolicy;
 }
 
 export function createDaemonChatTurnApprovalAuthority(
@@ -144,6 +154,9 @@ export function createDaemonChatTurnApprovalAuthority(
     onStaleLaunch: 'refuse',
     revision,
     revisionKey,
+    ...(options.parentDelegation && {
+      parentDelegation: options.parentDelegation,
+    }),
     admit: (params) => {
       const approval = params.launch?.approval;
       const current = revision(params.scope);

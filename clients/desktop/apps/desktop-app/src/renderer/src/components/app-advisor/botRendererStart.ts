@@ -108,9 +108,10 @@ async function retryFirstPrompt(
 /**
  * Selects the Bot main admitted. This window re-reads the registry first so
  * its own write guard admits the Bot before the scope loads, and stays put
- * when it does not (fail closed). A custom Bot opens on its Primary chat,
- * also when it is already shown on a Task, unless the command names one of
- * its chats or Tasks (CAN-8614). Resolves to whether the Bot shows.
+ * when it does not (fail closed). A custom Bot opens on its Primary scope,
+ * on the chat tab it last showed there (CAN-10887), also when it is already
+ * shown on a Task, unless the command names one of its chats or Tasks
+ * (CAN-8614). Resolves to whether the Bot shows.
  */
 async function selectBot(
   command: SelectBotCommand,

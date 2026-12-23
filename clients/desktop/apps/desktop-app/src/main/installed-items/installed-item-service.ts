@@ -28,11 +28,15 @@ import {
 } from './installed-item-status-service';
 import { scopePluginSelections } from './scope-plugin-selections';
 import { pruneInstalledItemRefs } from './installed-item-ref-prune';
+import { installedItemSelectionRules } from './installed-item-selection-rules';
 import { notifyInstalledItemsChanged } from './installed-item-events';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { getWorkspaceScopingContext } from '../lib/workspace-context-service';
 import { installedItemDeleteScope } from './installed-item-admission';
-import type { McpDeleteScope } from '../mcp/config-removal-service';
+import {
+  removalChangedNothing,
+  type McpDeleteScope,
+} from '../mcp/config-removal-service';
 import {
   readPreferencesFile,
   updatePreferencesFile,
@@ -483,7 +487,103 @@ export async function canonicalUninstallTarget(
   );
 }
 
-export const installedItemService = createInstalledItemStatusService({
+/** A skill's absence in the requested scope, or a throw (assertAbsent). */
+export async function assertInstalledSkillAbsent(
+  ref: Extract<InstalledItemRef, { kind: 'skill' }>,
+  context?: WorkspaceContext | null,
+): Promise<void> {
+  if (context)
+    await assertStoredSkillContext(
+      `${ref.sourceId}/${ref.skillName}`,
+      undefined,
+      undefined,
+      context,
+    );
+  const installed = loadSkills();
+  if (
+    !installed.success ||
+    !installed.data ||
+    installed.data.some(
+      (skill) =>
+        skill.sourceId === ref.sourceId && skill.name === ref.skillName,
+    )
+  )
+    throw new Error(
+      'Installed item is unavailable in the current account context.',
+    );
+}
+
+/** A Collection's absence in the requested scope, or a throw. */
+export async function assertInstalledCollectionAbsent(
+  collectionId: string,
+  context?: WorkspaceContext | null,
+): Promise<void> {
+  if (!/^[a-f0-9-]+$/.test(collectionId))
+    throw new Error('Invalid collection id.');
+  if (context) {
+    if ((await readLocalCollectionSnapshot(collectionId, context)) !== null)
+      throw new Error(
+        'Installed item is unavailable in the current account context.',
+      );
+    return;
+  }
+  // The daemon owns <data>/collections (CAN-10233): a config it can't
+  // read still exists, and a store outage throws.
+  const read = await readCollectionForBackgroundInventory(collectionId);
+  if (read.status !== 'missing')
+    throw new Error(
+      'Installed item is unavailable in the current account context.',
+    );
+}
+
+/** A Collection's removal, through the store's lock and authorization. */
+export async function removeInstalledCollection(
+  collectionId: string,
+  context?: WorkspaceContext | null,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
+  if (context)
+    await deleteCollectionConfigForContext(
+      collectionId,
+      context,
+      validateCurrent,
+    );
+  else await deleteCollectionConfig(collectionId, undefined, validateCurrent);
+}
+
+/** Drops `ref` from every Collection that lists it, in the requested scope. */
+export async function pruneInstalledItemFromCollections(
+  ref: InstalledItemRef,
+  context?: WorkspaceContext,
+  validateCurrent?: () => Promise<void>,
+): Promise<void> {
+  for (const row of (context
+    ? await readCollectionIndexForContext(context)
+    : await readCollectionIndex()
+  ).collections) {
+    const file = context
+      ? await readCollectionConfigForContext(row.id, context)
+      : await readCollectionConfig(row.id);
+    if (file && pruneInstalledItemRefs(file.collection, ref))
+      await (context
+        ? saveCollectionConfigForContext(file.collection, context, undefined, {
+            expectedRevision: file.collection.revision,
+            assertCurrent: validateCurrent,
+          })
+        : saveCollectionConfig(file.collection, undefined, {
+            expectedRevision: file.collection.revision,
+            assertCurrent: validateCurrent,
+          }));
+  }
+}
+
+/**
+ * Main's own instance lists and changes status. Its uninstall is the core
+ * daemon's (CAN-9911 L5): `installedItemService.uninstall` and
+ * `.finishDeviceMcpRemoval` below route there, with no in-process path.
+ */
+const localInstalledItemService = createInstalledItemStatusService({
+  selectionRules: installedItemSelectionRules,
   hostScope: () => getWorkspaceScopingContext() ?? null,
   readPreferences: readPreferencesFile,
   scopeSelections: scopePluginSelections,
@@ -501,14 +601,14 @@ export const installedItemService = createInstalledItemStatusService({
   parkCodex: uninstallCodexPlugin,
   restoreCodex,
   logError: logMainProcessError,
-  async setMcpEnabled(ref, enabled, validateCurrent, options) {
+  removalChangedNothing,
+  async setMcpEnabled(ref, enabled, validateCurrent) {
     if (ref.kind === 'mcp-config') {
       await setRemoteControlMcpConfigEnabled(
         ref.serverId,
         ref.configId,
         enabled,
         validateCurrent,
-        options,
       );
       return;
     }
@@ -566,18 +666,11 @@ export const installedItemService = createInstalledItemStatusService({
         return;
       }
       case 'collection':
-        if (context)
-          await deleteCollectionConfigForContext(
-            ref.collectionId,
-            context,
-            validateCurrent,
-          );
-        else
-          await deleteCollectionConfig(
-            ref.collectionId,
-            undefined,
-            validateCurrent,
-          );
+        await removeInstalledCollection(
+          ref.collectionId,
+          context,
+          validateCurrent,
+        );
         return;
       case 'account-mcp': {
         if (!(await accountMcpConnectionsEditable()))
@@ -639,48 +732,9 @@ export const installedItemService = createInstalledItemStatusService({
     );
   },
   async assertAbsent(ref, context) {
-    if (ref.kind === 'skill') {
-      if (context)
-        await assertStoredSkillContext(
-          `${ref.sourceId}/${ref.skillName}`,
-          undefined,
-          undefined,
-          context,
-        );
-      const installed = loadSkills();
-      if (
-        !installed.success ||
-        !installed.data ||
-        installed.data.some(
-          (skill) =>
-            skill.sourceId === ref.sourceId && skill.name === ref.skillName,
-        )
-      )
-        throw new Error(
-          'Installed item is unavailable in the current account context.',
-        );
-    }
-    if (ref.kind === 'collection') {
-      if (!/^[a-f0-9-]+$/.test(ref.collectionId))
-        throw new Error('Invalid collection id.');
-      if (context) {
-        if (
-          (await readLocalCollectionSnapshot(ref.collectionId, context)) !==
-          null
-        )
-          throw new Error(
-            'Installed item is unavailable in the current account context.',
-          );
-        return;
-      }
-      // The daemon owns <data>/collections (CAN-10233): a config it can't
-      // read still exists, and a store outage throws.
-      const read = await readCollectionForBackgroundInventory(ref.collectionId);
-      if (read.status !== 'missing')
-        throw new Error(
-          'Installed item is unavailable in the current account context.',
-        );
-    }
+    if (ref.kind === 'skill') await assertInstalledSkillAbsent(ref, context);
+    if (ref.kind === 'collection')
+      await assertInstalledCollectionAbsent(ref.collectionId, context);
   },
   async prune(refs, target, validateCurrent, context, companions, recordOnly) {
     const expandedRefs = refs.flatMap<InstalledItemRef>((ref) => {
@@ -721,29 +775,7 @@ export const installedItemService = createInstalledItemStatusService({
         validateCurrent,
       });
       if (ref.kind !== 'collection')
-        for (const row of (context
-          ? await readCollectionIndexForContext(context)
-          : await readCollectionIndex()
-        ).collections) {
-          const file = context
-            ? await readCollectionConfigForContext(row.id, context)
-            : await readCollectionConfig(row.id);
-          if (file && pruneInstalledItemRefs(file.collection, ref))
-            await (context
-              ? saveCollectionConfigForContext(
-                  file.collection,
-                  context,
-                  undefined,
-                  {
-                    expectedRevision: file.collection.revision,
-                    assertCurrent: validateCurrent,
-                  },
-                )
-              : saveCollectionConfig(file.collection, undefined, {
-                  expectedRevision: file.collection.revision,
-                  assertCurrent: validateCurrent,
-                }));
-        }
+        await pruneInstalledItemFromCollections(ref, context, validateCurrent);
     }
     // One Add for every harness (CAN-6816): an uninstalled plugin or skill
     // is uninstalled for every harness, so its record goes too, retried when
@@ -776,12 +808,46 @@ export const installedItemService = createInstalledItemStatusService({
       }
     return { companionsRemoved: removed, companionsKept: kept };
   },
-  async publish(target) {
+  async publish(target, options) {
     try {
-      if (target.kind === 'plugin')
+      if (target.kind === 'plugin' && options?.refreshed !== true)
         await refreshInstalledPluginCatalog(target.marketplaceId);
     } finally {
       notifyInstalledItemsChanged();
     }
   },
 });
+
+/** Main's installed-item service; its uninstall runs on the core daemon. */
+export const installedItemService: typeof localInstalledItemService = {
+  ...localInstalledItemService,
+  uninstall: async (request, admission) => {
+    const { uninstallInstalledItemOnDaemon } =
+      await import('../lib/daemon-installed-item-uninstall-route');
+    if (admission)
+      return uninstallInstalledItemOnDaemon({
+        request,
+        initiator: 'agent',
+        agentAdmission: {
+          validateCurrent: admission.validateCurrent,
+          ...(admission.requestedScope !== undefined && {
+            requestedScope: admission.requestedScope,
+          }),
+          ...(admission.projectOwner && {
+            projectOwner: admission.projectOwner,
+          }),
+        },
+      });
+    return uninstallInstalledItemOnDaemon({ request, initiator: 'main' });
+  },
+  finishDeviceMcpRemoval: async (serverId, recoveryId, context, admission) => {
+    const { finishDeviceMcpRemovalOnDaemon } =
+      await import('../lib/daemon-installed-item-uninstall-route');
+    return finishDeviceMcpRemovalOnDaemon(
+      serverId,
+      recoveryId,
+      context,
+      admission,
+    );
+  },
+};

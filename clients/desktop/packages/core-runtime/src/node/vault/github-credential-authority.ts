@@ -19,12 +19,14 @@ import type {
 } from '../git/github-credential-lease';
 import {
   GITHUB_PAT_FAMILY_ROW,
+  LINEAR_TOKEN_OWNED_FAMILY_ROW,
   servedVaultFamilySeed,
   vaultFamilyJournalSlot,
   type DaemonVaultFamilyRow,
 } from './families';
 import {
   VAULT_FAMILY_CLEARED,
+  VAULT_FAMILY_OWNED_PUT_GENERATION,
   VaultFamilyCustodyError,
   type VaultFamilyCustodyRecord,
   type VaultFamilyJournal,
@@ -106,7 +108,8 @@ export interface VaultFamilyAuthority<Purpose extends string = string> {
    * never overwriting committed bytes; `install-once` is `create-only`, except
    * a held copy is `unchanged` only for equal bytes and otherwise a
    * `conflict`, and a cleared family of a never-cleared row takes the seed;
-   * an unserved seed is refused (`denied`).
+   * an unserved seed, or a `newest-wins` one (its family merges it), is
+   * refused (`denied`).
    */
   importIfAbsent(
     input: GitHubCredentialWrite,
@@ -120,6 +123,15 @@ export interface VaultFamilyAuthority<Purpose extends string = string> {
  */
 export interface VaultFamilyPresenceSource {
   presence(): Promise<VaultFamilyPresence>;
+}
+/**
+ * Whether the held copy is a seed's import of exactly this legacy
+ * generation, read in the authority's queue. A copy a later save wrote
+ * (`by: 'set'`) never counts, so only an import authorizes deleting the
+ * file it came from. False for a row without a custody journal.
+ */
+export interface VaultFamilyImportSource {
+  importedFrom(generation: string): Promise<boolean>;
 }
 export interface GitHubCredentialAuthority
   extends
@@ -305,7 +317,9 @@ export function createGitHubCredentialAuthority(
 
 export function createVaultFamilyAuthority<Purpose extends string = string>(
   options: VaultFamilyAuthorityOptions,
-): VaultFamilyAuthority<Purpose> & VaultFamilyPresenceSource {
+): VaultFamilyAuthority<Purpose> &
+  VaultFamilyPresenceSource &
+  VaultFamilyImportSource {
   const { row } = options;
   const family = row.family;
   const journalSlot = vaultFamilyJournalSlot(row);
@@ -778,7 +792,10 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
     return serial<GitHubCredentialMutation>(async () => {
       if (!identityBound || !sameIdentity(source, identity))
         return blocked('denied');
-      if (ifAbsent && seed === null) return blocked('denied');
+      // A newest-wins seed merges records, which only its family's own
+      // document code can do; these bytes are opaque here.
+      if (ifAbsent && (seed === null || seed === 'newest-wins'))
+        return blocked('denied');
       // A row without its own label never writes through this authority.
       if (
         label === null ||
@@ -787,8 +804,17 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
         material.length > row.maxBytes
       )
         return blocked('denied');
-      const current = await options.legacyGeneration(identity);
-      if (current === null || current !== generation) return absent('stale');
+      // Only a trusted explicit Linear save can originate without a file.
+      // Import (even into owned custody) still rechecks inside this queue.
+      if (
+        ifAbsent ||
+        !owned ||
+        row.family !== LINEAR_TOKEN_OWNED_FAMILY_ROW.family ||
+        generation !== VAULT_FAMILY_OWNED_PUT_GENERATION
+      ) {
+        const current = await options.legacyGeneration(identity);
+        if (current === null || current !== generation) return absent('stale');
+      }
       const repository = await options.repository();
       const request = { ifAbsent, generation, material, label };
       return journalSlot === null
@@ -845,6 +871,17 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
         if ('entry' in found) return 'stored';
         return found.kind === 'absent' ? 'absent' : 'unreadable';
       }, 'unreadable'),
+    importedFrom: (generation) =>
+      serial<boolean>(async () => {
+        if (!identityBound || journalSlot === null || !generation) return false;
+        const state = await classify(await options.repository());
+        return (
+          state.kind === 'held' &&
+          state.record.by === 'seed' &&
+          sameIdentity(state.record.fence.source, identity) &&
+          state.record.fence.legacyGeneration === generation
+        );
+      }, false),
     set: (input) => write(input, false),
     importIfAbsent: (input) => write(input, true),
     clear: () =>

@@ -1,4 +1,7 @@
 import { create } from 'zustand';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isWebCoreScope } from '@/lib/chat-authority';
 import type { LiveShareEntryRef } from '@canopy/protocol/live-share';
 import { useProjectsStore } from '@/stores/projectsStore';
 import {
@@ -23,6 +26,22 @@ export const useLiveShareDialogStore = create<LiveShareDialogState>(() => ({
 }));
 
 /**
+ * Whether this computer may share a project's entries live, before the
+ * owner capability (CAN-10742): only its own projects. A cloud project's
+ * entries live on the web core and a paired computer's on that computer;
+ * Bots aren't shared live yet. Desktop's rows have no shared-from projects
+ * (the shared rail's `SidebarSurface` checks those for the web), so this is
+ * the desktop row's, header's and dialog's whole rule.
+ */
+export function liveShareProjectEligible(workspaceId: string): boolean {
+  return (
+    !isWebCoreScope(workspaceId) &&
+    !isPairedComputerId(workspaceId) &&
+    !isBotProjectId(workspaceId)
+  );
+}
+
+/**
  * The entry a workspace and worktree (or Cowork work entry) name, titled as
  * the owner's row shows it (CAN-10561).
  */
@@ -30,6 +49,7 @@ export function liveShareEntryFor(
   workspaceId: string,
   worktreeId: string,
 ): LiveShareEntryRef | null {
+  if (!liveShareProjectEligible(workspaceId)) return null;
   const project = useProjectsStore
     .getState()
     .projects.find((item) => item.id === workspaceId);

@@ -50,6 +50,14 @@ export const WORKER_AGENT_CLAUDE_WORKER_ERRORS = {
     'failed_precondition',
     'Claude sign-in is required to run a worker.',
   ],
+  'worker.agent.claudeWorkerSignInUnchecked': [
+    'failed_precondition',
+    'The Claude sign-in could not be checked. Try again.',
+  ],
+  'worker.agent.claudeWorkerSignInUnsupported': [
+    'failed_precondition',
+    'Only a Claude subscription login works here, and only for work allowed to use it.',
+  ],
   'worker.agent.claudeWorkerLaunchUnavailable': [
     'failed_precondition',
     'No launch is staged for this worker run.',
@@ -64,6 +72,13 @@ export const WORKER_AGENT_CLAUDE_WORKER_ERRORS = {
   ],
 } as const satisfies Record<string, readonly [CanopyErrorKind, string]>;
 type ClaudeWorkerErrorCode = keyof typeof WORKER_AGENT_CLAUDE_WORKER_ERRORS;
+
+/**
+ * The coded refusals a caller may repeat with the same key: they come before
+ * the staged run is spent, so nothing was admitted. Every other code is final.
+ */
+export const WORKER_AGENT_CLAUDE_WORKER_RETRYABLE_ERRORS: ReadonlySet<ClaudeWorkerErrorCode> =
+  new Set(['worker.agent.claudeWorkerSignInUnchecked']);
 
 /**
  * The uncoded refusals the dispatcher and the daemon control plane send
@@ -153,7 +168,9 @@ function claudeWorkerErrors(
           message: z.literal(WORKER_AGENT_CLAUDE_WORKER_ERRORS[code][1]),
           code: z.literal(code),
           referenceId,
-          retry: NEVER,
+          retry: WORKER_AGENT_CLAUDE_WORKER_RETRYABLE_ERRORS.has(code)
+            ? SAME_KEY
+            : NEVER,
         }),
       );
       const uncoded =
@@ -287,6 +304,8 @@ export const WORKER_AGENT_CLAUDE_WORKER_INSTRUCTION_DEFINITIONS =
         [
           'worker.agent.claudeWorkersDisabled',
           'worker.agent.claudeWorkerSignInRequired',
+          'worker.agent.claudeWorkerSignInUnchecked',
+          'worker.agent.claudeWorkerSignInUnsupported',
           'worker.agent.claudeWorkerLaunchUnavailable',
           'worker.agent.idempotencyKeyReused',
         ],

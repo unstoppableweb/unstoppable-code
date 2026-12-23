@@ -33,10 +33,97 @@ export const CODE_GRAPH_RUNTIME_MODULES = Object.freeze([
   '@typescript/old',
 ]);
 
-/** The code-graph runtime roots beside the CLI and daemon in a release. */
-export const CODE_GRAPH_RUNTIME_ROOTS = Object.freeze([
+/**
+ * The Copilot SDK and the JSON-RPC package it requires (CAN-10638), staged
+ * beside every daemon as a subset (scripts/lib/staged-runtime-subset.mjs).
+ * The daemon loads none of this until P9-C2 composes its runtime.
+ */
+export const COPILOT_SDK_RUNTIME_MODULES = Object.freeze([
+  '@github/copilot-sdk',
+  'vscode-jsonrpc',
+]);
+
+/**
+ * Must declare `{"type":"commonjs"}`, or Node loads the SDK's CJS files as
+ * ESM.
+ */
+export const COPILOT_SDK_CJS_MANIFEST =
+  'node_modules/@github/copilot-sdk/dist/cjs/package.json';
+
+/** The file `require('@github/copilot-sdk')` resolves to. */
+export const COPILOT_SDK_ENTRY =
+  'node_modules/@github/copilot-sdk/dist/cjs/index.js';
+
+/** The file the SDK resolves `vscode-jsonrpc/node.js` to. */
+export const COPILOT_SDK_JSONRPC_ENTRY = 'node_modules/vscode-jsonrpc/node.js';
+
+/**
+ * The Copilot SDK files every staged payload must hold, by one rule: each
+ * staged package's `package.json` (resolution and module scope), each file
+ * Node resolves across a package boundary, and each nested module-type
+ * manifest. Files a package reaches by a relative `require` are not listed:
+ * whole-tree subset copies keep them, and only checks with a source to
+ * compare against (Linux release, smoke, dev freshness) inventory them.
+ */
+export const COPILOT_SDK_REQUIRED_FILES = Object.freeze([
+  'node_modules/@github/copilot-sdk/package.json',
+  COPILOT_SDK_ENTRY,
+  COPILOT_SDK_CJS_MANIFEST,
+  'node_modules/vscode-jsonrpc/package.json',
+  COPILOT_SDK_JSONRPC_ENTRY,
+]);
+
+/**
+ * Why a staged Copilot SDK would fail to load, or `[]` when it would not.
+ * `read` returns a payload-relative file's text, or `null` when it is
+ * missing or not a regular file.
+ */
+export function copilotSdkPayloadProblems(
+  read: (relativePath: string) => string | null,
+): string[] {
+  const problems: string[] = [];
+  for (const name of COPILOT_SDK_REQUIRED_FILES) {
+    const text = read(name);
+    if (text === null) problems.push(`missing ${name}`);
+    else if (text.length === 0) problems.push(`empty ${name}`);
+    else if (name.endsWith('/package.json')) {
+      // Node refuses to resolve through a manifest it cannot parse. Fields
+      // are left to Node: the smoke resolves the SDK through its `exports`.
+      const manifest = parseJsonObject(text);
+      if (manifest === null) problems.push(`${name} is not a JSON object`);
+      else if (
+        name === COPILOT_SDK_CJS_MANIFEST &&
+        Reflect.get(manifest, 'type') !== 'commonjs'
+      )
+        problems.push(`${name} must declare {"type":"commonjs"}`);
+    }
+  }
+  return problems;
+}
+
+function parseJsonObject(text: string): object | null {
+  let parsed: unknown;
+  try {
+    // Node strips a byte-order mark from a package.json it reads.
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+  return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed
+    : null;
+}
+
+/** Every package staged under `node_modules/` beside a standalone executable. */
+export const STAGED_RUNTIME_MODULES = Object.freeze([
+  ...CODE_GRAPH_RUNTIME_MODULES,
+  ...COPILOT_SDK_RUNTIME_MODULES,
+]);
+
+/** The runtime roots beside the CLI and daemon in a release. */
+export const STAGED_RUNTIME_ROOTS = Object.freeze([
   'resources/code-graph',
-  ...CODE_GRAPH_RUNTIME_MODULES.map((name) => `node_modules/${name}`),
+  ...STAGED_RUNTIME_MODULES.map((name) => `node_modules/${name}`),
 ]);
 
 /**

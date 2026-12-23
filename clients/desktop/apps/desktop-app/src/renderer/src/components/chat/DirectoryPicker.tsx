@@ -104,9 +104,7 @@ export function DirectoryPicker({
     <>
       <FolderIcon size="sm" />
       {!hideLabel && <span className="truncate">{currentName}</span>}
-      {!disabled && (
-        <ChevronDownMediumIcon size="sm" className={capsule ? '' : 'ml-0.5'} />
-      )}
+      {!disabled && <ChevronDownMediumIcon size="sm" />}
     </>
   );
 
@@ -148,7 +146,6 @@ export function DirectoryPicker({
         ) : capsule ? (
           <ComposerIconButton
             ref={triggerRef}
-            capsule
             wide={hideLabel}
             autoWidth={!hideLabel}
             constrainLabel={!hideLabel}
@@ -160,8 +157,8 @@ export function DirectoryPicker({
           <ControlButton
             ref={triggerRef}
             type="button"
-            presentation="directory-compact-picker"
-            appearance={disabled}
+            presentation="bar-picker"
+            appearance={{}}
             {...triggerProps}
           >
             {triggerContents}

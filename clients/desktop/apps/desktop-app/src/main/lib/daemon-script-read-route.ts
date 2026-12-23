@@ -16,6 +16,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
@@ -93,21 +94,6 @@ export async function selectedScriptRoute(
   if (!scope || route.isDaemonScriptRunLogPlace(scope)) return route;
 }
 
-const LEASE_REQUIRED_MESSAGE =
-  'This operation requires a live client lease on this connection.';
-
-function isLeaseRefusal(error: unknown): boolean {
-  const payload =
-    error instanceof CanopyClientError || error instanceof CanopyOperationError
-      ? error.payload
-      : undefined;
-  return (
-    payload?.kind === 'not_found' &&
-    payload.code === undefined &&
-    payload.message === LEASE_REQUIRED_MESSAGE
-  );
-}
-
 export function scriptRouteError(error: unknown): unknown {
   return error instanceof CanopyClientError
     ? new CanopyOperationError(error.payload, error)
@@ -143,7 +129,7 @@ export async function readFromDaemon<T>(
       record('daemon.served');
       return result;
     } catch (error) {
-      if (!route.noteDaemonScriptFallback(error) && !isLeaseRefusal(error)) {
+      if (!route.noteDaemonScriptFallback(error) && !isReadLeaseLost(error)) {
         record('daemon.refused');
         throw scriptRouteError(error);
       }

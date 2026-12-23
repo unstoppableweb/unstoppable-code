@@ -15,6 +15,12 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { readGitHubPatSeed } from '../lib/github-pat-seed';
 import { readLinearTokenSeed } from '../lib/linear-token-seed';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
+import {
+  readAccountModelGatewaySeed,
+  readDeviceModelGatewaySeed,
+  type ModelGatewaySeedRead,
+} from '../lib/model-gateway-seed';
 import { readWorkflowVaultKeySeed } from '../lib/workflow-vault-key-seed';
 import {
   readUserEnvironmentSeed,
@@ -23,6 +29,8 @@ import {
 import { getDataDir } from '../lib/paths';
 import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import {
+  LOCAL_MODEL_GATEWAY_FAMILY_ROW,
+  MODEL_GATEWAY_FAMILY_ROW,
   REMOTE_CONTROL_DEVICE_ID_FILE,
   REMOTE_CONTROL_DEVICE_KEY_FILE,
   REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
@@ -71,12 +79,15 @@ export type SealedFamilySeedRead =
     }
   | { readonly kind: 'none' };
 
+/** An unsealed family's read: the environments' or a gateway family's. */
+type UnsealedFamilySeedRead = UserEnvironmentSeedRead | ModelGatewaySeedRead;
+
 export type DesktopVaultFamilySeeds = readonly (
   | {
       readonly family: string;
       readonly sealed?: false;
       /** Read-only; sends only a `seed`, so a refusal keeps the legacy file authoritative. */
-      readonly read: () => Promise<UserEnvironmentSeedRead>;
+      readonly read: () => Promise<UnsealedFamilySeedRead>;
     }
   | {
       readonly family: string;
@@ -138,6 +149,20 @@ const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
           family: WORKFLOW_VAULT_KEYS_FAMILY_ROW.family,
           sealed: true as const,
           read: readWorkflowVaultKeySeed,
+        }),
+      ]
+    : []),
+  // CAN-10598 (G-2b): unsealed, as G-1's generic seed takes them; only once
+  // the daemon holds both families.
+  ...(MODEL_GATEWAY_OWNED_CUSTODY
+    ? [
+        Object.freeze({
+          family: MODEL_GATEWAY_FAMILY_ROW.family,
+          read: readAccountModelGatewaySeed,
+        }),
+        Object.freeze({
+          family: LOCAL_MODEL_GATEWAY_FAMILY_ROW.family,
+          read: readDeviceModelGatewaySeed,
         }),
       ]
     : []),
@@ -250,9 +275,15 @@ export function createDaemonCredentialRoute(
     readSeed: () => Promise<DaemonCredentialSeed | null>,
   ): Promise<void> {
     try {
-      if (!activeClient()) return;
+      // A token-only connection cannot seed owned custody. Wait for the
+      // proven peer that advertises the owned write before reading the file.
+      const offer =
+        credentialKind === 'linear.apiToken'
+          ? 'core.integration.linear.credential.save'
+          : undefined;
+      if (!activeClient(offer)) return;
       const seed = await readSeed();
-      const client = seed && activeClient();
+      const client = seed && activeClient(offer);
       if (!seed || !client) return;
       // Create-if-absent and fenced to this ciphertext: a re-save or clear
       // since the read changed the generation, so the daemon refuses this.
@@ -318,7 +349,7 @@ export function createDaemonCredentialRoute(
   }
   async function sendFamily(
     family: string,
-    read: () => Promise<UserEnvironmentSeedRead>,
+    read: () => Promise<UnsealedFamilySeedRead>,
   ): Promise<void> {
     try {
       if (!activeClient(FAMILY_SEED)) return;

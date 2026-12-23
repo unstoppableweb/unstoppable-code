@@ -34,6 +34,8 @@ export interface RecordedWorkerGitSyncHostOptions<
   readonly stat: (absolutePath: string) => Promise<unknown>;
 }
 
+const CANCELLED_MESSAGE = 'The operation was cancelled.';
+
 /** Write-host failures that mean no Git ran: the call is unavailable. */
 const UNAVAILABLE_WRITE_CODES: ReadonlySet<GitRepositoryWriteFailureCode> =
   new Set(['stopped', 'git_unavailable']);
@@ -63,10 +65,26 @@ export function createRecordedWorkerGitSyncHost<
   ): GitSyncWritePort {
     const run = async (
       write: GitRepositoryWrite,
+      cancellable = false,
     ): Promise<GitRepositoryWriteOutput> => {
       try {
-        return await writes.run(write, checkout.path, environment);
+        return await writes.run(
+          write,
+          checkout.path,
+          environment,
+          cancellable ? signal : undefined,
+        );
       } catch (error) {
+        // The write host saw the cancel before it spawned Git (CAN-10856).
+        if (
+          error instanceof GitRepositoryWriteError &&
+          error.code === 'cancelled'
+        )
+          throw new GitBranchWriteInterrupted(
+            'cancelled',
+            CANCELLED_MESSAGE,
+            error,
+          );
         if (
           error instanceof GitRepositoryWriteError &&
           UNAVAILABLE_WRITE_CODES.has(error.code)
@@ -79,22 +97,23 @@ export function createRecordedWorkerGitSyncHost<
         throw error;
       }
     };
-    const succeeded = async (write: GitRepositoryWrite): Promise<string> => {
-      const output = await run(write);
+    const succeeded = async (
+      write: GitRepositoryWrite,
+      cancellable = false,
+    ): Promise<string> => {
+      const output = await run(write, cancellable);
       if (output.exitCode !== 0) throw gitWriteExitError(output);
       return output.stdout;
     };
     // The caller was already answered `cancelled`: a command that has not
-    // started does not start.
+    // started does not start. The write host checks the signal again just
+    // before Git spawns (CAN-10856).
     const unlessCancelled = async (
       write: GitRepositoryWrite,
     ): Promise<void> => {
       if (signal.aborted)
-        throw new GitBranchWriteInterrupted(
-          'cancelled',
-          'The operation was cancelled.',
-        );
-      await succeeded(write);
+        throw new GitBranchWriteInterrupted('cancelled', CANCELLED_MESSAGE);
+      await succeeded(write, true);
     };
     // desktop `hasAutostashEntry` and `hasUnmergedPaths`: Git's own failure
     // reads as `false`; an unavailable host does not.

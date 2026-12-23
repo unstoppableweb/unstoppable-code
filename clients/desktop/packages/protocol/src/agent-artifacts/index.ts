@@ -319,13 +319,16 @@ export type AutomationSkipReason =
  * `artifact_not_published`: the workflow ran, but the shared artifact the
  * automation keeps updated was refused, so the run did not do its job
  * (CAN-10634).
+ * `no_credits`: the run's agent was refused because its AI Credits ran out
+ * (CAN-5727); a recurring schedule then holds until credits return.
  */
 export type AutomationFailureReason =
   | 'workflow_limit'
   | 'memory_pressure'
   | 'access_removed'
   | 'service_unavailable'
-  | 'artifact_not_published';
+  | 'artifact_not_published'
+  | 'no_credits';
 export function isAutomationFailureReason(
   value: unknown,
 ): value is AutomationFailureReason {
@@ -334,7 +337,8 @@ export function isAutomationFailureReason(
     value === 'memory_pressure' ||
     value === 'access_removed' ||
     value === 'service_unavailable' ||
-    value === 'artifact_not_published'
+    value === 'artifact_not_published' ||
+    value === 'no_credits'
   );
 }
 export const AGENT_ARTIFACT_CHANGED_FIELDS = [

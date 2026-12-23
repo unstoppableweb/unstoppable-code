@@ -8,7 +8,10 @@ import {
   startInProcessDaemonAgentHost,
   type InProcessDaemonAgentHostOptions,
 } from '@canopy/execution-engine/node/agent-host/daemon-host/in-process';
-import type { WorkerAgentTurnScope } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyAgentCustodyMode,
+  WorkerAgentTurnScope,
+} from '@canopy/protocol/canopy-core';
 import type { DaemonClaudeTurnHarnessOptions } from './agent-claude-turn-harness';
 import type { DaemonClaudePluginSessions } from './agent-claude-plugin-sessions';
 
@@ -155,10 +158,13 @@ export function lazyClaudeHarnessWithPlugins(
 /** Starts one agent host inside the daemon and returns its launcher end. */
 export function launchInProcessDaemonAgentHost(options: {
   readonly dataRoot: string;
+  readonly secureDataRoot?: string;
   readonly os: PlatformOperatingSystem;
   readonly environment: Readonly<Record<string, string>>;
   /** How turns resolve their worker root (CAN-9909 G0-3a). */
   readonly resolveCwd?: InProcessDaemonAgentHostOptions['resolveCwd'];
+  /** Whose login the helpers run on; missing, they are held to `daemon`'s. */
+  readonly agentCustody?: CanopyAgentCustodyMode;
   /** With `resolveCwd`, the host composes the Claude turn harness. */
   readonly claude?: DaemonClaudeTurnInputs;
   /** With `claude`, chats with plugins run on long-lived sessions. */
@@ -208,10 +214,14 @@ export function launchInProcessDaemonAgentHost(options: {
   startInProcessDaemonAgentHost({
     channel,
     dataRoot: options.dataRoot,
+    ...(options.secureDataRoot !== undefined && {
+      secureDataRoot: options.secureDataRoot,
+    }),
     os: options.os,
     environment: options.environment,
     ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
     ...(claudeHarness && { claudeHarness }),
+    ...(options.agentCustody && { agentCustody: options.agentCustody }),
     ...options.composition,
   });
   return launcher;

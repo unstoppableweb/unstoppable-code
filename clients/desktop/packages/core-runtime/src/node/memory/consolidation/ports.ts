@@ -31,6 +31,11 @@ export type ConsolidationModelResolution =
       readonly model: string;
       readonly thinkingLevel: string;
       readonly modelConfigJson?: string;
+      /**
+       * The model's context window in tokens when the owner's registry knows
+       * it (CAN-10328); consolidation input is budgeted to fit it.
+       */
+      readonly contextWindowTokens?: number;
     }
   | {
       readonly status: 'refused';

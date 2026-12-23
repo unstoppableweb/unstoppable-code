@@ -29,6 +29,12 @@ export const AGENT_HOST_NAMESPACES = Object.freeze([
   'codex_reconstruction_seeds',
   'claude_worker_runtime',
   'delegation_transcript_spools',
+  // CAN-6995 (boss ruling 2b): legacy standalone archives, migrated by the
+  // daemon on first read (history-archive-migration.ts).
+  'chat_history_legacy',
+  // CAN-6995 (boss ruling 2a-3): the project bundle staging area
+  // (bundle-staging.ts).
+  'chat_bundle_staging',
   'usage_limited_chats',
   'usage_limit_resume_authorizations',
   'resume_queue',

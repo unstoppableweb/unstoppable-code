@@ -3,22 +3,27 @@
  * `AgentDelegationBroker` per worktree scope, with that scope's lifetime
  * owner and generation-store policy (B2a, `./actor-policy`, shared with
  * Electron main's actor). The core daemon composes it over its own data root
- * and chat repository. Child runners (B4) and parent tools (B5) are not wired
- * yet, so an actor's broker keeps admission closed and refuses every route
- * and authorization. Its startup stream repair step (S4 R1) repairs a scope
+ * and chat repository. An actor's broker keeps admission closed, refusing
+ * every route and authorization, until the host attaches its child runs
+ * (`childRuns`, B4); parent tools (B5) are not wired yet. Its startup stream
+ * repair step (S4 R1) repairs a scope
  * that has no actor with a repair-only broker; an actor build waits for it.
  */
 import { join } from 'node:path';
 import type { AgentDelegationResult } from '@canopy/protocol/delegation';
 import {
   AgentDelegationBroker,
+  type AgentDelegationBrokerOptions,
   type DelegationLifetimePolicy,
 } from '../../chat/delegation/broker';
 import {
   installDelegationHostPorts,
   type DelegationHostPorts,
 } from '../../chat/delegation/delegation-host-ports';
-import { AgentRunnerRegistry } from '../../chat/delegation/runner-registry';
+import {
+  AgentRunnerRegistry,
+  type AgentRunnerRegistration,
+} from '../../chat/delegation/runner-registry';
 import { FileDelegationStorage } from '../../chat/delegation/storage';
 import type { DelegationTranscriptPort } from '../../chat/delegation/transcript-port';
 import type { StorageOwnershipRow } from '../../../storage';
@@ -79,7 +84,37 @@ export class DelegationActorUnavailableError extends Error {
   }
 }
 
+/** The runner and route types a host's child runs are written against (B4). */
+export type {
+  AgentRunnerAdapter,
+  AgentRunRequest,
+  DelegatedEventSink,
+  DelegationParentContext,
+  DelegationStopReceipt,
+  NativeRunHandle,
+  ResolvedAgentRouteSnapshot,
+  ResolvedDelegationRoute,
+  RunnerAvailability,
+} from '../../chat/delegation/types';
+
+/**
+ * CAN-9909 B4: how a host's actors admit and run delegated children: its
+ * runner registrations and the admission fence, route resolution and
+ * authorization they decide by. Absent keeps every actor's admission closed.
+ */
+export interface DelegationActorChildRuns {
+  readonly runners: readonly AgentRunnerRegistration[];
+  readonly admissionOpen: () => boolean;
+  readonly resolveRoute: AgentDelegationBrokerOptions['resolveRoute'];
+  readonly authorize: AgentDelegationBrokerOptions['authorize'];
+}
+
 export interface DelegationActorHostOptions {
+  /**
+   * The host's child runs, read at admission time so a host can attach them
+   * after its actors are composed (B4). Undefined keeps admission closed.
+   */
+  readonly childRuns?: () => DelegationActorChildRuns | undefined;
   /** Scopes this host never touches storage for (ids are always validated). */
   readonly refuseScope?: (scope: DelegationScopeKey) => boolean;
   /** The scope's `delegation` directory; its runs live under `runs/`. */
@@ -178,6 +213,25 @@ export class DelegationActorHost {
     return pending;
   }
 
+  /**
+   * CAN-9909: the scope's actor, built or still building, for a control that
+   * must never build one. Undefined when the scope has none or its build
+   * failed; `'closing'` while a close is tearing it down.
+   */
+  async existingActor(
+    scope: DelegationScopeKey,
+  ): Promise<DelegationActor | 'closing' | undefined> {
+    if (!isValidId(scope.projectId) || !isValidId(scope.worktreeId))
+      return undefined;
+    const directory = this.options.directory(scope);
+    const pending = this.actors.get(directory);
+    if (!pending) return undefined;
+    if (this.isScopeClosing(directory)) return 'closing';
+    const actor = await pending.catch(() => undefined);
+    // A close that began while the build settled owns the actor now.
+    return this.isScopeClosing(directory) ? 'closing' : actor;
+  }
+
   private async build(
     scope: DelegationActorScope,
     directory: string,
@@ -201,6 +255,19 @@ export class DelegationActorHost {
     const releasePorts = installDelegationHostPorts(this.options.hostPorts);
     let lifetime: ManagedDelegationLifetimeOwner | undefined;
     let broker: AgentDelegationBroker | undefined;
+    const registry = new AgentRunnerRegistry();
+    let attached: DelegationActorChildRuns | undefined;
+    // B4: read at admission time. The first attachment this actor sees
+    // registers its runners; a later, different one keeps it closed.
+    const children = (): DelegationActorChildRuns | undefined => {
+      const current = this.options.childRuns?.();
+      if (!current) return undefined;
+      if (!attached) {
+        for (const runner of current.runners) registry.register(runner);
+        attached = current;
+      }
+      return attached === current ? current : undefined;
+    };
     try {
       const owner = service.createOwner({
         storage: new FileDelegationStorage(directory),
@@ -213,7 +280,7 @@ export class DelegationActorHost {
       broker = new AgentDelegationBroker({
         asyncAdmission: true,
         storage: runs,
-        registry: new AgentRunnerRegistry(),
+        registry,
         cwd: scope.cwd,
         transcriptPort,
         generationStore: createDelegationGenerationStore(
@@ -225,11 +292,32 @@ export class DelegationActorHost {
             ? { ...policy, cap: service.cap }
             : policy;
         },
-        // B4-0: messages too, after their replays (B4a opens it).
+        // B4-0: messages too, after their replays.
         admissionGatesMessages: true,
-        admissionOpen: (): boolean => false,
-        resolveRoute: refused,
-        authorize: refused,
+        // B4: closed until the host attaches its child runs, and while the
+        // scope closes.
+        admissionOpen: (): boolean =>
+          !this.isScopeClosing(directory) &&
+          children()?.admissionOpen() === true,
+        resolveRoute: (
+          parent,
+          task,
+          signal,
+          retainedRoute,
+        ): ReturnType<DelegationActorChildRuns['resolveRoute']> => {
+          const current = children();
+          return current
+            ? current.resolveRoute(parent, task, signal, retainedRoute)
+            : refused();
+        },
+        authorize: (
+          parent,
+          route,
+          signal,
+        ): ReturnType<DelegationActorChildRuns['authorize']> => {
+          const current = children();
+          return current ? current.authorize(parent, route, signal) : refused();
+        },
       });
       await broker.initialize();
       // A close that began during the build owns this actor's teardown too.
@@ -364,6 +452,22 @@ export class DelegationActorHost {
   /** Closes the scope's actor, then lifts the fence so `actor()` builds afresh. */
   async closeScope(scope: DelegationScopeKey): Promise<void> {
     (await this.holdScope(scope))();
+  }
+
+  /**
+   * CAN-9909 B5a: retires every live actor's runs authorized by `harnessId`
+   * (their subtrees too), as Electron main's `revokeManagedDelegations` does
+   * on a sign-out, account change or policy change. An actor still building
+   * is revoked once built; a failed build has no runs. Raises the first
+   * failure after every actor was tried.
+   */
+  revokeHarness(harnessId: string): Promise<void> {
+    return settleAll(
+      Array.from(this.actors.values(), async (pending) => {
+        const actor = await pending.catch(() => undefined);
+        await actor?.broker.revokeHarness(harnessId);
+      }),
+    );
   }
 
   /** Closes every actor and waits for repairs; repeat calls share one close. */

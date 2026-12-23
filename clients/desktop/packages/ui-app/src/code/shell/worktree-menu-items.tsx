@@ -44,12 +44,13 @@ import {
   PinIcon,
   PipelineIcon,
   RocketLaunchIcon,
-  ShareIcon,
   StopIcon,
   WorktreeIcon,
   TemporaryMultiRepoIcon,
   TrashIcon,
+  UserGroupIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { LIVE_COLLABORATION_ACTION_LABEL } from '../../sharing/live-collaboration-copy';
 
 export interface WorktreeMenuContext {
   /** The row's user-facing unit. Cowork tree rows are sessions, not worktrees. */
@@ -220,7 +221,7 @@ export type WorktreeMenuTestIdKey =
   | 'grouping'
   | 'addRepository'
   | 'moveToOrganization'
-  /** "Share…", live share (CAN-10120). */
+  /** "Collaborate live…", live share (CAN-10120, CAN-10741). */
   | 'share'
   | 'createBranch'
   | 'toggleHidden'
@@ -554,8 +555,8 @@ export function deriveWorktreeMenuItems(
   if (callbacks.onShareRequested) {
     items.push({
       key: 'live-share',
-      label: 'Share…',
-      icon: <ShareIcon />,
+      label: LIVE_COLLABORATION_ACTION_LABEL,
+      icon: <UserGroupIcon />,
       onSelect: callbacks.onShareRequested,
       testId: callbacks.testIds?.share,
     });

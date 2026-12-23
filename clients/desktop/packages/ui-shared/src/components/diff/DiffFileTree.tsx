@@ -364,24 +364,17 @@ export function DiffFileTreeRow({
       surfaceClassName="w-max max-w-96"
       surfacePadding="compact"
     >
-      {flat ? (
-        <ControlButton
-          {...rowProps}
-          presentation="diff-file-choice"
-          appearance={{ selected }}
-        >
-          {content}
-        </ControlButton>
-      ) : (
-        <ControlButton
-          {...rowProps}
-          presentation="diff-file"
-          appearance={{ fullPath, selected }}
-          style={{ paddingLeft: indentation }}
-        >
-          {content}
-        </ControlButton>
-      )}
+      <ControlButton
+        {...rowProps}
+        presentation="diff-file"
+        appearance={{
+          width: flat || fullPath ? 'fill' : 'content',
+          selected,
+        }}
+        style={flat ? undefined : { paddingLeft: indentation }}
+      >
+        {content}
+      </ControlButton>
     </HoverCard>
   );
 }

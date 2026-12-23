@@ -19,10 +19,13 @@ import {
   type WorktreeDiscardRequest,
   type WorktreeDiscardResult,
 } from '@canopy/desktop-shared/types';
-import { describeProjectDeletionDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
+import {
+  describeProjectDeletionDiscardThroughDaemon,
+  describeWorktreeDiscardThroughDaemon,
+} from '../lib/daemon-worktree-discard-route';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { validateId } from '../lib/validation';
-import { describeWorktreeDiscard } from '../lib/worktree-discard';
+import { withDiscardRecoveryDiagnosis } from '../lib/worktree-discard';
 import { discardWorktreeFromInterface } from '../lib/worktree-discard-interface';
 import { registerIpcHandler } from './register';
 
@@ -103,19 +106,32 @@ export function registerWorktreeDiscardHandlers(runtime: {
         request.recovery === undefined
           ? undefined
           : WorktreeRecoveryRequestSchema.parse(request.recovery);
-      const options = {
-        ...(request.retainedArchives === true
-          ? { retainedArchives: true }
-          : {}),
-        ...(recovery ? { recovery } : {}),
-      };
-      return Object.keys(options).length > 0
-        ? describeWorktreeDiscard(
+      const description = describeWorktreeDiscardThroughDaemon(
+        request.projectId,
+        request.worktreeId,
+        {
+          ...(request.retainedArchives === true
+            ? { retainedArchives: true }
+            : {}),
+          ...(recovery?.operationId !== undefined &&
+          recovery.expectedCreatedAt !== null
+            ? {
+                review: {
+                  operationId: recovery.operationId,
+                  expectedCreatedAt: recovery.expectedCreatedAt,
+                },
+              }
+            : {}),
+        },
+      );
+      return recovery
+        ? withDiscardRecoveryDiagnosis(
             request.projectId,
             request.worktreeId,
-            options,
+            recovery,
+            description,
           )
-        : describeWorktreeDiscard(request.projectId, request.worktreeId);
+        : description;
     },
   );
 

@@ -19,6 +19,7 @@ import { replayHookChatPlaceholders } from './lib/hook-chat-placeholders';
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { TurnBinding } from '@canopy/protocol/canopy-core';
+import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
 import type { TurnLifecycleProvider } from '@canopy/core-runtime/node/agent/session';
 import {
   deliverWatcherMessageToChat,
@@ -85,9 +86,13 @@ import {
 import { startBotTriggerReplies } from './bots/bot-trigger-reply';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
+import { registerBotWorkHandlers } from './ipc/bot-work';
+import { registerBotWorkBrowserReadHandler } from './ipc/bot-work-browser-read';
+import { isBotWorkEnabled } from './bots/bot-work-rollout';
 import {
   disposeDaemonBotsRoute,
   getLegacyTaskMigrationInDaemon,
+  listBotWorkInDaemon,
   listLegacyTaskMigrationsInDaemon,
   notifyBotDeliveriesStartupUnlocked,
   readBotAlwaysAllow,
@@ -191,6 +196,7 @@ import { resolveDeepLinkSchemes } from './deep-link/deep-link-schemes';
 import { registerAllIpcHandlers } from './ipc';
 import { setApprovalOwnerResolver } from './ipc/approvals';
 import { RENDERER_RELAY_GRANTS } from './ipc/canopy-core-relay';
+import { installChildViewFocusRestore } from './lib/child-view-focus-restore';
 import { pinIsolateSandboxedIframes } from './lib/chromium-feature-switches';
 import { runStartupCrashDumpSweepWithDeps } from './observability/startup-crash-dump-sweep';
 import { bindConfiguredPromptFilesystemDispatcher } from './lib/configured-prompt-resolution';
@@ -254,7 +260,7 @@ import { broadcastPipelineExecutionEvent } from './pipelines/pipeline-execution-
 import { pauseAllActivePipelineExecutions } from './pipelines/pipeline-execution-registry';
 import { checkpointPipelinesThroughLocalWorker } from './pipelines/pipeline-worker-dispatch';
 import { startPipelineTransientRetries } from './pipelines/transient-retry-startup';
-import { initializeLiveShare } from './live-share';
+import { getLiveShare, initializeLiveShare } from './live-share';
 import {
   flushRemoteWebPreviewConsent,
   getRemoteControlRuntime,
@@ -529,6 +535,7 @@ import { shutdownOpenCodeConnections } from './ipc/opencode-connection';
 import { shutdownAntigravityRuntimeInstalls } from './ipc/antigravity-runtime';
 import {
   reprobeAndApplyCanopyCloudEnforcedSettings,
+  startModelGatewayCustodyKeyChangeBroadcasts,
   stopSettingsWriteRefreshRetries,
 } from './ipc/settings';
 import { cancelAllDiscoveries } from './ipc/worktree-discovery';
@@ -684,6 +691,11 @@ import {
   rendererContentsOf,
   type RendererSurfaceWindow,
 } from './lib/renderer-surface';
+import {
+  collectPanelLayoutFlushTargets,
+  flushRendererPanelLayouts,
+  settlePanelLayoutsBeforeLeaving,
+} from './lib/panel-layout-quit-flush';
 import { stopAllRunningShellScripts } from './lib/script-runner';
 import { stopAllRunChecks } from './app-advisor/run-check-runner';
 import { recordRendererOriginDiagnostic as recordRendererOriginDiagnosticWithRecorder } from './renderer-origin/renderer-origin-diagnostics';
@@ -792,6 +804,7 @@ import { stopLinuxCrashpadHandlers } from './lifecycle/linux-crashpad-cleanup';
 import { createMainWindowRecreation } from './lifecycle/main-window-recreation';
 import {
   DrainedProcessExitGuard,
+  handleRepeatedQuitEvent,
   RuntimeCleanupStages,
   settleBestEffortCleanup,
   type RuntimeCleanupDiagnostic,
@@ -940,6 +953,10 @@ import {
   type TerminalTransactionTracker,
 } from './updater/terminal-transactions';
 import { getVoiceService } from './voice/service';
+import {
+  hasRegisteredSqliteStores,
+  shutdownRegisteredStores,
+} from '@canopy/core-runtime/node/sqlite-store/shutdown';
 import { shutdownW5CommitLogHost } from './w5-commit-log/commit-log-host';
 import { recordDesktopInstanceEvent } from './lifecycle/desktop-instance-diagnostics';
 import {
@@ -1145,6 +1162,7 @@ let disposeCuratedMcpRefresh: (() => void) | null = null;
 let disposeOnboardingProfileSync: (() => void) | null = null;
 let disposeLocalModelGatewayPolicySync: (() => void) | null = null;
 let disposeModelGatewayStaleKeyCleanup: (() => void) | null = null;
+let disposeModelGatewayCustodyKeyChangeBroadcasts: (() => void) | null = null;
 let disposeLocalModelGatewayMigration: (() => void) | null = null;
 let usageAnalyticsOptOutPing: ReturnType<
   typeof startProductionUsageAnalyticsOptOutPing
@@ -2493,116 +2511,46 @@ const panelLayoutFlushedClosingWindows = new WeakSet<BrowserWindow>();
 const panelLayoutSettlingClosingWindows = new WeakSet<BrowserWindow>();
 let panelLayoutQuitCheckInFlight = false;
 
-/**
- * The page that renders a window's panel layouts. The Orchestrator's window
- * keeps its own page blank, so it never loads and never answers a script, and
- * renders in `appAdvisorViewContents` instead (CAN-10658). A crashed page
- * would not answer either, and holds no layout left to save.
- */
-function panelLayoutRendererContents(
-  win: BrowserWindow | null,
-): WebContents | null {
-  if (win === null || win.isDestroyed()) return null;
-  const contents =
-    win === appAdvisorWindow && appAdvisorViewContents !== null
-      ? appAdvisorViewContents
-      : win.webContents;
-  return contents.isDestroyed() || contents.isCrashed() ? null : contents;
+function getQuitPanelLayoutFlushTargets(): ReturnType<
+  typeof collectPanelLayoutFlushTargets
+> {
+  return collectPanelLayoutFlushTargets(mainWindow, appAdvisorViewContents);
 }
 
-/**
- * Flushes every live renderer's dirty panel layouts to core-daemon. Resolves
- * `committed` only when each renderer confirmed every save; a rejected save,
- * a renderer that could not be asked, or a daemon that did not answer within
- * `timeoutMs` is `uncommitted` (CAN-9905).
- */
-async function flushRendererPanelLayouts(
-  windows: readonly (BrowserWindow | null)[],
-  timeoutMs = 2_000,
-): Promise<'committed' | 'uncommitted'> {
-  const renderers = windows
-    .map(panelLayoutRendererContents)
-    .filter((contents): contents is WebContents => contents !== null);
-  if (renderers.length === 0) return 'committed';
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<'uncommitted'>((resolve) => {
-    timer = setTimeout(() => resolve('uncommitted'), timeoutMs);
-  });
-  const flushed = Promise.all(
-    renderers.map(async (contents): Promise<boolean> => {
-      try {
-        const outcome: unknown = await contents.executeJavaScript(
-          'typeof window.__canopyFlushPanelLayoutsBeforeQuit === "function" ? window.__canopyFlushPanelLayoutsBeforeQuit() : undefined',
-        );
-        // A renderer without the bridge holds no layout to lose.
-        return (
-          outcome === undefined ||
-          (typeof outcome === 'object' &&
-            outcome !== null &&
-            'committed' in outcome &&
-            outcome.committed === true)
-        );
-      } catch {
-        return false;
-      }
-    }),
-  ).then((committed) =>
-    committed.every(Boolean) ? 'committed' : ('uncommitted' as const),
-  );
-  try {
-    return await Promise.race([flushed, timeout]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-/**
- * Before a window close or a quit: flushes the renderers' panel layouts and,
- * while core-daemon has not confirmed the last change, keeps the window and
- * asks the user to try again or leave without it, so a stalled daemon never
- * drops the last layout edit silently (CAN-9905). Resolves once the layouts
- * are saved or the user chose to leave.
- */
-async function settlePanelLayoutsBeforeLeaving(
-  windows: readonly (BrowserWindow | null)[],
+async function confirmLeavingWithUnsavedPanelLayouts(
+  parentWindows: readonly (BrowserWindow | null)[],
   reason: 'close' | 'quit',
-): Promise<void> {
-  for (;;) {
-    if ((await flushRendererPanelLayouts(windows)) === 'committed') return;
-    const parent = windows.find(
-      (win): win is BrowserWindow =>
-        win !== null && !win.isDestroyed() && win.isVisible(),
-    );
-    const options: Electron.MessageBoxOptions = {
-      type: 'warning',
-      buttons: [
-        'Try again',
-        reason === 'quit' ? 'Quit anyway' : 'Close anyway',
-      ],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-      // A person only asked to leave: say what they lose (the tab
-      // arrangement) and what they keep, without the storage mechanism.
-      message: "Couldn't save how your tabs are arranged",
-      // Chats and files persist apart from the layout, so only the
-      // arrangement is at stake.
-      detail:
-        reason === 'quit'
-          ? 'Your chats and files are safe. If you quit now, your tabs reopen as they were before your last change.'
-          : 'Your chats and files are safe. If you close now, your tabs reopen as they were before your last change.',
-    };
-    const { response } = parent
-      ? await dialog.showMessageBox(parent, options)
-      : await dialog.showMessageBox(options);
-    if (response !== 0) {
-      logMainProcessWarn(
-        "Leaving with an unsaved panel layout change at the user's request.",
-        { reason },
-      );
-      return;
-    }
-  }
+): Promise<boolean> {
+  const parent = parentWindows.find(
+    (win): win is BrowserWindow =>
+      win !== null && !win.isDestroyed() && win.isVisible(),
+  );
+  const options: Electron.MessageBoxOptions = {
+    type: 'warning',
+    buttons: ['Try again', reason === 'quit' ? 'Quit anyway' : 'Close anyway'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    // A person only asked to leave: say what they lose (the tab
+    // arrangement) and what they keep, without the storage mechanism.
+    message: "Couldn't save how your tabs are arranged",
+    // Chats and files persist apart from the layout, so only the
+    // arrangement is at stake.
+    detail:
+      reason === 'quit'
+        ? 'Your chats and files are safe. If you quit now, your tabs reopen as they were before your last change.'
+        : 'Your chats and files are safe. If you close now, your tabs reopen as they were before your last change.',
+  };
+  const { response } = parent
+    ? await dialog.showMessageBox(parent, options)
+    : await dialog.showMessageBox(options);
+  if (response === 0) return false;
+
+  logMainProcessWarn(
+    "Leaving with an unsaved panel layout change at the user's request.",
+    { reason },
+  );
+  return true;
 }
 
 async function cleanupRuntimeResources(
@@ -2705,6 +2653,8 @@ async function cleanupRuntimeResources(
     disposeLocalModelGatewayPolicySync = null;
     disposeModelGatewayStaleKeyCleanup?.();
     disposeModelGatewayStaleKeyCleanup = null;
+    disposeModelGatewayCustodyKeyChangeBroadcasts?.();
+    disposeModelGatewayCustodyKeyChangeBroadcasts = null;
     disposeCuratedMcpRefresh?.();
     disposeCuratedMcpRefresh = null;
     disposeProviderPluginBackfill?.();
@@ -2950,7 +2900,7 @@ async function cleanupRuntimeResources(
     // and daemon sessions close (CAN-9905).
     if (reason === 'app-quit') {
       await stages.bestEffort('panel-layout-renderer-flush', () =>
-        flushRendererPanelLayouts([mainWindow, appAdvisorWindow]),
+        flushRendererPanelLayouts(getQuitPanelLayoutFlushTargets()),
       );
     }
     panelLayoutPersistenceStore.flushAllSync();
@@ -3093,6 +3043,11 @@ async function cleanupRuntimeResources(
       .run('chat-search', closeChatSearchService)
       .catch(() => undefined);
     await stages.run('memory-sync', () => detachMemorySync());
+    const sqliteShutdown = shutdownRegisteredStores(stages);
+    if (sqliteShutdown) {
+      await sqliteShutdown.catch(() => undefined);
+      exitGuard.markSqliteShutdownSettled();
+    }
     // After every W5 writer above (including the workspace touch flush), so
     // no commit is refused or cut off at quit.
     if (__CANOPY_E2E__ && w5StoreArm) {
@@ -4968,7 +4923,6 @@ function createWindowWithState(preferences: PreferencesData): void {
       if (
         closingWindow &&
         !closingWindow.isDestroyed() &&
-        !closingWindow.webContents.isDestroyed() &&
         !panelLayoutFlushedClosingWindows.has(closingWindow)
       ) {
         event.preventDefault();
@@ -4976,7 +4930,19 @@ function createWindowWithState(preferences: PreferencesData): void {
         // the same answer instead of slipping past it.
         if (panelLayoutSettlingClosingWindows.has(closingWindow)) return;
         panelLayoutSettlingClosingWindows.add(closingWindow);
-        void settlePanelLayoutsBeforeLeaving([closingWindow], 'close')
+        void settlePanelLayoutsBeforeLeaving(
+          () =>
+            collectPanelLayoutFlushTargets(
+              closingWindow,
+              // A parked view can still belong to this window.
+              !closingWindow.isDestroyed() &&
+                appAdvisorView &&
+                closingWindow.contentView.children.includes(appAdvisorView)
+                ? appAdvisorViewContents
+                : null,
+            ),
+          () => confirmLeavingWithUnsavedPanelLayouts([closingWindow], 'close'),
+        )
           .catch((): void => undefined)
           .finally(() => {
             panelLayoutSettlingClosingWindows.delete(closingWindow);
@@ -5586,6 +5552,16 @@ if (!hasSingleInstanceLock) {
         }),
       sendRemoteControlOpen: (webContents) =>
         sendToWebContents(webContents, IPC_CHANNELS.deepLinkRemoteControlOpen),
+      // The invite email's Join (CAN-10741), on live share's own event
+      // channel: the window opens the share once its list holds it, and a
+      // fresh read claims an invite the account can now take.
+      sendLiveCollaborationOpen: (webContents, shareId) => {
+        sendToWebContents(webContents, IPC_CHANNELS.liveShareEvent, {
+          type: 'openShare',
+          shareId,
+        } satisfies LiveShareViewerEvent);
+        void getLiveShare()?.viewer.refreshSoon();
+      },
       sendShareOpen: (webContents, payload) =>
         sendToWebContents(webContents, IPC_CHANNELS.deepLinkShareOpen, payload),
       reportShareHandoffEvent,
@@ -5699,6 +5675,9 @@ void app.whenReady().then(async (): Promise<void> => {
   if (!hasSingleInstanceLock) return;
   // Before any window loads, so its frames know the scheme (CAN-10565).
   registerLiveShareMediaSchemeHandler();
+  // Before any window opens, so every window keeps a child page's focus
+  // across an app switch (CAN-10886).
+  installChildViewFocusRestore(app);
   try {
     await installDesktopAgentSessionRuntime();
   } catch (error) {
@@ -6307,15 +6286,6 @@ void app.whenReady().then(async (): Promise<void> => {
       await import('./e2e-fixtures/lifetime-limit-fixture');
     await seedDelegationLifetimeLimitFixture();
   }
-  if (__CANOPY_E2E__ && process.env.CANOPY_E2E_SEED_STREAM_FIXTURE) {
-    // The fixture seeds main's own chat store, so a flipped build skips it.
-    const seedChatState = getAdmittedChatStateService();
-    if (seedChatState) {
-      const { seedDelegationStreamFixture } =
-        await import('./e2e-fixtures/delegation-stream-fixture');
-      await seedDelegationStreamFixture(seedChatState);
-    }
-  }
   startPipelineTransientRetries(activeDesktopCanopyRuntime, getMainWindow);
   closeCanopyCloudSessionStatusPush = subscribeCanopyCloudSessionStatus(
     (): void => {
@@ -6498,6 +6468,22 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
   });
+  // A Bot's Work panel: its work record and the person's changes.
+  registerBotWorkHandlers({
+    isTrustedSender: isOwnAppWindowSender,
+    isEnabled: () => isBotsExperimentEnabled() && isBotWorkEnabled(),
+    // The panel sits beside the Bot page in the main window, which docks
+    // the Bot's page when it shows elsewhere.
+    showPanel: (request): void => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      focusMainWindow();
+      sendToWebContents(
+        mainWindow.webContents,
+        IPC_CHANNELS.botWorkPanelOpen,
+        request,
+      );
+    },
+  });
   // CAN-10159: a Bot chat's "Waiting for you" rows.
   registerBotApprovalHandlers({
     isTrustedSender: isOwnAppWindowSender,
@@ -6584,6 +6570,13 @@ void app.whenReady().then(async (): Promise<void> => {
     listSchedules: listBotScheduleSources,
     timeZone: computerTimeZone,
     now: () => new Date(),
+  });
+  // A Bot's work record for web Remote Control's read-only Work panel.
+  registerBotWorkBrowserReadHandler({
+    isBrowserBridge: (event) =>
+      remoteBridgeControllerKind(event.sender) === 'browser',
+    isEnabled: () => isBotsExperimentEnabled() && isBotWorkEnabled(),
+    list: (botId) => listBotWorkInDaemon({ botId, status: 'all' }),
   });
   registerBotAvatarGenerationHandlers({
     isTrustedSender: isOwnAppWindowSender,
@@ -6719,6 +6712,8 @@ void app.whenReady().then(async (): Promise<void> => {
     // Before the first re-probe, so its baseline is the stored account and a
     // gateway removed while the app was closed is seen at that refresh.
     disposeModelGatewayStaleKeyCleanup ??= startModelGatewayStaleKeyCleanup();
+    disposeModelGatewayCustodyKeyChangeBroadcasts ??=
+      startModelGatewayCustodyKeyChangeBroadcasts();
     // Preference normalization validates persisted model ids against the model
     // registries above. The org-enforced sync can perform a partial preference
     // write during its immediate startup pass, so it must not start while those
@@ -6971,8 +6966,12 @@ void app.whenReady().then(async (): Promise<void> => {
 if (hasSingleInstanceLock) {
   app.on('before-quit', (event): void => {
     if (appIsQuitting) {
-      if (drainedProcessExitGuard?.handleRepeatedQuit()) return;
-      if (!runtimeCleanupComplete) event.preventDefault();
+      if (runtimeCleanupComplete) return;
+      handleRepeatedQuitEvent(
+        event,
+        drainedProcessExitGuard,
+        hasRegisteredSqliteStores,
+      );
       return;
     }
 
@@ -6998,7 +6997,12 @@ if (hasSingleInstanceLock) {
     // (CAN-9905). A repeated quit while asking waits for that answer.
     if (panelLayoutQuitCheckInFlight) return;
     panelLayoutQuitCheckInFlight = true;
-    void settlePanelLayoutsBeforeLeaving([mainWindow, appAdvisorWindow], 'quit')
+    void settlePanelLayoutsBeforeLeaving(getQuitPanelLayoutFlushTargets, () =>
+      confirmLeavingWithUnsavedPanelLayouts(
+        [mainWindow, appAdvisorWindow],
+        'quit',
+      ),
+    )
       .catch((): void => undefined)
       .then((): Promise<void> => {
         panelLayoutQuitCheckInFlight = false;

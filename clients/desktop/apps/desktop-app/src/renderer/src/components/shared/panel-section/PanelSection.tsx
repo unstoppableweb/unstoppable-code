@@ -13,6 +13,7 @@ import {
   type CollapsedIconColor as SharedCollapsedIconColor,
   Divider,
   HeaderActionButton,
+  HeaderActionIconStyleContext,
   type HeaderActionButtonTone,
   PanelSection as SharedPanelSection,
   PanelSectionHeaderActionSlotContext,
@@ -166,7 +167,12 @@ export function PanelSection({
           className={showBodyWithActionCard ? 'overflow-hidden' : undefined}
           data-testid="action-card-container"
         >
-          <div className="w-full" data-testid="body-only-section-action-card">
+          <div
+            className={
+              showBodyWithActionCard ? 'w-full focus-rings-inset' : 'w-full'
+            }
+            data-testid="body-only-section-action-card"
+          >
             <ActivityActionCardButton
               {...actionButtonProps}
               {...actionOnlyCardProps}
@@ -197,6 +203,18 @@ export function PanelSection({
         <HeaderActionButton {...forwardedActionProps}>
           {actionOnlyLabel}
         </HeaderActionButton>
+      );
+    }
+    // A card owns its actions in the body, even when that body stays mounted
+    // while collapsed. This keeps dialog triggers with their original handlers.
+    if (inActivityCard) {
+      return (
+        <>
+          {!actionOnly && children}
+          <HeaderActionIconStyleContext.Provider value="row">
+            {resolvedHeaderAction}
+          </HeaderActionIconStyleContext.Provider>
+        </>
       );
     }
     // The section's action handlers (create modal, file picker, import

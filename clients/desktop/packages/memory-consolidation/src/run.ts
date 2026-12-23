@@ -37,8 +37,14 @@ import {
   type TopicWritePolicy,
 } from './output';
 import {
+  estimateConsolidationTokens,
+  formatTokenCount,
+  type ConsolidationTokenBudget,
+} from './model-budget';
+import {
   buildCompactionPrompt,
   buildConsolidationPrompt,
+  consolidationPromptBaseTokens,
   CONSOLIDATION_SYSTEM_PROMPT,
   projectLinkHealth,
 } from './prompt';
@@ -81,6 +87,20 @@ export interface MemoryConsolidationResult {
    * the compaction retry; recorded as the run's reason.
    */
   notice?: typeof INDEX_CLIPPED_NOTICE;
+  /**
+   * Pending notes and imports the budgets left for a later pass (CAN-10328).
+   * Set on success only; they stay on disk, untouched.
+   */
+  carriedOver?: { inboxFiles: number; importFiles: number };
+  /** How many notes and imports this run consumed. */
+  consumedFiles?: number;
+  /**
+   * The model call was sent and failed. The provider's reason does not reach
+   * the run, so the host treats it as possibly too long (CAN-10328).
+   */
+  requestFailed?: true;
+  /** The input didn't fit its token budget, so nothing was sent. */
+  budgetRefused?: true;
 }
 
 export type MemoryConsolidationOutcome = 'success' | 'failure';
@@ -160,6 +180,10 @@ type Settle = (outcome: MemoryConsolidationOutcome, reason?: string) => void;
 const NO_STRUCTURED_OUTPUT =
   'Local memory consolidation returned no structured output';
 
+function isAbort(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -221,6 +245,11 @@ async function fitIndexToLimits(
     const scope = await ports.listScopeTopics();
     const prompt = buildCompactionPrompt(output, [...scope.names]);
     const policy = compactionWritePolicy(runPolicy, output, scope);
+    if (!fitsBudget(input, prompt)) {
+      throw new Error(
+        "the compaction request would not fit the selected model's context window, so it was not sent",
+      );
+    }
     const compaction = await callModel(ports, 'compaction', input, prompt);
     const validation = normalizeAndValidateOutput(compaction.output, policy);
     if (validation.output && validation.diagnostics.length === 0) {
@@ -342,6 +371,69 @@ function pruneCandidates(
   );
 }
 
+function windowLabel(budget: ConsolidationTokenBudget): string {
+  const size = `${formatTokenCount(budget.contextWindowTokens)}-token context window`;
+  if (budget.reportedContextWindowTokens !== undefined)
+    return `the ${formatTokenCount(budget.contextWindowTokens)}-token budget set after an earlier request to the selected model failed (its window is ${formatTokenCount(budget.reportedContextWindowTokens)} tokens)`;
+  return budget.contextWindowKnown
+    ? `the selected model's ${size}`
+    : `the ${size} assumed for the selected model`;
+}
+
+const LARGER_WINDOW =
+  'Choose a model with a larger context window for the Memory row in Settings > Models.';
+
+/**
+ * Why this input cannot be sent within its token budget, or null. An index
+ * too large for the window is refused rather than cut: consolidation rewrites
+ * the whole index, so sending part of it would drop the rest. A run with
+ * a problem calls no model and consumes nothing, and the reason is its
+ * visible status, so no run repeats an oversized request (CAN-10328). The
+ * reason is a fragment: the memory panel shows it after "Couldn't
+ * consolidate memories:".
+ */
+export function consolidationBudgetProblem(
+  input: ConsolidationInput,
+): string | null {
+  const budget = input.tokenBudget;
+  if (budget === undefined) return null;
+  const pending =
+    (input.omittedInboxFiles?.fileCount ?? 0) +
+    (input.omittedImportFiles?.fileCount ?? 0);
+  if (consolidationPromptBaseTokens(input) > budget.promptTokens) {
+    // Blame the index only when the window could hold the prompt without it.
+    return consolidationPromptBaseTokens({ ...input, memoryMd: '' }) <=
+      budget.promptTokens
+      ? `the memory index is too large for ${windowLabel(budget)}. To shorten it, open Your memories in Settings > Memory and edit the index. Or choose a model with a larger context window for the Memory row in Settings > Models.`
+      : `${windowLabel(budget)} is too small. ${LARGER_WINDOW}`;
+  }
+  if (
+    estimateConsolidationTokens(buildConsolidationPrompt(input)) >
+    budget.promptTokens
+  ) {
+    return `the input is larger than ${windowLabel(budget)} allows. ${LARGER_WINDOW}`;
+  }
+  if (
+    input.inboxFiles.length === 0 &&
+    input.importFiles.length === 0 &&
+    pending > 0
+  ) {
+    const count =
+      pending === 1
+        ? 'a pending note or import is'
+        : `${pending} pending notes or imports are`;
+    return `${count} too large for ${windowLabel(budget)}. ${LARGER_WINDOW}`;
+  }
+  return null;
+}
+
+function fitsBudget(input: ConsolidationInput, userMessage: string): boolean {
+  return (
+    input.tokenBudget === undefined ||
+    estimateConsolidationTokens(userMessage) <= input.tokenBudget.promptTokens
+  );
+}
+
 /**
  * One consolidation run over input the host collected: asks the model,
  * validates and normalizes its answer, compacts or clips an over-limit index,
@@ -362,7 +454,23 @@ export async function runMemoryConsolidation(
         topicFiles: input.allTopicFiles ?? input.topicFiles,
       }),
   };
-  if (isConsolidationInputClean(input)) {
+  const clean = isConsolidationInputClean(input);
+  const carried =
+    (input.omittedInboxFiles?.fileCount ?? 0) +
+    (input.omittedImportFiles?.fileCount ?? 0);
+  // A clean scope with nothing left over has nothing to send, however large.
+  const budgetProblem =
+    clean && carried === 0 ? null : consolidationBudgetProblem(input);
+  if (budgetProblem !== null) {
+    ports.warn(budgetProblem, 'LOCAL_MEMORY_CONSOLIDATION_OVER_BUDGET');
+    return {
+      status: 'failed',
+      inputHash: input.inputHash,
+      reason: budgetProblem,
+      budgetRefused: true,
+    };
+  }
+  if (clean) {
     warnAboutCleanOmission(input, ports);
     return { status: 'clean', inputHash: input.inputHash };
   }
@@ -391,7 +499,13 @@ export async function runMemoryConsolidation(
   } catch (error) {
     const reason = errorMessage(error);
     ports.warn(reason, 'LOCAL_MEMORY_CONSOLIDATION_FAILED');
-    return { status: 'failed', inputHash: input.inputHash, reason };
+    // An aborted call says nothing about the request's size.
+    return {
+      status: 'failed',
+      inputHash: input.inputHash,
+      reason,
+      ...(isAbort(error) ? {} : { requestFailed: true as const }),
+    };
   }
   let writePolicy: TopicWritePolicy;
   try {
@@ -444,6 +558,8 @@ export async function runMemoryConsolidation(
 
   let metrics: MemoryConsolidationMetrics | undefined;
   let linkHealth: MemoryLinkHealth | undefined;
+  // The notes and imports the applied plan consumed.
+  let consumedFiles = 0;
   try {
     const existingNames = (await ports.listScopeTopics()).names;
     if (partial)
@@ -592,6 +708,9 @@ export async function runMemoryConsolidation(
       appliedRepairs,
       pendingLinks.length,
     );
+    consumedFiles = partial
+      ? 0
+      : input.inboxFiles.length + input.importFiles.length;
     const applied = await ports.apply({
       consolidation: {
         result: partial ? 'partial' : 'success',
@@ -656,5 +775,10 @@ export async function runMemoryConsolidation(
     metrics,
     linkHealth,
     ...(indexClipped ? { notice: INDEX_CLIPPED_NOTICE } : {}),
+    carriedOver: {
+      inboxFiles: input.omittedInboxFiles?.fileCount ?? 0,
+      importFiles: input.omittedImportFiles?.fileCount ?? 0,
+    },
+    consumedFiles,
   };
 }

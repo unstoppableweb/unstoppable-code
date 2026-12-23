@@ -809,6 +809,8 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     ) => void;
     /** Makes the nth settings save (counted from 1) fail. */
     readonly failSave: (call: number) => void;
+    /** How many settings saves were made so far. */
+    readonly saveCount: () => number;
     /** Reads the share record with the real strict reader and its guard. */
     readonly useRealShareReader: () => void;
     /** The dialog's preview: the hash Share would send now. */
@@ -1020,6 +1022,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       failSave: (call: number): void => {
         failingSaves.add(call);
       },
+      saveCount: (): number => saves,
       useRealShareReader: (): void => {
         realShareReader = true;
       },
@@ -4807,6 +4810,126 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(cancelled.share).toBeNull();
       expect(cloud.live.size).toBe(0);
       expect(f.settings().share).toBeNull();
+    });
+
+    describe('CAN-10088, rule R-B′: the share read waits for the fence at most 8 seconds', () => {
+      const UNCONFIRMED = {
+        reason: 'failed',
+        message: 'Couldn’t confirm the earlier share. Try again.',
+      };
+      /** A fence the cloud doesn't answer until `land` is called. */
+      const hangingFence = (
+        f: ShareHarness,
+        cloud: { readonly live: Map<string, SharedBotDetail> },
+        id: string,
+      ): { land: () => void } => {
+        const held = { land: (): void => undefined };
+        f.client.fence.mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              f.writes.push('fence');
+              held.land = (): void => {
+                cloud.live.delete(id);
+                resolve();
+              };
+            }),
+        );
+        return {
+          land: (): void => {
+            held.land();
+          },
+        };
+      };
+      function settledAt(promise: Promise<unknown>): { settled: boolean } {
+        const state = { settled: false };
+        const done = (): void => {
+          state.settled = true;
+        };
+        void promise.then(done, done);
+        return state;
+      }
+
+      it('a fence the cloud doesn’t answer: the read shows the earlier share unconfirmed at 8 seconds with no other cloud call; the fence lands later, and the next read shows the Bot not shared with no second fence or create', async () => {
+        const f = share();
+        const cloud = keyedCloud(f, ['lost']);
+        const id = await lostCreate(f, cloud);
+        const pending = f.settings().share;
+        const fence = hangingFence(f, cloud, id);
+        f.writes.length = 0;
+        f.client.get.mockClear();
+        jest.useFakeTimers();
+        try {
+          const reading = f.handlers.getState(event, { botId: SHARE_BOT });
+          const read = settledAt(reading);
+          await jest.advanceTimersByTimeAsync(7_999);
+          expect(read.settled).toBe(false);
+          await jest.advanceTimersByTimeAsync(1);
+          expect(read.settled).toBe(true);
+          const unknown = await reading;
+          expect(unknown.remote).toEqual({ status: 'unavailable' });
+          expect(unknown.earlierShareFailure).toEqual(UNCONFIRMED);
+          expect(unknown.notice).toBeUndefined();
+          expect(f.writes).toEqual(['fence']);
+          expect(f.client.readState).not.toHaveBeenCalled();
+          expect(f.client.get).not.toHaveBeenCalled();
+          expect(f.settings().share).toEqual(pending);
+          // The fence was never abandoned: it lands and clears the record.
+          fence.land();
+          await jest.advanceTimersByTimeAsync(0);
+          expect(f.settings().share).toBeNull();
+          expect(cloud.live.size).toBe(0);
+          const after = await f.handlers.getState(event, { botId: SHARE_BOT });
+          expect(after.share).toBeNull();
+          expect(after.remote).toEqual({ status: 'none' });
+          expect(after.earlierShareFailure).toBeUndefined();
+          expect(f.writes).toEqual(['fence']);
+          expect(f.client.create).toHaveBeenCalledTimes(1);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('a fence that fails after the read gave up, its result unsaved: no unhandled rejection, the pending create is kept, and the next read fences once more and shows the earlier share cancelled, with no create', async () => {
+        const f = share();
+        const cloud = keyedCloud(f, ['lost']);
+        const id = await lostCreate(f, cloud);
+        const pending = f.settings().share;
+        const fence = hangingFence(f, cloud, id);
+        // The landed fence's record save fails, so its task rejects.
+        f.failSave(f.saveCount() + 1);
+        f.writes.length = 0;
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown): void => {
+          unhandled.push(reason);
+        };
+        process.on('unhandledRejection', onUnhandled);
+        jest.useFakeTimers();
+        try {
+          const reading = f.handlers.getState(event, { botId: SHARE_BOT });
+          await jest.advanceTimersByTimeAsync(8_000);
+          expect((await reading).earlierShareFailure).toEqual(UNCONFIRMED);
+          fence.land();
+          await jest.advanceTimersByTimeAsync(0);
+          jest.useRealTimers();
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+          expect(unhandled).toEqual([]);
+          expect(f.settings().share).toEqual(pending);
+          const cancelled = await f.handlers.getState(event, {
+            botId: SHARE_BOT,
+          });
+          expect(f.writes).toEqual(['fence', 'fence']);
+          expect(cancelled.notice).toBe(CANCELLED);
+          expect(cancelled.share).toBeNull();
+          expect(f.client.create).toHaveBeenCalledTimes(1);
+          expect(cloud.live.size).toBe(0);
+          expect(f.settings().share).toBeNull();
+        } finally {
+          jest.useRealTimers();
+          process.off('unhandledRejection', onUnhandled);
+        }
+      });
     });
 
     it('a create refused at its last check, after its pending create was saved: nothing is sent, and the share read fences it without a create', async () => {
@@ -17036,6 +17159,22 @@ describe('Fix and Fix all rewrite only flagged instruction lines (CAN-10030)', (
     };
   }
 
+  it('returns a reason code if the daemon refuses a previously admitted model', async () => {
+    const { HelperPolicyBlockedError } =
+      await import('@canopy/core-runtime/node/agent/helpers');
+    const fix = route(
+      await loadRoute(),
+      {},
+      {
+        call: () => Promise.reject(new HelperPolicyBlockedError('blocked')),
+      },
+    );
+    await expect(fix.handle([2])).resolves.toEqual({
+      ok: false,
+      reason: 'policy_blocked',
+    });
+  });
+
   it('only lines with a path or email and no secret may be sent', () => {
     expect([...botShareFixableLines(INSTRUCTIONS)]).toEqual([2, 3, 6]);
     // A line with a secret is never sent, even with a path on it too.
@@ -18113,6 +18252,7 @@ describe('A share kind newer than this build asks for an update (CAN-10074)', ()
       sendRemoteControlOpen: (): void => {
         remoteControlOpened = true;
       },
+      sendLiveCollaborationOpen: (): void => undefined,
       sendShareOpen: (_target: unknown, payload: unknown): void => {
         sent.push(payload);
       },
@@ -19863,15 +20003,15 @@ registerDaemonHelperRouteSuite();
 
 /*
  * CAN-9909 H (Ruling 19:45): Bot avatar generation and share fix are in
- * HELPER_DAEMON_KINDS. Main sends each as a portable request on its owner
- * connection; a daemon that cannot run it fails the call typed, with no
- * in-process fallback. On an account proxy, model gateway or AI Credits
- * route, whose loopback env stays in main (QR-4), main runs the same request
- * on its own structured helper host and sends nothing, unless the daemon
- * advertises the brokered run (`worker.agent.helper.run`), which it does only
- * when launched with credential custody. The shipped launch is not.
+ * HELPER_DAEMON_KINDS and run only on core-daemon: on an account proxy, model
+ * gateway or AI Credits route main leases that route to the daemon for one
+ * call, and a daemon that cannot run it fails the call typed, with no
+ * in-process fallback. The Slack helpers, on such a route, run in main on its
+ * own structured helper host and send nothing, unless the daemon advertises
+ * the brokered run (`worker.agent.helper.run`), which it does only when
+ * launched with credential custody. The shipped launch is not.
  */
-describe('Bot helper kinds run on core-daemon, or in main on its own routes until the daemon brokers them (CAN-9909 H)', () => {
+describe('Window Bot helpers run only on core-daemon across billing routes; Slack helpers run in main on its own routes until the daemon brokers them (CAN-9909)', () => {
   const OWNER = '../../canopy-runtime/electron-daemon-owner';
   const MAIN_HELPER_PATHS = [
     '../../helper-runs/helper-runs',
@@ -19900,6 +20040,8 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
     readonly brokered?: boolean;
     /** Main's structured helper host, for a route only main can run. */
     readonly mainRun?: (request: MainRequest) => Promise<unknown>;
+    /** Opening the owner channel refuses with this (CAN-10760). */
+    readonly settlementError?: Error;
   }
 
   interface MainRequest extends Record<string, unknown> {
@@ -19917,6 +20059,7 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
   }
 
   interface Helpers {
+    readonly client: typeof CoreClient;
     readonly job: typeof JobSuggestion;
     readonly avatar: typeof AvatarGeneration;
     readonly shareFix: typeof ShareFix;
@@ -19943,6 +20086,7 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
   }
 
   async function loadHelpers(): Promise<Helpers> {
+    let client: typeof CoreClient | undefined;
     let job: typeof JobSuggestion | undefined;
     let avatar: typeof AvatarGeneration | undefined;
     let shareFix: typeof ShareFix | undefined;
@@ -19957,7 +20101,8 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
           hosts: () => boolean,
         ): Promise<void> => {
           if (hosts()) calls().settled += 1;
-          return Promise.resolve();
+          const refused = calls().options.settlementError;
+          return refused ? Promise.reject(refused) : Promise.resolve();
         },
         getDaemonPipelineOwnerClient: (): Promise<unknown> =>
           Promise.resolve({
@@ -20049,6 +20194,7 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
               },
             ),
         );
+      client = await import('@canopy/core-client');
       job = await import('../job-suggestion');
       avatar = await import('../avatar-generation');
       shareFix = await import('../share-fix');
@@ -20059,7 +20205,8 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
     if (!avatar || !shareFix || !slack || !routing)
       throw new Error('bot helpers did not load');
     if (!job) throw new Error('job helper did not load');
-    return { job, avatar, shareFix, slack, routing };
+    if (!client) throw new Error('client did not load');
+    return { client, job, avatar, shareFix, slack, routing };
   }
 
   async function load(options: LoadOptions): Promise<
@@ -20275,6 +20422,19 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
     }
   });
 
+  it('says an avatar cannot be drawn on a daemon in daemon custody, and sends nothing (CAN-10760)', async () => {
+    const { DaemonSelfCustodyHelperError } =
+      await import('../../canopy-runtime/daemon-agent-custody');
+    const f = await load({
+      settlementError: new DaemonSelfCustodyHelperError(),
+    });
+    await expect(
+      f.avatar.runAvatarHelper('a small tree', new AbortController()),
+    ).resolves.toBe('service_login');
+    expect(f.sent).toEqual([]);
+    expect(f.mainHelperCalls()).toBe(0);
+  });
+
   it('fails typed with no in-process fallback when the daemon cannot run it', async () => {
     const down = await load({
       reply: () =>
@@ -20292,7 +20452,7 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
     expect(down.mainHelperCalls()).toBe(0);
   });
 
-  it('runs the four kinds in main, on its own route, when the account proxy, a model gateway or AI Credits routes the helper model and the daemon has no credential custody', async () => {
+  it('runs the Slack kinds in main, on its own route, when the account proxy, a model gateway or AI Credits routes the helper model and the daemon has no credential custody', async () => {
     // Main's structured helper host answers with the first answer the
     // caller's predicate accepts, as the daemon's candidates are picked.
     const mainRun = (request: MainRequest): Promise<unknown> =>
@@ -20301,8 +20461,6 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
           [
             { score: 'high' },
             { score: 87 },
-            { lines: [{ id: 2, text: 'Read the plan first.' }] },
-            { svg: '<svg viewBox="0 0 1 1"/>' },
             { scores: [{ id: 'a1', score: 90 }] },
           ].find((answer) => request.isResult(answer)) ?? null,
         usage: {},
@@ -20319,25 +20477,14 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
           TERMS,
         ),
       ).resolves.toBe(87);
-      await expect(
-        proxied.shareFix.callShareFixModel(
-          [{ id: 2, text: 'Read /Users/ana/plan.md first.' }],
-          new AbortController(),
-        ),
-      ).resolves.toEqual(new Map([[2, 'Read the plan first.']]));
-      await expect(
-        proxied.avatar.runAvatarHelper('a small tree', new AbortController()),
-      ).resolves.toEqual({ svg: '<svg viewBox="0 0 1 1"/>' });
       const bots = await proxied.routing.scoreSlackBots('review my PR?', BOTS);
       expect(bots && [...bots]).toEqual([['bot-a', 90]]);
       expect(proxied.sent).toEqual([]);
       expect(proxied.settled()).toBe(0);
       expect(proxied.mainHelperCalls()).toBe(0);
-      expect(proxied.disposed()).toBe(4);
+      expect(proxied.disposed()).toBe(2);
       expect(proxied.mainRequests.map(({ kind }) => kind)).toEqual([
         'slack_relevance',
-        'bot_share_fix',
-        'bot_avatar_generation',
         'slack_agent_routing',
       ]);
       expect(proxied.mainRequests[0]).toMatchObject({
@@ -20365,30 +20512,112 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
       failed.slack.scoreSlackRelevance('anything about canopy?', TERMS),
     ).resolves.toBeNull();
     expect(failed.sent).toEqual([]);
-    // A stored policy refusal in main fails typed, as the daemon's does.
+  });
+
+  it.each(['accountProxyRouted', 'modelGatewayRouted', 'aiCreditsRouted'])(
+    'leases %s once per Bot call and never falls back to main',
+    async (flag) => {
+      const routed = { [flag]: true };
+      const f = await load({
+        os: 'win32',
+        routed,
+        reply: (params) =>
+          Promise.resolve({
+            kind: params.kind,
+            candidates: [
+              { svg: '<svg/>' },
+              { lines: [{ id: 2, text: 'Read the plan.' }] },
+            ],
+            usage: {},
+          }),
+      });
+      const lines = [{ id: 2, text: 'Read /Users/ana/plan.md.' }];
+      await expect(
+        f.avatar.runAvatarHelper('tree', new AbortController()),
+      ).resolves.toEqual({ svg: '<svg/>' });
+      await expect(
+        f.shareFix.callShareFixModel(lines, new AbortController()),
+      ).resolves.toEqual(new Map([[2, 'Read the plan.']]));
+      expect(f.sent.map(({ params }) => params.kind)).toEqual([
+        'bot_avatar_generation',
+        'bot_share_fix',
+      ]);
+
+      for (const { name, params } of f.sent) {
+        expect(name).toBe('worker.agent.helper.request');
+        const proxyTicket: unknown = expect.any(String);
+        expect(params.routing).toEqual({ onDeviceOnly: false, proxyTicket });
+
+        for (const key of ['envOverride', 'codexConfig', 'route'])
+          expect(params).not.toHaveProperty(key);
+      }
+      expect(f.sent[0]?.params.routing).not.toEqual(f.sent[1]?.params.routing);
+      expect(f.mainHelperCalls()).toBe(0);
+      expect(f.disposed()).toBe(2);
+      const down = await load({
+        routed,
+        reply: () => Promise.reject(new Error('offline')),
+      });
+      await expect(
+        down.avatar.runAvatarHelper('tree', new AbortController()),
+      ).rejects.toMatchObject({ reason: 'daemon-unreachable' });
+      await expect(
+        down.shareFix.callShareFixModel(lines, new AbortController()),
+      ).rejects.toMatchObject({ reason: 'daemon-unreachable' });
+      expect(down.sent).toHaveLength(2);
+      expect(down.mainHelperCalls()).toBe(0);
+      expect(down.disposed()).toBe(2);
+    },
+  );
+
+  it('projects a policy refusal at daemon dispatch without running in main', async () => {
+    const { client } = await load({});
     const blocked = await load({
       routed: { modelGatewayRouted: true },
-      mainRun: () => {
-        const refusal = new Error('blocked');
-        refusal.name = 'HelperPolicyBlockedError';
-        return Promise.reject(refusal);
-      },
+      reply: () =>
+        Promise.reject(
+          new client.CanopyClientError({
+            kind: 'permission_denied',
+            code: 'worker.agent.helperPolicyBlocked',
+            message: 'blocked',
+            retry: { kind: 'never' },
+          }),
+        ),
     });
     await expect(
       blocked.shareFix.callShareFixModel(
         [{ id: 2, text: 'x' }],
         new AbortController(),
       ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'worker.agent.helperPolicyBlocked',
-      },
-    });
-    expect(blocked.sent).toEqual([]);
+    ).rejects.toMatchObject({ name: 'HelperPolicyBlockedError' });
+    expect(blocked.sent).toHaveLength(1);
+    expect(blocked.mainHelperCalls()).toBe(0);
+    expect(blocked.disposed()).toBe(1);
   });
 
-  it('runs all four brokered kinds on a daemon with credential custody and applies each caller predicate in main', async () => {
+  it('revokes a broker route on cancellation even before the daemon settles', async () => {
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<unknown>();
+    const f = await load({
+      routed: { modelGatewayRouted: true },
+      reply: () => {
+        started.resolve();
+        return pending.promise;
+      },
+    });
+    const controller = new AbortController();
+    const run = f.avatar.runAvatarHelper('tree', controller);
+    await started.promise;
+    expect(f.disposed()).toBe(0);
+    controller.abort();
+    expect(f.disposed()).toBe(1);
+    pending.reject(new Error('cancelled'));
+    await expect(run).rejects.toThrow('cancelled');
+    expect(f.disposed()).toBe(1);
+    expect(f.mainHelperCalls()).toBe(0);
+  });
+
+  it('runs the Slack kinds as the brokered run on a daemon with credential custody, still leases the Bot kinds, and applies each caller predicate in main', async () => {
     const reply = (params: Record<string, unknown>): Promise<unknown> =>
       Promise.resolve({
         kind: params.kind,
@@ -20434,10 +20663,15 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
       ).resolves.toEqual({ svg: '<svg viewBox="0 0 1 1"/>' });
       const bots = await proxied.routing.scoreSlackBots('review my PR?', BOTS);
       expect(bots && [...bots]).toEqual([['bot-a', 90]]);
-      expect(proxied.sent.map(({ name }) => name)).toEqual(
-        Array(4).fill('worker.agent.helper.run'),
-      );
-      expect(proxied.settled()).toBe(0);
+      // Bot kinds keep their one-call lease even when the daemon has custody.
+      expect(proxied.sent.map(({ name }) => name)).toEqual([
+        'worker.agent.helper.run',
+        'worker.agent.helper.request',
+        'worker.agent.helper.request',
+        'worker.agent.helper.run',
+      ]);
+      // Only the two leased Bot calls settle on the owner connection.
+      expect(proxied.settled()).toBe(2);
       expect(proxied.mainHelperCalls()).toBe(0);
       expect(proxied.disposed()).toBe(4);
       expect(proxied.sent.map(({ params }) => params.kind)).toEqual([
@@ -20456,7 +20690,15 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
         localMemoryEnabled: false,
         routing: { onDeviceOnly: false },
       });
-      for (const { params: request } of proxied.sent) {
+      for (const { name, params: request } of proxied.sent) {
+        if (name === 'worker.agent.helper.request') {
+          expect(request).not.toHaveProperty('funding');
+          const proxyTicket: unknown = expect.any(String);
+          expect(request.routing).toEqual({ onDeviceOnly: false, proxyTicket });
+          for (const key of ['envOverride', 'codexConfig', 'route'])
+            expect(request).not.toHaveProperty(key);
+          continue;
+        }
         expect(request.funding).toBe(funding);
         expect(request.helperRunId).toEqual(expect.any(String));
         for (const key of ['cwd', 'envOverride', 'codexConfig', 'route'])
@@ -20483,13 +20725,17 @@ describe('Bot helper kinds run on core-daemon, or in main on its own routes unti
         [{ id: 2, text: 'x' }],
         new AbortController(),
       ),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'permission_denied',
-        code: 'worker.agent.helperPolicyBlocked',
-      },
-    });
-    expect(blocked.sent).toHaveLength(1);
+    ).rejects.toMatchObject({ name: 'HelperPolicyBlockedError' });
+    expect(blocked.sent.map(({ name }) => name)).toEqual([
+      'worker.agent.helper.request',
+    ]);
+    await expect(
+      blocked.slack.scoreSlackRelevance('anything about canopy?', TERMS),
+    ).resolves.toBeNull();
+    expect(blocked.sent.map(({ name }) => name)).toEqual([
+      'worker.agent.helper.request',
+      'worker.agent.helper.run',
+    ]);
     expect(blocked.mainHelperCalls()).toBe(0);
   });
 });
@@ -21341,6 +21587,8 @@ describe('the Gmail trigger poll helper reads one connector tool, locked down (C
         MCP_CONNECTION_NONBLOCKING: 'false',
         // The result never goes back to the model (CAN-10504).
         MAX_MCP_OUTPUT_TOKENS: '400000',
+        // No model request for a session title Canopy never reads (CAN-9909).
+        CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
       });
       expect(sdk.env).not.toHaveProperty('CLAUDE_CODE_PLUGIN_DIRS');
       expect(s.prompts).toEqual(['poll']);

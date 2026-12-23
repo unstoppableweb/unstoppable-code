@@ -32,6 +32,11 @@ import {
   worktreeStorageKey,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import {
+  currentLocalFenceHolder,
+  deferUntilLocalFenceHolderEnds,
+  type LocalFenceHolder,
+} from '../app-advisor/local-fence-holder';
 import { writeFileAtomically, type AdmittedWriterTarget } from './atomic-file';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
@@ -187,7 +192,9 @@ export function pendingWorktreeDataPurges(): Promise<
 
 /**
  * Queues a worktree for the next owner session; once per worktree. Called
- * while its row or captured keys still name its storage.
+ * while its row or captured keys still name its storage. Queued inside a
+ * fence holder, it also sweeps once that holder ends (see
+ * {@link sweepAfterLocalFenceHolderEnds}).
  */
 export function queueWorktreeDataPurge(
   scope: PurgeScope & {
@@ -212,6 +219,7 @@ export function queueWorktreeDataPurge(
     ...(scope.includePanelLayout === true ? { includePanelLayout: true } : {}),
     ...(scope.workspaceDeleted === true ? { workspaceDeleted: true } : {}),
   };
+  sweepAfterLocalFenceHolderEnds();
   return serialized(async () => {
     const pending = await read();
     const existingIndex = pending.findIndex(sameScope(entry));
@@ -394,9 +402,10 @@ async function isTargetAbsentFromStrictPlanExploreRegistry(
  * Whether the worktree is gone, from the registry its workspace keeps: the
  * work entries of a Bot or Work Entry workspace, its complete
  * `core.worktree.list` otherwise. Listed (an aborted delete, or an archive
- * restored under the same ID) is live, and a registry that is missing, empty,
+ * restored under the same ID) is live, and a registry that is missing,
  * incomplete or can't be read proves nothing. Only a complete registry
- * without it is gone.
+ * without it is gone; an empty listing counts only once `worktrees.json`
+ * itself verifies as a complete, empty list.
  */
 async function worktreeGone(
   scope: PendingWorktreeDataPurge,
@@ -766,14 +775,31 @@ async function removeWorktreeData(
 ): Promise<void> {
   const { resolveDetectedPlansFilePath, resolveTrackedPlansFilePath } =
     await import('./resolve-worktree');
+  // Each clear runs whatever the other's outcome. A clear whose file is gone
+  // returns without asking the daemon, so a retry redoes only the failed one.
+  const clearFailures: unknown[] = [];
   if (keeps(resolveTrackedPlansFilePath, scope)) {
-    const { deleteTrackedPlansForWorktree } =
-      await import('./plan-persistence');
-    await deleteTrackedPlansForWorktree(scope.projectId, scope.worktreeId);
+    try {
+      const { deleteTrackedPlansForWorktree } =
+        await import('./plan-persistence');
+      await deleteTrackedPlansForWorktree(scope.projectId, scope.worktreeId);
+    } catch (error) {
+      clearFailures.push(error);
+    }
   }
   if (keeps(resolveDetectedPlansFilePath, scope)) {
-    await deleteDetectedPlansForWorktree(scope.projectId, scope.worktreeId);
+    try {
+      await deleteDetectedPlansForWorktree(scope.projectId, scope.worktreeId);
+    } catch (error) {
+      clearFailures.push(error);
+    }
   }
+  if (clearFailures.length === 1) throw clearFailures[0];
+  if (clearFailures.length > 1)
+    throw new AggregateError(
+      clearFailures,
+      "Couldn't remove this worktree's tracked or detected plans.",
+    );
   const { panelLayoutPersistenceStore } = await import('../panels/persistence');
   await panelLayoutPersistenceStore.cleanupWorktreeLayout(
     scope.projectId,
@@ -884,6 +910,115 @@ export function requestWorktreeDataPurgeSweep(
     });
   sweepQueued = queued;
   return queued;
+}
+
+/** The daemon mutation fence's readiness, as the post-commit sweep reads it. */
+interface MutationFenceReadiness {
+  readonly generation: () => number;
+  readonly onReady: (listener: () => void) => () => void;
+}
+
+interface PostCommitSweepDeps {
+  readonly readiness: MutationFenceReadiness;
+  readonly listPage: ListWorktreePage;
+}
+
+let postCommitSweepDepsForTests: PostCommitSweepDeps | null = null;
+let stopAwaitingFenceReady: (() => void) | null = null;
+const holdersAwaitingSweep = new WeakSet<LocalFenceHolder>();
+
+/** Tests only: the fence readiness and listing the post-commit sweep uses. */
+export function setPostCommitPurgeSweepForTests(
+  deps: PostCommitSweepDeps | null,
+): void {
+  stopAwaitingFenceReady?.();
+  stopAwaitingFenceReady = null;
+  postCommitSweepDepsForTests = deps;
+}
+
+async function postCommitSweepDeps(): Promise<PostCommitSweepDeps> {
+  if (postCommitSweepDepsForTests !== null) return postCommitSweepDepsForTests;
+  // Loaded on use, as the fence loads this queue: neither pulls in the other.
+  const { getDaemonMutationFenceReadyGeneration, onDaemonMutationFenceReady } =
+    await import('../canopy-runtime/daemon-split-lock-fences');
+  return {
+    readiness: {
+      generation: getDaemonMutationFenceReadyGeneration,
+      onReady: onDaemonMutationFenceReady,
+    },
+    listPage: listWorktreePageThroughCore,
+  };
+}
+
+function warnPostCommitSweepFailed(error: unknown): void {
+  // eslint-disable-next-line no-console
+  console.warn('Failed to remove deleted worktree data after its removal.', {
+    error: error instanceof Error ? error.message : String(error),
+  });
+}
+
+/**
+ * Sweeps now once the daemon mutation fence has been ready in this process,
+ * or else on its next readiness, with one wait however many ask meanwhile.
+ * The fence may have closed since it was ready, so a sweep now that leaves
+ * entries queued sweeps once more on the next readiness; a readiness sweep
+ * leaves what it can't clear for the lease sweep. Never rejects.
+ */
+function requestSweepWhenFenceReady(): void {
+  void postCommitSweepDeps()
+    .then(async ({ readiness, listPage }) => {
+      const sweep = (): Promise<void> =>
+        requestWorktreeDataPurgeSweep(listPage).catch(
+          warnPostCommitSweepFailed,
+        );
+      const generation = readiness.generation();
+      if (generation > 0) {
+        await sweep();
+        if ((await pendingWorktreeDataPurges()).length === 0) return;
+        // Readiness came back while that sweep ran: the wait would miss it.
+        if (readiness.generation() !== generation) {
+          await sweep();
+          return;
+        }
+      }
+      awaitFenceReadyThenSweep(readiness, sweep);
+    })
+    .catch(warnPostCommitSweepFailed);
+}
+
+function awaitFenceReadyThenSweep(
+  readiness: MutationFenceReadiness,
+  sweep: () => Promise<void>,
+): void {
+  if (stopAwaitingFenceReady !== null) return;
+  const wait = { active: true, unsubscribe: (): void => undefined };
+  const stop = (): void => {
+    wait.active = false;
+    wait.unsubscribe();
+    if (stopAwaitingFenceReady === stop) stopAwaitingFenceReady = null;
+  };
+  stopAwaitingFenceReady = stop;
+  wait.unsubscribe = readiness.onReady(() => {
+    if (!wait.active) return;
+    stop();
+    void sweep();
+  });
+  // A listener called during `onReady` has already swept.
+  if (!wait.active) wait.unsubscribe();
+}
+
+/**
+ * Inside a fence holder, sweeps once after it ends: after a delete's row
+ * removal commits and its own data hold is released, which both run inside
+ * the holder. Outside one, the caller's own sweep or the next lease's covers
+ * the entry. A holder its owner keeps across requests sweeps only when its
+ * owner releases it.
+ */
+function sweepAfterLocalFenceHolderEnds(): void {
+  const holder = currentLocalFenceHolder();
+  if (holdersAwaitingSweep.has(holder)) return;
+  if (deferUntilLocalFenceHolderEnds(requestSweepWhenFenceReady))
+    holdersAwaitingSweep.add(holder);
 }
 
 const confirmedWorktreeDataHoldCounts = new Map<string, number>();

@@ -1,4 +1,8 @@
-import { TextLink, TranscriptFileLink } from '@canopy/ui-shared/components';
+import {
+  TextLink,
+  Tooltip,
+  TranscriptFileLink,
+} from '@canopy/ui-shared/components';
 import {
   useContext,
   useEffect,
@@ -16,17 +20,25 @@ import {
   openFileInBrowserPanel,
 } from '@/lib/openFileInBrowserPanel';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
+import {
+  ChatMarkdownFileTargetContext,
+  type ChatMarkdownFileTarget,
+} from './chat-markdown-file-target';
 import { CoreCoworkRequestError } from '@canopy/app-state/core-cowork';
 import {
   classifyFileLinkRefusal,
   FileLinkStatus,
   type FileLinkFailure,
 } from '@canopy/ui-app/file-link-status';
-import { webCoreFilePath } from '@/lib/chat-authority';
+import { isWebCoreScope, webCoreFilePath } from '@/lib/chat-authority';
 import { isAmbiguousDeliverable } from '@/lib/files/saved-deliverables';
 import { chatIdOf } from '@/lib/files/web-core-file-source';
 import { scopedFileOperationsFor } from '@/lib/files/workspace-file-source';
+import { isLocalFileActionAvailable } from '@/lib/file-reveal';
+import {
+  supportedAppLink,
+  type ChatLinkDefaultAppResult,
+} from '@canopy/desktop-shared/lib/default-app-links';
 
 /** A link that didn't open, and why (CAN-6665). */
 class LinkNotOpened extends Error {
@@ -66,6 +78,120 @@ async function resolveCloudFileLink(
   };
 }
 
+/**
+ * Whether this window may hand a chat's link to this computer's default
+ * apps (CAN-10318): a local chat in a window showing this computer. A paired
+ * computer's or a cloud task's paths name files somewhere else.
+ */
+function opensInDefaultApp(
+  target: ChatMarkdownFileTarget | null,
+): target is ChatMarkdownFileTarget {
+  return (
+    target !== null &&
+    !isPairedComputerId(target.projectId) &&
+    !isWebCoreScope(target.worktreeId) &&
+    isLocalFileActionAvailable('openChatLinkInDefaultApp')
+  );
+}
+
+/** What a default-app answer says beside the link, or null once it opened. */
+function defaultAppFailure(
+  result: ChatLinkDefaultAppResult,
+): FileLinkFailure | null {
+  switch (result.kind) {
+    case 'available':
+      return { kind: 'outside' };
+    case 'opened':
+      return null;
+    case 'missing':
+    case 'not-allowed':
+    case 'no-handler':
+    case 'failed':
+      return { kind: result.kind };
+  }
+}
+
+/**
+ * Hands a chat link to this computer's default app. Only a person's click
+ * reaches it: a launch outside a user gesture is refused here, and main
+ * checks the link again before anything opens.
+ */
+async function openLinkInDefaultApp(
+  target: ChatMarkdownFileTarget,
+  href: string,
+): Promise<FileLinkFailure | null> {
+  if (!navigator.userActivation.isActive) return { kind: 'failed' };
+  return defaultAppFailure(
+    await window.api.openChatLinkInDefaultApp({
+      href,
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      intent: 'open',
+    }),
+  );
+}
+
+/**
+ * A supported app link such as `obsidian://open?…` (CAN-10318): a link
+ * whose click opens its app, with the target in its tooltip, or says why it
+ * didn't. It never navigates this window.
+ */
+function ChatAppLink({
+  href,
+  target,
+  children,
+}: {
+  readonly href: string;
+  readonly target: ChatMarkdownFileTarget;
+  readonly children: ComponentPropsWithoutRef<'a'>['children'];
+}): JSX.Element {
+  const [failure, setFailure] = useState<FileLinkFailure | null>(null);
+  const [opening, setOpening] = useState(false);
+  return (
+    <FileLinkStatus failure={failure}>
+      <Tooltip
+        label={href}
+        delay="long"
+        inline
+        contentClassName="max-w-96 break-all"
+        replayBlock
+      >
+        <TextLink
+          href={href}
+          variant="inline"
+          data-testid="chat-app-link"
+          aria-busy={opening || undefined}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (opening) return;
+            setOpening(true);
+            setFailure(null);
+            // An app link that didn't open says so as a link, not a file.
+            const asLink = (failure: FileLinkFailure | null): void =>
+              setFailure(
+                failure === null || failure.kind === 'no-handler'
+                  ? failure
+                  : { kind: 'link-failed' },
+              );
+            void openLinkInDefaultApp(target, href)
+              .then(asLink, () => asLink({ kind: 'failed' }))
+              .finally(() => setOpening(false));
+          }}
+          onAuxClick={(event) => event.preventDefault()}
+        >
+          {children}
+        </TextLink>
+      </Tooltip>
+    </FileLinkStatus>
+  );
+}
+
+/** A local path or `file:` URL that names a file anywhere on this computer. */
+function isAbsoluteLocalHref(href: string): boolean {
+  return /^(?:\/(?!\/)|[a-zA-Z]:[\\/]|file:)/i.test(href);
+}
+
 interface ChatMarkdownLinkProps extends ComponentPropsWithoutRef<'a'> {
   originChatTabId?: string;
   onWebLinkClick?: ComponentPropsWithoutRef<'a'>['onClick'];
@@ -80,13 +206,20 @@ export function ChatMarkdownLink({
   const target = useContext(ChatMarkdownFileTargetContext);
   const [error, setError] = useState<FileLinkFailure | null>(null);
   const [opening, setOpening] = useState(false);
+  const [openingDefaultApp, setOpeningDefaultApp] = useState(false);
   const openRequestRef = useRef(0);
+  const targetSettledRef = useRef(false);
   useEffect(() => {
+    // A new target supersedes an open still in flight. Mounting and
+    // unmounting do not: a transcript can remount its links around a click,
+    // and that click must still open its file, even if its chat is left
+    // meanwhile. Each mounted link has its own counter; a newer click in the
+    // same chat supersedes this one through beginTranscriptOpen.
+    if (targetSettledRef.current) openRequestRef.current += 1;
+    targetSettledRef.current = true;
     setOpening(false);
+    setOpeningDefaultApp(false);
     setError(null);
-    return (): void => {
-      openRequestRef.current += 1;
-    };
   }, [href, target?.projectId, target?.worktreeId, originChatTabId]);
   if (typeof href !== 'string') return <span>{children}</span>;
   if (/^(https?:|mailto:)/i.test(href))
@@ -101,7 +234,22 @@ export function ChatMarkdownLink({
         {children}
       </TextLink>
     );
+  const appLink = supportedAppLink(href);
+  if (appLink !== null)
+    return opensInDefaultApp(target) ? (
+      // Keyed by link and chat, so a reason never outlives its link.
+      <ChatAppLink
+        key={`${target.projectId}/${target.worktreeId}/${appLink}`}
+        href={appLink}
+        target={target}
+      >
+        {children}
+      </ChatAppLink>
+    ) : (
+      <span>{children}</span>
+    );
   const { href: fileHref, location } = parseFileLinkLineSuffix(href);
+  const isFileUrl = /^file:/i.test(fileHref);
   const isDrivePath = /^[a-zA-Z]:[\\/]/.test(fileHref);
   const slashlessLineLink =
     location !== null &&
@@ -119,6 +267,7 @@ export function ChatMarkdownLink({
     href.split('').some((character) => character.charCodeAt(0) < 32) ||
     (!isDrivePath &&
       !slashlessLineLink &&
+      !(isFileUrl && opensInDefaultApp(target)) &&
       /^[a-zA-Z][a-zA-Z\d+.-]*:/.test(href))
   )
     return <span>{children}</span>;
@@ -179,6 +328,23 @@ export function ChatMarkdownLink({
           .filter((value) => value !== null)
           .map((value) => [value.absolutePath, value]),
       );
+      if (
+        unique.size === 0 &&
+        isAbsoluteLocalHref(fileHref) &&
+        opensInDefaultApp(target)
+      ) {
+        // Not in the chat's folder, so the viewer can't show it. Say whether
+        // it could open in its default app; nothing launches until the
+        // person asks with Open in default app (CAN-10318).
+        const checked = await window.api.openChatLinkInDefaultApp({
+          href: fileHref,
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          intent: 'check',
+        });
+        if (isCurrent()) setError(defaultAppFailure(checked));
+        return;
+      }
       if (unique.size !== 1)
         throw new Error('File target is unavailable or ambiguous');
       const resolved = Array.from(unique.values())[0];
@@ -218,8 +384,33 @@ export function ChatMarkdownLink({
       if (isMountedRequest()) setOpening(false);
     }
   };
+  const openInDefaultApp = (): void => {
+    const requestRevision = openRequestRef.current;
+    setOpeningDefaultApp(true);
+    void openLinkInDefaultApp(target, fileHref)
+      .then(
+        (failure) => failure,
+        (): FileLinkFailure => ({ kind: 'failed' }),
+      )
+      .then((failure) => {
+        // A newer click on the link owns the message; the button is free
+        // again either way.
+        setOpeningDefaultApp(false);
+        if (requestRevision === openRequestRef.current) setError(failure);
+      });
+  };
   return (
-    <FileLinkStatus failure={error}>
+    <FileLinkStatus
+      failure={error}
+      {...(opensInDefaultApp(target)
+        ? {
+            defaultApp: {
+              onOpen: openInDefaultApp,
+              opening: openingDefaultApp,
+            },
+          }
+        : {})}
+    >
       <TranscriptFileLink
         href={href}
         location={location}

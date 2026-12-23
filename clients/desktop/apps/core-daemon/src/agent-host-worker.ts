@@ -29,6 +29,7 @@ import {
 import {
   DAEMON_AGENT_HOST_PROTOCOL,
   canServeLegacyDaemonTurn,
+  fixedSteerRefusalReason,
   isPluginFreeClaudeTurn,
   isDaemonAgentHostReply,
   parseDaemonAgentHostServingMessage,
@@ -54,6 +55,7 @@ import {
 import {
   agentRunLaunchUnavailableError,
   claudeWorkerAccountProxyRoute,
+  controlRevisionStaleError,
   NO_TURN_LAUNCH_REFERENCES,
   resolveSubagentLaunchReferences,
   resolveTurnLaunchReferences,
@@ -73,6 +75,7 @@ import {
 } from '@canopy/core-runtime/storage';
 import type { ExecutionHostProcess } from '@canopy/core-platform/execution-host';
 import {
+  WORKER_AGENT_APPROVAL_MODES,
   WORKER_AGENT_SUBAGENT_FAILED_CODE,
   WORKER_AGENT_TURN_FAILED_CODE,
   type WorkerAgentSubagentRunParams,
@@ -88,8 +91,13 @@ import {
   type WorkerAgentTurnSteerResult,
 } from '@canopy/protocol/canopy-core';
 import { chatInputDeliveryFailure } from '@canopy/protocol/remote-control/shell/input-delivery';
+import {
+  DaemonAgentSessionRegistry,
+  type DaemonAgentSessions,
+} from './agent-session-registry';
 import { createDaemonPreferenceModelFacts } from './preference-model-facts';
 import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated';
+import type { DaemonDelegationParents } from './daemon-parent-delegation';
 
 // Only bundled native IDs and their aliases qualify. Dynamic gateway-only
 // IDs need not contain an organization suffix. The session still has to
@@ -146,6 +154,41 @@ export const DAEMON_AGENT_QUESTION_ANSWERS_MESSAGE =
 const CONTROL_UNANSWERED =
   'The agent host did not answer; the control may have been applied.';
 const KEYED = { kind: 'same_idempotency_key' } as const;
+
+type WorkerAgentApprovalMode = (typeof WORKER_AGENT_APPROVAL_MODES)[number];
+
+/** Approval modes by authority, least first. */
+function approvalModeRank(mode: WorkerAgentApprovalMode): number {
+  return WORKER_AGENT_APPROVAL_MODES.indexOf(mode);
+}
+
+/** The loosest mode the provider may be in now, never the stricter guess. */
+function loosestApprovalMode(turn: RunningTurn): WorkerAgentApprovalMode {
+  let loosest = turn.confirmedMode;
+  for (const mode of turn.unconfirmedModes.keys())
+    if (approvalModeRank(mode) > approvalModeRank(loosest)) loosest = mode;
+  return loosest;
+}
+
+/**
+ * The provider took this change, so it and every earlier one is settled. An
+ * answer that arrives after a later change's can only loosen the mode.
+ */
+function confirmApprovalMode(
+  turn: RunningTurn,
+  mode: WorkerAgentApprovalMode,
+  change: number,
+): void {
+  if (
+    change < turn.confirmedChange &&
+    approvalModeRank(mode) <= approvalModeRank(turn.confirmedMode)
+  )
+    return;
+  turn.confirmedMode = mode;
+  turn.confirmedChange = Math.max(turn.confirmedChange, change);
+  for (const [sent, latest] of turn.unconfirmedModes)
+    if (latest <= change) turn.unconfirmedModes.delete(sent);
+}
 
 /** A running turn's result when its serving host ends first. */
 export const DAEMON_AGENT_HOST_LOST_MESSAGE =
@@ -250,6 +293,11 @@ export interface DaemonAgentWorkerOptions {
    * never reaches it. The slice that admits owner requests opens it.
    */
   readonly owner?: DaemonAgentOwnerPort;
+  /**
+   * CAN-9909 B5a: the daemon's delegation parents for Codex parent turns.
+   * Absent, a parent's tool requests are answered with no tools.
+   */
+  readonly delegationParents?: DaemonDelegationParents;
 }
 
 /**
@@ -296,6 +344,7 @@ export interface DaemonAgentOwnerPort {
  * agent host it launches on the first turn and stops once idle.
  */
 export interface DaemonAgentWorker extends RuntimeService {
+  readonly sessions: DaemonAgentSessions;
   /** Turn runs, and the controls of the running ones (CAN-9909 S2). */
   readonly turns: TurnExecutionWorker & TurnControlWorker;
   /**
@@ -308,6 +357,11 @@ export interface DaemonAgentWorker extends RuntimeService {
     signal: AbortSignal,
     sink: TurnEventSink,
   ): Promise<DaemonAgentTurnBinding>;
+  /**
+   * The approval mode an accepted, running turn has now: the loosest it may
+   * be in while a change is unconfirmed.
+   */
+  approvalMode(turnRunId: string): WorkerAgentApprovalMode | undefined;
   /** Subagent runs on the same serving host (CAN-9909). */
   readonly subagents: SubagentExecutionWorker;
   /** Structured helper runs on the same serving host (CAN-9909 B2). */
@@ -451,6 +505,21 @@ function reapOnce(
 }
 
 interface RunningTurn {
+  readonly turnId: string;
+  approvalRevision: number;
+  /** The mode last admitted at `approvalRevision`; it orders changes only. */
+  approvalMode: WorkerAgentApprovalMode;
+  /** The mode the provider last confirmed; at first, the launch's. */
+  confirmedMode: WorkerAgentApprovalMode;
+  /** The number of the latest change it confirmed. */
+  confirmedChange: number;
+  /**
+   * Each mode sent since that confirmation, with its latest change number. A
+   * refused or unanswered change stays here: it may still have applied.
+   */
+  readonly unconfirmedModes: Map<WorkerAgentApprovalMode, number>;
+  approvalChanges: number;
+
   /** The host the turn was posted to; only its replies and exit settle it. */
   readonly host: ExecutionHostProcess;
   readonly sink: TurnEventSink;
@@ -461,6 +530,7 @@ interface RunningTurn {
   /** The R4 binding: no event but a terminal before the permission. */
   phase: 'posted' | 'ready' | 'consumed' | 'revoked';
   revoked: boolean;
+  readonly parentTools: AbortController;
   accepted: boolean;
   readonly onReady: () => void;
   /** Settles a spent permission once; set while it is pending. */
@@ -469,6 +539,8 @@ interface RunningTurn {
   revokeTimer?: ReturnType<typeof setTimeout>;
   /** The sink's queue: envelopes reach it in order. */
   delivered: Promise<void>;
+  /** CAN-9909 B5a: the run's params, the parent identity its tools take. */
+  readonly params?: WorkerAgentTurnRunParams;
 }
 
 /** A host's answer to one turn control or steer (CAN-9909 S1). */
@@ -522,7 +594,7 @@ function lostSubagentResult(
 class ServingAgentHost {
   private host: ExecutionHostProcess | null = null;
   private ready: Promise<ExecutionHostProcess> | null = null;
-  private readonly running = new Map<string, RunningTurn>();
+  readonly running = new DaemonAgentSessionRegistry<RunningTurn>();
   /** Attempt generations whose permission this worker spent (AQ-5b1). */
   private readonly granted = new Set<string>();
   /** Running subagents (CAN-9909), each settled by its one result reply. */
@@ -654,9 +726,8 @@ class ServingAgentHost {
   }
 
   /**
-   * One control for a running turn (CAN-9909 S2): `answerWait` and `withdraw` are
-   * served; it reaches the host the turn runs on and answers with the
-   * host's result. A run this worker does not hold running, or whose host
+   * One control for a running turn. Stop and interrupt request cancellation
+   * on that run's host. The other controls wait for the host's result. A run this worker does not hold running, or whose host
    * ends first, answers `runNotFound`; a silent host times out unavailable.
    * A call aborted before it is sent never reaches the host; once sent it is
    * marked dispatched, so a later abort is an unknown outcome (S2b-ii).
@@ -670,10 +741,60 @@ class ServingAgentHost {
     // Never sent, so nothing was applied.
     if (signal?.aborted) return Promise.reject(canopyCancelledError());
     const turn = this.running.get(turnRunId);
-    if (!turn || turn.terminal || turn.phase !== 'consumed')
+    if (!turn || turn.terminal || turn.revoked || turn.phase !== 'consumed')
       return Promise.reject(turnRunNotFoundError());
-    if (control.kind !== 'answerWait' && control.kind !== 'withdraw')
-      return Promise.reject(steeringUnavailableError());
+    if (control.kind === 'stop' || control.kind === 'interrupt') {
+      // Fences captured in another worker cannot be redeemed here.
+      if (
+        control.kind === 'stop' &&
+        (control.userMessageId !== turn.turnId || control.fence !== undefined)
+      )
+        return Promise.resolve({ kind: 'stop', outcome: 'turn_not_active' });
+      turn.revoked = true;
+      this.retireParent(turn, turnRunId);
+      if (
+        !this.post(turn.host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.cancel',
+          turnRunId,
+        })
+      ) {
+        turn.resolve(lostResult(turn, turnRunId));
+        return Promise.reject(
+          canopyUnavailableError(CONTROL_UNANSWERED, KEYED),
+        );
+      }
+      markDispatched?.();
+      return Promise.resolve(
+        control.kind === 'interrupt'
+          ? { kind: 'interrupt' }
+          : { kind: 'stop', outcome: 'stop_requested' },
+      );
+    }
+    if (control.kind === 'approvalMode') {
+      if (!turn.accepted) return Promise.reject(steeringUnavailableError());
+      // Two changes can read the same revision when a downgrade syncs before
+      // its commit and an escalation syncs after its own. At an equal
+      // revision only a stricter mode lands, so a later downgrade is never
+      // overtaken by an earlier escalation.
+      if (
+        control.authorityRevision < turn.approvalRevision ||
+        (control.authorityRevision === turn.approvalRevision &&
+          approvalModeRank(control.mode) > approvalModeRank(turn.approvalMode))
+      )
+        return Promise.reject(controlRevisionStaleError());
+      // A downgrade can interrupt the provider before the chat revision
+      // advances. Withdraw this launch's tools and native child authority
+      // before posting it, even if the host never answers.
+      if (approvalModeRank(control.mode) < approvalModeRank(turn.approvalMode))
+        this.retireParent(turn, turnRunId);
+      // An unanswered change may have applied. Never admit an older revision.
+      turn.approvalRevision = control.authorityRevision;
+      turn.approvalMode = control.mode;
+      turn.approvalChanges += 1;
+      turn.unconfirmedModes.set(control.mode, turn.approvalChanges);
+    }
+    const change = turn.approvalChanges;
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {
       const entry = {
@@ -706,8 +827,17 @@ class ServingAgentHost {
             });
           } else if (!reply)
             reject(canopyUnavailableError(CONTROL_UNANSWERED, KEYED));
-          else if ('result' in reply) resolve(reply.result);
-          else if (reply.error === 'invalid_answers')
+          else if (
+            control.kind === 'approvalMode' &&
+            answer?.kind === 'approvalMode' &&
+            answer.mode !== control.mode
+          )
+            reject(steeringUnavailableError());
+          else if ('result' in reply) {
+            if (control.kind === 'approvalMode')
+              confirmApprovalMode(turn, control.mode, change);
+            resolve(reply.result);
+          } else if (reply.error === 'invalid_answers')
             reject(
               canopyInvalidArgumentError(DAEMON_AGENT_QUESTION_ANSWERS_MESSAGE),
             );
@@ -749,7 +879,7 @@ class ServingAgentHost {
   ): Promise<WorkerAgentTurnSteerResult> {
     const { turnRunId, ...steer } = params;
     const turn = this.running.get(turnRunId);
-    if (!turn || turn.terminal || turn.phase !== 'consumed')
+    if (!turn || turn.terminal || turn.revoked || turn.phase !== 'consumed')
       return Promise.reject(turnRunNotFoundError());
     const unknown = (
       code: 'steer-timeout' | 'host-restart' | 'transport-error',
@@ -764,7 +894,10 @@ class ServingAgentHost {
       r.attemptId === steer.attemptId &&
       (r.kind === 'accepted' ||
         (r.kind === 'rejected'
-          ? !!r.refusal && !r.failure && r.reason === r.refusal.summary
+          ? !!r.refusal &&
+            !r.failure &&
+            r.reason ===
+              fixedSteerRefusalReason(r.refusal, r.reason, r.fallback)
           : r.kind === 'unknown' &&
             !!r.failure &&
             !r.refusal &&
@@ -870,6 +1003,7 @@ class ServingAgentHost {
     const consumed = turn.phase === 'consumed';
     if (this.running.get(turnRunId) === turn && !turn.revoked) {
       turn.revoked = true;
+      this.retireParent(turn, turnRunId);
       if (!consumed) {
         turn.phase = 'revoked';
         turn.revokeTimer = setTimeout(
@@ -918,6 +1052,7 @@ class ServingAgentHost {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         turn.settleConsume?.('outcome_unknown');
+        this.retireParent(turn, params.turnRunId);
         this.post(turn.host, {
           protocol: DAEMON_AGENT_HOST_PROTOCOL,
           kind: 'turn.cancel',
@@ -961,7 +1096,7 @@ class ServingAgentHost {
     if (!this.servable(params)) throw agentRunLaunchUnavailableError();
     if (this.closed || !(await this.cleanup.wait()))
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
-    if (!this.servable(params) || this.running.has(params.turnRunId))
+    if (!this.servable(params) || !this.running.available(params))
       throw agentRunLaunchUnavailableError();
     this.cancelIdle();
     const host = await this.servingHost();
@@ -971,7 +1106,7 @@ class ServingAgentHost {
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
     // A run with the same id may have registered while this one awaited the
     // host; check again now that registration below is synchronous.
-    if (!this.servable(params) || this.running.has(params.turnRunId)) {
+    if (!this.servable(params) || !this.running.available(params)) {
       this.scheduleIdle();
       throw agentRunLaunchUnavailableError();
     }
@@ -1009,11 +1144,19 @@ class ServingAgentHost {
       resolve = settle;
     });
     const turn: RunningTurn = {
+      turnId: params.turnId,
+      approvalRevision: resolution.launch.approval.policyRevision,
+      approvalMode: resolution.launch.approval.mode,
+      confirmedMode: resolution.launch.approval.mode,
+      confirmedChange: 0,
+      unconfirmedModes: new Map(),
+      approvalChanges: 0,
       ...(effects && { effects }),
       host,
       sink,
       phase: 'posted',
       revoked: false,
+      parentTools: new AbortController(),
       accepted: false,
       // Set before the post, so a synchronous ready is never missed. A
       // ready run still waits a bounded time for its permission.
@@ -1030,20 +1173,24 @@ class ServingAgentHost {
         // A spent permission the run never confirmed stays unknown.
         turn.settleConsume?.('outcome_unknown');
         signal.removeEventListener('abort', onAbort);
-        this.running.delete(params.turnRunId);
+        this.running.release(params.turnRunId, turn);
         effects?.release();
         // The result waits for every envelope to reach the sink.
         void turn.delivered.then(
           () => resolve(result),
           () => resolve(result),
         );
+        // CAN-9909 B5a: the run's delegation tools retire with it.
+        this.retireParent(turn, params.turnRunId);
         this.scheduleIdle();
       },
       next: 0,
       terminal: false,
       delivered: Promise.resolve(),
+      params,
     };
     const onAbort = (): void => {
+      this.retireParent(turn, params.turnRunId);
       const cancel: DaemonAgentHostTurnCancelRequest = {
         protocol: DAEMON_AGENT_HOST_PROTOCOL,
         kind: 'turn.cancel',
@@ -1068,7 +1215,7 @@ class ServingAgentHost {
       this.options.bindTimeoutMs ?? DAEMON_AGENT_HOST_SERVE_TIMEOUT_MS;
     let readyTimer = setTimeout(expire, bindTimeoutMs);
     readyTimer.unref?.();
-    this.running.set(params.turnRunId, turn);
+    this.running.admit(params, turn);
     signal.addEventListener('abort', onAbort, { once: true });
     const request: DaemonAgentHostTurnRunRequest = {
       protocol: DAEMON_AGENT_HOST_PROTOCOL,
@@ -1088,7 +1235,7 @@ class ServingAgentHost {
    * the shared resolver as a turn is: the worker root, the core's admitted
    * approval for this subagent run at its revision, and every billing route.
    * Anything unresolved is refused before a host launches. A reference port
-   * with no subagent admission lookup (every build today) refuses every run.
+   * with no subagent admission lookup refuses every run.
    */
   async runSubagent(
     params: WorkerAgentSubagentRunParams,
@@ -1108,8 +1255,15 @@ class ServingAgentHost {
     const host = await this.servingHost();
     if (this.closed || host !== this.host)
       throw canopyCapabilityUnavailableError('The agent host is unavailable.');
-    // As for turns: a same-id run may have registered across the await.
-    if (this.subagents.has(subagentRunId)) {
+    // The parent and its approval must still be live when the host is ready.
+    if (
+      this.subagents.has(subagentRunId) ||
+      (!signal.aborted &&
+        !resolveSubagentLaunchReferences(
+          params,
+          this.options.references ?? NO_TURN_LAUNCH_REFERENCES,
+        ).ok)
+    ) {
       this.scheduleIdle();
       throw agentRunLaunchUnavailableError();
     }
@@ -1456,7 +1610,7 @@ class ServingAgentHost {
             canopyCapabilityUnavailableError('The agent host did not start.'),
           );
         // Only runs posted to this host are lost.
-        for (const [turnRunId, turn] of [...this.running]) {
+        for (const [turnRunId, turn] of [...this.running.entries()]) {
           if (turn.host !== host) continue;
           turn.terminal = true;
           const terminalEvent: WorkerAgentTurnEvent = {
@@ -1515,6 +1669,13 @@ class ServingAgentHost {
       entry.settle(reply.result);
       return true;
     }
+    // CAN-9909 B5a: a parent's tool requests, before any requestId answer.
+    if (
+      reply.kind === 'turn.tools.open' ||
+      reply.kind === 'turn.tool.call' ||
+      reply.kind === 'turn.tool.ack'
+    )
+      return this.parentTool(host, reply);
     // A control's or a steer's answer (CAN-9909 S2, S1).
     if ('requestId' in reply) {
       const entry = this.controls.get(reply.requestId);
@@ -1566,9 +1727,103 @@ class ServingAgentHost {
     }
     if (event.kind === 'terminal') {
       turn.terminal = true;
+      this.retireParent(turn, reply.turnRunId);
       if (!turn.accepted) turn.settleConsume?.('not_accepted');
     }
     turn.delivered = turn.delivered.then(() => turn.sink(event));
+    return true;
+  }
+
+  private retireParent(turn: RunningTurn, turnRunId: string): void {
+    if (turn.parentTools.signal.aborted) return;
+    turn.parentTools.abort();
+    this.options.delegationParents?.close(turnRunId);
+  }
+
+  /**
+   * CAN-9909 B5a: answers a parent's tool request for a run this daemon
+   * posted to this host, consumed and not ended; false (refused) for any
+   * other. The parent's identity is the run's own params, never the post.
+   */
+  private parentTool(
+    host: ExecutionHostProcess,
+    reply: Extract<
+      NonNullable<ReturnType<typeof parseDaemonAgentHostServingReply>>,
+      { kind: 'turn.tools.open' | 'turn.tool.call' | 'turn.tool.ack' }
+    >,
+  ): boolean {
+    const { turnRunId } = reply;
+    const turn = this.running.get(turnRunId);
+    const params = turn?.params;
+    if (
+      !turn ||
+      turn.host !== host ||
+      turn.terminal ||
+      turn.phase !== 'consumed' ||
+      params?.turnRunId !== turnRunId
+    )
+      return false;
+    // A request already in transit at Stop gets a normal unavailable
+    // response. It must neither reopen the parent nor fail the stopping run.
+    const { signal } = turn.parentTools;
+    const parents =
+      turn.revoked || signal.aborted
+        ? undefined
+        : this.options.delegationParents;
+    if (reply.kind === 'turn.tool.ack') {
+      parents?.ack(turnRunId, reply.call);
+      return true;
+    }
+    const { requestId } = reply;
+    const live = (): boolean =>
+      this.running.get(turnRunId) === turn &&
+      !turn.terminal &&
+      !turn.revoked &&
+      !signal.aborted;
+    if (reply.kind === 'turn.tools.open') {
+      const opened = parents
+        ? parents.open(params)
+        : Promise.resolve({ tools: null, guidance: null });
+      void opened.then((opening) => {
+        // A run that ended meanwhile keeps no parent.
+        if (!live()) parents?.close(turnRunId);
+        this.post(host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.tools',
+          turnRunId,
+          requestId,
+          ...(live() ? opening : { tools: null, guidance: null }),
+        });
+      });
+      return true;
+    }
+    const called = parents
+      ? parents.call(turnRunId, reply.call, signal)
+      : Promise.resolve({
+          contentItems: [
+            {
+              type: 'inputText' as const,
+              text: 'The owning parent turn is unavailable.',
+            },
+          ],
+          success: false,
+        });
+    void called
+      .catch(() => ({
+        contentItems: [
+          { type: 'inputText' as const, text: 'The tool call failed.' },
+        ],
+        success: false,
+      }))
+      .then((response) =>
+        this.post(host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.tool.result',
+          turnRunId,
+          requestId,
+          response,
+        }),
+      );
     return true;
   }
 
@@ -1646,14 +1901,24 @@ export function createDaemonAgentWorker(
     },
   });
   return {
+    sessions: serving.running,
     turns: {
       run: (params, signal, sink) => serving.run(params, signal, sink),
       control: (params, signal, markDispatched) =>
         serving.control(params, signal, markDispatched),
-      steer: (params) => serving.steer(params),
+      steer: (params, signal) =>
+        signal.aborted
+          ? Promise.reject(canopyCancelledError())
+          : serving.steer(params),
     },
     bindTurn: (params, attempt, signal, sink) =>
       serving.bind(params, attempt, signal, sink),
+    approvalMode: (turnRunId) => {
+      const turn = serving.running.get(turnRunId);
+      return turn?.accepted && !turn.revoked && !turn.terminal
+        ? loosestApprovalMode(turn)
+        : undefined;
+    },
     subagents: {
       run: (params, signal) => serving.runSubagent(params, signal),
     },

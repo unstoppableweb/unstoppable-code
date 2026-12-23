@@ -1097,6 +1097,7 @@ export const WORKER_PIPELINE_HOST_FAILURE_REASONS = [
   'setup_timed_out',
   'turn_failed',
   'reply_timed_out',
+  'no_credits',
 ] as const;
 
 /** Outputs that are host paths; the worker derives them on its own host. */
@@ -1416,6 +1417,18 @@ export const WorkerPipelineHostResultSchema = z.discriminatedUnion('status', [
     chatSend: WorkerPipelineChatSendRecordSchema.optional(),
     /** Files the worker writes on its own host, such as a failed setup's log. */
     files: hostFiles.optional(),
+    /**
+     * CAN-5727: on a `no_credits` reply wait, the wallet the watched chat
+     * bills (`personal` / `org:<id>`); on a send its billing preflight
+     * refused, the wallet that preflight read. Kept out of the step's outputs.
+     */
+    creditsRefusal: z
+      .strictObject({
+        billingOwner: z.string().max(80),
+        /** The provider whose own sign-in also runs the refused model. */
+        signInProvider: z.enum(['claude', 'codex', 'either']).optional(),
+      })
+      .optional(),
   }),
   z.strictObject({
     status: z.literal('owner'),
@@ -1885,7 +1898,11 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       // 31: `owner.chat.modelChange.{prepare,apply}` in `core:chat-model-change` (CAN-9908).
       // 32: catalog owner revision 3 can supply the settings picker discovery facts (CAN-9910).
       // 33: owner.multiRepo.setup and memberStep in core:multi-repo (CAN-9912).
-      version: 33,
+      // 34: reviewed archive effects under core:worktree-recovery (CAN-9912).
+      // 35: `owner.operation.cancel` in `core:operation-ledger` (CAN-9907).
+      // 36: `owner.bots.{toolFacts,approvalsChanged}` in `core:bots` (CAN-9905).
+      // 37: `owner.chat.close.{prepare,revokeSecrets,teardown,handback}` in `core:chat-close` (CAN-9908).
+      version: 37,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],
