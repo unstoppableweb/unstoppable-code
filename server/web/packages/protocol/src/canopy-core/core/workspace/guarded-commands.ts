@@ -763,6 +763,8 @@ export const CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS =
     }),
     'core.workspace.plugins.update': defineCanopyInstruction({
       ...guarded,
+      // An update aborted after it was sent may still commit.
+      abandonedRetry: 'same_idempotency_key',
       domain: 'workspace',
       requiredGrants: ['core.workspace.write'],
       params: CoreWorkspacePluginsUpdateParamsSchema,

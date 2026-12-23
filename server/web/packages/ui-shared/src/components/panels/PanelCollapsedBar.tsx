@@ -170,7 +170,6 @@ export function PanelCollapsedBar({
       callbacks={callbacks}
       labels={chrome}
       canPopOut={canPopOut}
-      collapse={null}
       expand={isVertical ? null : { edge }}
       floating
     />

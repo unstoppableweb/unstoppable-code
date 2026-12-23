@@ -1,5 +1,13 @@
 'use client';
 
+import { WorktreeActivityProvider } from '@canopy/ui-app';
+import { ActivityActionRow } from '@canopy/ui-shared/components';
+import { LaunchIcon } from '@canopy/ui-shared/icons';
+import {
+  StopIcon,
+  FilesIcon,
+  TerminalIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 import { RemoteControlMobileTopBar } from './remote-control-mobile-top-bar';
 import { WebSlackConnectionSlotProvider } from './web-slack-connection-slot';
 
@@ -361,6 +369,7 @@ import { remoteControlFilePanelInstance } from './panels/remote-control-panel-re
 import {
   closeRemoteControlFilePanel,
   openRemoteControlFilePanel,
+  openWorkspacePanel,
   retargetRemoteControlFilePanel,
 } from './panels/file-panel-open';
 import { revealCloudTerminalPanel } from './panels/terminal-panel-activation';
@@ -6797,6 +6806,7 @@ function RemoteControlShellContent({
   const renderWorktreeTopBar = (
     workspaceLocalId: string,
     worktreeLocalId: string,
+    content?: ReactNode,
   ): ReactNode => {
     const worktree = state.worktrees.find(
       (w) =>
@@ -6895,19 +6905,90 @@ function RemoteControlShellContent({
         hostActions={hostActions}
       />
     );
-    // A failed git or PR action sits under the bar, never inside its 46px
-    // frame, as on desktop. The tree keeps one shape with or without an
-    // error, so a failure arriving never remounts the bar.
+    const failure = prActionRow ? (
+      <CloudPullRequestActionError
+        row={prActionRow}
+        worktreeLocalId={worktreeLocalId}
+      />
+    ) : null;
+    if (content === undefined)
+      return (
+        <>
+          {topBar}
+          {failure}
+        </>
+      );
+    const panelKey = remoteControlPanelWorktreeKey({
+      sessionId,
+      workspaceLocalId,
+      worktreeLocalId,
+    });
+    const stopping = pendingCancelWorktreeIds.has(worktreeLocalId);
+    const stop = activeLaunchRun !== undefined || stopping;
     return (
-      <>
-        {topBar}
-        {prActionRow === undefined ? null : (
-          <CloudPullRequestActionError
-            row={prActionRow}
-            worktreeLocalId={worktreeLocalId}
-          />
-        )}
-      </>
+      <WorktreeActivityProvider
+        worktreeId={worktreeLocalId}
+        location={isCloudLocalId(workspaceLocalId) ? 'Cloud' : 'Remote'}
+        branch={worktree?.branch ?? ''}
+        baseBranch={
+          baseBranchLabel
+            ? {
+                label: baseBranchLabel,
+                accessory: prHeader && (
+                  <CloudPullRequestBaseBranchDrift {...prHeader} />
+                ),
+              }
+            : undefined
+        }
+        pullRequestActions={
+          prHeader && (
+            <CloudPullRequestStatusActions
+              {...prHeader}
+              section="pull-request"
+            />
+          )
+        }
+        onViewChanges={() => openWorkspacePanel(panelKey, 'activity-card')}
+        actions={
+          <>
+            {prHeader && (
+              <CloudPullRequestStatusActions {...prHeader} section="actions" />
+            )}
+            <ActivityActionRow
+              icon={<FilesIcon />}
+              label="Open files"
+              onClick={() => openWorkspacePanel(panelKey, 'file-explorer')}
+            />
+            {capabilitiesForTarget(worktreeLocalId).terminalPty && (
+              <ActivityActionRow
+                icon={<TerminalIcon />}
+                label="Open terminal"
+                onClick={() => openWorkspacePanel(panelKey, 'terminal')}
+              />
+            )}
+            {(stop || launchScript) && (
+              <ActivityActionRow
+                icon={stop ? <StopIcon /> : <LaunchIcon />}
+                label={stopping ? 'Stopping' : stop ? 'Stop' : 'Launch'}
+                disabled={
+                  workspaceScopedCommandsDisabled(workspaceLocalId) ||
+                  stopping ||
+                  (!stop && pendingLaunchWorktreeIds.has(worktreeLocalId))
+                }
+                onClick={() => {
+                  if (stop) {
+                    if (launchRun) void hostActions.onCancelScript?.(launchRun);
+                  } else if (launchScript)
+                    void hostActions.onRunScript?.(launchScript);
+                }}
+              />
+            )}
+          </>
+        }
+      >
+        {failure}
+        {content}
+      </WorktreeActivityProvider>
     );
   };
 
@@ -6942,6 +7023,7 @@ function RemoteControlShellContent({
   // CodeShell additionally null-resolves the region without a
   // workspace+worktree selection, so the bar never flashes for a missing target.
   const worktreeTopBarNode =
+    isMobile &&
     !newTaskOpen &&
     effectiveTarget.kind === 'worktree' &&
     !worktreeTopBarSuppressed(
@@ -7208,6 +7290,8 @@ function RemoteControlShellContent({
   const retryableNewTaskCreate =
     !newTaskOpen &&
     pendingCreatedWorktree?.submission &&
+    (targetWorkspaceLocalId === undefined ||
+      pendingCreatedWorktree.workspaceLocalId === targetWorkspaceLocalId) &&
     pendingCreatedWorktree.createError
       ? pendingCreatedWorktree
       : null;
@@ -7631,7 +7715,7 @@ function RemoteControlShellContent({
     });
     const worktreeCodeSelection =
       worktreeCodeSelections.get(worktreeKey) ?? null;
-    return (
+    const grid = (
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {renderPendingTaskNotices()}
         <RemoteControlPanelGrid
@@ -7748,6 +7832,16 @@ function RemoteControlShellContent({
         />
       </div>
     );
+    return worktreeTopBarSuppressed(
+      effectiveTarget.workspaceLocalId,
+      effectiveTarget.worktreeLocalId,
+    )
+      ? grid
+      : renderWorktreeTopBar(
+          effectiveTarget.workspaceLocalId,
+          effectiveTarget.worktreeLocalId,
+          grid,
+        );
   };
 
   const responsiveShell = (regions: CodeShellRegions): ReactNode => {

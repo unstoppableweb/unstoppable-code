@@ -3,6 +3,7 @@
 import { resolveModelSelectionMetadata } from '@canopy/protocol/models';
 
 import {
+  ComposerNoticeRank,
   ComposerNoticeStack,
   ModelSelectionNotice,
 } from '@canopy/ui-shared/components';
@@ -219,6 +220,7 @@ import {
   type DirectoryPickerOption,
   getSlashCommandInsertText,
   isPluginCatalogLoading,
+  ModelGatewayNotice,
   PendingAttachmentRow,
   pluginCatalogFailureAfterLoad,
   pluginCatalogLoadsAfterSettle,
@@ -287,6 +289,7 @@ import {
   type GuestDraftSnapshot,
 } from '@/components/guest-gate';
 import { useComposerModelLibrary } from '@/components/remote-control/chat/use-composer-model-library';
+import { FirstScreenShellStateContext } from '@/components/remote-control/new-task-first-screen-controls';
 import {
   composerThinkingLevels,
   resolveComposerModelView,
@@ -2072,7 +2075,15 @@ function ChatInputContent({
   const autoSelected =
     onSelectAuto !== undefined && modelSelectionMode === 'auto';
   const cloudWallet = useCloudComposerWallet();
-  const gatewayNotice = cloudWallet?.modelGatewayNotice;
+  const isCloudScope = Boolean(
+    workspaceLocalId && isCloudLocalId(workspaceLocalId),
+  );
+  const firstScreenShell = useContext(FirstScreenShellStateContext);
+  const gatewayNotice =
+    workspaceLocalId === undefined ||
+    (isCloudScope && firstScreenShell?.catalogLanded(workspaceLocalId) === true)
+      ? cloudWallet?.modelGatewayNotice
+      : undefined;
   const controlsView = resolveComposerModelView(
     {
       isGuest: guestGate.isGuest,
@@ -2179,9 +2190,6 @@ function ChatInputContent({
   // worktree at all. Requiring one (as the relay path must) would leave the
   // picker dead in exactly the case the cloud flow exists for — a fresh cloud
   // workspace whose FIRST task has no chat, and therefore no worktree, yet.
-  const isCloudScope = Boolean(
-    workspaceLocalId && isCloudLocalId(workspaceLocalId),
-  );
   // A paired computer re-checks its providers after one was set up there,
   // then pushes the fresh catalog and setup states. An older computer
   // accepts the probe too but sends no setup states, so its picker keeps
@@ -2231,6 +2239,12 @@ function ChatInputContent({
     onSelectModel,
     draftSnapshot,
   });
+  const showGatewayNotice =
+    chatControlsVisible &&
+    !guestGate.isGuest &&
+    !composerModelLibrary.loading &&
+    availableModels?.length === 0 &&
+    gatewayNotice !== undefined;
   const autoOption = useMemo<ModelPickerAutoOption | undefined>(() => {
     if (
       !onSelectAuto ||
@@ -3493,7 +3507,7 @@ function ChatInputContent({
             capturedHarness={
               modelHarnessLocked === false ? undefined : capturedHarness
             }
-            autoOption={autoOption}
+            autoOption={showGatewayNotice ? undefined : autoOption}
             modelLibrary={composerModelLibrary.modelLibrary}
             libraryAccess={composerModelLibrary.labelAccess}
             // A visitor with no session explores the whole catalog with no
@@ -3959,6 +3973,13 @@ function ChatInputContent({
       className="relative z-30 shrink-0 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
     >
       {composerModelLibrary.dialog}
+      {showGatewayNotice ? (
+        <ComposerNoticeStack>
+          <ComposerNoticeRank kind="gateway-key">
+            <ModelGatewayNotice notice={gatewayNotice} />
+          </ComposerNoticeRank>
+        </ComposerNoticeStack>
+      ) : null}
       <ModelSelectionNotice
         failure={composerModelLibrary.failure}
         onDismiss={composerModelLibrary.dismissFailure}
@@ -4066,7 +4087,6 @@ function ChatInputContent({
               {planReviewAvailable && !planReviewOpen && (
                 <div className="px-3 pt-2">
                   <ComposerIconButton
-                    capsule
                     autoWidth
                     onClick={() => setClosedPlanReviewId(undefined)}
                     data-testid="chat-plan-approval-reopen"

@@ -43,7 +43,8 @@ import {
   type SpaceNotificationMenuState,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
-import { ListChecks } from '@canopy/ui-shared/icons/AppIcons';
+import { ListChecks, UserGroupIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { LIVE_COLLABORATION_ACTION_LABEL } from '@canopy/ui-shared/lib/live-collaboration-label';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   CHATS_HEADER_SELECTOR,
@@ -303,6 +304,14 @@ export interface StandaloneChatsSidebarSectionProps {
   ) => boolean;
   /** Adds a notification-only menu to Work Entry rows when supplied. */
   readonly workEntryNotifications?: WorkEntryNotificationHandlers;
+  /**
+   * "Collaborate live…" for a Work Entry row's workspace (CAN-10742): opens
+   * the host's live collaboration dialog for the entry. Answers undefined
+   * where the host can't share live (not this computer, sharing off).
+   */
+  readonly collaborateLiveFor?: (
+    workspaceLocalId: string,
+  ) => ((workEntryId: string) => void) | undefined;
   readonly selectedStandaloneChatId: string | null;
   readonly onSelectChat: (localId: string) => void;
   /**
@@ -705,6 +714,7 @@ export function StandaloneChatsSidebarSection({
   onCreateInGroup,
   onGroupError,
   workEntryNotifications,
+  collaborateLiveFor,
   workEntryMultiSelect,
   onArchiveChat,
   archiveErrorFor,
@@ -1178,6 +1188,7 @@ export function StandaloneChatsSidebarSection({
       multiSelect={workEntryMultiSelect}
       selectionListId={selectionListId}
       notifications={workEntryNotifications}
+      collaborateLiveFor={collaborateLiveFor}
       selectedStandaloneChatId={selectedStandaloneChatId}
       onSelectChat={onSelectChat}
       touchTargets={touchTargets}
@@ -1200,6 +1211,7 @@ export function StandaloneChatsSidebarSection({
         multiSelect={workEntryMultiSelect}
         selectionListId={selectionListId}
         notifications={workEntryNotifications}
+        collaborateLiveFor={collaborateLiveFor}
         selectedStandaloneChatId={selectedStandaloneChatId}
         onSelectChat={onSelectChat}
         touchTargets={touchTargets}
@@ -1595,6 +1607,7 @@ export function StandaloneChatsSidebarSection({
                     touchTargets={touchTargets}
                     testIds={testIds}
                     notifications={workEntryNotifications}
+                    collaborateLiveFor={collaborateLiveFor}
                     showActivityAge={showActivityAge}
                     statusPlacement={rowStatusPlacement}
                     archive={archiveBindingFor(row.targetChat)}
@@ -1740,6 +1753,8 @@ interface ChatsSectionWorkEntryRowProps {
   /** The list the section reports this row under: its workspace. */
   readonly selectionListId?: string;
   readonly notifications: WorkEntryNotificationHandlers | undefined;
+  /** "Collaborate live…" by the row's workspace (CAN-10742). */
+  readonly collaborateLiveFor?: StandaloneChatsSidebarSectionProps['collaborateLiveFor'];
   readonly showActivityAge: boolean;
   readonly statusPlacement: 'trailing' | 'leading';
   /** Archive for this entry; absent where the host cannot run it. */
@@ -1804,6 +1819,7 @@ function ChatsSectionWorkEntryRow({
   multiSelect: multiSelectProp,
   selectionListId,
   notifications,
+  collaborateLiveFor,
   showActivityAge,
   statusPlacement,
   archive,
@@ -1872,19 +1888,38 @@ function ChatsSectionWorkEntryRow({
           onSelect: autoDelete.onAutoDeleteDisarm,
         }
       : undefined;
+  // Live collaboration (CAN-10742): after the row's organizing items (its
+  // group moves), before the notification rows that render after this list.
+  const collaborateLive =
+    row.hasWorkEntry && workspaceLocalId
+      ? collaborateLiveFor?.(workspaceLocalId)
+      : undefined;
+  const collaborateItem: WorktreeMenuItem | undefined =
+    collaborateLive === undefined
+      ? undefined
+      : {
+          key: 'live-share',
+          label: LIVE_COLLABORATION_ACTION_LABEL,
+          icon: <UserGroupIcon />,
+          onSelect: (): void => collaborateLive(row.workEntryId),
+          testId: `${rowTestId}-collaborate-live`,
+        };
   const removalIndex = menu.findIndex(
     (item) => item.key === 'archive' || item.key === 'delete',
   );
   const insertionIndex = removalIndex < 0 ? menu.length : removalIndex;
+  const inserted: WorktreeMenuItem[] = [];
+  if (collaborateItem) inserted.push(collaborateItem);
+  if (disarmItem) inserted.push(disarmItem);
   const rowMenu = replaces
     ? []
-    : disarmItem
-      ? [
+    : inserted.length === 0
+      ? menu
+      : [
           ...menu.slice(0, insertionIndex),
-          disarmItem,
+          ...inserted,
           ...menu.slice(insertionIndex),
-        ]
-      : menu;
+        ];
   // The menu mounts the notification rows whenever the entry has a state,
   // available or not: mounting them is what retries the read on open.
   const mountsNotifications =

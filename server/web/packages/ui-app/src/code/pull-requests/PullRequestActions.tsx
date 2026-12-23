@@ -1,10 +1,13 @@
 'use client';
 
-import { PullRequestHeaderStatus } from '@canopy/ui-shared/components';
-import type { JSX, ReactElement, ReactNode } from 'react';
+import { forwardRef, type JSX, type ReactElement, type ReactNode } from 'react';
 import {
+  ActivityActionRow,
+  useInActivityCard,
+  type HeaderActionButtonProps,
   CancelActionButton,
   HeaderActionButton,
+  PullRequestHeaderStatus,
   HoverCard,
   RunningActionIcon,
   ThinkingSpinner,
@@ -36,9 +39,9 @@ import {
 } from './PullRequestBadges';
 
 /**
- * The worktree header's PR actions (REG-3025): THE one implementation of
- * Commit & Push / Push / Pull / Create PR / Merge and the controls beside
- * them, rendered by the desktop `PrStatusBar` and the web top bar alike.
+ * Shared Git and pull request commands (REG-3025). Activity splits the
+ * commands across Actions and Pull requests. Compact headers render the
+ * full set together and place Create PR in their primary action slot.
  *
  * Pure display. The host samples state into {@link PullRequestActionsPlan}
  * and {@link PullRequestActionsActivity}, and runs what the user asks for
@@ -173,6 +176,68 @@ export interface PullRequestActionsProps {
   readonly renderMergeQueueStatus?: () => ReactNode;
 }
 
+// Progress and cancellation attach to the same button on both surfaces.
+// Keep a single set of handlers, disabled states and confirmation rules.
+const GitActionButton = forwardRef<
+  HTMLButtonElement,
+  Omit<HeaderActionButtonProps, 'iconOnly'> & {
+    readonly icon: ReactNode;
+    readonly cardLabel?: string;
+    readonly 'data-testid'?: string;
+  }
+>(function GitActionButton(
+  { icon, cardLabel, children, groupHover, ...props },
+  ref,
+): JSX.Element {
+  if (!useInActivityCard()) {
+    return (
+      <HeaderActionButton {...props} groupHover={groupHover} ref={ref}>
+        {icon}
+        {children}
+      </HeaderActionButton>
+    );
+  }
+  const {
+    tone,
+    tooltipLabel,
+    onClick,
+    disabled,
+    'data-testid': testId,
+    'aria-label': ariaLabel,
+    ...buttonProps
+  } = props;
+  const row = (
+    <ActivityActionRow
+      icon={
+        tone === 'warning' ? (
+          <span className="inline-flex fg-warning">{icon}</span>
+        ) : (
+          icon
+        )
+      }
+      buttonProps={{ ...buttonProps, ref }}
+      onClick={onClick}
+      disabled={disabled}
+      testId={testId}
+      ariaLabel={ariaLabel}
+      label={cardLabel ?? children}
+    />
+  );
+  return tooltipLabel ? (
+    <Tooltip className="w-full" label={tooltipLabel}>
+      {row}
+    </Tooltip>
+  ) : (
+    row
+  );
+});
+
+function useGitActionGroup(): string {
+  return useInActivityCard()
+    ? 'group/gitaction relative flex w-full items-center'
+    : 'group/gitaction relative inline-flex items-center';
+}
+
 function isBusy(activity: PullRequestActionsActivity): boolean {
   return (
     activity.committingAndPushing ||
@@ -194,6 +259,7 @@ function BranchSyncButton({
   readonly onCancel: () => void;
   readonly renderProgress: PullRequestProgressRenderer;
 }): JSX.Element {
+  const groupClass = useGitActionGroup();
   const isReviewing = activity.commitReviewPending;
   const isActive =
     activity.committingAndPushing && activity.activeBranchSyncAction === action;
@@ -213,10 +279,10 @@ function BranchSyncButton({
     isActive && !isRefreshing && !activity.cancellationRequested;
 
   return (
-    <div className="group/gitaction relative inline-flex items-center">
+    <div className={groupClass}>
       {renderProgress(
         { type: 'commit-push', action },
-        <HeaderActionButton
+        <GitActionButton
           tone="accent"
           groupHover
           onClick={() => {
@@ -237,17 +303,19 @@ function BranchSyncButton({
               : undefined
           }
           data-testid="pr-status-bar-branch-sync"
+          icon={
+            isActive && !isReviewing ? (
+              <RunningActionIcon
+                cancellationRequested={activity.cancellationRequested}
+                spinnerTone="accent"
+              />
+            ) : (
+              <GitCommitIcon size="sm" />
+            )
+          }
         >
-          {isActive && !isReviewing ? (
-            <RunningActionIcon
-              cancellationRequested={activity.cancellationRequested}
-              spinnerTone="accent"
-            />
-          ) : (
-            <GitCommitIcon size="sm" />
-          )}
           {label}
-        </HeaderActionButton>,
+        </GitActionButton>,
         {},
       )}
       {cancellable && (
@@ -287,7 +355,8 @@ function CreatePrButton({
   const cancellable = createPrCancellable(activity);
   return renderProgress(
     { type: 'create-pr' },
-    <HeaderActionButton
+    <GitActionButton
+      cardLabel={getCreatePrActionName(create.label)}
       onClick={() => {
         if (cancellable) {
           onCancel();
@@ -301,17 +370,19 @@ function CreatePrButton({
         cancellable ? 'Cancel create PR' : getCreatePrActionName(create.label)
       }
       groupHover
+      icon={
+        activity.creatingPr ? (
+          <RunningActionIcon
+            cancellationRequested={activity.cancellationRequested}
+            spinnerTone="accent"
+          />
+        ) : (
+          <GitPullRequestIcon size="sm" className="shrink-0" />
+        )
+      }
     >
-      {activity.creatingPr ? (
-        <RunningActionIcon
-          cancellationRequested={activity.cancellationRequested}
-          spinnerTone="accent"
-        />
-      ) : (
-        <GitPullRequestIcon size="sm" className="shrink-0" />
-      )}
       <CreatePrLabel {...create.label} />
-    </HeaderActionButton>,
+    </GitActionButton>,
     {},
   );
 }
@@ -327,7 +398,13 @@ export function PullRequestActions({
   onCancel,
   renderProgress = renderWithoutProgress,
   renderMergeQueueStatus,
-}: PullRequestActionsProps): JSX.Element {
+  section,
+}: PullRequestActionsProps & {
+  readonly section?: 'actions' | 'pull-request';
+}): JSX.Element {
+  const groupClass = useGitActionGroup();
+  const showGit = section !== 'pull-request';
+  const showPR = section !== 'actions';
   const busy = isBusy(activity);
   const { badges } = plan;
 
@@ -337,8 +414,9 @@ export function PullRequestActions({
   const fixBlocked = plan.fixCi?.blockedReason;
   const ciFixButton =
     plan.fixCi === null ? null : (
-      <HeaderActionButton
+      <GitActionButton
         tone="warning"
+        cardLabel="Fix failing CI checks"
         tooltipLabel={fixBlocked ?? 'Fix failing CI checks'}
         onClick={
           fixBlocked === undefined
@@ -349,16 +427,18 @@ export function PullRequestActions({
         aria-disabled={fixBlocked === undefined ? undefined : true}
         data-testid="pr-status-bar-fix-ci"
         aria-label="Fix failing CI checks"
+        icon={
+          activity.startingCiFix ? (
+            <div className="pr-1 empty:hidden">
+              <ThinkingSpinner tone="emphasis" quiet />
+            </div>
+          ) : (
+            <ChatIcon size="sm" />
+          )
+        }
       >
-        {activity.startingCiFix ? (
-          <div className="pr-1 empty:hidden">
-            <ThinkingSpinner tone="emphasis" quiet />
-          </div>
-        ) : (
-          <ChatIcon size="sm" />
-        )}
         Fix
-      </HeaderActionButton>
+      </GitActionButton>
     );
 
   const localCommitRunning =
@@ -387,7 +467,26 @@ export function PullRequestActions({
 
   return (
     <>
-      {badges !== null && badges.pr === null && (
+      {section === 'pull-request' && badges !== null && (
+        <>
+          {badges.pr === null && (
+            <ActivityActionRow
+              icon={<GitPullRequestIcon />}
+              label="Pull request details"
+              onClick={() => onAction({ kind: 'open-pr-details' })}
+            />
+          )}
+          {badges.checkStatus !== 'none' && (
+            <CiStatusBadgeWithPopover
+              activityRow
+              status={badges.checkStatus}
+              checkDetails={badges.checkDetails}
+            />
+          )}
+          {ciFixButton}
+        </>
+      )}
+      {section === undefined && badges !== null && badges.pr === null && (
         <>
           <MultiRepoPrControl
             openRepos={badges.openRepos}
@@ -400,7 +499,7 @@ export function PullRequestActions({
           {ciFixButton}
         </>
       )}
-      {badges !== null && badges.pr !== null && (
+      {section === undefined && badges !== null && badges.pr !== null && (
         <div className={`${HEADER_PRIORITY.badges} items-center gap-1`}>
           {/* CI leads the PR badge: the check state is what you scan for
               while a PR is open, and the PR number is the stable anchor
@@ -414,48 +513,50 @@ export function PullRequestActions({
         </div>
       )}
 
-      {plan.branchSync.map((action) => (
-        <BranchSyncButton
-          key={action}
-          action={action}
-          activity={activity}
-          onAction={onAction}
-          onCancel={onCancel}
-          renderProgress={renderProgress}
-        />
-      ))}
+      {showGit &&
+        plan.branchSync.map((action) => (
+          <BranchSyncButton
+            key={action}
+            action={action}
+            activity={activity}
+            onAction={onAction}
+            onCancel={onCancel}
+            renderProgress={renderProgress}
+          />
+        ))}
 
-      {plan.splitPr !== null &&
+      {showPR &&
+        plan.splitPr !== null &&
         (plan.splitPr.blockedReason === undefined ? (
-          <HeaderActionButton
+          <GitActionButton
             tone="neutral"
             onClick={() => onAction({ kind: 'split-pr' })}
             data-testid="split-pr-status-bar-button"
+            icon={<SplitPrIcon size="sm" />}
           >
-            <SplitPrIcon size="sm" />
             Split PR
-          </HeaderActionButton>
+          </GitActionButton>
         ) : (
           // Eligible but waiting: shown disabled with what it waits for,
           // as the PR card's Split does.
-          <HeaderActionButton
+          <GitActionButton
             tone="neutral"
             tooltipLabel={plan.splitPr.blockedReason}
             aria-disabled="true"
             data-testid="split-pr-status-bar-button"
+            icon={<SplitPrIcon size="sm" />}
           >
-            <SplitPrIcon size="sm" />
             Split PR
-          </HeaderActionButton>
+          </GitActionButton>
         ))}
 
       {/* Local-only Commit / Merge: repositories without an `origin`
           remote. Neither action pushes. */}
-      {plan.localCommit !== null && (
-        <span className="group/gitaction relative inline-flex items-center">
+      {showGit && plan.localCommit !== null && (
+        <span className={groupClass}>
           {renderProgress(
             { type: 'commit-push', action: 'commit' },
-            <HeaderActionButton
+            <GitActionButton
               tone="accent"
               groupHover
               onClick={
@@ -474,17 +575,19 @@ export function PullRequestActions({
               }
               aria-label={localCommitCancellable ? 'Cancel commit' : undefined}
               data-testid="pr-status-bar-local-commit"
+              icon={
+                localCommitRunning ? (
+                  <RunningActionIcon
+                    cancellationRequested={activity.cancellationRequested}
+                    spinnerTone="accent"
+                  />
+                ) : (
+                  <GitCommitIcon size="sm" />
+                )
+              }
             >
-              {localCommitRunning ? (
-                <RunningActionIcon
-                  cancellationRequested={activity.cancellationRequested}
-                  spinnerTone="accent"
-                />
-              ) : (
-                <GitCommitIcon size="sm" />
-              )}
               {activity.commitReviewPending ? 'Review…' : 'Commit'}
-            </HeaderActionButton>,
+            </GitActionButton>,
             {},
           )}
           {localCommitCancellable && (
@@ -492,11 +595,11 @@ export function PullRequestActions({
           )}
         </span>
       )}
-      {plan.localMerge && (
-        <span className="group/gitaction relative inline-flex items-center">
+      {showGit && plan.localMerge && (
+        <span className={groupClass}>
           {renderProgress(
             { type: 'merge' },
-            <HeaderActionButton
+            <GitActionButton
               tone="accent"
               groupHover
               onClick={
@@ -510,17 +613,19 @@ export function PullRequestActions({
                   : busy || activity.creatingPr || activity.commitReviewPending
               }
               aria-label={localMergeCancellable ? 'Cancel merge' : undefined}
+              icon={
+                activity.mergingLocalBranches ? (
+                  <RunningActionIcon
+                    cancellationRequested={activity.cancellationRequested}
+                    spinnerTone="accent"
+                  />
+                ) : (
+                  <GitMergeIcon size="sm" />
+                )
+              }
             >
-              {activity.mergingLocalBranches ? (
-                <RunningActionIcon
-                  cancellationRequested={activity.cancellationRequested}
-                  spinnerTone="accent"
-                />
-              ) : (
-                <GitMergeIcon size="sm" />
-              )}
               Merge
-            </HeaderActionButton>,
+            </GitActionButton>,
             {},
           )}
           {localMergeCancellable && (
@@ -529,8 +634,8 @@ export function PullRequestActions({
         </span>
       )}
 
-      {plan.additionalCreatePr !== null && (
-        <span className="group/gitaction relative inline-flex items-center">
+      {showGit && plan.additionalCreatePr !== null && (
+        <span className={groupClass}>
           <CreatePrButton
             create={plan.additionalCreatePr}
             activity={activity}
@@ -544,22 +649,36 @@ export function PullRequestActions({
         </span>
       )}
 
+      {section === 'actions' && (
+        <PullRequestCreateAction
+          plan={plan}
+          activity={activity}
+          onAction={onAction}
+          onCancel={onCancel}
+          renderProgress={renderProgress}
+        />
+      )}
+
       {/* Merge PR (GitHub API): an open, mergeable PR on a locally clean
           worktree. Warning-coloured when any mergeable PR has unresolved
           review comments; the chat glyph when an agent chat will drive the
           merge. An open PR that cannot merge yet keeps Merge, disabled with
           what it waits for as its tooltip. */}
-      {plan.merge !== null && (
-        <span className="group/gitaction relative inline-flex items-center">
+      {showPR && plan.merge !== null && (
+        <span className={groupClass}>
           {/* Idle-state help lives on the outer rich Tooltip; it is
               suppressed (wrapper kept, so the button never remounts mid
               action) while merging, when the progress checklist is the only
               surface. A merge that only starts a chat shows neither: the
               chat reports progress. */}
-          <Tooltip suppressed={activity.mergingPr} label={plan.merge.help}>
+          <Tooltip
+            className={section ? 'w-full' : undefined}
+            suppressed={activity.mergingPr}
+            label={plan.merge.help}
+          >
             {renderProgress(
               { type: 'merge-pr' },
-              <HeaderActionButton
+              <GitActionButton
                 tone={plan.merge.warning ? 'warning' : 'accent'}
                 groupHover
                 onClick={
@@ -583,21 +702,23 @@ export function PullRequestActions({
                 aria-busy={mergeChatStarting || undefined}
                 data-testid="pr-status-bar-merge-pr"
                 data-merge-via={plan.merge.via}
+                icon={
+                  activity.mergingPr || activity.mergeChecking ? (
+                    <RunningActionIcon
+                      cancellationRequested={
+                        activity.cancellationRequested || mergeChatStarting
+                      }
+                      spinnerTone="inherit"
+                    />
+                  ) : plan.merge.via === 'chat' ? (
+                    <ChatIcon size="sm" />
+                  ) : (
+                    <GitMergeIcon size="sm" />
+                  )
+                }
               >
-                {activity.mergingPr || activity.mergeChecking ? (
-                  <RunningActionIcon
-                    cancellationRequested={
-                      activity.cancellationRequested || mergeChatStarting
-                    }
-                    spinnerTone="inherit"
-                  />
-                ) : plan.merge.via === 'chat' ? (
-                  <ChatIcon size="sm" />
-                ) : (
-                  <GitMergeIcon size="sm" />
-                )}
                 Merge
-              </HeaderActionButton>,
+              </GitActionButton>,
               {
                 dataTestId: 'pr-status-bar-merge-pr-tooltip',
                 suppressed: plan.merge.onlyStartsChat,
@@ -617,7 +738,8 @@ export function PullRequestActions({
       {/* Replaces Merge while the PR is in its base branch's merge queue.
           Non-interactive: GitHub merges the PR once the queue's checks pass,
           and the PR badge keeps the GitHub link. */}
-      {plan.mergeQueue !== null &&
+      {showPR &&
+        plan.mergeQueue !== null &&
         (renderMergeQueueStatus?.() ?? (
           <Tooltip label="GitHub merges this pull request when the merge queue's checks pass">
             <PullRequestHeaderStatus
@@ -633,9 +755,11 @@ export function PullRequestActions({
       {/* GitHub reports merge conflicts: an agent chat resolves them, then
           commits and pushes. It waits for a clean worktree, and a host
           without agent helpers shows it unavailable; both with the reason. */}
-      {plan.resolveConflicts !== null &&
+      {showPR &&
+        plan.resolveConflicts !== null &&
         (plan.resolveConflicts.blockedReason === undefined ? (
           <HoverCard
+            triggerWrapperClassName={section ? 'w-full' : undefined}
             surfaceClassName="min-w-55 max-w-75"
             surfacePadding="card"
             content={
@@ -650,32 +774,34 @@ export function PullRequestActions({
               </div>
             }
           >
-            <HeaderActionButton
+            <GitActionButton
               tone="neutral"
               onClick={() => onAction({ kind: 'resolve-conflicts' })}
               disabled={activity.startingConflictResolution}
               data-testid="pr-status-bar-resolve-conflicts"
+              icon={
+                activity.startingConflictResolution ? (
+                  <div className="pr-1 empty:hidden">
+                    <ThinkingSpinner tone="primary" quiet />
+                  </div>
+                ) : (
+                  <ChatIcon size="sm" />
+                )
+              }
             >
-              {activity.startingConflictResolution ? (
-                <div className="pr-1 empty:hidden">
-                  <ThinkingSpinner tone="primary" quiet />
-                </div>
-              ) : (
-                <ChatIcon size="sm" />
-              )}
               Resolve, commit &amp; push
-            </HeaderActionButton>
+            </GitActionButton>
           </HoverCard>
         ) : (
-          <HeaderActionButton
+          <GitActionButton
             tone="neutral"
             tooltipLabel={plan.resolveConflicts.blockedReason}
             aria-disabled="true"
             data-testid="pr-status-bar-resolve-conflicts"
+            icon={<ChatIcon size="sm" />}
           >
-            <ChatIcon size="sm" />
             Resolve, commit &amp; push
-          </HeaderActionButton>
+          </GitActionButton>
         ))}
     </>
   );
@@ -692,11 +818,13 @@ export function PullRequestCreateAction({
   onCancel,
   renderProgress = renderWithoutProgress,
 }: PullRequestActionsProps): JSX.Element | null {
+  const groupClass = useGitActionGroup();
+  const inCard = useInActivityCard();
   const create = plan.createPr;
   if (create === null) return null;
   return (
-    <span className="group/gitaction relative inline-flex items-center">
-      <div className={HEADER_PRIORITY.createPr}>
+    <span className={groupClass}>
+      <div className={inCard ? 'w-full' : HEADER_PRIORITY.createPr}>
         {/* The compact header shows only "PR", so the full action — which
             may also commit and push — has to be reachable on hover. The
             tooltip sits OUTSIDE the progress wrapper because that wrapper
@@ -704,6 +832,7 @@ export function PullRequestCreateAction({
             nesting inside would break its in-progress checklist. Suppressed
             while the action runs so the checklist owns the hover. */}
         <Tooltip
+          className={inCard ? 'w-full' : undefined}
           label={getCreatePrActionName(create.label)}
           suppressed={activity.creatingPr || isBusy(activity)}
         >

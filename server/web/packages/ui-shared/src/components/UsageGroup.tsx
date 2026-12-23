@@ -669,16 +669,19 @@ export function UsageRefreshButton({
   disabled = false,
   onRefresh,
   label = 'Refresh usage',
+  tooltip,
   testId = 'usage-refresh',
 }: {
   refreshing: boolean;
   disabled?: boolean;
   onRefresh: () => void;
   label?: string;
+  /** Hover text when it says more than the name, such as when usage was read. */
+  tooltip?: string;
   testId?: string;
 }): JSX.Element {
   return (
-    <Tooltip label={label}>
+    <Tooltip label={tooltip ?? label}>
       <Button
         variant="ghost"
         size="compact"

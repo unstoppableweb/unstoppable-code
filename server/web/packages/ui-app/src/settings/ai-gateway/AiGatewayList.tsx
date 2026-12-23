@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -67,6 +68,7 @@ import { ConfiguredAiGateway } from './AiGatewayEditor';
 import { AiGatewaySetup } from './AiGatewaySetup';
 import {
   CloudChatsKeySection,
+  type CloudChatsKeyState,
   useCloudChatsKeyState,
 } from './CloudChatsKeySection';
 import {
@@ -213,12 +215,27 @@ function LoadedAiGatewayList({
   const addButtonRef = useRef<HTMLButtonElement | null>(null);
 
   /** Take the server's list, and say so when the default changed on its own. */
-  const accept = (next: AiGatewayList): void => {
-    const changed = defaultChangeNote(listRef.current, next, personal);
-    if (changed) setNote(changed);
-    listRef.current = next;
-    setList(next);
-  };
+  const accept = useCallback(
+    (next: AiGatewayList): void => {
+      const changed = defaultChangeNote(listRef.current, next, personal);
+      if (changed) setNote(changed);
+      listRef.current = next;
+      setList(next);
+    },
+    [personal],
+  );
+
+  const refreshDefault = useCallback((): void => {
+    const current = listRef.current;
+    void adapter.list.read().then(
+      (next) => {
+        if (current === listRef.current && !busyRef.current) accept(next);
+      },
+      (err: unknown) => {
+        if (current === listRef.current) setError(errorCopy.loadFailure(err));
+      },
+    );
+  }, [adapter, accept, errorCopy]);
 
   /** One list write at a time, from the server's last answer. */
   const run = async (
@@ -345,7 +362,6 @@ function LoadedAiGatewayList({
             gatewayId: created.gatewayId,
           })
           .catch(() => undefined);
-      setKeyRevision((revision) => revision + 1);
       return listEntryEditorConfig(next, created);
     },
   };
@@ -361,12 +377,22 @@ function LoadedAiGatewayList({
     [list.gateways],
   );
   const defaultGateway = list.gateways[0];
+  const [cloudKey, setCloudKey] = useCloudChatsKeyState(
+    adapter.organizationId,
+    defaultGateway?.enabled === true,
+    defaultGateway?.gatewayId,
+    defaultGateway?.baseUrl,
+    keyRevision,
+    refreshDefault,
+  );
+  const keySaved = (): void => setKeyRevision((revision) => revision + 1);
   const full = list.gateways.length >= MODEL_GATEWAY_MAX_GATEWAYS;
   const canAdd = !full && (list.gateways.length === 0 || list.canAddGateway);
 
   return (
     <div className="flex flex-col gap-10" data-testid="ai-gateway-list">
       <OwnerControls
+        cloudKey={cloudKey}
         adapter={adapter}
         list={list}
         busy={busy}
@@ -375,9 +401,15 @@ function LoadedAiGatewayList({
 
       {defaultGateway?.enabled ? (
         <CloudChatsKeySection
+          personal={personal}
           organizationId={adapter.organizationId}
           baseUrl={defaultGateway.baseUrl}
           gatewayId={defaultGateway.gatewayId}
+          gatewayName={listGatewayName(defaultGateway)}
+          revision={keyRevision}
+          onInvalidate={keySaved}
+          onGatewayChanged={refreshDefault}
+          onStatusChange={setCloudKey}
         />
       ) : null}
 
@@ -437,6 +469,8 @@ function LoadedAiGatewayList({
           <ul className="flex flex-col gap-3">
             {list.gateways.map((gateway) => (
               <AiGatewayListRow
+                cloudKey={cloudKey}
+                onKeySaved={keySaved}
                 keyRevision={keyRevision}
                 key={gateway.gatewayId}
                 adapter={gatewayAdapter(gateway)}
@@ -507,6 +541,7 @@ function LoadedAiGatewayList({
             addedPresetIds={addedPresetIds}
             sendsPresetKind
             onSaved={(saved) => {
+              keySaved();
               setAdding(false);
               if (saved.gatewayId) {
                 const id = saved.gatewayId;
@@ -550,11 +585,13 @@ function LoadedAiGatewayList({
  * Policies.
  */
 function OwnerControls({
+  cloudKey,
   adapter,
   list,
   busy,
   onSave,
 }: {
+  readonly cloudKey: CloudChatsKeyState | null;
   readonly adapter: AiGatewayEditorAdapter;
   readonly list: AiGatewayList;
   readonly busy: boolean;
@@ -562,10 +599,6 @@ function OwnerControls({
 }): JSX.Element {
   const personal = adapter.scope === 'personal';
   const defaultGateway = list.gateways[0];
-  const [cloudKey] = useCloudChatsKeyState(
-    adapter.organizationId,
-    defaultGateway?.baseUrl,
-  );
   const deviceUse = useSettingsAiGatewayDeviceUse(adapter.organizationId);
   const [deviceSaving, setDeviceSaving] = useState(false);
   const [deviceFailed, setDeviceFailed] = useState(false);
@@ -599,7 +632,11 @@ function OwnerControls({
       <OwnerRow
         key="cloud"
         label="Use in cloud chats"
-        description="Cloud chats use your default gateway."
+        description={
+          locked && defaultGateway?.enabled && cloudKey === 'none'
+            ? 'Add your API key under Cloud chats to start chatting.'
+            : 'Cloud chats use your default gateway.'
+        }
         testId="ai-gateway-owner-cloud"
         checked={locked || list.useInCloudChats !== false}
         disabled={locked || none || busy}
@@ -762,6 +799,8 @@ function RowKeyStatus({
 }
 
 function AiGatewayListRow({
+  cloudKey,
+  onKeySaved,
   keyRevision,
   adapter,
   list,
@@ -774,6 +813,8 @@ function AiGatewayListRow({
   onRequestRemove,
 }: {
   readonly keyRevision: number;
+  readonly cloudKey: CloudChatsKeyState | null;
+  readonly onKeySaved: () => void;
   readonly adapter: AiGatewayEditorAdapter;
   readonly list: AiGatewayList;
   readonly gateway: AiGatewayEntry;
@@ -785,10 +826,6 @@ function AiGatewayListRow({
   readonly onRequestRemove: () => void;
 }): JSX.Element {
   const { maskClassName } = useSettingsPrivacy();
-  const [cloudKey] = useCloudChatsKeyState(
-    adapter.organizationId,
-    list.gateways[0]?.baseUrl,
-  );
   const setupRef = useRef<HTMLElement | null>(null);
   const name = listGatewayName(gateway);
   const preset = resolveAiGatewayPreset(gateway.baseUrl, gateway.kind);
@@ -922,6 +959,8 @@ function AiGatewayListRow({
       {expanded ? (
         <div id={bodyId} className="py-4">
           <ConfiguredAiGateway
+            listCloudKey={cloudKey}
+            onKeySaved={onKeySaved}
             adapter={adapter}
             config={config}
             onConfigChange={() => undefined}

@@ -1,3 +1,7 @@
+import {
+  BRANCH_PR_LIMIT,
+  PullRequestActivityRowSchema,
+} from '../../../pull-requests/activity';
 import { z } from 'zod';
 
 import { CanopyWorkspaceScopeSchema } from '../../common';
@@ -191,10 +195,10 @@ export type CorePullRequestMergeParams = z.output<
 /**
  * The minor schema revision `core.pullRequest.refresh` serves (protocol rule
  * 5, CAN-6093): revision 2 adds what the cloud pull request panel shows that
- * revision 1 leaves out. A client asks for it with `revision` only when the
+ * revision 1 leaves out. Revision 3 adds branch PRs and per-PR line counts. A client asks for it with `revision` only when the
  * runtime advertises it; a client that does not ask gets revision 1 output.
  */
-export const CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION = 2;
+export const CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION = 3;
 
 export const CorePullRequestRefreshParamsSchema = z.strictObject({
   /** The caller's worktree. */
@@ -209,8 +213,10 @@ export const CorePullRequestRefreshParamsSchema = z.strictObject({
    * repository of the worktree.
    */
   repoId: OpaqueIdSchema.optional(),
-  /** Revision 2 output, sent only when the runtime advertises it. */
-  revision: z.literal(CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION).optional(),
+  /** Ask only for a revision advertised by the runtime. */
+  revision: z
+    .union([z.literal(2), z.literal(CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION)])
+    .optional(),
 });
 
 export type CorePullRequestRefreshParams = z.output<
@@ -222,6 +228,13 @@ export type CorePullRequestRefreshParams = z.output<
  * pull request actions show, not the full `core.pullRequest.get` projection.
  */
 export const CorePullRequestRefreshSummarySchema = z.strictObject({
+  /** Revision 3. Only the primary PR is actionable. */
+  additions: z.number().int().nonnegative().optional(),
+  deletions: z.number().int().nonnegative().optional(),
+  relatedPullRequests: z
+    .array(PullRequestActivityRowSchema)
+    .max(BRANCH_PR_LIMIT - 1)
+    .optional(),
   number: z.number().int().min(1),
   url: z.string().max(8192),
   state: z.enum(CORE_PULL_REQUEST_STATES),

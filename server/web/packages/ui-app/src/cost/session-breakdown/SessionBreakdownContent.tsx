@@ -180,14 +180,16 @@ function SourceRow({
           aria-expanded={expanded}
           aria-controls={detailsId}
           onClick={(): void => setExpanded((previous) => !previous)}
-          presentation="cost-source-disclosure"
+          presentation="disclosure-inline"
+          appearance={{ extent: 'fill' }}
         >
           {rowContent}
         </ControlButton>
       ) : (
         <div
           data-testid={`session-breakdown-source-${source}`}
-          className="flex items-center gap-2 px-1 py-1.5 text-xs"
+          // The same box as the rows that open, so the columns line up.
+          className="flex items-center gap-1 py-0.5 pr-1 text-xs font-medium pointer-coarse:min-h-11"
         >
           {rowContent}
         </div>

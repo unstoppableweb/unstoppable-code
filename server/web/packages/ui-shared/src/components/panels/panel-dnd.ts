@@ -11,7 +11,8 @@
  * aborted drags.
  */
 
-import type { DropDirection } from '../../panels/drop-geometry';
+import type { Box } from '../../panels/grid';
+import type { DropDirection, DropRegion } from '../../panels/drop-geometry';
 import type { PanelDropEdge } from '../../panels/registry-types';
 import {
   LocalSelectionTransfer,
@@ -81,4 +82,36 @@ export function dropDirectionToDropEdge(
     case 'center':
       return 'center';
   }
+}
+
+/** The group card sits inside its grid cell on inset layouts. */
+export function insetPanelBox(cell: Box, inset: number): Box {
+  return {
+    left: cell.left + inset,
+    top: cell.top + inset,
+    width: cell.width - 2 * inset,
+    height: cell.height - 2 * inset,
+  };
+}
+
+/** One snapshot per gesture, including the space occupied by splitters.
+ * Tab drags and group drags use the same inset and body boundaries. */
+export function measureDropRegions(
+  host: HTMLElement,
+): (DropRegion & { element: HTMLElement })[] {
+  const regions: (DropRegion & { element: HTMLElement })[] = [];
+  for (const element of host.querySelectorAll<HTMLElement>(
+    '.canopy-panel-group[data-group-id]:not([data-collapsed])',
+  )) {
+    if (element.closest('.canopy-panel-grid-host') !== host) continue;
+    const id = element.dataset.groupId;
+    const rect = element.getBoundingClientRect();
+    if (!id || !rect.width || !rect.height) continue;
+    const body =
+      element
+        .querySelector('.canopy-panel-group-body')
+        ?.getBoundingClientRect() ?? rect;
+    regions.push({ id, rect, body, element });
+  }
+  return regions;
 }

@@ -32,7 +32,8 @@ export function SidebarProjectsReturn({
 }: SidebarProjectsReturnProps): JSX.Element {
   return (
     <ControlButton
-      presentation="sidebar-projects-return"
+      presentation="sidebar-nav"
+      appearance={{}}
       ref={ref}
       hidden
       data-sidebar-projects-pin-bottom=""

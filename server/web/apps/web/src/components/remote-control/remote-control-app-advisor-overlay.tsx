@@ -62,31 +62,32 @@ export function RemoteControlAppAdvisorOverlay({
   onClose,
   mobile = false,
 }: RemoteControlAppAdvisorOverlayProps): JSX.Element {
+  const navigation = navCollapsed ? (
+    <RemoteControlAppAdvisorNavControls
+      collapsed
+      onBack={onBack}
+      onToggleCollapsed={onToggleNavCollapsed}
+      onOpenSettings={onOpenSettings}
+      onCreateWorkEntry={onCreateWorkEntry}
+    />
+  ) : null;
   return (
     <OrchestratorOverlay
       extent="overlay"
       testId="remote-control-app-advisor-overlay"
       titlebar={
-        <OrchestratorTopBar
-          presentation="content"
-          testIdPrefix="remote-control-app-advisor"
-          mobile={mobile}
-          onClose={onClose}
-          controls={
-            navCollapsed ? (
-              <RemoteControlAppAdvisorNavControls
-                collapsed
-                onBack={onBack}
-                onToggleCollapsed={onToggleNavCollapsed}
-                onOpenSettings={onOpenSettings}
-                onCreateWorkEntry={onCreateWorkEntry}
-              />
-            ) : null
-          }
-        />
+        mobile && (
+          <OrchestratorTopBar
+            testIdPrefix="remote-control-app-advisor"
+            mobile
+            onClose={onClose}
+          />
+        )
       }
     >
       <RemoteControlAppAdvisorChat
+        mobile={mobile}
+        tabControls={mobile ? null : navigation}
         sessionId={sessionId}
         state={state}
         visibleStatus={visibleStatus}

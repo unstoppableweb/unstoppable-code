@@ -23,6 +23,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import {
   aggregateCheckStatus,
+  readPullRequestActivity,
   isPrReadyToMerge,
   type PullRequestCheckStatus,
   type PullRequestLifecycleState,
@@ -39,6 +40,7 @@ import type { CloudPullRequestTarget } from './cloud-pull-request-target';
 
 export interface PullRequestProjectionInput {
   readonly pull: GitHubPull | null;
+  readonly relatedPulls?: readonly GitHubPull[];
   /** Check runs read for `pull.headSha`; others are dropped defensively. */
   readonly checkRuns: readonly GitHubCheckRun[];
   /** False when GitHub had more check runs than were read. */
@@ -360,6 +362,21 @@ export function projectPullRequestStatus(
       ? listedReview
       : 'pending';
   const state = lifecycleState(pull);
+  const activity = readPullRequestActivity(
+    {
+      additions: pull.additions,
+      deletions: pull.deletions,
+      relatedPullRequests: input.relatedPulls?.map((item) => ({
+        prNumber: item.number,
+        prUrl: item.url,
+        title: item.title,
+        state: lifecycleState(item),
+        additions: item.additions,
+        deletions: item.deletions,
+      })),
+    },
+    pull.number,
+  );
   const hasConflicts = pull.mergeableState === 'dirty';
   const mergeInput: PullRequestMergeInput = {
     state,
@@ -374,6 +391,7 @@ export function projectPullRequestStatus(
       : { mergeableState: pull.mergeableState }),
   };
   const repoStatus: RemoteControlPullRequestRepoStatus = {
+    ...activity,
     number: pull.number,
     url: pull.url,
     state,
@@ -393,6 +411,7 @@ export function projectPullRequestStatus(
   };
   return {
     worktreeLocalId: input.worktreeLocalId,
+    ...activity,
     number: pull.number,
     url: pull.url,
     state,

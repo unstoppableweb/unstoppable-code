@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { Button, type ButtonInk } from '../primitives/Button';
 import {
   forwardRef,
   type ButtonHTMLAttributes,
@@ -21,9 +21,9 @@ export type TitlebarIconButtonForeground = 'top-bar' | 'titlebar';
 /**
  * The chrome row the control sits in. `titlebar` is the window titlebar and
  * the worktree top bars. `panelChrome` is a panel group's control cluster,
- * where the panels stylesheet keeps the arrow cursor and inks a pressed
- * control in accent. `panelTabStrip` is the strip's `+`, which the strip
- * centers, transitions, and focus-rings inside its own bounds.
+ * where the panels stylesheet keeps the arrow cursor. `panelTabStrip` is the
+ * strip's `+`, which the strip centers, transitions, and focus-rings inside
+ * its own bounds.
  */
 export type TitlebarIconButtonSurface =
   | 'titlebar'
@@ -53,17 +53,24 @@ export interface TitlebarIconButtonProps extends Omit<
    */
   tooltipShortcut?: string;
   /**
-   * Keep the hover look (muted surface, primary ink) while `aria-expanded`
-   * is true, for a toggle whose card or panel is open beside it.
+   * Keep the hover look while `aria-expanded` is true, as every `Button`
+   * does: a menu's trigger, or a toggle whose card is open beside it.
+   * `false` is for a region that stays open for good.
    */
   holdHoverWhenExpanded?: boolean;
 }
 
+const FOREGROUND_INKS: Record<TitlebarIconButtonForeground, ButtonInk> = {
+  'top-bar': 'default',
+  titlebar: 'titlebar',
+};
+
 /**
- * Canonical 28×28 titlebar/top-bar icon action: the exact frame used by the
- * persistent titlebar corner controls (sidebar toggle, history arrows), reused
- * by the worktree/cowork top bars so every chrome-row icon shares one optical
- * size, radius, and hover surface.
+ * The shared icon-only `Button` (28px, 8px corners) as window chrome: the
+ * titlebar corner controls (sidebar toggle, history arrows), the worktree and
+ * cowork top bars, and the panel headers. It adds only what chrome needs: the
+ * drag-region opt-out, the title-bar ink, the panels stylesheet's hooks, the
+ * touch rule and the tooltip.
  */
 export const TitlebarIconButton = forwardRef<
   HTMLButtonElement,
@@ -77,7 +84,7 @@ export const TitlebarIconButton = forwardRef<
     surface = 'titlebar',
     tooltipLabel,
     tooltipShortcut,
-    holdHoverWhenExpanded = false,
+    holdHoverWhenExpanded = true,
     title,
     'aria-label': ariaLabel,
     type = 'button',
@@ -94,21 +101,32 @@ export const TitlebarIconButton = forwardRef<
       shortcut={tooltipShortcut}
       disabled={resolvedTooltipLabel == null || resolvedTooltipLabel === ''}
     >
-      <ControlButton
+      <Button
         ref={ref}
         type={type}
-        aria-label={ariaLabel}
-        presentation="titlebar-icon"
-        appearance={{
-          coarsePointerTarget,
-          foreground,
-          surface,
-          holdHoverWhenExpanded,
-        }}
+        variant="ghost"
+        size="sm"
+        iconOnly
+        iconShape="nested"
+        ink={FOREGROUND_INKS[foreground]}
+        openFill={holdHoverWhenExpanded}
+        // Chrome controls sit side by side, so the hit area stays the
+        // button's own box; a touch layout grows the box itself.
+        touchArea={coarsePointerTarget ? 'grown' : 'contained'}
+        aria-label={ariaLabel ?? ''}
+        className="electron-no-drag"
+        // The panels stylesheet nests these corners in the card's.
+        data-panel-control={
+          surface === 'titlebar'
+            ? undefined
+            : surface === 'panelChrome'
+              ? 'chrome'
+              : 'add-tab'
+        }
         {...props}
       >
         <Icon size={iconSize} aria-hidden="true" />
-      </ControlButton>
+      </Button>
     </Tooltip>
   );
 });

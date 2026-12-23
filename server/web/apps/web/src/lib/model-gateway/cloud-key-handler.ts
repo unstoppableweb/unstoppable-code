@@ -16,7 +16,7 @@ const saveSchema = z.object({
   expectedGatewayId: z.uuid().optional(),
 });
 
-/** GET/PUT/DELETE the caller's cloud key. Responses carry status only; the body is never logged. */
+/** GET/PUT/DELETE the caller's cloud key. The key is never returned or logged. */
 export async function handleCloudKey(
   request: Request,
   scope: 'personal' | { organizationId: string },
@@ -28,6 +28,7 @@ export async function handleCloudKey(
       scope === 'personal'
         ? (await resolvePersonalGatewayScope(auth.user.id)).externalId
         : scope.organizationId;
+    const headers = { 'cache-control': 'private, no-store' };
     let status: CloudGatewayKeyStatus;
     if (request.method === 'PUT') {
       const body = await parseJsonBody(request, { maxBytes: 8 * 1024 });
@@ -44,12 +45,10 @@ export async function handleCloudKey(
     } else if (request.method === 'DELETE') {
       status = await removeCloudGatewayKey(auth.user, organizationId);
     } else {
-      status = await readCloudGatewayKeyStatus(auth.user, organizationId);
+      const result = await readCloudGatewayKeyStatus(auth.user, organizationId);
+      return Response.json(result, { headers });
     }
-    return Response.json(
-      { status },
-      { headers: { 'cache-control': 'private, no-store' } },
-    );
+    return Response.json({ status }, { headers });
   } catch (error) {
     return teamErrorResponse(error);
   }

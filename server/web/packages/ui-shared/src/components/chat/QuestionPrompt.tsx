@@ -230,7 +230,6 @@ export function QuestionPrompt({
               ? {
                   actions: (
                     <ComposerIconButton
-                      capsule
                       tone="strong"
                       aria-label="Next question"
                       onClick={prompt.next}

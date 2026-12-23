@@ -140,6 +140,7 @@ function TemplateTile({
     >
       <ControlButton
         presentation="card-open"
+        appearance={{}}
         onClick={(): void => onPick(template.id)}
         aria-label={template.name}
         data-testid={`bot-template-${template.id}-pick`}

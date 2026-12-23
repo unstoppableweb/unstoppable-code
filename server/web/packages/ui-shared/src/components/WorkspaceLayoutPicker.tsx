@@ -1,7 +1,7 @@
 'use client';
 
 import type { JSX } from 'react';
-import { MenuControl, MenuItem } from '../primitives/MenuItem';
+import { MenuControl } from '../primitives/MenuItem';
 function IllustrationDivider({
   className,
   width,
@@ -29,29 +29,6 @@ function IllustrationDivider({
         strokeWidth={height}
       />
     </svg>
-  );
-}
-// Figma 15:201: artwork-specific colors intentionally preserve the supplied illustration.
-function ChatWidthIllustration({
-  full = false,
-}: {
-  full?: boolean;
-}): JSX.Element {
-  return (
-    <span
-      className={`chat-width-art${full ? ' chat-width-art-full' : ''}`}
-      aria-hidden="true"
-    >
-      <span className="chat-width-art-panel">
-        <span className="chat-width-art-title" />
-        {[0, 1, 2, 3, 4].map((line) => (
-          <span key={line} className={`chat-width-art-line line-${line}`} />
-        ))}
-      </span>
-      <span className="chat-width-art-panel composer-layer">
-        <span className="chat-width-art-composer" />
-      </span>
-    </span>
   );
 }
 // Updated Figma artwork 15:344, retaining the exported divider assets.
@@ -138,43 +115,16 @@ function LayoutIllustration({
 
 export interface WorkspaceLayoutPickerProps {
   mode: 'minimal' | 'advanced';
-  chatWidth: 'default' | 'full';
   disabled?: boolean;
   onModeChange: (mode: 'minimal' | 'advanced') => void;
-  onChatWidthChange: (width: 'default' | 'full') => void;
-  onSaveDefault: () => void;
 }
 export function WorkspaceLayoutPicker({
   mode,
-  chatWidth,
   disabled,
   onModeChange,
-  onChatWidthChange,
-  onSaveDefault,
 }: WorkspaceLayoutPickerProps): JSX.Element {
   return (
     <div className="workspace-layout-picker">
-      <div className="setting-section">
-        <p className="label text-xs">Chat width</p>
-        <div className="layouts" role="group" aria-label="Chat width">
-          {(['default', 'full'] as const).map((value) => (
-            <MenuControl
-              key={value}
-              type="button"
-              choice={{ type: 'radio', checked: chatWidth === value }}
-              disabled={disabled}
-              data-testid={`workspace-chat-width-${value}`}
-              presentation="workspace-layout-option"
-              onClick={() => onChatWidthChange(value)}
-            >
-              <ChatWidthIllustration full={value === 'full'} />
-              <span className="caption">
-                {value === 'default' ? 'Default' : 'Full width'}
-              </span>
-            </MenuControl>
-          ))}
-        </div>
-      </div>
       <div className="setting-section">
         <p className="label text-xs">Layout</p>
         <div
@@ -201,17 +151,7 @@ export function WorkspaceLayoutPicker({
           ))}
         </div>
       </div>
-      {mode === 'advanced' && (
-        <>
-          <hr className="divider" />
-          <MenuItem
-            data-testid="save-layout-default-item"
-            onClick={onSaveDefault}
-          >
-            Save current layout as default
-          </MenuItem>
-        </>
-      )}
+      {mode === 'advanced' && <hr className="divider" />}
     </div>
   );
 }

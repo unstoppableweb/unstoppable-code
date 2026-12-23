@@ -79,11 +79,8 @@ export function AvatarEditor({
         disabled={busy}
         aria-busy={busy || undefined}
         aria-label="Change profile photo"
-        presentation={
-          blockClassName === ''
-            ? 'profile-photo-edit'
-            : 'profile-photo-edit-private'
-        }
+        presentation="profile-photo-edit"
+        appearance={{ recordingHidden: blockClassName !== '' }}
         style={{ width: px, height: px }}
       >
         <MemberAvatar name={name} image={image} size={size} />

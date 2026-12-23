@@ -65,8 +65,10 @@ import {
   PinIcon,
   SettingsIcon,
   TrashIcon,
+  UserGroupIcon,
   type AppIcon,
 } from '../icons/AppIcons';
+import { LIVE_COLLABORATION_ACTION_LABEL } from '../lib/live-collaboration-label';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import {
   resolveSelectionClick,
@@ -1400,8 +1402,6 @@ function WorkEntryRowActions({
       {onDelete && (
         <RailIconButton
           icon={TrashIcon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           coarsePointerTarget
           onClick={(event): void => {
@@ -1418,7 +1418,6 @@ function WorkEntryRowActions({
         <RailIconButton
           ref={menuButtonRef}
           icon={MoreHorizontalIcon}
-          hoverSurface
           revealOnItemHover
           coarsePointerTarget
           onClick={onToggleMenu}
@@ -1531,8 +1530,6 @@ function WorkEntryRowCompactActions({
       {onOpenSettings && (
         <RailIconButton
           icon={SettingsIcon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1547,8 +1544,6 @@ function WorkEntryRowCompactActions({
       {onTogglePin ? (
         <RailIconButton
           icon={pinned ? PinFilledIcon : PinIcon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1564,8 +1559,6 @@ function WorkEntryRowCompactActions({
       ) : leadingAction ? (
         <RailIconButton
           icon={leadingAction.icon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1583,8 +1576,6 @@ function WorkEntryRowCompactActions({
       {onArchive ? (
         <RailIconButton
           icon={archiveAction.icon}
-          tone="neutral"
-          hoverSurface
           revealOnItemHover
           visibility="fine-pointer"
           onClick={(event): void => {
@@ -1610,7 +1601,6 @@ function WorkEntryRowCompactActions({
           <RailIconButton
             ref={menuButtonRef}
             icon={MoreHorizontalIcon}
-            hoverSurface
             revealOnItemHover
             coarsePointerTarget
             onClick={onToggleMenu}
@@ -1724,6 +1714,11 @@ export interface WorkEntryRowMenuItemsProps {
   /** Shows Mark done / Mark active, called with the next status. */
   onToggleDone?: (status: WorkEntryRowStatus) => void;
   /**
+   * Shows "Collaborate live…", which opens the host's live collaboration
+   * dialog for the entry (CAN-10742), as a worktree's menu does.
+   */
+  onCollaborateLive?: () => void;
+  /**
    * This entry's saved notification choice. Shows the Notifications choices
    * when supplied together with `onNotificationChoice`.
    */
@@ -1757,8 +1752,9 @@ export interface WorkEntryRowMenuItemsProps {
 
 /**
  * The standard rows of a Work Entry menu, in the order every sidebar item
- * menu uses: Pin first, then Rename, Mark done, Share, Notifications, and
- * Archive and Delete in their own last group. Each row renders only when its callback is supplied, so a
+ * menu uses: Pin first, then Rename, Mark done, Collaborate live…,
+ * Notifications, and Archive and Delete in their own last group. Each row
+ * renders only when its callback is supplied, so a
  * host lists exactly the commands it can run. Every row closes the menu
  * before its command, except a notification choice, which stays open to show
  * whether it saved.
@@ -1770,6 +1766,7 @@ export function WorkEntryRowMenuItems({
   onRename,
   done = false,
   onToggleDone,
+  onCollaborateLive,
   notifications,
   onNotificationChoice,
   autoDelete,
@@ -1784,7 +1781,7 @@ export function WorkEntryRowMenuItems({
 }: WorkEntryRowMenuItemsProps): JSX.Element {
   const removalDisabled = removalDisabledReason !== undefined;
   const hasActionRows = Boolean(
-    onTogglePin || afterPin || onRename || onToggleDone,
+    onTogglePin || afterPin || onRename || onToggleDone || onCollaborateLive,
   );
   const notificationsShown =
     notifications !== undefined &&
@@ -1831,6 +1828,17 @@ export function WorkEntryRowMenuItems({
             <CheckIcon />
           </MenuItemIcon>
           {done ? 'Mark active' : 'Mark done'}
+        </MenuItem>
+      )}
+      {onCollaborateLive && (
+        <MenuItem
+          onClick={run(onCollaborateLive)}
+          data-testid={menu.testIdFor('-collaborate-live')}
+        >
+          <MenuItemIcon>
+            <UserGroupIcon />
+          </MenuItemIcon>
+          {LIVE_COLLABORATION_ACTION_LABEL}
         </MenuItem>
       )}
       {notifications && onNotificationChoice && (

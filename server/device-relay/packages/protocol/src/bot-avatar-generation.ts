@@ -28,6 +28,8 @@ export const BOT_AVATAR_GENERATE_FAILURES = [
   'cancelled',
   'no_access',
   'policy_blocked',
+  // The background service answers with this computer's own login (CAN-10760).
+  'service_login',
   'timeout',
   'no_image',
   'failed',
@@ -51,6 +53,8 @@ export const BOT_AVATAR_GENERATE_ERRORS: Readonly<
     'Generating needs access to a model. Check your provider in Settings.',
   policy_blocked:
     'Your organization doesn’t allow the model used for small tasks.',
+  service_login:
+    'Generating isn’t available while the background service runs on its own, outside the app. Upload an image instead.',
   timeout: 'That took too long. Try again.',
   no_image: 'Couldn’t draw an avatar from that. Try a different description.',
   failed: 'Couldn’t generate an avatar. Try again.',

@@ -1,6 +1,7 @@
 import { memo, useId, type JSX } from 'react';
 import { DownloadIcon, FileTypeIcon } from '../../icons';
 import { ControlButton, Button } from '../../primitives/Button';
+import { Surface } from '../../primitives/Surface';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 
 export interface FileDeliverableCardProps {
@@ -88,7 +89,9 @@ export const FileDeliverableCard = memo(function FileDeliverableCard({
       <span className="min-w-0 flex-1">
         <span
           id={nameId}
-          className={`${REPLAY_BLOCK_CLASS} block truncate text-xs font-medium fg-primary`}
+          // `relative` keeps it above the card's press area, so hovering a cut
+          // name still shows all of it.
+          className={`${REPLAY_BLOCK_CLASS} relative block truncate text-xs font-medium fg-primary`}
           title={pathLabel ?? filename}
         >
           {filename}
@@ -110,42 +113,46 @@ export const FileDeliverableCard = memo(function FileDeliverableCard({
     </>
   );
   return (
-    <div
-      // The card insets a trailing Download 12px, as the row pads its text.
-      // A real border, not Surface's inset ring: the Open button's hover fill
-      // reaches the card edge and would paint over a box-shadow ring.
-      className={`flex min-w-0 items-center rounded-xl border bg-base${onDownload ? ' pr-3' : ''}`}
+    <Surface
+      variant="base"
+      interactive={onOpen !== undefined}
+      className="relative min-w-0"
       data-testid="file-deliverable-card"
     >
-      {onOpen ? (
-        <ControlButton
-          type="button"
-          onClick={busy ? undefined : onOpen}
-          aria-label="Open file"
-          aria-describedby={`${nameId} ${descriptionId}`}
-          aria-busy={busy}
-          aria-disabled={busy}
-          presentation="file-deliverable-open"
-        >
-          {details}
-        </ControlButton>
-      ) : (
-        <div className="flex min-w-0 flex-1 items-center gap-3 px-3 py-3">
-          {details}
-        </div>
-      )}
-      {onDownload && (
-        <Button
-          variant="secondary"
-          size="compact"
-          onClick={onDownload}
-          aria-label="Download file"
-          aria-describedby={nameId}
-        >
-          <DownloadIcon size="sm" aria-hidden="true" />
-          Download
-        </Button>
-      )}
-    </div>
+      <div className="flex min-w-0 items-center gap-3 p-4">
+        {onOpen ? (
+          <ControlButton
+            type="button"
+            onClick={busy ? undefined : onOpen}
+            aria-label="Open file"
+            aria-describedby={`${nameId} ${descriptionId}`}
+            aria-busy={busy}
+            aria-disabled={busy}
+            presentation="card-open"
+            appearance={{ content: 'fill', corner: 'card' }}
+          >
+            <span className="flex min-w-0 items-center gap-3">{details}</span>
+          </ControlButton>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            {details}
+          </div>
+        )}
+        {onDownload && (
+          <span className="relative z-10 flex shrink-0">
+            <Button
+              variant="secondary"
+              size="compact"
+              onClick={onDownload}
+              aria-label="Download file"
+              aria-describedby={nameId}
+            >
+              <DownloadIcon size="sm" aria-hidden="true" />
+              Download
+            </Button>
+          </span>
+        )}
+      </div>
+    </Surface>
   );
 });

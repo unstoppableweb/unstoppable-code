@@ -19,8 +19,10 @@ import {
  * records give. The daemon serves both. Without a mode the add is revision 1's.
  * Revision 4 (CAN-10536) answers `created`: whether this add made the branch
  * it checked out, so a cancelled create deletes only a branch it made.
+ * Revision 5 (CAN-10710) answers `commit` with a made branch: the commit the
+ * add made it at, so a cancel deletes the branch only while it is still there.
  */
-export const WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION = 4;
+export const WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION = 5;
 
 const WorktreeAddRefSchema = z.string().min(1).max(4096);
 
@@ -29,7 +31,9 @@ export const WorkerGitWorktreeAddParamsSchema = z.strictObject({
   scope: WorkerGitCheckoutScopeSchema,
   branch: z.string(),
   backgroundPriority: z.boolean().optional(),
-  revision: z.union([z.literal(2), z.literal(3), z.literal(4)]).optional(),
+  revision: z
+    .union([z.literal(2), z.literal(3), z.literal(4), z.literal(5)])
+    .optional(),
   /** Revision 2: create a new branch from this revision. */
   startPoint: WorktreeAddRefSchema.optional(),
   /** Revision 2, with `startPoint` pinned to a commit: the ref Git creates from. */
@@ -70,10 +74,21 @@ export type WorkerGitWorktreePruneParams = z.output<
  * out a branch that already existed. It is answered only to a request that
  * sent revision 4; a caller that reads no `created` must treat the branch as
  * not made by the add.
+ *
+ * Revision 5 (CAN-10710): `commit` is the full object id the add made the
+ * branch at, its start point read just before the add. It comes only with
+ * `created: true`, only to a request that sent revision 5, and is absent
+ * when the host could not read it. A caller deletes the branch only while it
+ * still points there (`worker.git.branch.delete` `forceAtTip`), so a start
+ * point that moved before the add makes the delete keep the branch.
  */
 export const WorkerGitWorktreeAddResultSchema = z.strictObject({
   branch: z.string(),
   created: z.boolean().optional(),
+  commit: z
+    .string()
+    .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+    .optional(),
 });
 export type WorkerGitWorktreeAddResult = z.output<
   typeof WorkerGitWorktreeAddResultSchema

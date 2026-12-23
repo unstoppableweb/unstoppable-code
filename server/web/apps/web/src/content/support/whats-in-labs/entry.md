@@ -2,7 +2,7 @@
 title: "What's in Labs?"
 description: 'Labs in Settings holds experimental desktop features, all off by default, such as Statistics, Audit trail, One window for all computers, and helper agents.'
 date: 2026-12-17
-updated: 2026-12-21
+updated: 2026-12-23
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -48,7 +48,7 @@ These features left Labs, so they have no switch there:
 
 - "Steer by default" is now how the app works. In most Claude and Codex chats, a message you send while the agent works steers the current turn. To make it wait in the queue instead, change **When a turn is running** in **Settings** under **Models**. See [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
 - "New Customize" is now how **Customize** looks.
-- **Bots** don't have a Labs switch. When Bots are available on your account, the sidebar has a **Bots** section with Orchestrator and any Bots you add. If you hid that section, select **More** in the sidebar, then **Customize sidebar**, and turn on the switch beside **Bots** under **Sections**.
+- **Bots** don't have a Labs switch. When Bots are available on your account, the sidebar has a **Bots** section with Orchestrator and any Bots you add. If you hid that section, select **More** in the sidebar, then **Customize sidebar**, and turn on the switch beside **Bots** under **Sections**, then select **Save**. Bot modes, schedules, and triggers have no Labs switch either. See [Create and run a Bot](/support/agents-and-models/create-and-run-a-bot) and [Choose a Bot mode](/support/privacy-and-security/choose-a-bot-mode).
 
 ## Helper agents
 
@@ -56,6 +56,7 @@ These features left Labs, so they have no switch there:
 
 ## Related articles
 
+- [Create and run a Bot](/support/agents-and-models/create-and-run-a-bot)
 - [Helper agents and subagents](/support/agents-and-models/helper-agents-and-subagents)
 - [Track usage and costs](/support/accounts-and-billing/track-usage-and-costs)
 - [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message)

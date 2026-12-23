@@ -16,6 +16,8 @@ export interface CanopyRuntimeDescriptor {
   readonly buildVersion: string;
   readonly secureStorageLayout?: string;
   readonly tokenRef: string;
+  /** CAN-10787: a service manager runs it; absent means `session`. */
+  readonly lifetime?: 'service';
 }
 
 /** Read-only descriptor access; never deletes or rewrites the descriptor. */

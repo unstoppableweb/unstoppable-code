@@ -19,6 +19,7 @@ import {
 } from '@canopy/ui-shared/lib/replay-privacy';
 import type { JSX } from 'react';
 import { liveSharePresenceLabel } from './LiveShareButton';
+import { LIVE_COLLABORATION_VIEWING_LABEL } from './live-collaboration-copy';
 
 /** The owner's sidebar context row for the entry, read-only (CAN-10739). */
 export interface LiveShareViewerContextRow {
@@ -132,7 +133,7 @@ export function LiveShareViewerBar({
             </span>
           )}
       </span>
-      <Badge>View only</Badge>
+      <Badge>{LIVE_COLLABORATION_VIEWING_LABEL}</Badge>
       {reconnecting ? (
         <Badge data-testid="live-share-reconnecting">Reconnecting…</Badge>
       ) : (

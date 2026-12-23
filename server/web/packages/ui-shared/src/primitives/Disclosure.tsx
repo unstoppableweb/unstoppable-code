@@ -124,9 +124,12 @@ export function Disclosure({
     >
       <ControlButton
         type="button"
-        presentation={
-          variant === 'inline' ? 'disclosure-inline' : 'disclosure-box'
-        }
+        {...(variant === 'inline'
+          ? {
+              presentation: 'disclosure-inline',
+              appearance: { extent: 'content' },
+            }
+          : { presentation: 'disclosure-box' })}
         aria-expanded={open}
         aria-controls={showBody ? bodyId : undefined}
         data-testid={toggleTestId ?? `${dataTestId}-toggle`}
@@ -351,7 +354,7 @@ export function NativeDisclosure({
     >
       <summary
         data-testid={toggleTestId ?? `${dataTestId}-toggle`}
-        className={`${SHARED_CONTROL_RECIPES[variant === 'inline' ? 'disclosure-inline' : 'disclosure-box']} list-none [&::-webkit-details-marker]:hidden`}
+        className={`${variant === 'inline' ? SHARED_CONTROL_RECIPES['disclosure-inline']({ extent: 'content' }) : SHARED_CONTROL_RECIPES['disclosure-box']} list-none [&::-webkit-details-marker]:hidden`}
       >
         {variant === 'inline' ? chevron : null}
         {leadingIcon ? (

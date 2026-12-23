@@ -1,3 +1,4 @@
+import { readPullRequestActivity } from '@canopy/protocol/pull-requests';
 import { readChatSendRefusal } from '@/lib/remote-control/chat-send-refusal';
 import {
   AutoDeleteAttentionListSchema,
@@ -2622,6 +2623,7 @@ function pickPrRepoStatus(
     hasConflicts: pickBoolean(raw, 'hasConflicts'),
     commentCount: pickNumber(raw, 'commentCount'),
     updatedAt: pickString(raw, 'updatedAt'),
+    ...readPullRequestActivity(raw, pickNumber(raw, 'number')),
     mergeReady: pickBoolean(raw, 'mergeReady'),
   };
 }
@@ -3738,6 +3740,7 @@ export function applyRemoteControlEntity(
         updatedAt: pickString(payload, 'updatedAt'),
         creationPhase: pickPrCreationPhase(payload),
         labels: pickPrLabels(payload),
+        ...readPullRequestActivity(payload, pickNumber(payload, 'number')),
         mergeReady: pickBoolean(payload, 'mergeReady'),
         repos: pickPrRepos(payload),
         creationProgress: pickPrCreationProgress(payload),
@@ -5602,6 +5605,7 @@ function projectPrStatusField(
     commentCount: pickNumber(raw, 'commentCount'),
     updatedAt: pickString(raw, 'updatedAt'),
     labels: pickPrLabels(raw),
+    ...readPullRequestActivity(raw, pickNumber(raw, 'number')),
     mergeReady: pickBoolean(raw, 'mergeReady'),
     repos: pickPrRepos(raw),
     creationProgress: pickPrCreationProgress(raw),

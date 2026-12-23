@@ -15,7 +15,7 @@ import { FolderIcon } from '../icons/FolderIcon';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 
 const ROW_BASE_CLASS =
-  'flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors';
+  'focus-ring focus-ring-inset flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors';
 
 export interface FileTreeRowProps {
   /** Label shown for this row. */

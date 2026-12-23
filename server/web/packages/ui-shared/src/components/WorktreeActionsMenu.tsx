@@ -264,8 +264,6 @@ export const WorktreeActionsMenu = forwardRef<
         <RailIconButton
           key={action.key}
           icon={action.icon}
-          tone={action.tone}
-          hoverSurface
           revealOnItemHover={!open && !alwaysVisible}
           coarsePointerTarget
           aria-label={action.label}
@@ -292,7 +290,6 @@ export const WorktreeActionsMenu = forwardRef<
           <RailIconButton
             ref={setTriggerRef}
             icon={MoreHorizontalIcon}
-            hoverSurface
             revealOnItemHover={!open && !alwaysVisible}
             coarsePointerTarget
             aria-label="More actions"

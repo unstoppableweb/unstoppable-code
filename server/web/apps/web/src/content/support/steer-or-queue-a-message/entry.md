@@ -94,7 +94,7 @@ When a turn ends without any reply, tool result, or file change, the chat shows 
 - **Try again** sends your message again. It's off when the turn already ran tools, because it could repeat work that's done.
 - **Report this** opens a form to report the empty reply to us.
 
-Sometimes the agent had nothing to say, for example after a message that needed no answer. Then close the notice. Nothing is lost.
+A turn that another chat, a Bot, or a watcher started can end without a reply, and it doesn't show this notice. A message from a workflow or an automation still shows it, and so does a hook's prompt. If you get the notice after your own message that needed no answer, close it. Nothing is lost.
 
 ## Next steps
 

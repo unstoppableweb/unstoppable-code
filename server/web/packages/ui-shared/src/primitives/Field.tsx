@@ -679,11 +679,6 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(
 
 TextArea.displayName = 'TextArea';
 
-/**
- * An open `Select` shows the focus edge (destructive when invalid) while
- * focus is in its menu, like the 28px dropdowns' `DROPDOWN_INVALID_CLASS`.
- */
-
 export interface SelectOption {
   readonly value: string;
   readonly label: string;
@@ -872,8 +867,9 @@ Select.displayName = 'Select';
 
 /**
  * The 36px field that opens a Canopy-drawn picker: `Select`'s listbox and
- * `DateField`'s calendar. Same edge, focus, inset, and press as `TextInput`;
- * open, it keeps the focus edge while focus is in the picker. Pair it with
+ * `DateField`'s calendar, and the searchable pickers. It is `TextInput`'s own
+ * box: no fill on hover and no press. Open, it keeps the focus edge while
+ * focus is in the picker. Pair it with
  * `FieldPickerChevron` inside a `relative` wrapper.
  */
 export const FieldPickerTrigger = forwardRef<
@@ -885,10 +881,6 @@ export const FieldPickerTrigger = forwardRef<
       {...props}
       ref={ref}
       type="button"
-      // Presses, hovers, and holds its open look like the secondary Button;
-      // the transition keeps the focus edge and adds the press (the
-      // press sets `scale`, not `transform`). Open, focus is in the menu,
-      // so the trigger keeps the focus edge itself, as SettingsSelect does.
       presentation="picker-field"
     />
   );

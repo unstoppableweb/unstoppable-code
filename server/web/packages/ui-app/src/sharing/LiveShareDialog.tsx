@@ -23,11 +23,13 @@ import {
   liveSharePersonDetail,
   liveSharePersonIdentity,
 } from './live-share-people';
+import { LIVE_COLLABORATION_TITLE } from './live-collaboration-copy';
 
 /**
- * The owner's Share dialog for a worktree or Cowork entry (CAN-10120, D20,
- * D24): add people by email, see who has access and who is here now,
- * remove anyone at once. Share sits beside its field and the dialog has no
+ * The owner's Collaborate live dialog for a worktree or Cowork entry
+ * (CAN-10120, D20, D24, CAN-10741): invite people by email, see who has
+ * access and who is here now, remove anyone at once. Invite sits beside its
+ * field and the dialog has no
  * footer (CAN-10560, by decision): unlike "Share chat"
  * (`InviteTeammateDialog`), it closes from its corner, Escape or a press
  * outside. Host-neutral: the host supplies the calls.
@@ -36,12 +38,36 @@ export interface LiveShareDialogProps {
   readonly entryTitle: string;
   /** The owning organization's name, for the outside-sharing refusal. */
   readonly organizationName?: string;
+  /**
+   * Only for a Cowork Work Entry (CAN-10742): people see every saved file in
+   * its project, which its other chats share, so the dialog says so. The
+   * project's name, or `null` for a Cowork entry whose project isn't known.
+   * Omitted for a worktree.
+   */
+  readonly sharedProjectName?: string | null;
   readonly load: () => Promise<LiveShareOwnerResult>;
   readonly add: (emails: readonly string[]) => Promise<LiveShareOwnerResult>;
   readonly remove: (viewerId: string) => Promise<LiveShareOwnerResult>;
   /** Bumped by the host when who is watching changed. */
   readonly presenceRevision?: number;
   readonly onClose: () => void;
+}
+
+/**
+ * What invited people see. A Cowork Work Entry shares its project's folder
+ * with the project's other chats, so its people see every file there
+ * (D7, CAN-10742).
+ */
+function liveShareAccessDescription(
+  sharedProjectName: string | null | undefined,
+): string {
+  if (sharedProjectName === undefined)
+    return "They'll see its chats, tool output included, and its saved files.";
+  const where =
+    sharedProjectName === null || sharedProjectName.trim() === ''
+      ? 'its project'
+      : sharedProjectName.trim();
+  return `They'll see its chats, tool output included, and every saved file in ${where}, not just this chat's.`;
 }
 
 /** Splits what was typed into addresses: commas, semicolons or spaces. */
@@ -66,7 +92,7 @@ function refusalNotice(
     case 'viewerLimit':
       return `${maxViewers} people max. Remove someone to add another.`;
     case 'outsideSharingDisabled':
-      return `${organizationName ?? 'Your organization'} only allows sharing inside the organization.`;
+      return `${organizationName ?? 'Your organization'} only allows live collaboration inside the organization.`;
     case 'rateLimited':
       return 'Too many invites right now. Try again later.';
     case 'failed':
@@ -77,6 +103,7 @@ function refusalNotice(
 export function LiveShareDialog({
   entryTitle,
   organizationName,
+  sharedProjectName,
   load,
   add,
   remove,
@@ -150,12 +177,12 @@ export function LiveShareDialog({
         );
       else if (!result.ok && result.reason === 'organizationChanged')
         setMutationError(
-          "This project now belongs to another organization, so it can't be shared from here.",
+          "This project now belongs to another organization, so you can't invite people to it from here.",
         );
       else if (!result.ok && result.reason === 'failed')
-        setMutationError("Couldn't share. Try again.");
+        setMutationError("Couldn't invite. Try again.");
     } catch {
-      setMutationError("Couldn't share. Try again.");
+      setMutationError("Couldn't invite. Try again.");
     } finally {
       setSubmitting(false);
     }
@@ -181,7 +208,7 @@ export function LiveShareDialog({
   return (
     <DialogModal
       inset="flush"
-      title="Share"
+      title={LIVE_COLLABORATION_TITLE}
       subtitle={entryTitle}
       maxWidth="md"
       onClose={onClose}
@@ -192,10 +219,10 @@ export function LiveShareDialog({
           <FormField
             id="live-share-emails"
             label="Add people by email"
-            description="They'll see its chats, tool output included, and its saved files."
+            description={liveShareAccessDescription(sharedProjectName)}
           >
             {(control) => (
-              // Share sits on the field's row: the dialog has no footer.
+              // Invite sits on the field's row: the dialog has no footer.
               <div className="flex items-center gap-2">
                 <div className="min-w-0 flex-1">
                   <TextInput
@@ -225,7 +252,7 @@ export function LiveShareDialog({
                   disabled={emails.length === 0 || invalid || submitting}
                   onClick={(): void => void submit()}
                 >
-                  {submitting ? 'Sharing…' : 'Share'}
+                  {submitting ? 'Inviting…' : 'Invite'}
                 </Button>
               </div>
             )}
@@ -243,7 +270,7 @@ export function LiveShareDialog({
         )}
         {unavailable && (
           <Notice intent="neutral" data-testid="live-share-unavailable">
-            Sharing isn't available right now.
+            Live collaboration isn't available right now.
           </Notice>
         )}
 
@@ -290,7 +317,7 @@ export function LiveShareDialog({
                     end={
                       <span className="-mr-3 flex shrink-0 items-center gap-2">
                         {person.invited && <Badge>Invited</Badge>}
-                        {/* Undone by sharing again: quiet, not destructive. */}
+                        {/* Undone by inviting again: quiet, not destructive. */}
                         <Button
                           variant="ghost"
                           size="compact"

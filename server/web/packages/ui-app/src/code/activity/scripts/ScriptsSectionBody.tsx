@@ -6,7 +6,7 @@ import {
   ActivityCardItem,
   ActivityCardLinkAction,
   ActivityCardNote,
-  ActivityCardRunAction,
+  ActivityActionRow,
   ActivityCardShowMore,
   ActivityCardState,
   ActivityCardStopAction,
@@ -160,6 +160,7 @@ export interface ScriptsSectionWorkspaceLifecycleGroup {
 }
 
 export interface ScriptsSectionBodyProps {
+  readonly separateLaunch?: boolean;
   readonly identityKey: string;
   readonly entries: readonly ScriptsSectionEntry[];
   readonly runs: Readonly<Record<string, ScriptsSectionRun>>;
@@ -356,6 +357,7 @@ function toggle<TValue extends string>(
 }
 
 export function ScriptsSectionBody({
+  separateLaunch = false,
   identityKey,
   entries,
   runs,
@@ -731,9 +733,8 @@ export function ScriptsSectionBody({
   );
 
   if (inCard) {
-    // The Activity card's form: one row per script, its state on the left
-    // (the terminal icon while idle) and Run or Stop on the right; finished
-    // runs under a Completed label. A run's row opens its output.
+    // Idle actions use the existing confirmation flow. Active and completed
+    // runs still open output and expose their own stop and recovery controls.
     const cardEntry = (
       entry: ScriptsSectionEntry,
       label: string,
@@ -802,43 +803,29 @@ export function ScriptsSectionBody({
           />
         );
       }
-      return (
+      const icon = entry.script.interactive ? (
+        <TerminalBorderedIcon />
+      ) : (
+        <TerminalIcon />
+      );
+      return onRun ? (
+        <ActivityActionRow
+          key={key}
+          testId="activity-scripts-entry"
+          icon={icon}
+          label={label}
+          title={label}
+          disabled={entry.runDisabled}
+          onClick={(): void =>
+            entry.confirmBeforeRun ? setConfirmingKey(key) : runEntry(entry)
+          }
+        />
+      ) : (
         <ActivityCardItem
           key={key}
           testId="activity-scripts-entry"
-          icon={
-            entry.script.interactive ? (
-              <TerminalBorderedIcon
-                data-testid="interactive-script-icon"
-                aria-hidden="true"
-              />
-            ) : (
-              <TerminalIcon
-                data-testid="default-script-icon"
-                aria-hidden="true"
-              />
-            )
-          }
+          icon={icon}
           label={label}
-          title={label}
-          actions={
-            onRun ? (
-              <ActivityCardRunAction
-                label={
-                  entry.script.interactive
-                    ? `Run ${label} in terminal`
-                    : `Run ${label}`
-                }
-                disabled={entry.runDisabled}
-                testId="activity-scripts-run"
-                onClick={(): void =>
-                  entry.confirmBeforeRun
-                    ? setConfirmingKey(key)
-                    : runEntry(entry)
-                }
-              />
-            ) : undefined
-          }
         />
       );
     };
@@ -851,10 +838,22 @@ export function ScriptsSectionBody({
     const mainItems: JSX.Element[] = [];
     const setupItems: JSX.Element[] = [];
     const place = (entry: ScriptsSectionEntry, label: string): void => {
+      if (
+        separateLaunch &&
+        entry.script.scriptName === 'launch' &&
+        !isRunning(entry)
+      )
+        return;
       (isRunning(entry) ? mainItems : setupItems).push(cardEntry(entry, label));
     };
     for (const row of rows) {
       if (row.kind === 'entry') {
+        if (
+          separateLaunch &&
+          row.entry.script.scriptName === 'launch' &&
+          !isRunning(row.entry)
+        )
+          continue;
         mainItems.push(cardEntry(row.entry, row.entry.script.label));
       } else if (row.kind === 'workspace-lifecycle') {
         place(row.group.entry, row.group.entry.script.label);
@@ -891,12 +890,25 @@ export function ScriptsSectionBody({
                 : run.exitCode === null
                   ? 'Stopped'
                   : `Exit ${run.exitCode}`;
+      const test =
+        separateLaunch &&
+        entries.find(
+          ({ script }) =>
+            script.scriptKey === scriptKey && script.scriptName === 'test',
+        );
+      const ResultRow = test ? ActivityActionRow : ActivityCardItem;
       return (
-        <ActivityCardItem
+        <ResultRow
           key={`completed-${run.label}-${run.startedAt}`}
           testId="activity-scripts-completed-run"
           icon={<StatusGlyph state={glyph} />}
-          label={run.label}
+          label={
+            test
+              ? test.script.repoName
+                ? `${test.script.repoName} · Test results`
+                : 'Test results'
+              : run.label
+          }
           title={
             run.lostFrom === 'unrecorded'
               ? `${run.label}: started by an earlier version, may still be running`
@@ -920,7 +932,7 @@ export function ScriptsSectionBody({
           >
             {state}
           </ActivityCardState>
-        </ActivityCardItem>
+        </ResultRow>
       );
     });
     const confirming = entries.find(
@@ -928,7 +940,8 @@ export function ScriptsSectionBody({
     );
     return (
       <div className="flex flex-col" data-testid="activity-scripts-body">
-        {mainItems.length === 0 &&
+        {!separateLaunch &&
+          mainItems.length === 0 &&
           setupItems.length === 0 &&
           completedItems.length === 0 && (
             <ActivityCardNote testId="activity-scripts-empty">
@@ -1276,11 +1289,8 @@ export function ScriptsSectionBody({
                   setExpandedRepos((previous) => toggle(previous, group.repoId))
                 }
                 aria-expanded={expanded}
-                presentation={
-                  compact
-                    ? 'activity-group-disclosure-compact'
-                    : 'activity-group-disclosure'
-                }
+                presentation="disclosure-inline"
+                appearance={{ extent: 'fill' }}
                 data-testid="activity-scripts-repo-toggle"
               >
                 <ChevronIcon open={expanded} />

@@ -342,7 +342,7 @@ function FloatingChatTitleMenu({
   };
   return (
     <>
-      <Heading level={2} variant="sidebar" className="flex min-w-0">
+      <Heading level={2} variant="sidebar" className="-ml-1.5 flex min-w-0">
         {/* `-ml-1.5` pulls the button's hover surface out to the left; its
             8px left padding keeps the text clear of that surface's edge. */}
         <ControlButton
@@ -352,7 +352,8 @@ function FloatingChatTitleMenu({
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={(): void => setOpen((wasOpen) => !wasOpen)}
-          presentation="floating-chat-menu"
+          presentation="bar-picker"
+          appearance={{}}
         >
           <span className="min-w-0 truncate">{title}</span>
           <PickerTriggerChevron open={open} />

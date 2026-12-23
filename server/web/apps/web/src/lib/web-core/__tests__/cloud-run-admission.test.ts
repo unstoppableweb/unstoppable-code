@@ -287,13 +287,13 @@ const ORG_A_OWNER: ResourceOwner = {
 /** The cloud catalog the harness serves (CAN-6174). */
 const CATALOG: readonly CloudModelOption[] = [
   {
-    modelId: 'anthropic/claude-opus-5.5',
-    label: 'Opus 5.5',
+    modelId: 'anthropic/claude-opus-5.6',
+    label: 'Opus 5.6',
     harness: 'claude',
   },
   {
-    modelId: 'anthropic/claude-sonnet-5.5',
-    label: 'Sonnet 5.5',
+    modelId: 'anthropic/claude-sonnet-5.6',
+    label: 'Sonnet 5.6',
     harness: 'claude',
   },
   {
@@ -1618,7 +1618,7 @@ jobs:
     policies: [
       {
         kind: 'model-policy',
-        blockedModelIds: ['anthropic/claude-sonnet-5.5'],
+        blockedModelIds: ['anthropic/claude-sonnet-5.6'],
         reviewedModelIds: CATALOG.map((model) => model.modelId),
       },
     ],
@@ -1682,17 +1682,17 @@ jobs:
       result.items[index]?.alternatives.map((option) => option.modelId);
     // Never the blocked model, and only harnesses the action runs.
     expect(ids(0)).toEqual([
-      'anthropic/claude-opus-5.5',
+      'anthropic/claude-opus-5.6',
       'anthropic/claude-haiku-5.5',
       'openai/gpt-6.1-terra',
     ]);
     expect(ids(5)).toEqual([
-      'anthropic/claude-opus-5.5',
+      'anthropic/claude-opus-5.6',
       'anthropic/claude-haiku-5.5',
       'openai/gpt-6.1-terra',
     ]);
     expect(ids(6)).toEqual([
-      'anthropic/claude-opus-5.5',
+      'anthropic/claude-opus-5.6',
       'anthropic/claude-haiku-5.5',
     ]);
     // Personal runs have no organization policy, so the model is allowed.
@@ -1716,7 +1716,7 @@ jobs:
       // A model the item does not list: the blocked one, and the step's own.
       all.map((choice, index) =>
         index === 5
-          ? { ...choice, modelId: 'anthropic/claude-sonnet-5.5' }
+          ? { ...choice, modelId: 'anthropic/claude-sonnet-5.6' }
           : choice,
       ),
       all.map((choice, index) =>
@@ -2001,7 +2001,7 @@ jobs:
       - uses: builtin/agent-prompt
         with: { prompt: x, model: opus }
       - uses: builtin/agent-prompt
-        with: { prompt: x, model: claude-opus-5-5 }
+        with: { prompt: x, model: claude-opus-5-6 }
       - uses: builtin/agent-resume
         with: { prompt: x, model: claude-haiku-5-5 }
 `);

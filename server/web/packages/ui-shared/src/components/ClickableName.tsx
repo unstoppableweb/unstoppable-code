@@ -4,9 +4,7 @@ import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 
 /**
  * Name + optional one-line description rendered as a click target, used by the
- * plugin detail component lists. Ported from the desktop `PluginDetailView`
- * internal — class names match it exactly so tests/selectors and visual diffs
- * are unchanged.
+ * plugin detail component lists. The name underlines on hover.
  */
 export function ClickableName({
   name,
@@ -30,21 +28,22 @@ export function ClickableName({
     <ControlButton
       type="button"
       onClick={onClick}
-      presentation="clickable-name"
+      presentation="mcp-card-title"
+      appearance={{ text: 'medium', touch: 'tall' }}
     >
       <span
-        className={`fg-primary font-medium group-hover:fg-accent transition-colors${
-          mono ? ' font-mono text-xs' : ''
-        }${privateName ? ` ${REPLAY_BLOCK_CLASS}` : ''}`}
+        className={`${mono ? 'font-mono text-xs' : ''}${
+          privateName ? ` ${REPLAY_BLOCK_CLASS}` : ''
+        }`}
       >
         {name}
       </span>
       {description && (
-        <span
-          className="block text-xs fg-secondary mt-0.5 line-clamp-1"
-          title={description}
-        >
-          {description}
+        // An inline block keeps the name's hover underline off this line.
+        <span className="mt-0.5 inline-block w-full align-top text-xs font-normal fg-secondary">
+          <span className="line-clamp-1" title={description}>
+            {description}
+          </span>
         </span>
       )}
     </ControlButton>

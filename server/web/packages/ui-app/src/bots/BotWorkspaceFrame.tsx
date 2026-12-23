@@ -44,7 +44,6 @@ export function BotWorkspaceFrame({
       testId={`${testIdPrefix}-overlay`}
       titlebar={
         <OrchestratorTopBar
-          presentation="content"
           testIdPrefix={testIdPrefix}
           mobile={mobile}
           onClose={onClose}

@@ -41,8 +41,8 @@ import {
   type PanelTabModel,
 } from '@canopy/ui-shared/panels';
 import {
+  canOpenFirstChatPanel,
   makeWorktreePanelKey,
-  panelTabIndexForShownIndex,
   readPanelGroupRevealState,
   usePanelGridController,
   usePanelLayoutStore,
@@ -67,9 +67,9 @@ import {
   type PanelTabContextMenuTarget,
 } from './PanelTabContextMenu';
 import { splitGroupMovingActiveTab } from './split-active-tab';
-import { useChatScopedSideViewCollapse } from './chat-scoped-collapse';
 
 export interface PanelAddTabMenuRenderProps {
+  readonly opensChatPanel?: boolean;
   readonly groupId: string;
   readonly worktreeKey: string;
   readonly excludeKinds?: readonly PanelKind[];
@@ -193,6 +193,8 @@ export interface PanelGridSurfaceServices {
   getTabArchiveAction?: PanelTabContextMenuProps['getArchiveAction'];
   /** A tab's host rows atop its menu; see `PanelTabContextMenu`. */
   getTabLeadingActions?: PanelTabContextMenuProps['getLeadingActions'];
+  /** Leaves out a tab's close rows in its menu; see `PanelTabContextMenu`. */
+  hideTabCloseItems?: PanelTabContextMenuProps['hideCloseItems'];
   /** Marks a chat unread or read; omitted where read state is unsupported. */
   onSetChatUnread?: (chatTabId: string, unread: boolean) => void;
   renderAddTabMenu: (props: PanelAddTabMenuRenderProps) => ReactNode;
@@ -201,12 +203,7 @@ export interface PanelGridSurfaceServices {
    * share viewer follows the owner's tabs, CAN-10565).
    */
   hideAddTab?: boolean;
-  /**
-   * Optional host action for the tab strip's `+` button. When provided it
-   * REPLACES opening the add-panel menu (desktop: `+` creates a new chat in
-   * the group). The menu stays reachable via right-click on the same button
-   * until a dedicated add-panel affordance exists.
-   */
+  /** Create a chat in the clicked group when its active tab is a chat. */
   onAddTabClick?: (groupId: string) => void;
   /** Transactional repeat creation for an active Browser or Terminal tab. */
   onQuickAddPanel?: (kind: 'browser' | 'terminal', groupId: string) => void;
@@ -219,13 +216,6 @@ export interface PanelGridSurfaceServices {
   /** Accessible label for the `+` button when {@link onAddTabClick} is set. */
   addTabLabel?: string;
   /**
-   * In a flexible (non-fixed) layout, the `+` opens the add-panel menu, whose
-   * first entry is the host's New Chat, instead of calling
-   * {@link onAddTabClick}; the separate add-panel button is then not shown.
-   * Fixed topologies keep {@link onAddTabClick} on their chat group.
-   */
-  addTabOpensMenu?: boolean;
-  /**
    * How every group's tab bar lays out its tabs (classic by default).
    */
   tabStyle?: PanelTabStyle;
@@ -235,6 +225,13 @@ export interface PanelGridSurfaceServices {
    * groups).
    */
   tabStripAccessoryForGroup?: (group: PanelGroupModel) => ReactNode;
+  /**
+   * Optional per-group tab bar renderer; see
+   * `PanelGridHostProps.renderTabBarForGroup`.
+   */
+  renderTabBarForGroup?: (
+    group: PanelGroupModel,
+  ) => ((props: PanelTabBarProps) => ReactNode) | undefined;
   /**
    * Optional content for a group while it has no tabs. `actions` adds a tab
    * to that group or opens its full add menu, the same paths as its `+`.
@@ -365,17 +362,18 @@ export function PanelGridSurface({
     onRenameTerminal,
     getTabArchiveAction,
     getTabLeadingActions,
+    hideTabCloseItems,
     getChatReadState,
     onSetChatUnread,
     renderAddTabMenu,
     hideAddTab = false,
     tabStripAccessoryForGroup,
+    renderTabBarForGroup,
     emptyContentForGroup,
     onAddTabClick,
     onQuickAddPanel,
     onNewTabInGroup,
     addTabLabel,
-    addTabOpensMenu = false,
     tabStyle,
   } = services;
 
@@ -421,8 +419,6 @@ export function PanelGridSurface({
     }
   }, [controller, onBrowserViewBoundsInvalidated]);
 
-  // Each chat tab keeps its own side panel open or closed.
-  useChatScopedSideViewCollapse(worktreeKey);
   // Intent callbacks all dispatch through the store, bound to this worktree
   // key. `focusGroup` no-ops in the store when the group is already active,
   // so the capture-phase mousedown focus intent stays cheap.
@@ -504,20 +500,14 @@ export function PanelGridSurface({
         store().focusGroup(key, groupId);
         activateBoundBrowserPanel(projectId, worktreeId, groupId);
       },
+      onMoveGroup: (source, target, edge): void => {
+        if (!fixedTopology && store().moveGroup(key, source, target, edge))
+          activateBoundBrowserPanel(projectId, worktreeId, source);
+      },
       onMovePanel: (panelId, targetGroupId, edge, targetIndex): void => {
-        // The strip's drop index counts only the selected chat's tabs.
-        const tabIndex =
-          targetIndex === undefined
-            ? undefined
-            : panelTabIndexForShownIndex(
-                key,
-                targetGroupId,
-                panelId,
-                targetIndex,
-              );
         if (
           !fixedTopology &&
-          store().movePanel(key, panelId, targetGroupId, edge, tabIndex)
+          store().movePanel(key, panelId, targetGroupId, edge, targetIndex)
         ) {
           activateBoundBrowserPanel(projectId, worktreeId, null, panelId);
         }
@@ -544,12 +534,7 @@ export function PanelGridSurface({
       // Reordering within a group leaves the topology alone, so a fixed
       // layout allows it too.
       onReorderTab: (groupId, panelId, toIndex): void => {
-        store().reorderTab(
-          key,
-          groupId,
-          panelId,
-          panelTabIndexForShownIndex(key, groupId, panelId, toIndex),
-        );
+        store().reorderTab(key, groupId, panelId, toIndex);
       },
       // Phase 8 pull-out: moves the group into a new OS window via the
       // host's panel-windows service (which guards window-bound tabs and the
@@ -665,16 +650,6 @@ export function PanelGridSurface({
     [onPopOutPanel, worktreeKey],
   );
 
-  // Tab-menu "Full screen" reuses the chrome intents, so it keeps their
-  // browser activation and collapsed-group reveal behavior.
-  const handleFullScreen = useCallback(
-    (groupId: string, panelId: string): void => {
-      callbacks.onSelectTab(groupId, panelId);
-      callbacks.onMaximizeGroup(groupId, true);
-    },
-    [callbacks],
-  );
-
   const handleLayoutGrid = useCallback(
     (width: number, height: number): void => {
       usePanelLayoutStore
@@ -781,6 +756,7 @@ export function PanelGridSurface({
       const panelMenu =
         addTabMenuTrigger === 'tab-bar' && addTabMenuGroupId === group.groupId
           ? renderAddTabMenu({
+              opensChatPanel: canOpenFirstChatPanel(worktreeKey),
               groupId: group.groupId,
               worktreeKey,
               ...(addMenuExcludeKinds !== undefined
@@ -824,47 +800,30 @@ export function PanelGridSurface({
         };
       }
 
-      // The host's direct `+` action, unless its `+` opens the menu (whose
-      // first entry is that same New Chat).
-      const directAdd = addTabOpensMenu ? undefined : onAddTabClick;
+      // A background chat must not change what + does on an editor or terminal.
+      const directChat =
+        activeKind === 'chat' &&
+        onAddTabClick !== undefined &&
+        !addMenuExcludeKinds?.includes('chat');
+      const label = directChat ? (addTabLabel ?? 'New chat') : 'New tab';
       return {
-        label: directAdd
-          ? (addTabLabel ?? 'Add')
-          : addTabOpensMenu
-            ? 'New tab'
-            : 'Add panel',
-        onAddTab: directAdd ?? handleToggleAddTabMenu,
-        ...(directAdd !== undefined && !hasChat ? { hidePrimary: true } : {}),
-        ...(hasChat && directAdd
+        label,
+        onAddTab: handleToggleAddTabMenu,
+        ...(directChat
           ? {
               addChat: {
-                label: addTabLabel ?? 'New chat',
-                onAddChat: directAdd,
+                label,
+                onAddChat: onAddTabClick,
+                openMenu: handleToggleAddTabMenu,
               },
             }
           : {}),
         ...(quickAdd !== undefined ? { quickAdd } : {}),
-        // With a direct `+` action the add-panel menu moves to its own button.
-        // Chat remains the first primary menu entry as well as having the
-        // independent New Chat affordance.
-        ...(directAdd
-          ? {
-              addPanel: {
-                label: 'Add panel',
-                onAddPanel: handleToggleAddTabMenu,
-                menu: panelMenu,
-              },
-            }
-          : {}),
-        menu:
-          directAdd === undefined && addTabMenuGroupId === group.groupId
-            ? panelMenu
-            : undefined,
+        menu: panelMenu,
       };
     },
     [
       addTabLabel,
-      addTabOpensMenu,
       hideAddTab,
       fixedTopology,
       fixedTopologyChromeForGroup,
@@ -930,6 +889,7 @@ export function PanelGridSurface({
               onLayoutGrid={handleLayoutGrid}
               addTabForGroup={addTabForGroup}
               tabStripAccessoryForGroup={tabStripAccessoryForGroup}
+              renderTabBarForGroup={renderTabBarForGroup}
               emptyContentForGroup={hostEmptyContentForGroup}
               onTabContextMenu={handleTabContextMenu}
               className="min-h-0 flex-1"
@@ -960,11 +920,11 @@ export function PanelGridSurface({
           onRenameTerminal={onRenameTerminal}
           getArchiveAction={getTabArchiveAction}
           getLeadingActions={getTabLeadingActions}
+          hideCloseItems={hideTabCloseItems}
           getChatReadState={getChatReadState}
           onSetChatUnread={onSetChatUnread}
           onNewWindow={popOut !== undefined ? handleNewWindow : undefined}
           canOpenInNewWindow={popOut?.canPopOutPanel}
-          onFullScreen={handleFullScreen}
           getStartPageMenuState={getStartPageMenuState}
           onToggleStartPage={onToggleStartPage}
           layoutLocked={fixedTopology}

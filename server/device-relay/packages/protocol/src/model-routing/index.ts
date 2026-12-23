@@ -36,13 +36,14 @@ export type ModelExecutionLane = 'provider_subscription' | 'ai_credits';
  * GPT-6.3 Astra uses OpenAI API Standard rates fetched 2026-12-11.
  * Gemini 4 Neon and Hydrogen use Gateway rates fetched 2026-11-23. Gemini 4
  * Carbon (its introductory price ended 2026-11-30), GLM 5.4 and Ergo 1.0 use
- * Gateway rates fetched 2026-12-02; the `approved` date names the latest of
+ * Gateway rates fetched 2026-12-02. Opus and Sonnet 5.6 use Gateway rates
+ * fetched 2026-12-21. The `approved` date names the latest of
  * these fetches, because the revision column holds at most 64 characters.
  * Updating rates must change this revision so
  * persisted estimates retain their historical basis.
  */
 export const MODEL_ROUTING_PRICING_REVISION =
-  'gateway:2026-10-07+openai:2026-12-11+approved:2026-12-02' as const;
+  'gateway:2026-10-07+openai:2026-12-11+approved:2026-12-21' as const;
 
 export interface ModelRoutingUsage {
   input: number;
@@ -88,6 +89,12 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     cacheReadInput: 0.000001,
     cacheCreationInput: 0.0000125,
   },
+  'anthropic/claude-opus-5.6': {
+    input: 0.000004,
+    output: 0.00002,
+    cacheReadInput: 0.0000002,
+    cacheCreationInput: 0.000005,
+  },
   'anthropic/claude-opus-5.5': {
     input: 0.000004,
     output: 0.00002,
@@ -99,6 +106,12 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     output: 0.000025,
     cacheReadInput: 0.0000005,
     cacheCreationInput: 0.00000625,
+  },
+  'anthropic/claude-sonnet-5.6': {
+    input: 0.000002,
+    output: 0.00001,
+    cacheReadInput: 0.0000001,
+    cacheCreationInput: 0.0000025,
   },
   'anthropic/claude-sonnet-5.5': {
     input: 0.000002,
@@ -381,11 +394,15 @@ const MODEL_ROUTING_PRICING_ALIASES: Readonly<Record<string, string>> = {
   'claude-fable-5-1': 'anthropic/claude-fable-5.1',
   'claude-fable-5.1': 'anthropic/claude-fable-5.1',
   'claude-fable-5': 'anthropic/claude-fable-5',
-  'opus[1m]': 'anthropic/claude-opus-5.5',
+  'opus[1m]': 'anthropic/claude-opus-5.6',
+  'claude-opus-5-6': 'anthropic/claude-opus-5.6',
+  'claude-opus-5.6': 'anthropic/claude-opus-5.6',
   'claude-opus-5-5': 'anthropic/claude-opus-5.5',
   'claude-opus-5.5': 'anthropic/claude-opus-5.5',
   'claude-opus-5': 'anthropic/claude-opus-5',
-  sonnet: 'anthropic/claude-sonnet-5.5',
+  sonnet: 'anthropic/claude-sonnet-5.6',
+  'claude-sonnet-5-6': 'anthropic/claude-sonnet-5.6',
+  'claude-sonnet-5.6': 'anthropic/claude-sonnet-5.6',
   'claude-sonnet-5-5': 'anthropic/claude-sonnet-5.5',
   'claude-sonnet-5.5': 'anthropic/claude-sonnet-5.5',
   'claude-sonnet-5': 'anthropic/claude-sonnet-5',

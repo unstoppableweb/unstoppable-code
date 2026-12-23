@@ -80,8 +80,6 @@ export const RailSectionHeader = forwardRef<
             aria-label={`${label} settings`}
             title="Settings"
             data-testid={settingsTestId}
-            tone="section"
-            hoverSurface
             revealOnItemHover
             coarsePointerTarget
             disabled={actionsDisabled}
@@ -103,8 +101,6 @@ export const RailSectionHeader = forwardRef<
               data-testid={menuTestId}
               data-active={menuFiltered || undefined}
               disabled={actionsDisabled}
-              tone="section"
-              hoverSurface
               revealOnItemHover={!menuFiltered}
               coarsePointerTarget
               onClick={(): void => setMenuOpen(!menuOpen)}
@@ -140,8 +136,6 @@ export const RailSectionHeader = forwardRef<
             title={createLabel}
             data-testid={createTestId}
             {...createDataAttrs}
-            tone="section"
-            hoverSurface
             revealOnItemHover={!createRevealed}
             coarsePointerTarget
           />

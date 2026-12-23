@@ -12,6 +12,7 @@ import {
   SidebarAccountMenuHeader,
   SidebarAccountRailActions,
   SidebarAccountRow,
+  type SidebarAccountUsage,
 } from '@canopy/ui-app';
 import { BalanceSurface } from '@canopy/ui-app/credits';
 import { ActionMenuRowStyle, MenuDivider } from '@canopy/ui-shared';
@@ -39,6 +40,11 @@ export interface SidebarAccountMenuProps {
    * carry a 0-credit send. Off, the menu reads nothing more.
    */
   ownKeysOffered?: boolean;
+  /**
+   * The paired computer's agent accounts and their usage (CAN-10864), for
+   * the row's usage line and card; null or absent shows none.
+   */
+  usage?: SidebarAccountUsage | null;
 }
 
 /**
@@ -93,6 +99,7 @@ export function SidebarAccountMenu({
   billing,
   isGuest = false,
   ownKeysOffered = false,
+  usage = null,
 }: SidebarAccountMenuProps): JSX.Element {
   const router = useRouter();
   const brand = useBrand();
@@ -136,6 +143,7 @@ export function SidebarAccountMenu({
           }}
           // The trigger keeps the id the portal E2E suite selects.
           testIds={{ row: 'sidebar-account-menu-trigger' }}
+          usage={usage}
           // The same rail actions desktop pins beside the row — but a guest gets
           // neither of them, and the rail carries `Sign in` instead.
           //

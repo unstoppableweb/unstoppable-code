@@ -2,7 +2,7 @@
 title: 'How approval rules apply across projects and chats'
 description: 'Where approval rules live, which one wins, what a repository file can set, and why a message to another chat or some commands get blocked.'
 date: 2026-12-17
-updated: 2026-12-22
+updated: 2026-12-23
 author: drew-steadman
 category: privacy-and-security
 keywords:
@@ -37,6 +37,8 @@ Rules have three scopes:
 Project rules work the same way in Code projects and in Work in Unstoppable Code. In **Project rules**, the **Project** menu lists both kinds.
 
 When an agent starts a chat, for example a new task in another project, the new chat begins in the stricter of two modes: the starting chat's mode, or the mode a new chat there would get.
+
+When Bots are available on your account, a Bot's mode works as a ceiling on the work it starts. A chat a Bot starts while it's below **Autopilot** begins in **Accept edits** instead of **Full access**. The turns a Bot starts in a project chat follow the lowest mode of the Bots that started them. An action that limit would ask about doesn't run there, because that chat can't ask you. Switching that chat to **Full access** lifts the limit in that chat. See [Choose a Bot mode](/support/privacy-and-security/choose-a-bot-mode).
 
 Rules are saved on this computer. The app has no way to export or import them, so on another computer, add them again under **Permissions**. Rules can't be edited either: remove a rule and add it again.
 
@@ -145,6 +147,7 @@ Codex chats, and agents that name the server separately, such as Cursor and Copi
 
 ## Related articles
 
+- [Choose a Bot mode](/support/privacy-and-security/choose-a-bot-mode)
 - [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode)
 - [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server)
 - [Fix common error messages](/support/troubleshooting/fix-common-error-messages)

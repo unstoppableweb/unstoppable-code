@@ -518,6 +518,7 @@ export async function getWebCoreWorktree(
   const { creation } = worktree;
   return {
     ...projectListedWorktree(worktree),
+    ...(creation?.blockedBy && { creationBlockedBy: creation.blockedBy }),
     ...(creation && {
       creation: {
         pending: creation.pending,

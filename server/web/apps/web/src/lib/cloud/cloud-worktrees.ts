@@ -124,7 +124,7 @@ import {
   CloudNotFoundError,
   CloudWorkspaceDefaultsConflictError,
 } from './cloud-errors';
-import { CloudBillingError } from './cloud-billing';
+import { CloudBillingError, CloudOwnKeyLimitError } from './cloud-billing';
 import { assertCloudFunding } from './cloud-funding-policy';
 import { assertCloudWorktreeMintable } from './cloud-execution-guard';
 import {
@@ -152,6 +152,7 @@ import {
   CloudAccountProvisioningError,
   CloudConversationV2UnavailableError,
   CloudInvalidModelError,
+  CloudModelLockedError,
   CloudModelRoutingUnavailableError,
   CloudProvisioningError,
   convergeWorktreeSandboxDesiredHostPorts,
@@ -659,7 +660,13 @@ export type CloudWorktreeProvisioningOutcome =
   /** FAILED, or a typed refusal of the stored first chat: no retry helps. */
   | { readonly kind: 'failed'; readonly code: CloudWorktreeErrorCode }
   /** A first chat or stored state no retry can advance; the sweep backs off. */
-  | { readonly kind: 'blocked'; readonly reason: string }
+  | {
+      readonly kind: 'blocked';
+      readonly reason: string;
+      readonly job: 'provisioning' | 'first-chat';
+      readonly retryToken?: string | null;
+      readonly resetsAt?: Date;
+    }
   | {
       readonly kind: 'skipped';
       readonly reason: 'not-found' | 'retained' | 'not-provisioning';
@@ -1066,6 +1073,24 @@ async function readFirstChatCreation(
   }
 }
 
+const provisioningBlock = z.object({
+  sweep: z.object({
+    jobsBackoff: z.object({
+      job: z.enum(['provisioning', 'first-chat']),
+      code: z.enum([
+        'INSUFFICIENT_CREDITS',
+        'OWN_KEY_COMPUTE_LIMIT',
+        'model-policy-blocked',
+        'model-policy-denied',
+        'model-key-missing',
+        'model-unavailable',
+        'auto-routing-unavailable',
+      ]),
+      until: z.string(),
+    }),
+  }),
+});
+
 async function readWorktreeCreation(
   userId: number,
   worktreeExternalId: string,
@@ -1073,13 +1098,64 @@ async function readWorktreeCreation(
   const row = await readOwnedWorktreeRow(userId, worktreeExternalId);
   if (row === null) throw new CloudNotFoundError('worktree not found');
   const chatIds = await readChatIds([row.id]);
+  const creation = await readFirstChatCreation(userId, row);
+  const latest =
+    creation.pending &&
+    row.archivedAt === null &&
+    provisioningBlock.safeParse(row.provisioningProgress).success
+      ? await prisma.cloudWorktree.findUnique({
+          where: {
+            id: row.id,
+            revision: row.revision,
+            state: row.state,
+            archivedAt: null,
+            purgedAt: null,
+            OR: [
+              { jobLeaseToken: null },
+              { jobLeaseExpiresAt: null },
+              { jobLeaseExpiresAt: { lte: new Date() } },
+            ],
+          },
+          select: {
+            provisioningProgress: true,
+            sandboxRecoveryNeededAt: true,
+            recoveryProgress: true,
+          },
+        })
+      : null;
+  const block =
+    latest === null
+      ? undefined
+      : provisioningBlock.safeParse(latest.provisioningProgress).data?.sweep
+          .jobsBackoff;
+  const blocked =
+    block !== undefined &&
+    Date.parse(block.until) > Date.now() &&
+    ((row.state === 'CREATING' &&
+      block.job === 'provisioning' &&
+      (block.code === 'INSUFFICIENT_CREDITS' ||
+        block.code === 'OWN_KEY_COMPUTE_LIMIT')) ||
+      (row.state === 'READY' &&
+        latest?.sandboxRecoveryNeededAt === null &&
+        latest.recoveryProgress === null &&
+        block.job === 'first-chat'));
   return {
     worktree: toCloudWorktreeDto(
       row,
       row.cloudWorkspace.externalId,
       chatIds.get(row.id) ?? [],
     ),
-    creation: await readFirstChatCreation(userId, row),
+    creation: blocked
+      ? {
+          ...creation,
+          blockedBy:
+            block.code === 'OWN_KEY_COMPUTE_LIMIT'
+              ? 'own-key-compute-limit'
+              : block.code === 'INSUFFICIENT_CREDITS'
+                ? 'insufficient-credits'
+                : block.code,
+        }
+      : creation,
   };
 }
 
@@ -3228,6 +3304,7 @@ async function restartFailedProvisioning(
       data: { stateErrorCode: null, stateErrorMessage: null },
     });
     if (established === null) return null;
+    await clearCloudWorktreeJobBackoff(tx, row.id);
     let { guard } = established;
     const current = await tx.cloudWorktree.findUnique({
       where: { id: row.id },
@@ -3551,19 +3628,27 @@ async function stopUnfundedSandbox(
   );
 }
 
+type OnCreateLease = (
+  job: 'provisioning' | 'first-chat',
+  retryToken: string | null,
+) => void;
+
 /** Serialize first-chat completion and its spend-refusal stop under the job lease. */
 async function completeFirstChat(
   deps: CloudWorktreeServiceDependencies,
   ctx: ProvisioningContext,
   row: WorktreeRow,
+  onLease?: OnCreateLease,
 ): Promise<CloudWorktreeCreateResult> {
   const lease = await acquireWorktreeJobLease(
     row.id,
     deps.now(),
     WORKTREE_JOB_LEASE_MS,
+    onLease === undefined ? 'manual-create' : undefined,
   );
   if (!('token' in lease)) return pendingResult(ctx);
   try {
+    onLease?.('first-chat', lease.retryToken);
     await assertWorktreeJobGuardHeld(lease.guard);
     return await completeFirstChatHeld(deps, ctx, row, lease.guard);
   } catch (error) {
@@ -3597,6 +3682,7 @@ async function advance(
   deps: CloudWorktreeServiceDependencies,
   ctx: ProvisioningContext,
   entry: 'create' | 'retry',
+  onLease?: OnCreateLease,
 ): Promise<CloudWorktreeCreateResult> {
   const row = await readOwnedWorktreeRow(ctx.userId, ctx.worktreeExternalId);
   if (row === null) throw new CloudNotFoundError('worktree not found');
@@ -3612,9 +3698,13 @@ async function advance(
       row.id,
       deps.now(),
       WORKTREE_JOB_LEASE_MS,
+      onLease === undefined ? 'manual-create' : undefined,
     );
     // Another request holds the job: this one answers pending.
-    if ('token' in lease) await runProvisioningJob(deps, ctx, lease);
+    if ('token' in lease) {
+      onLease?.('provisioning', lease.retryToken);
+      await runProvisioningJob(deps, ctx, lease);
+    }
   }
 
   // The project may have been deleted while Core worked.
@@ -3628,30 +3718,10 @@ async function advance(
   if (current.state === 'FAILED') {
     throw new CloudWorktreeError('cloud-worktree-provisioning-failed');
   }
-  if (current.state === 'READY') return completeFirstChat(deps, ctx, current);
-  return pendingResult(ctx);
-}
-
-/**
- * The user's own replay or retry of a create (`advancing`): once it answers
- * (completed or still pending), whatever blocked the job before was cleared
- * by the user, so the sweep's backoff of it (C5) is lifted and the sweep may
- * resume it at once. A refusal keeps it. Best effort: the answer stands.
- */
-async function withSweepBackoffLifted(
-  worktreeId: number,
-  advancing: Promise<CloudWorktreeCreateResult>,
-): Promise<CloudWorktreeCreateResult> {
-  const result = await advancing;
-  try {
-    await clearCloudWorktreeJobBackoff(worktreeId);
-  } catch (error) {
-    log.warn('cloud worktree sweep backoff not lifted', {
-      worktreeId,
-      error: errorMessage(error),
-    });
+  if (current.state === 'READY') {
+    return completeFirstChat(deps, ctx, current, onLease);
   }
-  return result;
+  return pendingResult(ctx);
 }
 
 /** The stored claim of an id, whoever holds it. */
@@ -3784,19 +3854,16 @@ async function createWorktree(
       );
     }
     assertReplayable(claimed, workspace.id, requestHash);
-    return withSweepBackoffLifted(
-      claimed.id,
-      advance(
-        deps,
-        {
-          userId: user.id,
-          workspace,
-          worktreeId: claimed.id,
-          worktreeExternalId: request.externalId,
-          deadline,
-        },
-        'create',
-      ),
+    return advance(
+      deps,
+      {
+        userId: user.id,
+        workspace,
+        worktreeId: claimed.id,
+        worktreeExternalId: request.externalId,
+        deadline,
+      },
+      'create',
     );
   }
 
@@ -3924,10 +3991,25 @@ function sweptCreateOutcome(
  */
 function sweptCreateBlock(error: unknown): string | null {
   if (error instanceof CloudWorktreeUnreadableStateError) return error.reason;
-  if (error instanceof CloudBillingError) return 'insufficient-credits';
-  if (error instanceof ModelPolicyDeniedError) return 'model-policy-denied';
+  if (error instanceof CloudBillingError) return error.code;
+  if (error instanceof ModelPolicyDeniedError) {
+    if (error.code === 'model_policy_blocked') return 'model-policy-blocked';
+    if (
+      error.code === 'gateway_key_missing' ||
+      error.code === 'provider_key_missing'
+    ) {
+      return 'model-key-missing';
+    }
+    return 'model-policy-denied';
+  }
+  if (error instanceof CloudModelLockedError) return 'model-policy-denied';
   if (error instanceof CloudInvalidModelError) return 'model-unavailable';
-  if (error instanceof CloudModelRoutingUnavailableError) {
+  if (
+    error instanceof CloudModelRoutingUnavailableError ||
+    (error instanceof CloudWorktreeError &&
+      error.code === 'cloud-worktree-provisioning-failed' &&
+      error.details?.reason === 'auto-routing-unavailable')
+  ) {
     return 'auto-routing-unavailable';
   }
   return null;
@@ -3974,6 +4056,8 @@ async function resumeProvisioning(
     return { kind: 'skipped', reason: 'not-provisioning' };
   }
   const userId = row.cloudWorkspace.account.userId;
+  let job: 'provisioning' | 'first-chat' = 'provisioning';
+  let retryToken: string | null | undefined;
   try {
     const workspace = await getOwnedWorkspace(
       userId,
@@ -3992,15 +4076,28 @@ async function resumeProvisioning(
         ),
       },
       'create',
+      (claimedJob, token) => {
+        job = claimedJob;
+        retryToken = token;
+      },
     );
     return result.pending ? { kind: 'pending' } : { kind: 'completed' };
   } catch (error) {
     if (error instanceof CloudNotFoundError) {
       return { kind: 'skipped', reason: 'not-found' };
     }
-    if (error instanceof CloudWorktreeError) return sweptCreateOutcome(error);
     const block = sweptCreateBlock(error);
-    if (block !== null) return { kind: 'blocked', reason: block };
+    if (block !== null)
+      return {
+        kind: 'blocked',
+        reason: block,
+        job,
+        retryToken,
+        ...(error instanceof CloudOwnKeyLimitError && {
+          resetsAt: error.resetsAt,
+        }),
+      };
+    if (error instanceof CloudWorktreeError) return sweptCreateOutcome(error);
     throw error;
   }
 }
@@ -4443,6 +4540,7 @@ export function createCloudWorktreeService(
             row.id,
             deps.now(),
             WORKTREE_JOB_LEASE_MS,
+            'manual-create',
           );
           if ('token' in lease) {
             try {
@@ -4467,19 +4565,16 @@ export function createCloudWorktreeService(
         }
         throw error;
       }
-      return withSweepBackoffLifted(
-        row.id,
-        advance(
-          deps,
-          {
-            userId,
-            workspace,
-            worktreeId: row.id,
-            worktreeExternalId: row.externalId,
-            deadline: deps.now().getTime() + PROVISIONING_BUDGET_MS,
-          },
-          'retry',
-        ),
+      return advance(
+        deps,
+        {
+          userId,
+          workspace,
+          worktreeId: row.id,
+          worktreeExternalId: row.externalId,
+          deadline: deps.now().getTime() + PROVISIONING_BUDGET_MS,
+        },
+        'retry',
       );
     },
 

@@ -157,8 +157,8 @@ export function settingsSelectOptions<Value extends string>(
  * and filters. A dropdown matches the height of the fields and buttons beside
  * it (docs/design/forms.md).
  *
- * The Settings dropdown on desktop and web: a 28px secondary rounded
- * rectangle (`Button size="field"`) that opens Canopy's own picker menu, with a
+ * The Settings dropdown on desktop and web: the 28px text input's box
+ * (`Button size="field"`) that opens Canopy's own picker menu, with a
  * checkmark on the chosen row and no selected-row fill. It is 144px wide by
  * default, so dropdowns in consecutive rows line up; in a dialog's form field
  * (a `FormField` with the dropdown as its children) it fills the dialog's

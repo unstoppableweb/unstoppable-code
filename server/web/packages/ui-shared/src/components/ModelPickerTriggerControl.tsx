@@ -61,12 +61,12 @@ export const ModelPickerTriggerControl = forwardRef<
       ref={ref}
       type="button"
       data-unavailable={unavailable ? 'true' : undefined}
-      presentation="model-picker-trigger"
+      presentation="composer-toolbar-chip"
       appearance={{
-        unavailable: !!unavailable,
-        variant,
-        compact: !!compact,
-        hideChevron: !!hideChevron,
+        variant: variant === 'capsule' ? 'capsule' : 'chip',
+        tight: compact,
+        shrinks: true,
+        ink: unavailable ? 'warning' : 'primary',
       }}
       {...props}
     >
@@ -74,7 +74,10 @@ export const ModelPickerTriggerControl = forwardRef<
         // Center smaller glyphs in the provider icon's 16px slot so they
         // line up with the composer +. The fold cancels the button gap and
         // takes the 6px gap with it when it closes.
-        <FoldReveal open={!iconFolded} className="-mr-1">
+        <FoldReveal
+          open={!iconFolded}
+          className={variant === 'capsule' && !compact ? '-mr-1.5' : '-mr-1'}
+        >
           <span
             className="flex shrink-0 justify-center"
             style={{

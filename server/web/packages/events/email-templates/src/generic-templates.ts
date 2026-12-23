@@ -44,6 +44,14 @@ export interface GenericTemplateView {
   footerLinks?: GenericTemplateFooterLink[];
   /** Heading accent; defaults to the layout's neutral heading. */
   accent?: EmailAccent;
+  /** Numbered steps after the call to action, with an optional closing note. */
+  steps?: GenericTemplateSteps;
+}
+
+export interface GenericTemplateSteps {
+  lead: string;
+  items: string[];
+  note?: string;
 }
 
 type GenericTemplateContext = Pick<
@@ -167,10 +175,13 @@ const autoTopUpDisabledSchema = z.strictObject({
 });
 
 /**
- * Live share (CAN-10166): someone invited the recipient's email address to
- * watch a worktree or Cowork entry on their computer. Viewing is desktop
- * only (CAN-10118, D23), so both variants link to the download page;
- * `existingAccount` picks "sign in" or "create an account" copy.
+ * Live collaboration (CAN-10166, CAN-10741): someone invited the recipient's
+ * email address to collaborate live on a worktree or Cowork entry on their
+ * computer. `existingAccount` picks the email: an account gets a Join button
+ * that opens the entry in the app; anything else (no account, or a lookup
+ * that failed) gets the onboarding email with the download and the steps.
+ * `shareId` is optional so a message published before it existed still
+ * renders, as the onboarding email.
  */
 const liveShareInviteSchema = z.strictObject({
   title: z.string().trim().min(1).max(256),
@@ -178,8 +189,17 @@ const liveShareInviteSchema = z.strictObject({
   /** Shown beside the owner's chosen name, so the sender is identifiable. */
   ownerEmail: z.string().trim().min(3).max(256),
   organizationName: z.string().trim().min(1).max(256).nullable(),
+  /** The share's id, for the Join link (`/share/live/<shareId>`). */
+  shareId: z.uuid().optional(),
   existingAccount: z.boolean(),
 });
+
+/**
+ * The viewer's sidebar section, as the app names it
+ * (`LIVE_COLLABORATION_SECTION_LABEL` in `@canopy/ui-app`; the live share
+ * golden keeps the two the same).
+ */
+const LIVE_COLLABORATION_SECTION_LABEL = 'Collaborating with you';
 
 /**
  * Someone shared an artifact with the recipient's team or organization. Four
@@ -623,34 +643,72 @@ const autoTopUpDisabledDefinition: GenericTemplateDefinition<
   },
 };
 
-/** Someone invited this email address to watch their work live. */
+/**
+ * Someone invited this email address to collaborate live on their work. The
+ * owner chooses their name and the entry's title, so the subject and
+ * heading always carry the owner's account email beside the name.
+ */
 const liveShareInviteDefinition: GenericTemplateDefinition<
   z.infer<typeof liveShareInviteSchema>
 > = {
   schema: liveShareInviteSchema,
   buildView(data, context) {
     const brand = ellipsize(collapseHeaderText(context.brandDisplayName), 60);
-    const title = ellipsize(collapseHeaderText(data.title), 120);
+    const title = ellipsize(collapseHeaderText(data.title), 80);
     const owner = ellipsize(collapseHeaderText(data.ownerName), 80);
     const ownerEmail = ellipsize(collapseHeaderText(data.ownerEmail), 120);
-    // The owner chooses their name and the share's title, so the subject and
-    // heading carry no title and always name the owner's account email.
+    const heading = `${owner} (${ownerEmail}) invited you to collaborate live on ${title}`;
+    const explanation =
+      "You'll see their work as it happens and can message them.";
+    const detailRows: DetailRow[] =
+      data.organizationName === null
+        ? []
+        : [
+            {
+              label: 'Organization',
+              value: ellipsize(collapseHeaderText(data.organizationName), 80),
+            },
+          ];
+    const footer = `You're getting this because ${owner} invited this email address to collaborate live.`;
+    if (data.existingAccount && data.shareId !== undefined) {
+      return {
+        subject: heading,
+        preview: explanation,
+        heading,
+        paragraphs: [
+          explanation,
+          `Join opens it in the ${brand} app, under ${LIVE_COLLABORATION_SECTION_LABEL}.`,
+        ],
+        detailRows,
+        ctaLabel: 'Join',
+        ctaHref: safeAppPathUrl(
+          context.publicBaseUrl,
+          `/share/live/${data.shareId}`,
+        ),
+        footer,
+      };
+    }
     return {
-      subject: `${owner} (${ownerEmail}) shared their work with you`,
-      preview: 'You can view and comment.',
-      heading: `${owner} (${ownerEmail}) shared their work with you`,
+      subject: heading,
+      preview: explanation,
+      heading,
       paragraphs: [
-        data.organizationName
-          ? `You can view and comment while it's open on their computer. Shared from ${ellipsize(collapseHeaderText(data.organizationName), 80)}.`
-          : "You can view and comment while it's open on their computer.",
-        data.existingAccount
-          ? `Open the ${brand} desktop app and sign in with this email address to view it.`
-          : `Download the ${brand} desktop app and create an account with this email address to view it.`,
+        explanation,
+        `${brand} is a desktop app for working with AI agents. Live collaboration opens someone's chats and files from their computer in your app, so you can follow along and message them.`,
       ],
-      detailRows: [{ label: 'Shared', value: title }],
+      detailRows,
       ctaLabel: `Download ${brand}`,
       ctaHref: safeAppPathUrl(context.publicBaseUrl, '/download'),
-      footer: `You're getting this because ${owner} shared their work with this email address.`,
+      steps: {
+        lead: 'Then:',
+        items: [
+          `Install ${brand}.`,
+          'Log in with this email address.',
+          `Find “${title}” under ${LIVE_COLLABORATION_SECTION_LABEL}.`,
+        ],
+        note: 'The invitation waits for you after you sign up.',
+      },
+      footer,
     };
   },
 };

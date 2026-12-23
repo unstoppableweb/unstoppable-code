@@ -69,6 +69,12 @@ export interface CustomizeSidebarModalProps {
    */
   readonly isNavKeyShown: (key: string) => boolean;
   /**
+   * The name of the host's `shared` section: what it holds differs by host
+   * (live collaboration on desktop, shared cloud chats on the web).
+   * Omitted: "Shared with you".
+   */
+  readonly sharedSectionLabel?: string;
+  /**
    * Sections this host can render. One it can't is left out of the editor
    * and keeps its stored place on Save. Omitted: every section.
    */
@@ -168,6 +174,7 @@ export function CustomizeSidebarModal({
   sectionLayout,
   isNavKeyShown,
   isSectionAvailable = everySection,
+  sharedSectionLabel = SHARED_WITH_YOU_SECTION_LABEL,
   onSave,
   onClose,
 }: CustomizeSidebarModalProps): JSX.Element {
@@ -363,7 +370,10 @@ export function CustomizeSidebarModal({
             </p>
             <div className="flex flex-col">
               {shownSectionOrder.map((section) => {
-                const label = SECTION_LABELS[section];
+                const label =
+                  section === 'shared'
+                    ? sharedSectionLabel
+                    : SECTION_LABELS[section];
                 const shown = !hiddenSections.includes(section);
                 return (
                   <SortableRow

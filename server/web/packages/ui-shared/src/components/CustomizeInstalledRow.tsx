@@ -1,4 +1,5 @@
 import { Button, ControlButton } from '../primitives/Button';
+import { cardOpenClassName } from '../primitives/control-button-shared';
 import { ListRowFrame } from '../primitives/ListRow';
 import type { UnifiedEntryKind } from '@canopy/protocol/unified-entry';
 import type { ComponentType, JSX, MouseEvent, ReactNode } from 'react';
@@ -70,6 +71,8 @@ export interface CustomizeRowNameProps {
   /** Marks after the kind. */
   readonly children?: ReactNode;
 }
+
+const ROW_PRESS = { content: 'fill', corner: 'large-card' } as const;
 
 /** Line 1 of a Customize grid card: the name, then its kind and marks. */
 export function CustomizeRowName({
@@ -263,7 +266,7 @@ export function CustomizeRowFrame({
       <span
         role="presentation"
         data-testid={`customize-row-content-${entryId}`}
-        className={`relative isolate flex flex-1 items-center gap-3 rounded-xl py-2.5 outline-offset-2 has-[[data-marketplace-entry]:focus-visible]:outline-2 has-[[data-marketplace-entry]:focus-visible]:outline-line-focus pointer-coarse:min-h-11 ${compact ? 'min-w-0 pl-4 pr-0' : 'min-w-32 px-4'} ${selected ? 'bg-selected' : ''}`}
+        className={`relative isolate flex flex-1 items-center gap-3 rounded-xl py-2.5 pointer-coarse:min-h-11 ${compact ? 'min-w-0 pl-4 pr-0' : 'min-w-32 px-4'} ${selected ? 'bg-selected' : ''}`}
         onClick={onMetadataClick}
       >
         <span
@@ -277,7 +280,7 @@ export function CustomizeRowFrame({
           {href !== undefined ? (
             <a
               {...primaryProps}
-              className="block min-w-0 text-left outline-none after:absolute after:inset-0"
+              className={cardOpenClassName(ROW_PRESS)}
               href={href}
               onClick={onLinkClick}
             >
@@ -285,7 +288,8 @@ export function CustomizeRowFrame({
             </a>
           ) : (
             <ControlButton
-              presentation="customize-installed-primary"
+              presentation="card-open"
+              appearance={ROW_PRESS}
               {...primaryProps}
               type="button"
               aria-disabled={onSelect === undefined || undefined}
@@ -538,7 +542,8 @@ export function CustomizeRowFailureStatus({
       >
         {failure.retry !== undefined ? (
           <ControlButton
-            presentation="customize-row-sign-in"
+            presentation="mcp-card-title"
+            appearance={{ text: 'medium', touch: 'wide' }}
             data-testid={`customize-row-failure-${entryId}-retry`}
             aria-label={`${failure.retryLabel ?? 'Try again'} for ${name}`}
             aria-busy={failure.retryBusy || undefined}
@@ -584,7 +589,8 @@ export function CustomizeRowSignInStatus({
     >
       <ItemStateMark tone="sign-in" />
       <ControlButton
-        presentation="customize-row-sign-in"
+        presentation="mcp-card-title"
+        appearance={{ text: 'medium', touch: 'wide' }}
         data-testid={`customize-row-sign-in-${entryId}-action`}
         aria-label={signIn.accessibleName}
         aria-busy={signIn.busy || undefined}

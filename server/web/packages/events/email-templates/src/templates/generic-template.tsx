@@ -4,6 +4,7 @@ import { Fragment, type ReactNode } from 'react';
 
 import {
   resolveGenericTemplateView,
+  type GenericTemplateSteps,
   type GenericTemplateView,
 } from '../generic-templates';
 import type { RenderableTemplate } from '../template-model';
@@ -30,6 +31,35 @@ function renderFooter(view: GenericTemplateView): ReactNode {
           .
         </Fragment>
       ))}
+    </>
+  );
+}
+
+const stepTextStyle = {
+  color: EMAIL_PALETTE.primaryText,
+  fontSize: '16px',
+  lineHeight: '24px',
+  margin: '0 0 8px',
+};
+
+/**
+ * Numbered steps after the call to action. Numbered in the text, not a list
+ * element, so every client and the plain-text body keep the numbers.
+ */
+function renderSteps(steps: GenericTemplateSteps): ReactNode {
+  return (
+    <>
+      <Text style={stepTextStyle}>{steps.lead}</Text>
+      {steps.items.map((item, index) => (
+        <Text key={item} style={stepTextStyle}>
+          {`${String(index + 1)}. ${item}`}
+        </Text>
+      ))}
+      {steps.note === undefined ? null : (
+        <Text style={{ ...stepTextStyle, margin: '16px 0 24px' }}>
+          {steps.note}
+        </Text>
+      )}
     </>
   );
 }
@@ -69,6 +99,9 @@ export const genericTemplate: RenderableTemplate<GenericTemplatePayload> = {
               {view.code}
             </Text>
           ) : undefined
+        }
+        afterCta={
+          view.steps === undefined ? undefined : renderSteps(view.steps)
         }
         footer={renderFooter(view)}
       />

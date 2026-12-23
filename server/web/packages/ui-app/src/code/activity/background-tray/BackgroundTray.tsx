@@ -797,13 +797,14 @@ export function BackgroundTray({
         >
           <div className="flex h-7 min-w-0 items-center gap-1">
             <ControlButton
-              presentation="drawer-header-disclosure"
+              presentation="section-heading-toggle"
+              appearance={{ placement: 'bar' }}
               aria-expanded={expanded}
               aria-controls={expanded ? listId : undefined}
               onClick={toggle}
               data-testid="background-tray-header"
             >
-              <span className="flex h-7 w-6 shrink-0 items-center justify-center">
+              <span className="flex h-7 w-4 shrink-0 items-center justify-center">
                 {dot === null ? (
                   <AgentStateGlyph
                     state="background"

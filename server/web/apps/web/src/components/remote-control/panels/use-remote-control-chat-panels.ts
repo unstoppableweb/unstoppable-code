@@ -73,7 +73,10 @@ export interface UseRemoteControlChatPanelsResult {
    * last tab closed" from any other chat list that empties (a cold hydrate, a
    * projection that drops the chats for a moment, a task that moved).
    */
-  readonly noteChatClosing: (chatId: string) => () => void;
+  readonly noteChatClosing: (
+    chatId: string,
+    closingGroupId?: string,
+  ) => () => void;
 }
 
 /**
@@ -189,14 +192,18 @@ export function useRemoteControlChatPanels({
     { worktreeKey: string; chatIds: readonly string[] } | undefined
   >(undefined);
 
-  // Chats the user closed from the strip whose removal has not landed yet.
-  const closingChatIdsRef = useRef(new Set<string>());
-  const noteChatClosing = useCallback((chatId: string): (() => void) => {
-    closingChatIdsRef.current.add(chatId);
-    return () => {
-      closingChatIdsRef.current.delete(chatId);
-    };
-  }, []);
+  // Keep the panel-close intent until the host acknowledges the chat close.
+  // A tab close alone leaves a place to start the next chat.
+  const closingChatIdsRef = useRef(new Map<string, string | undefined>());
+  const noteChatClosing = useCallback(
+    (chatId: string, closingGroupId?: string): (() => void) => {
+      closingChatIdsRef.current.set(chatId, closingGroupId);
+      return () => {
+        closingChatIdsRef.current.delete(chatId);
+      };
+    },
+    [],
+  );
 
   const reconciledSelectionRef = useRef<
     { worktreeKey: string; activeChatId: string | undefined } | undefined
@@ -222,11 +229,9 @@ export function useRemoteControlChatPanels({
     // arrived while a scope re-hydrated.
     // The exception is the user closing this worktree's last tab from the
     // strip while its row stays listed (a cloud repository worktree outlives
-    // its chats, REG-3022). Its panes give way to the unbound pane a fresh
-    // layout starts with, so neither the strip nor the saved layout keeps a
-    // closed chat's tab, and the selection is cleared. Any other list that
-    // empties is left alone: a projection can drop a worktree's chats for a
-    // moment, and a cloud task whose first tab closed moved to its next chat.
+    // its chats, REG-3022). Closing the last tab leaves an empty chat in its
+    // place. Closing the panel removes the group when another group remains.
+    // Other empty lists can be transient while the projection catches up.
     if (chats.length === 0) {
       const previous = previousChatsRef.current;
       const closing = closingChatIdsRef.current;
@@ -241,7 +246,6 @@ export function useRemoteControlChatPanels({
       const emptied = getPanelLayoutViewModel(worktreeKey);
       if (!emptied) return;
       previousChatsRef.current = { worktreeKey, chatIds: [] };
-      for (const chatId of previous.chatIds) closing.delete(chatId);
       const closed = emptied.groups.flatMap((group) =>
         group.tabs.flatMap((tab) => {
           const chatId =
@@ -249,7 +253,7 @@ export function useRemoteControlChatPanels({
               ? remoteControlChatIdFromInstance(tab.instance)
               : undefined;
           return chatId !== undefined && previous.chatIds.includes(chatId)
-            ? [{ groupId: group.groupId, panelId: tab.panelId }]
+            ? [{ groupId: group.groupId, panelId: tab.panelId, chatId }]
             : [];
         }),
       );
@@ -261,8 +265,14 @@ export function useRemoteControlChatPanels({
         ),
       );
       const [first, ...rest] = closed;
+      const closingPanel =
+        first !== undefined &&
+        emptied.groups.length > 1 &&
+        closing.get(first.chatId) === first.groupId;
+      for (const chatId of previous.chatIds) closing.delete(chatId);
       const replaced =
         first !== undefined &&
+        !closingPanel &&
         !hasUnboundPane &&
         replaceTab(
           worktreeKey,

@@ -125,6 +125,8 @@ export interface EmailLayoutProps {
   /** Call-to-action href (the injected `EMAIL_PUBLIC_BASE_URL`). */
   ctaHref?: string;
   content?: ReactNode;
+  /** Rendered after the call to action, before the footer rule. */
+  afterCta?: ReactNode;
   footer?: ReactNode;
 }
 
@@ -317,6 +319,7 @@ export function EmailLayout({
   ctaLabel,
   ctaHref,
   content,
+  afterCta,
   footer,
 }: EmailLayoutProps): JSX.Element {
   const metricColumnWidthValue = metricColumnWidth(metricCards?.length ?? 0);
@@ -401,6 +404,7 @@ export function EmailLayout({
               </Button>
             </Section>
           ) : null}
+          {afterCta}
           <Hr style={hrStyle} />
           <Text style={footerStyle}>
             {footer ??

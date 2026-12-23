@@ -31,9 +31,16 @@ export function PanelAddTabButton({
           icon={PlusMediumIcon}
           aria-label={direct?.label ?? addTab.label}
           title={direct?.label ?? addTab.label}
-          // Menu semantics only when the `+` actually owns the catalog menu;
-          // in direct New Chat mode the menu belongs to the separate Add panel
-          // button and announcing a popup here would mislead assistive tech.
+          // Secondary click keeps the catalog accessible in chat-only layouts.
+          onContextMenu={
+            direct?.openMenu
+              ? (event): void => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  direct.openMenu?.(groupId);
+                }
+              : undefined
+          }
           {...(addTab.addPanel === undefined && direct === undefined
             ? {
                 'aria-haspopup': 'menu' as const,

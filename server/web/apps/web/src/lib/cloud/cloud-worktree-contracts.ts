@@ -565,6 +565,14 @@ export interface CloudWorktreeCreationRead {
   readonly worktree: CloudWorktreeDto;
   readonly creation: {
     readonly pending: boolean;
+    readonly blockedBy?:
+      | 'insufficient-credits'
+      | 'own-key-compute-limit'
+      | 'model-policy-blocked'
+      | 'model-policy-denied'
+      | 'model-key-missing'
+      | 'model-unavailable'
+      | 'auto-routing-unavailable';
     readonly chat: CloudChatSummary | null;
   };
 }

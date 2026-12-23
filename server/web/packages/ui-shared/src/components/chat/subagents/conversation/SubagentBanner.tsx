@@ -64,7 +64,8 @@ function LineageBreadcrumb({
       <ChatIcon size={12} aria-hidden className="shrink-0" />
       <ControlButton
         type="button"
-        presentation="subagent-lineage"
+        presentation="agent-block-output"
+        appearance={{ layout: 'truncated', touch: 'contained' }}
         onClick={(): void =>
           onOpenLineage({
             kind: 'root',
@@ -93,8 +94,11 @@ function LineageBreadcrumb({
           ) : null}
           <ControlButton
             type="button"
-            presentation="subagent-ancestor"
-            appearance={{ workflowPhase: ancestor.kind === 'workflow-phase' }}
+            presentation="agent-block-output"
+            appearance={{
+              layout: ancestor.kind === 'workflow-phase' ? 'text' : 'truncated',
+              touch: 'contained',
+            }}
             onClick={(): void =>
               onOpenLineage({
                 kind: ancestor.kind,

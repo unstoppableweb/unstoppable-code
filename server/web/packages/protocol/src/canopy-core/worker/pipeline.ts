@@ -1901,7 +1901,8 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       // 34: reviewed archive effects under core:worktree-recovery (CAN-9912).
       // 35: `owner.operation.cancel` in `core:operation-ledger` (CAN-9907).
       // 36: `owner.bots.{toolFacts,approvalsChanged}` in `core:bots` (CAN-9905).
-      version: 36,
+      // 37: `owner.chat.close.{prepare,revokeSecrets,teardown,handback}` in `core:chat-close` (CAN-9908).
+      version: 37,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

@@ -59,6 +59,7 @@ import {
   readWorktreeGitSessionClaimKey,
 } from './cloud-provisioning-claim';
 import { cloudRepositoryManifestId } from './cloud-repository-contracts';
+import { clearCloudWorktreeJobBackoff } from './cloud-worktree-reconcile';
 import {
   isGitBranchName,
   normalizeCloudWorktreeLabel,
@@ -2123,22 +2124,30 @@ export async function acquireWorktreeJobLease(
   worktreeId: number,
   now: Date,
   ttlMs: number,
-  archiveContinuation?: {
-    readonly userId: number;
-    readonly worktreeExternalId: string;
-    readonly expectedArchiveAttempt: number;
-    readonly expectedRevision: number;
-    readonly expectedAggregateRevision?: number;
-  },
+  claim?:
+    | 'manual-create'
+    | {
+        readonly userId: number;
+        readonly worktreeExternalId: string;
+        readonly expectedArchiveAttempt: number;
+        readonly expectedRevision: number;
+        readonly expectedAggregateRevision?: number;
+      },
 ): Promise<
-  | { readonly token: string; readonly guard: WorktreeJobGuard }
+  | {
+      readonly token: string;
+      readonly guard: WorktreeJobGuard;
+      readonly retryToken: string | null;
+    }
   | { readonly busyUntil: Date }
 > {
   assertTtl(ttlMs);
   return prisma.$transaction(async (tx) => {
-    await lockCloudWorktree(tx, worktreeId, null);
-    if (archiveContinuation !== undefined) {
-      const expected = archiveContinuation;
+    const [locked] = await tx.$queryRaw<{ retryToken: string | null }[]>`
+      SELECT provisioning_progress #>> '{sweep,retryToken}' AS "retryToken"
+      FROM cloud_worktrees WHERE id = ${worktreeId} FOR UPDATE`;
+    if (claim !== undefined && claim !== 'manual-create') {
+      const expected = claim;
       const owned = await readOwnedWorktreeRow(
         expected.userId,
         expected.worktreeExternalId,
@@ -2199,6 +2208,10 @@ export async function acquireWorktreeJobLease(
     });
     return {
       token,
+      retryToken:
+        claim === 'manual-create'
+          ? await clearCloudWorktreeJobBackoff(tx, worktreeId)
+          : (locked?.retryToken ?? null),
       guard: {
         worktreeId,
         leaseToken: token,
@@ -3496,6 +3509,19 @@ export async function completeWorktreeRecoveryCutoverLocked(
       throw new WorktreeJobGuardError();
     }
   }
+  const provisioning =
+    row.provisioningProgress !== null &&
+    typeof row.provisioningProgress === 'object' &&
+    !Array.isArray(row.provisioningProgress)
+      ? row.provisioningProgress
+      : {};
+  const sweep =
+    provisioning.sweep !== null &&
+    typeof provisioning.sweep === 'object' &&
+    !Array.isArray(provisioning.sweep)
+      ? { ...provisioning.sweep }
+      : {};
+  delete sweep.jobsBackoff;
   const finished = await tx.cloudWorktree.updateMany({
     where: guardWhere(current),
     data: {
@@ -3508,11 +3534,8 @@ export async function completeWorktreeRecoveryCutoverLocked(
       lastProviderSessionId: input.generation,
       ...(keptTitle === null ? {} : { label: keptTitle }),
       provisioningProgress: {
-        ...(row.provisioningProgress !== null &&
-        typeof row.provisioningProgress === 'object' &&
-        !Array.isArray(row.provisioningProgress)
-          ? row.provisioningProgress
-          : {}),
+        ...provisioning,
+        sweep: { ...sweep, retryToken: randomUUID() },
         repositorySetups:
           progress.candidate.repositorySetups === undefined
             ? null

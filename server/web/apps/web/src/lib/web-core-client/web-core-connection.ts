@@ -670,6 +670,7 @@ const READ_REVISIONS: Readonly<Record<string, number>> = {
  * advertises is asked for, so an older web core keeps its meters (CAN-6746).
  */
 const READ_REVISION_FLOORS: Readonly<Record<string, number>> = {
+  'core.pullRequest.refresh': 2,
   'core.chat.events': CORE_CHAT_EVENTS_SCHEMA_REVISION,
   // A revision 2 web core still sends tool cards; 3 adds files items (CAN-6924).
   'core.chat.live.events': 2,

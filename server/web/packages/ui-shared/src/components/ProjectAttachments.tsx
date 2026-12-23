@@ -537,6 +537,7 @@ export function ProjectCloneDestination({
           <ControlButton
             type="button"
             presentation="disclosure-inline"
+            appearance={{ extent: 'content' }}
             data-testid={`${testId}-change`}
             aria-haspopup="dialog"
             aria-describedby={describedBy}

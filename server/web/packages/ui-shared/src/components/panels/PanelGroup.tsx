@@ -1,6 +1,10 @@
+import type { PanelGridController } from './grid-host-types';
+import { PanelGroupMove } from './PanelGroupMove';
+import { WorkspaceChrome } from './WorkspaceChrome';
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -71,6 +75,11 @@ export interface PanelGroupProps {
    * maximize needs at least two groups).
    */
   hasMultipleGroups: boolean;
+  /** Another expanded group can receive a whole-panel drag. */
+  hasMoveTarget?: boolean;
+  projectEdgeDrop?: PanelGridController['projectEdgeDrop'];
+  /** The last panel containing Chat keeps its tab controls but has no panel Close. */
+  isOnlyChatGroup?: boolean;
   callbacks: PanelIntentCallbacks;
   /** Renders one panel's content (typically the app registry's `render`). */
   renderPanelContent: (props: PanelContentProps) => ReactNode;
@@ -150,6 +159,12 @@ export interface PanelGroupProps {
    * groups). Only rendered while the group is expanded.
    */
   tabStripAccessory?: ReactNode;
+  /**
+   * Optional app-owned tab bar. Given the props the group would give its own
+   * {@link PanelTabBar}, it draws the bar in that bar's place; omitted, the
+   * group draws its own.
+   */
+  renderTabBar?: (props: PanelTabBarProps) => ReactNode;
   /**
    * Optional app-owned content for the group while it has no tabs, in place
    * of the generic "no panels" message (desktop: the Side Panel's list of
@@ -326,6 +341,9 @@ function PanelGroupComponent({
   isMaximized,
   isGroupVisible,
   hasMultipleGroups,
+  hasMoveTarget = hasMultipleGroups,
+  projectEdgeDrop,
+  isOnlyChatGroup = false,
   callbacks,
   renderPanelContent,
   getPanelContentElement,
@@ -348,31 +366,17 @@ function PanelGroupComponent({
   addTab,
   tabStyle,
   tabStripAccessory,
+  renderTabBar,
   emptyContent,
   onTabContextMenu,
 }: PanelGroupProps): JSX.Element {
-  // Collapse state (Phase 8): `collapsedEdge` drives the icon-bar swap and
-  // content visibility; `chromeCollapse` is the chrome's direct-button prop,
-  // suppressed while already collapsed, maximized, or the affordance is
-  // absent/'none'.
+  const workspace = useContext(WorkspaceChrome);
+  const allowPanelClose = !fixedTopology && !(workspace && isOnlyChatGroup);
+  const movable =
+    !!workspace && !fixedTopology && !isMaximized && !!callbacks.onMoveGroup;
+  // The host handles workspace splits above the clipped group bodies.
+  const workspaceDrop = !!workspace && !group.collapsed;
   const collapsedEdge = group.collapsed?.edge ?? null;
-  const affordance = group.collapseAffordance;
-  const chromeCollapse =
-    !isMaximized &&
-    collapsedEdge === null &&
-    affordance !== undefined &&
-    affordance.state !== 'none'
-      ? {
-          edge:
-            affordance.state === 'enabled'
-              ? (affordance.branchEdge ?? affordance.edge)
-              : affordance.edge,
-          blocked: affordance.state === 'blocked',
-          branch:
-            affordance.state === 'enabled' &&
-            affordance.branchEdge !== undefined,
-        }
-      : null;
 
   // Bound wrappers (not bare method references) so the intent methods are
   // always invoked on the callbacks object, and stable across re-renders for
@@ -517,7 +521,7 @@ function PanelGroupComponent({
   dropSnapshotRef.current = { group, callbacks };
 
   useEffect(() => {
-    if (fixedTopology) {
+    if (fixedTopology || workspaceDrop) {
       setIsDragOverBody(false);
       setDropTarget(null);
       return undefined;
@@ -688,7 +692,36 @@ function PanelGroupComponent({
       observer.dispose();
     };
     // Reattaches (root <-> body) when the group's collapsed state flips.
-  }, [collapsedEdge, fixedTopology]);
+  }, [collapsedEdge, fixedTopology, workspaceDrop]);
+
+  const tabBarProps: PanelTabBarProps = {
+    groupId: group.groupId,
+    tabs: group.tabs,
+    activePanelId: group.activePanelId,
+    onSelectTab: handleSelectTab,
+    onCloseTab: handleCloseTab,
+    onCloseTabs: handleCloseTabs,
+    canBatchCloseTab,
+    onReorderTab: handleReorderTab,
+    // A fixed layout keeps every tab in its own group: tabs still reorder
+    // within the strip, but never move to another group.
+    onMovePanel: fixedTopology ? undefined : handleMovePanel,
+    canMovePanelHere,
+    renderTabIcon,
+    renderTabLabel,
+    onTabIntent,
+    getTabTitle,
+    isTabTitlePrivate,
+    renderTabAccessibleStatus,
+    renderTabTooltip,
+    renderTabHoverCard,
+    renderTabTrailing,
+    canCloseTab,
+    canDragTab,
+    addTab,
+    tabStyle,
+    onTabContextMenu,
+  };
 
   return (
     <div
@@ -718,39 +751,27 @@ function PanelGroupComponent({
           `panel-group-menu`/`panel-add-tab` test ids in the DOM. The body (content) is unaffected and stays
           mounted, so the no-remount invariant holds. */}
       {collapsedEdge === null ? (
-        <div
-          className="canopy-panel-group-title"
-          data-testid={`panel-group-title-${group.groupId}`}
-          data-fill-tabs={tabStyle === 'fill' ? '' : undefined}
+        <PanelGroupMove
+          enabled={movable}
+          projectEdgeDrop={projectEdgeDrop}
+          group={group}
+          renderTabIcon={renderTabIcon}
+          getTabTitle={getTabTitle}
+          isTabTitlePrivate={isTabTitlePrivate}
+          hasMoveTarget={hasMoveTarget}
+          callbacks={callbacks}
+          canPopOut={canPopOut}
+          hasMultipleGroups={hasMultipleGroups}
+          fill={tabStyle === 'fill'}
         >
-          <PanelTabBar
-            groupId={group.groupId}
-            tabs={group.tabs}
-            activePanelId={group.activePanelId}
-            onSelectTab={handleSelectTab}
-            onCloseTab={handleCloseTab}
-            onCloseTabs={handleCloseTabs}
-            canBatchCloseTab={canBatchCloseTab}
-            onReorderTab={handleReorderTab}
-            // A fixed layout keeps every tab in its own group: tabs still
-            // reorder within the strip, but never move to another group.
-            onMovePanel={fixedTopology ? undefined : handleMovePanel}
-            canMovePanelHere={canMovePanelHere}
-            renderTabIcon={renderTabIcon}
-            renderTabLabel={renderTabLabel}
-            onTabIntent={onTabIntent}
-            getTabTitle={getTabTitle}
-            isTabTitlePrivate={isTabTitlePrivate}
-            renderTabAccessibleStatus={renderTabAccessibleStatus}
-            renderTabTooltip={renderTabTooltip}
-            renderTabHoverCard={renderTabHoverCard}
-            renderTabTrailing={renderTabTrailing}
-            canCloseTab={canCloseTab}
-            canDragTab={canDragTab}
-            addTab={addTab}
-            tabStyle={tabStyle}
-            onTabContextMenu={onTabContextMenu}
-          />
+          {workspace &&
+            (workspace.leadingGroupId ?? workspace.groupId) === group.groupId &&
+            workspace.leading}
+          {renderTabBar ? (
+            renderTabBar(tabBarProps)
+          ) : (
+            <PanelTabBar {...tabBarProps} />
+          )}
           {addTab?.addPanel ? (
             <PanelAddPanelButton
               groupId={group.groupId}
@@ -758,29 +779,33 @@ function PanelGroupComponent({
             />
           ) : null}
           {tabStripAccessory}
-          {fixedTopology && fixedTopologyChrome !== undefined ? (
+          {fixedTopology &&
+          fixedTopologyChrome !== undefined &&
+          workspace?.groupId !== group.groupId ? (
             <PanelChrome
               groupId={group.groupId}
               isMaximized={isMaximized}
               hasMultipleGroups={hasMultipleGroups}
               callbacks={callbacks}
               labels={chrome}
+              canMaximize={hasMoveTarget}
               minimal={fixedTopologyChrome}
               tabStyle={tabStyle}
             />
-          ) : !fixedTopology ? (
+          ) : !fixedTopology || workspace?.groupId === group.groupId ? (
             <PanelChrome
               groupId={group.groupId}
               isMaximized={isMaximized}
               hasMultipleGroups={hasMultipleGroups}
               callbacks={callbacks}
               labels={chrome}
+              canMaximize={hasMoveTarget}
               canPopOut={canPopOut}
-              collapse={chromeCollapse}
+              tabCount={allowPanelClose ? group.tabs.length : undefined}
               tabStyle={tabStyle}
             />
           ) : null}
-        </div>
+        </PanelGroupMove>
       ) : null}
       <div
         ref={bodyRef}
@@ -833,14 +858,12 @@ function PanelGroupComponent({
               >
                 {chrome?.closeGroup ??
                   DEFAULT_PANEL_CHROME_LABELS.closeGroup ??
-                  'Close group'}
+                  'Close panel'}
               </Button>
             </div>
           </div>
         ) : null}
-        {/* Tabs hidden for another chat keep their body (hidden, not
-            unmounted), so a page or preview survives switching chats. */}
-        {[...group.tabs, ...(group.hiddenTabs ?? [])].map((tab) => {
+        {group.tabs.map((tab) => {
           const isActiveTab = tab.panelId === group.activePanelId;
 
           // Adoption mode: the wrapper adopts the app-owned container; the

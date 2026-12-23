@@ -153,7 +153,6 @@ export function PastedSecretNotice({
           </div>
         </div>
         <ComposerIconButton
-          capsule
           tone="strong"
           aria-label="Discard pasted text"
           onClick={onDismiss}

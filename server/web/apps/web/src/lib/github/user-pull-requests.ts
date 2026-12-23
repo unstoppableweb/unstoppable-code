@@ -31,6 +31,8 @@ export interface GitHubPullLabel {
 }
 
 export interface GitHubPull {
+  readonly additions?: number;
+  readonly deletions?: number;
   readonly number: number;
   readonly url: string;
   readonly state: 'open' | 'closed';
@@ -101,6 +103,8 @@ export interface GitHubReview {
 }
 
 const pullSchema = z.object({
+  additions: z.number().int().nonnegative().optional(),
+  deletions: z.number().int().nonnegative().optional(),
   number: z.number().int().positive(),
   html_url: z.string().url(),
   state: z.enum(['open', 'closed']),
@@ -190,6 +194,8 @@ function parseWith<T>(schema: z.ZodType<T>, what: string) {
 function toPull(raw: z.infer<typeof pullSchema>): GitHubPull {
   return {
     number: raw.number,
+    additions: raw.additions,
+    deletions: raw.deletions,
     url: raw.html_url,
     state: raw.state,
     draft: raw.draft === true,

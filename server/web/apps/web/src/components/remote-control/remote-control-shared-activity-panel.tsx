@@ -1,5 +1,7 @@
 'use client';
 
+import { useWorktreeActivity } from '@canopy/ui-app';
+import { OverlayScrollArea } from '@canopy/ui-shared/components';
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
 import { buildImplementPlanMessage } from '@canopy/ui-shared/lib';
 
@@ -994,6 +996,8 @@ export function RemoteControlSharedActivityPanel({
     state,
     target,
   );
+  const workspace = useWorktreeActivity(target.worktreeLocalId);
+  const card = variant === 'grid' && workspace !== null;
   const presence = useRemoteControlActivityRailPresence({
     state,
     projectedState,
@@ -1011,7 +1015,7 @@ export function RemoteControlSharedActivityPanel({
     taskSummary,
   });
   useActivityRailAutoCollapse({
-    enabled: variant === 'grid',
+    enabled: variant === 'grid' && !card,
     presence,
     ...(panelId === undefined ? {} : { panelId }),
     ...(sessionId === undefined ? {} : { sessionId }),
@@ -1323,6 +1327,53 @@ export function RemoteControlSharedActivityPanel({
   const fillsHost = variant === 'drawer' || variant === 'grid';
   const filesStatus = renderRemoteControlFilesStatus(fileTree);
   const paneWidth = fillsHost ? undefined : 'var(--activity-panel-width, 28%)';
+  const panel = (
+    <ActivityPanel
+      layout={card ? 'card' : 'stack'}
+      workspaceLocalId={target.workspaceLocalId}
+      worktreeLocalId={target.worktreeLocalId}
+      selectedChatId={selectedChatId}
+      fileTreeRootKey={fileTree.cacheKey}
+      fileRootLocalId={fileTree.fileRootLocalId}
+      fileRoots={fileTree.fileRoots}
+      activeFileRootLocalId={fileTree.activeRootLocalId}
+      appManagedFileRootsLabel={brand?.displayName}
+      {...(brand?.displayName === undefined
+        ? {}
+        : { reviewApprovalBrandName: brand.displayName })}
+      fileTreeDir={fileTree.relativeDir}
+      filesEmptyState={filesStatus.emptyState}
+      filesStatusBar={filesStatus.statusBar}
+      filesDownloadNotice={fileTree.downloadNotice ?? undefined}
+      extraSections={extraSections}
+      {...(sectionOverrides === undefined ? {} : { sectionOverrides })}
+      {...(backgroundTasksSection === undefined
+        ? {}
+        : { backgroundTasksSection })}
+      onDownloadFile={fileTree.onDownloadFile}
+      {...(fileTree.downloadError === null
+        ? {}
+        : { downloadError: fileTree.downloadError })}
+      hydrating={hydrating}
+      hostActions={hostActions}
+      showTerminals={!cloudScope}
+      // Desktop moved Files out of the activity rail into the File Explorer
+      // panel, so a grid Activity pane renders the activity stack only. That
+      // also leaves the panel as the single enabled file-tree host on grid
+      // layouts. Rail and drawer keep the Files tab.
+      hideTabs={variant === 'grid'}
+      testIds={{
+        activityTab: 'remote-control-activity-tab',
+        filesTab: 'remote-control-files-tab',
+        filesTree: 'files-tree-tab',
+        filesRow: 'files-tree-row',
+        filesFolderRow: 'files-tree-folder',
+        changedFileOpen: 'remote-control-changed-file-open',
+      }}
+      touchTarget={variant === 'drawer'}
+      onTabChange={handleTabChange}
+    />
+  );
   return (
     <Surface
       as="aside"
@@ -1336,50 +1387,13 @@ export function RemoteControlSharedActivityPanel({
       paneWidth={paneWidth}
       data-testid="remote-control-activity-rail"
     >
-      <ActivityPanel
-        workspaceLocalId={target.workspaceLocalId}
-        worktreeLocalId={target.worktreeLocalId}
-        selectedChatId={selectedChatId}
-        fileTreeRootKey={fileTree.cacheKey}
-        fileRootLocalId={fileTree.fileRootLocalId}
-        fileRoots={fileTree.fileRoots}
-        activeFileRootLocalId={fileTree.activeRootLocalId}
-        appManagedFileRootsLabel={brand?.displayName}
-        {...(brand?.displayName === undefined
-          ? {}
-          : { reviewApprovalBrandName: brand.displayName })}
-        fileTreeDir={fileTree.relativeDir}
-        filesEmptyState={filesStatus.emptyState}
-        filesStatusBar={filesStatus.statusBar}
-        filesDownloadNotice={fileTree.downloadNotice ?? undefined}
-        extraSections={extraSections}
-        {...(sectionOverrides === undefined ? {} : { sectionOverrides })}
-        {...(backgroundTasksSection === undefined
-          ? {}
-          : { backgroundTasksSection })}
-        onDownloadFile={fileTree.onDownloadFile}
-        {...(fileTree.downloadError === null
-          ? {}
-          : { downloadError: fileTree.downloadError })}
-        hydrating={hydrating}
-        hostActions={hostActions}
-        showTerminals={!cloudScope}
-        // Desktop moved Files out of the activity rail into the File Explorer
-        // panel, so a grid Activity pane renders the activity stack only. That
-        // also leaves the panel as the single enabled file-tree host on grid
-        // layouts. Rail and drawer keep the Files tab.
-        hideTabs={variant === 'grid'}
-        testIds={{
-          activityTab: 'remote-control-activity-tab',
-          filesTab: 'remote-control-files-tab',
-          filesTree: 'files-tree-tab',
-          filesRow: 'files-tree-row',
-          filesFolderRow: 'files-tree-folder',
-          changedFileOpen: 'remote-control-changed-file-open',
-        }}
-        touchTarget={variant === 'drawer'}
-        onTabChange={handleTabChange}
-      />
+      {card ? (
+        <OverlayScrollArea className="min-h-0 min-w-0 flex-1">
+          <div className="p-2">{panel}</div>
+        </OverlayScrollArea>
+      ) : (
+        panel
+      )}
       {planPipeline.dialog}
       {mcpManageOpen && (
         <CoworkManageMcpServersDialog

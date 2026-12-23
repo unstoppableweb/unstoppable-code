@@ -313,6 +313,23 @@ export const ModelGatewayCredentialClearResultSchema = z.strictObject({
 
 export const ModelGatewayCredentialClaimLegacyParamsSchema = z.strictObject({
   expectedAccountId: ExpectedAccountId,
+  /**
+   * CAN-10598 (G-2c): each owner's default gateway as the caller's account
+   * snapshot names it, which the claim uses instead of the daemon's account
+   * record: a claim for the account before a default change names the
+   * earlier default. Only organizations the daemon's record holds are
+   * claimed. Omitted, the daemon's record decides.
+   */
+  defaults: z
+    .array(
+      z.strictObject({
+        organizationId: Id,
+        gatewayId: Id,
+        baseUrlFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+      }),
+    )
+    .max(1024)
+    .optional(),
 });
 export const ModelGatewayCredentialClaimLegacyResultSchema = z.strictObject({
   changed: z.boolean(),

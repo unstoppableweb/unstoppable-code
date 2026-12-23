@@ -1,6 +1,12 @@
 'use client';
 
-import { ControlButton, Button } from '../primitives/Button';
+import { Button } from '../primitives/Button';
+import {
+  COMPOSER_MENU_ROW_STYLE,
+  MenuItem,
+  MenuItemIcon,
+  MenuRowStyleProvider,
+} from '../primitives/MenuItem';
 import { OverlayScrollArea } from '../primitives/OverlayScrollArea';
 import {
   useId,
@@ -265,164 +271,169 @@ export function ComposerActionList({
         edgeFadeSize={8}
         viewportProps={{ 'data-testid': `${dataTestIdPrefix}-menu-scroll` }}
       >
-        {groups.map(({ key: group, occurrence, rows: groupRows }) => {
-          const radioGroup = groupRows.every(isRadioRow);
-          const tabStop = radioGroup
-            ? (groupRows.find((row) => row.checked && !row.disabled) ??
-              groupRows.find((row) => !row.disabled))
-            : undefined;
-          return (
-            <div
-              key={`${group}:${occurrence}`}
-              role={radioGroup ? 'radiogroup' : 'group'}
-              aria-label={group}
-              data-testid={`${dataTestIdPrefix}-plus-${group === 'Current settings' ? 'settings' : group.toLowerCase().replace(/ /g, '-')}${occurrence > 0 ? `-${occurrence}` : ''}`}
-            >
-              {!flat && <SlashCommandGroupHeading label={group} compact />}
-              {/* Rows sit in their own wrapper so replay can block them while
-                the group heading above stays recorded. */}
+        <MenuRowStyleProvider value={COMPOSER_MENU_ROW_STYLE}>
+          {groups.map(({ key: group, occurrence, rows: groupRows }) => {
+            const radioGroup = groupRows.every(isRadioRow);
+            const tabStop = radioGroup
+              ? (groupRows.find((row) => row.checked && !row.disabled) ??
+                groupRows.find((row) => !row.disabled))
+              : undefined;
+            return (
               <div
-                className={blockRowsFromReplay ? REPLAY_BLOCK_CLASS : undefined}
+                key={`${group}:${occurrence}`}
+                role={radioGroup ? 'radiogroup' : 'group'}
+                aria-label={group}
+                data-testid={`${dataTestIdPrefix}-plus-${group === 'Current settings' ? 'settings' : group.toLowerCase().replace(/ /g, '-')}${occurrence > 0 ? `-${occurrence}` : ''}`}
               >
-                {groupRows.map((row) => (
-                  <ControlButton
-                    key={row.id}
-                    id={`${listId}-${encodeURIComponent(row.id)}`}
-                    type="button"
-                    data-action-row
-                    data-row-id={row.id}
-                    data-completion-row={row.completion || undefined}
-                    data-testid={row.dataTestId}
-                    disabled={row.disabled}
-                    aria-disabled={row.busy || undefined}
-                    aria-busy={row.busy || undefined}
-                    role={isRadioRow(row) ? 'radio' : undefined}
-                    tabIndex={
-                      radioGroup ? (row === tabStop ? 0 : -1) : undefined
-                    }
-                    aria-checked={row.checked}
-                    aria-pressed={isRadioRow(row) ? undefined : row.ariaChecked}
-                    aria-haspopup={row.popupRole}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={row.busy ? undefined : row.onSelect}
-                    onPointerEnter={(event) =>
-                      onHoveredIdChange?.(
-                        row.disabled ? null : event.currentTarget.id,
-                      )
-                    }
-                    onPointerLeave={() => onHoveredIdChange?.(null)}
-                    presentation="composer-action-option"
-                    appearance={{
-                      deferOffscreenContents,
-                      highlight: highlightedId
-                        ? highlightedId ===
-                          `${listId}-${encodeURIComponent(row.id)}`
-                          ? 'selected'
-                          : 'quiet'
-                        : row.selected
-                          ? 'selected'
-                          : 'hover',
-                    }}
-                  >
-                    <span className="flex h-4 w-4 shrink-0 items-center justify-center fg-tertiary [&>svg]:!h-4 [&>svg]:!w-4">
-                      {row.icon}
-                    </span>
-                    <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
-                      <span className="max-w-full shrink-0 truncate">
-                        {row.label}
+                {!flat && <SlashCommandGroupHeading label={group} compact />}
+                {/* Rows sit in their own wrapper so replay can block them while
+                the group heading above stays recorded. */}
+                <div
+                  className={
+                    blockRowsFromReplay ? REPLAY_BLOCK_CLASS : undefined
+                  }
+                >
+                  {groupRows.map((row) => (
+                    <MenuItem
+                      key={row.id}
+                      asButton
+                      id={`${listId}-${encodeURIComponent(row.id)}`}
+                      data-action-row
+                      data-row-id={row.id}
+                      data-completion-row={row.completion || undefined}
+                      data-testid={row.dataTestId}
+                      disabled={row.disabled}
+                      aria-disabled={row.busy || undefined}
+                      aria-busy={row.busy || undefined}
+                      role={isRadioRow(row) ? 'radio' : undefined}
+                      tabIndex={
+                        radioGroup ? (row === tabStop ? 0 : -1) : undefined
+                      }
+                      aria-checked={row.checked}
+                      aria-pressed={
+                        isRadioRow(row) ? undefined : row.ariaChecked
+                      }
+                      aria-haspopup={row.popupRole}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={row.busy ? undefined : row.onSelect}
+                      onPointerEnter={(event) =>
+                        onHoveredIdChange?.(
+                          row.disabled ? null : event.currentTarget.id,
+                        )
+                      }
+                      onPointerLeave={() => onHoveredIdChange?.(null)}
+                      deferOffscreen={deferOffscreenContents}
+                      highlight={
+                        highlightedId
+                          ? highlightedId ===
+                            `${listId}-${encodeURIComponent(row.id)}`
+                            ? 'active'
+                            : 'quiet'
+                          : row.selected
+                            ? 'active'
+                            : undefined
+                      }
+                    >
+                      <MenuItemIcon
+                        tone={row.disabled ? 'inherit' : 'tertiary'}
+                      >
+                        {row.icon}
+                      </MenuItemIcon>
+                      <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+                        <span className="max-w-full shrink-0 truncate">
+                          {row.label}
+                        </span>
+                        {row.description && (
+                          <Tooltip
+                            whenClipped
+                            label={row.description}
+                            clamp
+                            allowShrink
+                            delay="long"
+                            replayBlock
+                          >
+                            <span
+                              data-action-description
+                              className={`min-w-0 truncate ${row.disabled ? '' : 'fg-tertiary'}`}
+                            >
+                              {row.description}
+                            </span>
+                          </Tooltip>
+                        )}
                       </span>
-                      {row.description && (
-                        <Tooltip
-                          whenClipped
-                          label={row.description}
-                          clamp
-                          allowShrink
-                          delay="long"
-                          replayBlock
+                      {row.available && <SlashCommandAvailabilityTag />}
+                      {row.busy && <SlashCommandPendingSpinner />}
+                      {(row.value !== undefined || row.opensMenu) && (
+                        <span
+                          data-menu-trailing
+                          className="ml-auto flex max-w-2/5 shrink-0 items-center gap-1 fg-tertiary"
                         >
-                          <span
-                            data-action-description
-                            className="min-w-0 truncate text-xs fg-tertiary"
-                          >
-                            {row.description}
-                          </span>
-                        </Tooltip>
+                          {row.value !== undefined && (
+                            <span
+                              data-menu-value
+                              className="min-w-0 truncate text-right fg-tertiary"
+                              title={row.value}
+                            >
+                              {row.value}
+                            </span>
+                          )}
+                          {row.opensMenu && (
+                            <ChevronRightMediumIcon
+                              size="sm"
+                              data-menu-chevron
+                              aria-hidden
+                              className="shrink-0 fg-tertiary"
+                            />
+                          )}
+                        </span>
                       )}
-                    </span>
-                    {row.available && <SlashCommandAvailabilityTag />}
-                    {row.busy && <SlashCommandPendingSpinner />}
-                    {(row.value !== undefined || row.opensMenu) && (
-                      <span
-                        data-menu-trailing
-                        className="ml-auto flex max-w-2/5 shrink-0 items-center gap-1 fg-tertiary"
-                      >
-                        {row.value !== undefined && (
-                          <span
-                            data-menu-value
-                            className="min-w-0 truncate text-right text-xs fg-tertiary"
-                            title={row.value}
-                          >
-                            {row.value}
-                          </span>
-                        )}
-                        {row.opensMenu && (
-                          <ChevronRightMediumIcon
-                            size="sm"
-                            data-menu-chevron
-                            aria-hidden
-                            className="shrink-0 fg-tertiary"
-                          />
-                        )}
-                      </span>
-                    )}
-                    {isRadioRow(row) && (
-                      // A fixed check column keeps every choice aligned; the
-                      // glyph, not a background, marks the selected choice.
-                      <span
-                        aria-hidden
-                        className="ml-auto flex h-4 w-4 shrink-0 items-center justify-center fg-primary"
-                      >
-                        {row.checked && (
-                          <CheckIcon
-                            data-radio-check
-                            data-menu-check
-                            size="sm"
-                          />
-                        )}
-                      </span>
-                    )}
-                  </ControlButton>
-                ))}
+                      {isRadioRow(row) && (
+                        // A fixed check column keeps every choice aligned; the
+                        // glyph, not a background, marks the selected choice.
+                        <span
+                          aria-hidden
+                          className="ml-auto flex h-4 w-4 shrink-0 items-center justify-center fg-primary"
+                        >
+                          {row.checked && (
+                            <CheckIcon
+                              data-radio-check
+                              data-menu-check
+                              size="sm"
+                            />
+                          )}
+                        </span>
+                      )}
+                    </MenuItem>
+                  ))}
+                </div>
               </div>
-            </div>
-          );
-        })}
-        {showAll && rows.length > 0 && (
-          <ControlButton
-            id={showAllId}
-            type="button"
-            data-action-row
-            data-show-all-row
-            data-testid={showAll.dataTestId}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={showAll.onSelect}
-            onPointerEnter={(event) =>
-              onHoveredIdChange?.(event.currentTarget.id)
-            }
-            onPointerLeave={() => onHoveredIdChange?.(null)}
-            presentation="composer-action-all"
-            appearance={{
-              highlight:
+            );
+          })}
+          {showAll && rows.length > 0 && (
+            <MenuItem
+              asButton
+              id={showAllId}
+              data-action-row
+              data-show-all-row
+              data-testid={showAll.dataTestId}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={showAll.onSelect}
+              onPointerEnter={(event) =>
+                onHoveredIdChange?.(event.currentTarget.id)
+              }
+              onPointerLeave={() => onHoveredIdChange?.(null)}
+              highlight={
                 highlightedId === showAllId
-                  ? 'selected'
+                  ? 'active'
                   : highlightedId
                     ? 'quiet'
-                    : 'hover',
-            }}
-          >
-            {showAll.label}
-          </ControlButton>
-        )}
+                    : undefined
+              }
+            >
+              <span className="fg-secondary">{showAll.label}</span>
+            </MenuItem>
+          )}
+        </MenuRowStyleProvider>
         {showsEmptyLine && (
           // The shared empty-list line owns its height and type; the wrapper
           // only sets the rows' inset, so the empty and loading menus keep the

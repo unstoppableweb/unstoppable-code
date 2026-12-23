@@ -117,7 +117,7 @@ export function McpServerCardRow({
           <ControlButton
             type="button"
             presentation="mcp-card-title"
-            appearance={{ compact: !!compact }}
+            appearance={{ text: compact ? 'inherit' : 'card' }}
             onClick={destination.onActivate}
             data-testid="mcp-servers-card-name"
           >

@@ -64,7 +64,11 @@ export interface PanelTabBarAddTab {
   /** Invoked with the owning group id when the button is clicked. */
   onAddTab: (groupId: string) => void;
   /** Independent one-click chat creation affordance. */
-  addChat?: { label: string; onAddChat: (groupId: string) => void };
+  addChat?: {
+    label: string;
+    onAddChat: (groupId: string) => void;
+    openMenu?: (groupId: string) => void;
+  };
   /** Independent repeat action for the active Browser or Terminal. */
   quickAdd?: { label: string; onQuickAdd: (groupId: string) => void };
   /** Suppresses the direct primary action when this group is not eligible. */
@@ -291,6 +295,12 @@ export interface PanelTabBarProps {
      */
     selectedPanelIds?: readonly string[],
   ) => void;
+  /**
+   * Never shows the bar's own "All tabs" ⌄, for a host that puts its own
+   * list after the strip. The button stays mounted, so the bar still
+   * measures its room.
+   */
+  hideTabList?: boolean;
 }
 
 /**
@@ -683,6 +693,7 @@ function PanelTabBarComponent({
   addTab,
   tabStyle = 'classic',
   onTabContextMenu,
+  hideTabList = false,
 }: PanelTabBarProps): JSX.Element {
   const statusIdPrefix = useId();
   const titleMask = (tab: PanelTabModel): string =>
@@ -2261,7 +2272,8 @@ function PanelTabBarComponent({
           <PanelTabListButton
             rootRef={listRootRef}
             hidden={
-              fill && !(activeWidthHold?.crowdedAtStart ?? stripState.crowded)
+              hideTabList ||
+              (fill && !(activeWidthHold?.crowdedAtStart ?? stripState.crowded))
             }
             unreadOutOfView={fill && stripState.unreadOutOfView}
             groupId={groupId}

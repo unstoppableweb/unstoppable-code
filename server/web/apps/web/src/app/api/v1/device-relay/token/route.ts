@@ -182,7 +182,7 @@ export const POST = v1Route(
         return errorResponse(
           403,
           'live_share_unavailable',
-          'This live share is not available.',
+          "This live collaboration isn't available.",
         );
       if ('refused' in live) {
         now = live.refused;

@@ -7,6 +7,7 @@ import {
   type SharedAutomationDocument,
 } from '../automations';
 import type { PinnedShareablePluginRef } from '../plugins';
+import { isUuid } from '../uuid';
 import type { ResourceOwner } from '../resource-owner';
 import type {
   SharedCollectionDocument,
@@ -431,13 +432,25 @@ export interface DesktopSettingsDeepLink {
   optIn?: { feature: DataSharingOptInFeature; organizationId: string };
 }
 
+/**
+ * Opens a live collaboration the person was invited to (CAN-10741): the
+ * invite email's Join button lands on the web, which hands this to the app.
+ * It names the share only; the app opens it only if the person's own
+ * "Collaborating with you" list holds it.
+ */
+export interface DesktopLiveCollaborationDeepLink {
+  destination: 'live-collaboration';
+  shareId: string;
+}
+
 /** Every custom-scheme payload the desktop app accepts from the OS. */
 export type DesktopDeepLink =
   | DesktopShareDeepLink
   | DesktopShareUpdateRequiredDeepLink
   | DesktopRemoteControlDeepLink
   | DesktopSettingsDeepLink
-  | DesktopOrgProjectDeepLink;
+  | DesktopOrgProjectDeepLink
+  | DesktopLiveCollaborationDeepLink;
 
 /**
  * Same scheme-safety shape `scripts/brand/generate-mobile-brand.mjs` enforces
@@ -1049,6 +1062,54 @@ export function parseDesktopOrgProjectDeepLink(
       destination: 'org-project',
       projectId: projectId.toLowerCase(),
       organizationId: organizationId.toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Builds `<scheme>://live-collaboration/<shareId>` (CAN-10741). */
+export function buildDesktopLiveCollaborationDeepLink(
+  scheme: string,
+  shareId: string,
+): string {
+  if (!SCHEME_PATTERN.test(scheme)) {
+    throw new Error(
+      `Invalid desktop deep-link scheme (must match ${String(SCHEME_PATTERN)})`,
+    );
+  }
+  if (!isUuid(shareId)) {
+    throw new Error('Invalid live collaboration share id');
+  }
+  return `${scheme}://live-collaboration/${shareId.toLowerCase()}`;
+}
+
+/**
+ * Parses exactly `<scheme>://live-collaboration/<uuid>`: no query, fragment,
+ * credentials, port or further path.
+ */
+export function parseDesktopLiveCollaborationDeepLink(
+  rawUrl: string,
+  scheme: string,
+): DesktopLiveCollaborationDeepLink | null {
+  if (!SCHEME_PATTERN.test(scheme)) return null;
+  try {
+    const url = new URL(rawUrl);
+    const shareId = url.pathname.slice(1);
+    if (
+      url.protocol !== `${scheme}:` ||
+      url.hostname !== 'live-collaboration' ||
+      url.username !== '' ||
+      url.password !== '' ||
+      url.port !== '' ||
+      url.hash !== '' ||
+      url.search !== '' ||
+      !isUuid(shareId)
+    )
+      return null;
+    return {
+      destination: 'live-collaboration',
+      shareId: shareId.toLowerCase(),
     };
   } catch {
     return null;

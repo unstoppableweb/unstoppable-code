@@ -40,7 +40,9 @@ export const VaultLabelSchema = z.string().min(1).max(256);
 
 /**
  * Bounded backend identifier, open so web core (ADR 26) can share the wire.
- * Adapters must never report plaintext storage under any identifier.
+ * A key held in a file protected only by permissions reports `server_file`:
+ * an explicit install-time Linux opt-in, never a fallback. No other
+ * identifier may report one.
  */
 export const VaultBackendSchema = z
   .string()
@@ -53,6 +55,7 @@ export const VAULT_BACKENDS = {
   windowsCredentialManager: 'windows_credential_manager',
   windowsDpapi: 'windows_dpapi',
   linuxSecretService: 'linux_secret_service',
+  serverFile: 'server_file',
 } as const;
 
 export const VAULT_PROTECTION_UNAVAILABLE_REASONS = [

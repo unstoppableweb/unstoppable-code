@@ -13,6 +13,7 @@ import {
   CoreIntegrationSchema,
   LINEAR_INTEGRATION_ID,
 } from '../core/integration/operations';
+import { CoreRuntimeDescriptorSchema } from '../core/runtime/runtime';
 import { CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS } from '../core/workEntry/lifecycle';
 import {
   CORE_SIDEBAR_GROUP_ERROR_CODES,
@@ -3944,6 +3945,24 @@ describe('common request and error contracts', () => {
     ).toThrow('kind instruction');
   });
 
+  // CAN-10760: a client keeps attaching to a later runtime.
+  it('reads a runtime descriptor that names a custody only a later runtime knows', () => {
+    const descriptor = {
+      runtimeId: 'runtime',
+      hostId: 'local',
+      authorityId: null,
+      profile: 'core',
+      daemonEpoch: 'epoch',
+      protocolVersions: [1],
+      state: 'ready',
+    };
+    for (const agentCustody of ['desktop', 'daemon', 'a-later-mode'])
+      expect(
+        CoreRuntimeDescriptorSchema.parse({ ...descriptor, agentCustody }),
+      ).toEqual({ ...descriptor, agentCustody });
+    expect(CoreRuntimeDescriptorSchema.parse(descriptor)).toEqual(descriptor);
+  });
+
   it('keeps handler-less transport definitions out of the dispatched registries', () => {
     expect(Object.keys(CORE_TRANSPORT_QUERY_DEFINITIONS)).toEqual([
       'core.runtime.initialize',
@@ -5234,8 +5253,8 @@ describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
   };
 
   it('keeps revision 2 and 3 requests valid under the current revision', () => {
-    // CAN-10536: revision 4 is current (see the revision 4 block below).
-    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(4);
+    // CAN-10710: revision 5 is current (see the revision 5 block below).
+    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(5);
     for (const params of [
       { ...base, revision: 2, startPoint: 'main' },
       { ...base, revision: 3, startPoint: 'main' },
@@ -5260,7 +5279,7 @@ describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
       },
       { ...base, revision: 3, expectedCheckoutName: 'Reserved' },
       { ...base, revision: 3, expectedCheckoutName: `a${'-'.repeat(256)}` },
-      { ...base, revision: 5 },
+      { ...base, revision: 6 },
     ])
       expect(add.params.safeParse(params).success).toBe(false);
   });
@@ -5302,6 +5321,84 @@ describe('worker.git.worktree.add revision 4 (CAN-10536)', () => {
       { branch: 'topic', created: 'yes' },
       { branch: 'topic', created: true, reused: false },
       { created: true },
+    ])
+      expect(add.result.safeParse(result).success).toBe(false);
+  });
+});
+
+/**
+ * CAN-10710: `forceAtTip` is a cancelled create's delete: `branch -D` only
+ * while the branch still points at `tip`, so Git's own refusal keeps a branch
+ * any worktree uses. A branch moved since answers
+ * `worker.git.branch.headChanged`.
+ */
+describe('worker.git.branch.delete forceAtTip (CAN-10710)', () => {
+  const base = { scope: { workspaceId: 'workspace' }, branch: 'topic' };
+  const parses = (deletion: unknown): boolean =>
+    canopyCore.WorkerGitBranchDeleteParamsSchema.safeParse({
+      ...base,
+      deletion,
+    }).success;
+
+  it('takes a full object id as its tip, and nothing else', () => {
+    expect(parses({ kind: 'forceAtTip', tip: 'a'.repeat(40) })).toBe(true);
+    expect(parses({ kind: 'forceAtTip', tip: 'b'.repeat(64) })).toBe(true);
+    for (const deletion of [
+      { kind: 'forceAtTip' },
+      { kind: 'forceAtTip', tip: 'a'.repeat(39) },
+      { kind: 'forceAtTip', tip: 'HEAD' },
+      { kind: 'forceAtTip', tip: 'a'.repeat(40), force: true },
+    ])
+      expect(parses(deletion)).toBe(false);
+  });
+
+  it('answers a branch moved since with headChanged', () => {
+    expect(canopyCore.WORKER_GIT_BRANCH_DELETE_ERROR_CODES).toContain(
+      'worker.git.branch.headChanged',
+    );
+  });
+});
+
+/**
+ * CAN-10710: revision 5's answer adds the commit a made branch starts at, so
+ * a cancelled create deletes the branch only while it still points there.
+ * The result stays closed: `commit` is a full object id, and optional, since
+ * a host answers it only to a revision 5 request and only when it read one.
+ */
+describe('worker.git.worktree.add revision 5 (CAN-10710)', () => {
+  const add =
+    WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS[
+      'worker.git.worktree.add'
+    ];
+  const base = {
+    scope: { workspaceId: 'workspace', worktreeId: 'reserved' },
+    branch: 'topic',
+  };
+
+  it('accepts revision 5 with or without a mode or an expected checkout name', () => {
+    for (const params of [
+      { ...base, revision: 5 },
+      { ...base, revision: 5, startPoint: 'main' },
+      { ...base, revision: 5, existingBranch: { namespace: 'origin' } },
+      { ...base, revision: 5, expectedCheckoutName: 'reserved' },
+    ])
+      expect(add.params.safeParse(params).success).toBe(true);
+  });
+
+  it('answers an optional full object id as `commit`, and nothing else', () => {
+    for (const result of [
+      { branch: 'topic', created: true, commit: 'a'.repeat(40) },
+      { branch: 'topic', created: true, commit: 'b'.repeat(64) },
+      { branch: 'topic', created: true },
+      { branch: 'topic', created: false },
+    ])
+      expect(add.result.safeParse(result).success).toBe(true);
+    for (const result of [
+      { branch: 'topic', created: true, commit: 'a'.repeat(39) },
+      { branch: 'topic', created: true, commit: 'A'.repeat(40) },
+      { branch: 'topic', created: true, commit: 'HEAD' },
+      { branch: 'topic', created: true, commit: `${'a'.repeat(40)}^{commit}` },
+      { branch: 'topic', created: true, commit: 7 },
     ])
       expect(add.result.safeParse(result).success).toBe(false);
   });
@@ -8419,5 +8516,302 @@ describe('execution budget table (CAN-9910 drain D1)', () => {
       revision: 1,
     }));
     expect(schema.safeParse({ serves: tooMany }).success).toBe(false);
+  });
+});
+
+// CAN-10813 (S2-2): MCP OAuth sign-in's wire contracts, inert and peer-only.
+describe('core.integration.mcpOAuth wire contracts (CAN-10813)', () => {
+  const names = [
+    'core.integration.mcpOAuth.signIn.start',
+    'core.integration.mcpOAuth.signIn.complete',
+    'core.integration.mcpOAuth.signIn.cancel',
+    'core.integration.mcpOAuth.token.clear',
+    'core.integration.mcpOAuth.status.read',
+    'core.integration.mcpOAuth.events',
+  ] as const;
+  const definitions = {
+    ...canopyCore.CORE_INTEGRATION_MCP_OAUTH_QUERY_DEFINITIONS,
+    ...canopyCore.CORE_INTEGRATION_MCP_OAUTH_INSTRUCTION_DEFINITIONS,
+    ...canopyCore.CORE_INTEGRATION_MCP_OAUTH_STREAM_DEFINITIONS,
+  };
+  const declared = {
+    kind: 'declared',
+    definition: {
+      id: 'a'.repeat(32),
+      name: 'Plugin server',
+      description: '',
+      type: 'http',
+      url: 'https://mcp.example.test/',
+      headers: { 'X-Api-Key': 'header' },
+      oauth: { clientId: 'client', clientSecret: 'client-secret' },
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    config: {
+      id: 'default',
+      name: 'Default',
+      description: '',
+      enabled: true,
+      envVars: {},
+      extraArgs: [],
+      extraHeaders: { Authorization: 'extra' },
+      authToken: 'auth-token',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+  };
+  const device = { kind: 'device', serverId: 'abc-1', configId: 'def-2' };
+
+  it('defines exactly the six peer-only, core-only operations under one prefix', () => {
+    expect(Object.keys(definitions).sort()).toEqual([...names].sort());
+    expect(
+      [...canopyCore.CORE_INTEGRATION_MCP_OAUTH_OPERATIONS].sort(),
+    ).toEqual([...names].sort());
+    expect(canopyCore.CORE_INTEGRATION_MCP_OAUTH_GRANT).toBe(
+      'core.integration.mcpOAuth.credential.write',
+    );
+    for (const [name, definition] of Object.entries(definitions)) {
+      expect(
+        name.startsWith(canopyCore.CORE_INTEGRATION_MCP_OAUTH_PREFIX),
+      ).toBe(true);
+      expect(definition).toMatchObject({
+        plane: 'core',
+        domain: 'integration',
+        version: 1,
+        placement: 'core-only',
+        requiredGrants: [canopyCore.CORE_INTEGRATION_MCP_OAUTH_GRANT],
+      });
+    }
+    const start =
+      canopyCore.CORE_INTEGRATION_MCP_OAUTH_INSTRUCTION_DEFINITIONS[
+        'core.integration.mcpOAuth.signIn.start'
+      ];
+    expect(start.idempotency).toBe('keyed');
+    expect(start.abandonedRetry).toBe('same_idempotency_key');
+    const complete =
+      canopyCore.CORE_INTEGRATION_MCP_OAUTH_INSTRUCTION_DEFINITIONS[
+        'core.integration.mcpOAuth.signIn.complete'
+      ];
+    expect(complete.idempotency).toBe('none');
+    // The callback code is exchanged once: no error invites a replay.
+    const refusal = {
+      kind: 'permission_denied',
+      message: 'Refused.',
+      code: 'core.integration.mcpOAuth.remoteRefused',
+    };
+    expect(
+      complete.error.safeParse({ ...refusal, retry: { kind: 'never' } })
+        .success,
+    ).toBe(true);
+    expect(
+      complete.error.safeParse({ ...refusal, retry: { kind: 'same_request' } })
+        .success,
+    ).toBe(false);
+  });
+
+  it('marks every declared secret and the callback code writeOnly, and refuses stored-secret refs', () => {
+    expect(
+      z.toJSONSchema(canopyCore.VaultMcpOAuthSubjectSchema, {
+        io: 'input',
+        unrepresentable: 'any',
+      }),
+    ).toMatchObject({
+      oneOf: [
+        {},
+        {
+          properties: {
+            definition: {
+              properties: {
+                headers: { additionalProperties: { writeOnly: true } },
+                oauth: { properties: { clientSecret: { writeOnly: true } } },
+              },
+            },
+            config: {
+              properties: {
+                envVars: { additionalProperties: { writeOnly: true } },
+                extraHeaders: { additionalProperties: { writeOnly: true } },
+                authToken: { writeOnly: true },
+              },
+            },
+          },
+        },
+      ],
+    });
+    expect(
+      z.toJSONSchema(
+        canopyCore.CoreIntegrationMcpOAuthSignInCompleteParamsSchema,
+        { io: 'input' },
+      ),
+    ).toMatchObject({
+      properties: {
+        callback: { properties: { code: { writeOnly: true } } },
+      },
+    });
+    const subject = canopyCore.VaultMcpOAuthSubjectSchema;
+    expect(subject.safeParse(declared).success).toBe(true);
+    const ref = { kind: 'stored-secret', ref: `ssr1_${'c'.repeat(43)}` };
+    for (const invalid of [
+      {
+        ...declared,
+        definition: { ...declared.definition, id: 'f'.repeat(31) },
+      },
+      { ...declared, definition: { ...declared.definition, type: 'command' } },
+      {
+        ...declared,
+        definition: {
+          ...declared.definition,
+          oauth: { clientId: 'client', clientSecret: ref },
+        },
+      },
+      { ...declared, config: { ...declared.config, authToken: ref } },
+      { ...declared, config: { ...declared.config, envVars: { KEY: ref } } },
+    ])
+      expect(subject.safeParse(invalid).success).toBe(false);
+  });
+
+  it('refuses a keyed start that is forced, remote, declared or without a deadline', () => {
+    const params = canopyCore.CoreIntegrationMcpOAuthSignInStartParamsSchema;
+    const keyed = {
+      subject: device,
+      proxyPort: 4100,
+      keyed: { configurationRevision: 'a'.repeat(64) },
+      startDeadlineMs: 1_800_000_000_000,
+    };
+    expect(params.safeParse(keyed).success).toBe(true);
+    expect(params.safeParse({ ...keyed, force: false }).success).toBe(true);
+    for (const invalid of [
+      { ...keyed, force: true },
+      { ...keyed, remote: { session: 'remote-1' } },
+      { ...keyed, subject: declared },
+      { ...keyed, startDeadlineMs: undefined },
+      { ...keyed, keyed: { configurationRevision: 'A'.repeat(64) } },
+    ])
+      expect(params.safeParse(invalid).success).toBe(false);
+    // A plain start takes either subject, a remote session and force.
+    for (const valid of [
+      { subject: device, proxyPort: 4100, force: true },
+      {
+        subject: declared,
+        proxyPort: 4100,
+        remote: { session: 'remote-1' },
+        rejectedOAuthTokenRevision: 'b'.repeat(64),
+      },
+      { subject: device, proxyPort: 1, rejectedOAuthTokenRevision: 'missing' },
+    ])
+      expect(params.safeParse(valid).success).toBe(true);
+    for (const invalid of [
+      { subject: device, proxyPort: 0 },
+      { subject: device, proxyPort: 4100, remote: { session: '' } },
+      { subject: device, proxyPort: 4100, browser: 'external' },
+      { subject: device, proxyPort: 4100, rejectedOAuthTokenRevision: 'a/b' },
+    ])
+      expect(params.safeParse(invalid).success).toBe(false);
+  });
+
+  it('fits an access_denied cancellation with a 4,096-character description only once truncated', () => {
+    const params = canopyCore.CoreIntegrationMcpOAuthSignInCompleteParamsSchema;
+    const result = canopyCore.CoreIntegrationMcpOAuthSignInCompleteResultSchema;
+    const callback = {
+      error: 'access_denied',
+      errorDescription: 'd'.repeat(4096),
+    };
+    expect(params.safeParse({ flowId: 'A'.repeat(22), callback }).success).toBe(
+      true,
+    );
+    // The flow's message, as core-runtime's sign-in flow composes it.
+    const composed = `${callback.error}: ${callback.errorDescription}`;
+    const cancelled = { success: false, status: 'cancelled' } as const;
+    expect(result.safeParse({ ...cancelled, message: composed }).success).toBe(
+      false,
+    );
+    expect(
+      result.safeParse({ ...cancelled, message: composed.slice(0, 4096) })
+        .success,
+    ).toBe(true);
+    expect(
+      result.safeParse({ ...cancelled, message: composed.slice(0, 4097) })
+        .success,
+    ).toBe(false);
+  });
+
+  it('keeps every request and item object strict', () => {
+    const flowId = 'A'.repeat(22);
+    const strict: readonly [z.ZodType, unknown][] = [
+      [
+        canopyCore.CoreIntegrationMcpOAuthSignInCompleteParamsSchema,
+        { flowId, callback: { code: 'c' }, extra: 1 },
+      ],
+      [
+        canopyCore.CoreIntegrationMcpOAuthSignInCompleteParamsSchema,
+        { flowId, callback: { code: 'c', state: 'x' } },
+      ],
+      [
+        canopyCore.CoreIntegrationMcpOAuthSignInCompleteParamsSchema,
+        {
+          flowId,
+          callback: {},
+          via: { session: 's', controllerDeviceId: 'd' },
+        },
+      ],
+      [
+        canopyCore.CoreIntegrationMcpOAuthSignInCancelParamsSchema,
+        { flowId, extra: 1 },
+      ],
+      [
+        canopyCore.CoreIntegrationMcpOAuthTokenClearParamsSchema,
+        { serverId: 'abc', configId: 'def', extra: 1 },
+      ],
+      [
+        canopyCore.CoreIntegrationMcpOAuthStatusReadParamsSchema,
+        {
+          subjects: [
+            {
+              serverId: 'abc',
+              configId: 'def',
+              binding: {
+                upstreamUrl: null,
+                clientIdConfigured: false,
+                tokenUrlConfigured: false,
+                extra: 1,
+              },
+            },
+          ],
+        },
+      ],
+      [
+        canopyCore.CoreIntegrationMcpOAuthEventSchema,
+        { kind: 'resync', cause: 'overflow' },
+      ],
+    ];
+    for (const [schema, value] of strict)
+      expect(schema.safeParse(value).success).toBe(false);
+    // The same shapes without the extra key parse.
+    expect(
+      canopyCore.CoreIntegrationMcpOAuthSignInCompleteParamsSchema.safeParse({
+        flowId,
+        callback: { code: 'c', iss: 'https://issuer.example.test' },
+        via: { session: 's' },
+      }).success,
+    ).toBe(true);
+    expect(
+      canopyCore.CoreIntegrationMcpOAuthEventSchema.safeParse({
+        kind: 'changed',
+        serverId: 'abc',
+        configId: 'def',
+        reason: 'regranted',
+        revision: 'missing',
+      }).success,
+    ).toBe(true);
+    expect(
+      canopyCore.CoreIntegrationMcpOAuthTokenClearParamsSchema.safeParse({
+        serverId: 'ABC',
+        configId: 'def',
+      }).success,
+    ).toBe(false);
+    expect(
+      canopyCore.CoreIntegrationMcpOAuthStatusReadParamsSchema.safeParse({
+        subjects: [],
+      }).success,
+    ).toBe(false);
   });
 });

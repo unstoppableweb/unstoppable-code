@@ -25,6 +25,11 @@ export const CANOPY_RUNTIME_PROFILES = [
   'core+worker',
 ] as const;
 
+/** Who settles the agent worker's host requests (CAN-10760): the app, or the daemon itself. */
+export const CANOPY_AGENT_CUSTODY_MODES = ['desktop', 'daemon'] as const;
+export type CanopyAgentCustodyMode =
+  (typeof CANOPY_AGENT_CUSTODY_MODES)[number];
+
 export const CoreRuntimeDescriptorSchema = z
   .object({
     runtimeId: id,
@@ -34,6 +39,12 @@ export const CoreRuntimeDescriptorSchema = z
     daemonEpoch: id,
     protocolVersions,
     state: z.enum(['starting', 'ready', 'degraded', 'stopping']),
+    /**
+     * One of {@link CANOPY_AGENT_CUSTODY_MODES}, or a mode only a later
+     * runtime knows: compare it with the modes a reader handles, and never
+     * refuse the descriptor for it. Absent where the runtime does not report it.
+     */
+    agentCustody: z.string().optional(),
   })
   .catchall(json);
 export type CoreRuntimeDescriptor = z.output<

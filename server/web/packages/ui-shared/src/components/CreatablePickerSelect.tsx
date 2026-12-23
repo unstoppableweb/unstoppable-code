@@ -2,9 +2,9 @@
 
 import { PickerSearchCombobox } from '../primitives/PickerSearch';
 
-import { ControlButton } from '../primitives/Button';
+import { FieldPickerChevron, FieldPickerTrigger } from '../primitives/Field';
 import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
-import { ChevronDownMediumIcon, PlusIcon } from '../icons/AppIcons';
+import { PlusIcon } from '../icons/AppIcons';
 import { MENU_GAP } from '../primitives/Menu';
 import { Inline } from '../primitives/Stack';
 import { useMediaQuery } from '../primitives/useMediaQuery';
@@ -356,10 +356,9 @@ export function CreatablePickerSelect({
 
   return (
     <span className={withPlacement('relative flex w-full', className)}>
-      <ControlButton
+      <FieldPickerTrigger
         ref={triggerRef}
         id={id}
-        type="button"
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -377,7 +376,6 @@ export function CreatablePickerSelect({
           setActiveRowId(null);
           setOpen(true);
         }}
-        presentation="creatable-picker-field"
       >
         {triggerLeading ? (
           <span
@@ -400,13 +398,8 @@ export function CreatablePickerSelect({
             </span>
           ) : null}
         </Inline>
-      </ControlButton>
-      <span
-        aria-hidden="true"
-        className="pointer-events-none absolute right-3 top-1/2 flex -translate-y-1/2 fg-tertiary"
-      >
-        <ChevronDownMediumIcon size={16} />
-      </span>
+      </FieldPickerTrigger>
+      <FieldPickerChevron />
       <Picker
         open={open}
         onOpenChange={setOpen}

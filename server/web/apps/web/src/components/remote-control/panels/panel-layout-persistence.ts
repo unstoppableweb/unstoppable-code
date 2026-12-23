@@ -23,6 +23,8 @@ import {
   type ActivityWorkspaceType,
 } from '@canopy/app-state';
 import {
+  createNamedPanelLayouts,
+  type NamedPanelLayouts,
   getPanelLayoutViewModel,
   usePanelLayoutStore,
   type DefaultLayoutDescriptor,
@@ -259,18 +261,44 @@ export function createRemoteControlPanelLayoutPersistence(
 ): {
   ensureLayout: (worktreeKey: string) => Promise<void>;
   subscribe: (worktreeKey: string) => () => void;
+  hasSavedLayout: () => boolean;
+  named: NamedPanelLayouts;
+  saveCurrentLayout: (
+    worktreeKey: string,
+    name: string,
+  ) => ReturnType<NamedPanelLayouts['add']>;
+  applyLayout: (
+    worktreeKey: string,
+    target: 'saved' | 'initial' | { readonly id: string },
+  ) => boolean;
 } {
-  const saveLayout = (worktreeKey: string): void => {
-    if (!storage) return;
-    const file = usePanelLayoutStore.getState().serializeLayout(worktreeKey);
-    if (file === null) return;
+  const liveKey = remoteControlPanelLayoutStorageKey(scope);
+  // Autosave, including pagehide, must never overwrite a manual save.
+  const savedKey = `canopy:portal:saved-panel-layout:v1:${scope.sessionId}:${scope.workspaceLocalId}:${scope.worktreeLocalId}`;
+  const named = createNamedPanelLayouts(savedKey + ':named', () => storage);
+  const saveLayout = (worktreeKey: string): boolean => {
+    if (!storage) return false;
+    const file = usePanelLayoutStore
+      .getState()
+      .serializeLayout(worktreeKey, { forPersistence: true });
+    if (file === null) return false;
     try {
-      storage.setItem(
-        remoteControlPanelLayoutStorageKey(scope),
-        JSON.stringify(file),
-      );
+      storage.setItem(liveKey, JSON.stringify(file));
+      return true;
     } catch {
-      // Browser-local layout persistence is best effort.
+      return false;
+    }
+  };
+
+  const readSavedLayout = (): SerializablePanelLayoutFile | null => {
+    if (!storage) return null;
+    const raw = storage.getItem(savedKey);
+    if (raw === null) return null;
+    try {
+      return migratePanelLayout(JSON.parse(raw));
+    } catch {
+      // Let the user replace a malformed snapshot without disturbing the live grid.
+      return null;
     }
   };
 
@@ -454,5 +482,36 @@ export function createRemoteControlPanelLayoutPersistence(
     };
   };
 
-  return { ensureLayout, subscribe };
+  const applyLayout = (
+    worktreeKey: string,
+    target: 'saved' | 'initial' | { readonly id: string },
+  ): boolean => {
+    const store = usePanelLayoutStore.getState();
+    if (!store.layouts[worktreeKey]) return false;
+    if (target !== 'initial') {
+      const file =
+        target === 'saved'
+          ? readSavedLayout()
+          : migratePanelLayout(named.load(target.id));
+      if (!file || !store.restoreLayout(worktreeKey, file)) return false;
+      closeStaleFileTabs(worktreeKey);
+      sanitizeHiddenActivityCards(worktreeKey);
+    } else {
+      store.disposeLayout(worktreeKey);
+      store.initializeLayout(worktreeKey, REMOTE_CONTROL_DEFAULT_PANEL_LAYOUT);
+      store.focusGroup(worktreeKey, 'group-chat');
+      seedCollapsedCloudActivityRail(worktreeKey, store);
+    }
+    return true;
+  };
+
+  return {
+    ensureLayout,
+    subscribe,
+    hasSavedLayout: () => readSavedLayout() !== null,
+    named,
+    saveCurrentLayout: (key, name) =>
+      named.add(name, usePanelLayoutStore.getState().serializeLayout(key)),
+    applyLayout,
+  };
 }

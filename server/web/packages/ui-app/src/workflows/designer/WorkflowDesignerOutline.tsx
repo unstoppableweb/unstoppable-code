@@ -195,14 +195,14 @@ const OutlineEntry = memo(function OutlineEntry({
         ) : null}
         <ControlButton
           ref={registerControl}
-          presentation="subagent-workflow-row"
+          presentation="table-row-press"
           disabled={activate === undefined}
           aria-pressed={selected}
           data-outline-select=""
           data-testid={`${prefix}-select-${row.id}`}
           onClick={activate}
         >
-          <span id={titleId} className={REPLAY_BLOCK_CLASS}>
+          <span id={titleId} className={`font-medium ${REPLAY_BLOCK_CLASS}`}>
             {row.label}
           </span>
         </ControlButton>

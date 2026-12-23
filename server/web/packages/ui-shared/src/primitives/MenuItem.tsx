@@ -128,6 +128,19 @@ export interface MenuItemProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   /** The row's submenu is open; it keeps a hover surface while it is. */
   expanded?: boolean;
   /**
+   * Set by a list whose arrow keys move a highlight while focus stays in a
+   * text field (the composer's + menu). `active` is the highlighted row and
+   * takes the hover surface; `quiet` is every other row, which draws no hover
+   * fill, so a resting pointer never lights a second row. Leave it out while
+   * the pointer leads.
+   */
+  highlight?: 'active' | 'quiet';
+  /**
+   * Skips layout and paint while the row is off screen, for a long catalog
+   * that is not windowed. The row's height is fixed, so scrolling is stable.
+   */
+  deferOffscreen?: boolean;
+  /**
    * A two-line row: a label with its description beneath it. The fixed 32px
    * height gives way to 8px of vertical padding; the icon sits the shared 8px
    * from the text.
@@ -146,17 +159,23 @@ export interface MenuItemProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const ITEM_TONE_CLASS_NAMES: Record<MenuItemTone, string> = {
-  default: 'fg-primary enabled:hover:bg-subtle',
-  tertiary: 'fg-tertiary enabled:hover:bg-subtle',
+  default: 'fg-primary',
+  tertiary: 'fg-tertiary',
+  accent: 'bg-accent fg-emphasis',
+  info: 'fg-info',
+  destructive: 'fg-destructive',
+  'status-success': OPERATIONAL_STATUS_COLORS.success.foreground,
+  'status-active': OPERATIONAL_STATUS_COLORS.active.foreground,
+  'status-failed': OPERATIONAL_STATUS_COLORS.failed.foreground,
+};
+
+/** The hover surface of a tone that does not use the shared subtle fill. */
+const ITEM_TONE_HOVER_CLASS_NAMES: Partial<Record<MenuItemTone, string>> = {
   accent:
-    'bg-accent fg-emphasis enabled:hover:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
-  info: 'fg-info enabled:hover:bg-subtle',
+    'enabled:hover:[background-image:linear-gradient(var(--bg-subtle),var(--bg-subtle))]',
   // Half the `-subtle` tint (8% red): at the full 16% the hovered row was the
   // loudest thing in the menu.
-  destructive: 'fg-destructive enabled:hover:bg-destructive-subtle/50',
-  'status-success': `${OPERATIONAL_STATUS_COLORS.success.foreground} enabled:hover:bg-subtle`,
-  'status-active': `${OPERATIONAL_STATUS_COLORS.active.foreground} enabled:hover:bg-subtle`,
-  'status-failed': `${OPERATIONAL_STATUS_COLORS.failed.foreground} enabled:hover:bg-subtle`,
+  destructive: 'enabled:hover:bg-destructive-subtle/50',
 };
 
 const ITEM_STATUS_CLASS_NAMES: Record<MenuItemStatus, string> = {
@@ -235,14 +254,31 @@ export interface MenuRowStyle {
   /**
    * The rows' corner radius: the menu's own (`menu`, the default), or the
    * sidebar rows' `--radius-row` (`row`) for a list of rows that sits beside
-   * the sidebar, such as the Activity card.
+   * the sidebar, such as the Activity card. `large` (16px) nests in a surface
+   * with 20px corners: the composer's menus, which match the composer's box.
    */
-  readonly corners?: 'menu' | 'row';
+  readonly corners?: 'menu' | 'row' | 'large';
 }
+
+const ROW_CORNER_CLASS_NAMES: Record<
+  NonNullable<MenuRowStyle['corners']>,
+  string
+> = {
+  menu: 'rounded-md',
+  row: 'rounded-row',
+  large: 'rounded-xl',
+};
 
 export const DEFAULT_MENU_ROW_STYLE: MenuRowStyle = {
   textStyle: 'body',
   iconTone: 'inherit',
+};
+
+/** The composer's menus: standard rows whose corners nest in its 20px box. */
+export const COMPOSER_MENU_ROW_STYLE: MenuRowStyle = {
+  textStyle: 'body',
+  iconTone: 'inherit',
+  corners: 'large',
 };
 
 /** Small text and tertiary icons: the sidebar's row menus (early access). */
@@ -283,6 +319,8 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(
       tone = 'default',
       selected = false,
       expanded = false,
+      highlight,
+      deferOffscreen = false,
       multiline = false,
       touchTarget = false,
       status,
@@ -303,8 +341,7 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(
       props.disabled !== true &&
       (tone === 'default' || tone === 'tertiary');
     const textClassName = rowStyle.textStyle === 'small' ? 'text-xs' : 'text-s';
-    const cornersClassName =
-      rowStyle.corners === 'row' ? 'rounded-row' : 'rounded-md';
+    const cornersClassName = ROW_CORNER_CLASS_NAMES[rowStyle.corners ?? 'menu'];
     const geometryClassName = multiline
       ? // Two-line rows get 8px above and below, like the menu's 32px rows
         // give a single line (8px over a 16px icon).
@@ -320,7 +357,11 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(
         }`
       : selected
         ? 'bg-muted fg-primary enabled:hover:bg-muted'
-        : `${ITEM_TONE_CLASS_NAMES[tone]}${expanded ? ' bg-subtle' : ''}`;
+        : `${ITEM_TONE_CLASS_NAMES[tone]}${
+            highlight === 'quiet'
+              ? ''
+              : ` ${ITEM_TONE_HOVER_CLASS_NAMES[tone] ?? 'enabled:hover:bg-subtle'}`
+          }${expanded || highlight === 'active' ? ' bg-subtle' : ''}`;
     // Keyboard focus takes the row's hover fill, so a destructive row keeps
     // its red tint whether it is pointed at or arrowed onto.
     const focusClassName =
@@ -330,7 +371,7 @@ export const MenuItem = forwardRef<HTMLButtonElement, MenuItemProps>(
     const presentationClassName =
       presentation === 'composer-overflow'
         ? `flex min-h-11 w-full items-center gap-2.5 px-3 rounded-md text-left text-s transition-colors enabled:hover:bg-subtle focus-visible:bg-subtle focus:outline-none disabled:cursor-not-allowed disabled:fg-disabled ${selected ? 'fg-primary' : 'fg-secondary'}`
-        : `canopy-dropdown-menu-item outline-none ${geometryClassName} text-left ${textClassName} font-normal transition-colors ${focusClassName} disabled:cursor-not-allowed disabled:fg-disabled disabled:opacity-100 disabled:hover:bg-transparent ${surfaceClassName} ${status ? ITEM_STATUS_CLASS_NAMES[status] : ''} ${touchTarget === true ? 'min-h-11' : 'pointer-coarse:min-h-11'}`;
+        : `canopy-dropdown-menu-item outline-none ${geometryClassName} text-left ${textClassName} font-normal transition-colors ${focusClassName} disabled:cursor-not-allowed disabled:fg-disabled disabled:opacity-100 disabled:hover:bg-transparent ${surfaceClassName} ${status ? ITEM_STATUS_CLASS_NAMES[status] : ''} ${touchTarget === true ? 'min-h-11' : 'pointer-coarse:min-h-11'}${deferOffscreen && highlight !== 'active' ? ' content-auto focus-within:content-visible' : ''}`;
     return (
       <button
         ref={ref}
@@ -354,12 +395,7 @@ MenuItem.displayName = 'MenuItem';
 type MenuControlProps = Extract<
   ControlButtonProps,
   {
-    presentation:
-      | 'workspace-layout-option'
-      | 'icon-toggle'
-      | 'model-billing-option'
-      | 'model-harness-tab'
-      | 'model-picker-experimental';
+    presentation: 'workspace-layout-option' | 'model-harness-tab';
   }
 > & {
   /** Checkbox and radio controls use their native menu checked semantics. */
@@ -411,8 +447,7 @@ export const MenuLinkItem = forwardRef<HTMLAnchorElement, MenuLinkItemProps>(
   ): JSX.Element {
     const rowStyle = useContext(MenuRowStyleContext);
     const textClassName = rowStyle.textStyle === 'small' ? 'text-xs' : 'text-s';
-    const cornersClassName =
-      rowStyle.corners === 'row' ? 'rounded-row' : 'rounded-md';
+    const cornersClassName = ROW_CORNER_CLASS_NAMES[rowStyle.corners ?? 'menu'];
     return (
       <a
         ref={ref}

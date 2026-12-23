@@ -923,12 +923,8 @@ export function WorkspaceSectionHeader({
               icon={removalPresentation === 'archive' ? ArchiveIcon : TrashIcon}
               onClick={onDelete}
               data-testid={`workspace-section-remove${testIdSuffix}`}
-              hoverSurface
               revealOnItemHover={!forceShowControls}
               coarsePointerTarget
-              tone={
-                removalPresentation === 'archive' ? 'neutral' : 'destructive'
-              }
               aria-label={
                 removalPresentation === 'archive'
                   ? `Archive project ${displayName}`
@@ -947,10 +943,8 @@ export function WorkspaceSectionHeader({
               <RailIconButton
                 icon={SettingsIcon}
                 onClick={onSettings}
-                hoverSurface
                 revealOnItemHover={!hasSettingsWarning && !forceShowControls}
                 coarsePointerTarget
-                tone="neutral"
                 aria-label={
                   hasSettingsWarning
                     ? `Settings for ${displayName}, needs attention`
@@ -983,7 +977,6 @@ export function WorkspaceSectionHeader({
                 icon={MoreHorizontalIcon}
                 onClick={onOptions}
                 {...(optionsButtonDataAttrs ?? {})}
-                hoverSurface
                 aria-haspopup="menu"
                 revealOnItemHover={!forceShowControls}
                 coarsePointerTarget
@@ -999,7 +992,6 @@ export function WorkspaceSectionHeader({
               onClick={onAdd}
               disabled={addDisabled}
               {...(addButtonDataAttrs ?? {})}
-              hoverSurface
               revealOnItemHover={
                 !addDisabled && !(forceShowAddButton || forceShowControls)
               }
@@ -1020,7 +1012,6 @@ export function WorkspaceSectionHeader({
                 if (event.detail > 0) clearPointerFocus();
               }}
               disabled={!computedCanToggle}
-              hoverSurface
               revealOnItemHover={!computedCanToggle && !forceShowControls}
               coarsePointerTarget
               touchTarget={touchTarget}
@@ -1105,13 +1096,7 @@ function RepoCountWithTooltip({
   const label = `${count} ${count === 1 ? 'repo' : 'repos'}`;
   const hasNames = Array.isArray(repoNames) && repoNames.length > 0;
   if (!hasNames) {
-    return (
-      <span
-        className={`${textScale === 'sidebar' ? 'text-s' : 'text-xs'} fg-secondary/60`}
-      >
-        {label}
-      </span>
-    );
+    return <span className="text-xs fg-tertiary">{label}</span>;
   }
   return (
     <RepoTooltipTrigger
@@ -1168,8 +1153,8 @@ function RepoTooltipTrigger({
       <ControlButton
         type="button"
         aria-label={`Repositories: ${repoNames.join(', ')}`}
-        presentation="workspace-header-repo"
-        appearance={{ textScale }}
+        presentation="agent-block-output"
+        appearance={{ touch: 'contained' }}
       >
         {label}
       </ControlButton>

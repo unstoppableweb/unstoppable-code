@@ -662,7 +662,10 @@ export interface PreferencesData extends TerminalDrawerPreferences {
   cursorEnabled?: boolean;
   /** App-local Google opt-out; leaves the native Google account signed in. */
   googleSubscriptionDisconnected?: boolean;
-  /** Written by the main process only; renderer saves drop it. */
+  /**
+   * Written by the main process, or by core-daemon's Copilot selection
+   * receipt where its Copilot switch is on (CAN-10637); renderer saves drop it.
+   */
   copilotEnabled?: boolean;
   opencodeEnabled?: boolean;
   /**
@@ -714,11 +717,15 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    */
   accountProxyLocalRoutingStrategy?: AccountProxyRoutingStrategy;
   /**
-   * The signed-in Copilot account pin. Written by the main process only;
-   * renderer saves that include it are rejected.
+   * The signed-in Copilot account pin. Written by the main process, or by
+   * core-daemon's Copilot selection receipt where its switch is on
+   * (CAN-10637); renderer saves that include it are rejected.
    */
   copilotAccount?: CopilotAccount;
-  /** Main-owned durable vault selection. Null is damaged authority, never legacy. */
+  /**
+   * The selection receipt's durable vault selection, main's or core-daemon's
+   * (CAN-10637). Null is damaged authority, never legacy.
+   */
   copilotVaultSelection?: CopilotHostSelection | null;
   /** Executable path for the local Cursor approval-check diagnostic. */
   cursorAgentPath?: string;

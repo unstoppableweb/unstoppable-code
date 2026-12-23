@@ -17,7 +17,7 @@ import {
 import type { LiveShareSharedWithMeRow } from '@canopy/protocol/live-share';
 import { useState, type JSX } from 'react';
 import { ActivityCardRowMenu } from '../code/activity/ActivityCardRowMenu';
-import { SHARED_WITH_YOU_SECTION_LABEL } from '../code/shell/sidebar/shared-with-you-label';
+import { LIVE_COLLABORATION_SECTION_LABEL } from './live-collaboration-copy';
 
 /** What removing a row from the sidebar came to (CAN-10738). */
 export type LiveShareRemoveFromSidebarResult =
@@ -91,7 +91,7 @@ export function LiveShareSharedWithYouSection({
     >
       <RailSectionHeader
         kind="projects"
-        label={SHARED_WITH_YOU_SECTION_LABEL}
+        label={LIVE_COLLABORATION_SECTION_LABEL}
         id="live-share-shared-with-you-heading"
       />
       <div className="flex flex-col">
@@ -111,13 +111,8 @@ export function LiveShareSharedWithYouSection({
                 }
                 aria-current={selected ? 'page' : undefined}
                 onClick={(): void => onOpen(row)}
-                presentation="archived-container-item"
-                appearance={{
-                  rowSized: true,
-                  size: 'item',
-                  selected,
-                  twoLine: true,
-                }}
+                presentation="sidebar-nav"
+                appearance={{ grid: 'list', height: 'two-line', selected }}
               >
                 <span className={SIDEBAR_ROW_LEADING_SLOT_CLASSNAME}>
                   {/* The cut around the dot keeps it clear of the photo on a

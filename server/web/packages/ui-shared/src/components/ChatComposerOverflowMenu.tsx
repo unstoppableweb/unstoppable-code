@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { Button } from '../primitives/Button';
 import {
   useCallback,
   useEffect,
@@ -301,13 +301,17 @@ export function ChatComposerOverflowMenu({
   );
 
   return (
-    <div className="relative shrink-0">
+    // On a touch screen the padding holds the trigger's 44px hit area.
+    <div className="relative shrink-0 pointer-coarse:p-2">
       {/* Suppressed while open so the tooltip never sits over the menu the
           trigger just revealed. */}
       <Tooltip label={triggerTitle ?? triggerAriaLabel} suppressed={open}>
-        <ControlButton
+        <Button
           ref={assignTrigger}
-          type="button"
+          variant="ghost"
+          size="sm"
+          iconOnly
+          iconShape="nested"
           onClick={() => {
             if (open) {
               close();
@@ -326,10 +330,9 @@ export function ChatComposerOverflowMenu({
           aria-controls={open ? menuId : undefined}
           aria-label={triggerAriaLabel}
           data-testid={triggerDataTestId}
-          presentation="composer-overflow-trigger"
         >
           <MoreHorizontalIcon />
-        </ControlButton>
+        </Button>
       </Tooltip>
       <Menu
         id={menuId}

@@ -187,7 +187,6 @@ export function VoiceModeBar({
         <ComposerIconButton
           tone={muted ? 'destructive' : 'default'}
           active={muted}
-          capsule
           aria-label={muted ? 'Unmute' : 'Mute'}
           aria-pressed={muted}
           disabled={!ready}
@@ -200,7 +199,6 @@ export function VoiceModeBar({
       <Tooltip label="Expand">
         <ComposerIconButton
           ref={expandButtonRef}
-          capsule
           aria-label="Expand"
           data-testid="voice-mode-expand"
           onClick={onExpand}

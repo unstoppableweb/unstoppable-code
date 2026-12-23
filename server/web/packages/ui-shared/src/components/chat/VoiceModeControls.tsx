@@ -66,7 +66,6 @@ export function VoiceModeButton({
         ref={buttonRef}
         tone="strong"
         active={active}
-        capsule
         data-testid="voice-mode-button"
         data-state={active ? 'on' : 'off'}
         aria-label={action}
@@ -282,7 +281,6 @@ export function DictationComposerRow({
       ) : null}
       <Tooltip label="Discard" shortcut="Esc" delay="long">
         <ComposerIconButton
-          capsule
           aria-label="Discard"
           data-testid="voice-recording-cancel"
           onClick={onCancel}
@@ -292,7 +290,6 @@ export function DictationComposerRow({
       </Tooltip>
       <Tooltip label="Keep" delay="long">
         <ComposerIconButton
-          capsule
           aria-label="Keep"
           data-testid="voice-recording-accept"
           disabled={phase === 'preparing' || phase === 'finishing'}

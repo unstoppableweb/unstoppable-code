@@ -240,8 +240,8 @@ const MergeQueueStatusTrigger = forwardRef<
       data-testid={testId}
       data-merge-queue-label={label.kind}
       onClick={onToggle}
-      presentation="merge-queue-trigger"
-      appearance={{ tone: parts.tone, open }}
+      presentation="bar-picker"
+      appearance={{ tone: parts.tone, extent: 'fixed' }}
     >
       {parts.glyph === 'merge' && (
         <GitMergeQueueIcon size="sm" className="shrink-0" />
@@ -626,7 +626,7 @@ function SingleQueue({
         </Stack>
       </div>
       <div className="-mx-1 border-t border-line-base" />
-      <div className="max-h-80 overflow-y-auto py-1">
+      <div className="max-h-80 overflow-y-auto py-1 focus-rings-inset">
         <QueueList list={section.list} collapsible />
       </div>
     </>

@@ -3,6 +3,7 @@ import { finished } from 'node:stream/promises';
 
 export const DEFAULT_REQUEST_BODY_IDLE_TIMEOUT_MS = 30_000;
 export const DEFAULT_REQUEST_BODY_TOTAL_TIMEOUT_MS = 5 * 60_000;
+const SINK_CLOSE_TIMEOUT_MS = 3_000;
 
 export type RequestBodyLimitOptions = {
   idleTimeoutMs?: number;
@@ -200,8 +201,11 @@ export async function pipeRequestBodyToSink(
     if (received !== expectedBytes) throw new RequestBodyLengthMismatchError();
     await finished(sink.end());
   } catch (error) {
+    const closed = finished(sink, {
+      signal: AbortSignal.timeout(SINK_CLOSE_TIMEOUT_MS),
+    });
     if (!sink.destroyed) sink.destroy();
-    await reader?.cancel().catch(() => undefined);
+    await Promise.allSettled([closed, reader?.cancel()]);
     throw error;
   } finally {
     try {

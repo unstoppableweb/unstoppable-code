@@ -17,6 +17,7 @@ import {
   LEGACY_SKILL_SHARE_PATH_PREFIX,
   DIGEST_SHARE_PATH_PREFIX,
   SHARED_CONTAINER_LINK_PATH_PREFIX,
+  LIVE_COLLABORATION_JOIN_PATH_PREFIX,
 } from '@canopy/protocol';
 import { REMOTE_CONTROL_PAIRING_PATH } from '@canopy/protocol/remote-control/pairing-link';
 import { sharedArtifactSharePath } from '@canopy/protocol/shared-artifacts';
@@ -113,6 +114,10 @@ export const PUBLIC_SHARE_LANDER_PATTERN = new RegExp(
     // the optional session and redacts organization-only links, so anonymous
     // visitors must reach it rather than be bounced to /login.
     SHARED_CONTAINER_LINK_PATH_PREFIX,
+    // Live collaboration's Join (CAN-10741): the invite email's button. The
+    // page reads nothing about the share and only hands it to the desktop
+    // app, so a person signed in only there isn't sent to /login first.
+    LIVE_COLLABORATION_JOIN_PATH_PREFIX,
     // Shared artifact page (CAN-8017). Public artifacts are viewed signed
     // out; the page reads the optional session and answers team and
     // organization artifacts with a sign-in panel, so anonymous visitors must

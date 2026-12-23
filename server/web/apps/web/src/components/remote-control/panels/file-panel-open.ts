@@ -5,6 +5,7 @@ import {
   pickContentTargetGroupId,
   usePanelLayoutStore,
 } from '@canopy/ui-app/panel-layout-store';
+import { createCloudTerminalPanel } from './terminal-panel-creation';
 import { remoteControlChatPanelId } from './chat-panel-binding';
 import { revealRemoteControlPanelLocation } from './remote-control-panel-activation';
 
@@ -166,4 +167,53 @@ export function closeRemoteControlFilePanel(
     bound.panelId,
     selectedChatId,
   );
+}
+
+/** Share the same destinations between Activity actions and the chat strip.
+ * Reveal an existing tab even if it is in a user-created group. */
+export function openWorkspacePanel(
+  worktreeKey: string,
+  kind: 'activity-section' | 'file-explorer' | 'terminal' | 'activity-card',
+): void {
+  const store = usePanelLayoutStore.getState();
+  const layout = store.layouts[worktreeKey];
+  if (!layout) return;
+  for (const [groupId, group] of Object.entries(layout.groups)) {
+    const tab = group.tabs.find(
+      (item) =>
+        item.kind === kind &&
+        (kind !== 'activity-card' ||
+          item.instance?.sectionId === 'changed-files'),
+    );
+    if (tab) {
+      revealRemoteControlPanelLocation({
+        layoutKey: worktreeKey,
+        groupId,
+        panelId: tab.panelId,
+      });
+      return;
+    }
+  }
+  const chat =
+    Object.keys(layout.groups).find((id) =>
+      layout.groups[id]?.tabs.some((tab) => tab.kind === 'chat'),
+    ) ?? layout.activeGroupId;
+  if (!chat) return;
+  if (layout.maximizedGroupId)
+    store.maximizeGroup(worktreeKey, layout.maximizedGroupId, false);
+  if (kind === 'activity-card') {
+    store.addTab(worktreeKey, chat, kind, {
+      title: 'Changes',
+      instance: { sectionId: 'changed-files' },
+    });
+    return;
+  }
+  const created = store.splitGroup(
+    worktreeKey,
+    chat,
+    kind === 'terminal' ? 'down' : 'right',
+    { kind },
+  );
+  if (created && kind === 'terminal')
+    createCloudTerminalPanel(worktreeKey, created);
 }

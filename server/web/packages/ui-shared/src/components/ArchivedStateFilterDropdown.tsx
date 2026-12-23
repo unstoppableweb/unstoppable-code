@@ -82,7 +82,6 @@ export function ArchivedStateFilterDropdown({
         title={title}
         data-testid={`${testIdPrefix}-trigger`}
         data-active={isActive ? 'true' : 'false'}
-        hoverSurface
         coarsePointerTarget
       />
       {isActive && (

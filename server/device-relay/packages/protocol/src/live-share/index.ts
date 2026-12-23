@@ -721,6 +721,12 @@ export type LiveShareViewerEvent =
    * (CAN-10119); the owner's chat reads its comments again.
    */
   | { readonly type: 'ownerCommentsChanged'; readonly chatId: string }
+  /**
+   * Open this share once the person's list holds it (CAN-10741): the invite
+   * email's Join reached the app. Nothing opens for a share the list never
+   * shows.
+   */
+  | { readonly type: 'openShare'; readonly shareId: string }
   /** The account signed out or changed: forget every share and view. */
   | { readonly type: 'reset' };
 

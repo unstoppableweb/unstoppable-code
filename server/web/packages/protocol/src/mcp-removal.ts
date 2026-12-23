@@ -172,6 +172,38 @@ export const ForceMcpRemovalResultSchema = z
   .strict();
 
 /**
+ * Why the core couldn't save the uninstall a removal belongs to, so it
+ * refused before changing anything (CAN-9911):
+ * - `starting`: the core is still getting ready to save settings, or its last
+ *   try failed and is retried.
+ * - `olderApp`: an app from before the core saved settings runs on this data.
+ * - `ownerUnreadable`: the record of who saves settings can't be read.
+ * - `otherOwner`: that record names another version of the app.
+ */
+export const McpRemovalSavesHeldCauseSchema = z.enum([
+  'starting',
+  'olderApp',
+  'ownerUnreadable',
+  'otherOwner',
+]);
+export type McpRemovalSavesHeldCause = z.infer<
+  typeof McpRemovalSavesHeldCauseSchema
+>;
+
+/**
+ * What a window gets for a force: the core's result, or `refused` with
+ * `savesHeld`. The core reports that cause as an error's details, which IPC
+ * drops, so main answers it as a result. The core never sends `savesHeld`.
+ */
+export const ForceMcpRemovalWindowResultSchema =
+  ForceMcpRemovalResultSchema.extend({
+    savesHeld: McpRemovalSavesHeldCauseSchema.optional(),
+  });
+export type ForceMcpRemovalWindowResult = z.infer<
+  typeof ForceMcpRemovalWindowResultSchema
+>;
+
+/**
  * The confirm step of a forced removal (CAN-10223): the credential owner
  * cleared the server's sign-ins after `removal.force` took custody. Exact
  * recovery only; it never prepares or takes custody.

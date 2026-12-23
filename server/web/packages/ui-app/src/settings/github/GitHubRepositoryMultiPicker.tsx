@@ -147,7 +147,6 @@ function RepositoryFilterMenu({
         icon={FilterIcon}
         iconSize={16}
         size="row"
-        hoverSurface
         disabled={disabled}
         aria-label={title}
         aria-haspopup="true"

@@ -327,7 +327,6 @@ export function PanelTabListButton({
         title="All tabs"
         aria-haspopup="dialog"
         aria-expanded={open}
-        holdHoverWhenExpanded
         data-testid={`panel-tab-list-${groupId}`}
         onClick={(): void => changeOpen(!open)}
       />
@@ -408,8 +407,6 @@ export function PanelTabListButton({
                     aria-label="Select tabs"
                     title="Select tabs"
                     aria-pressed={selectMode}
-                    tone="secondary"
-                    hoverSurface
                     data-testid={`panel-tab-list-select-${groupId}`}
                     // Keeps focus in the search field or the list.
                     onPointerDown={(event): void => event.preventDefault()}
@@ -434,8 +431,6 @@ export function PanelTabListButton({
                   aria-label="Select tabs"
                   title="Select tabs"
                   aria-pressed={selectMode}
-                  tone="secondary"
-                  hoverSurface
                   data-testid={`panel-tab-list-select-${groupId}`}
                   // Keeps focus in the search field or the list.
                   onPointerDown={(event): void => event.preventDefault()}

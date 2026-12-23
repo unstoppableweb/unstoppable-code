@@ -100,7 +100,6 @@ export const SuggestedBotRow = memo(function SuggestedBotRow({
           aria-labelledby={`${hideId} ${nameId}`}
           title={SUGGESTED_BOT_COPY.hideSuggestion}
           data-testid={`${testId}-hide`}
-          tone="neutral"
           coarsePointerTarget
           revealOnItemHover={!touch}
           disabled={hideState === 'pending'}
@@ -114,7 +113,6 @@ export const SuggestedBotRow = memo(function SuggestedBotRow({
         aria-labelledby={`${turnOnId} ${nameId}`}
         title={SUGGESTED_BOT_COPY.turnOnTooltip(source)}
         data-testid={`${testId}-turn-on`}
-        tone="neutral"
         coarsePointerTarget
         onClick={turnOn}
       />

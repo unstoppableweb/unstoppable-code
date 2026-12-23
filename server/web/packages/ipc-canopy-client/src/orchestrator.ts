@@ -459,10 +459,9 @@ export function createOrchestratorHandlers(
   };
 
   /**
-   * The Work Entry (or a Bot's Primary scope) that holds `chatId`, or null.
-   * The Primary scope resolves only the registry's current Primary: a tab
-   * demoted by a Primary repair stays there unarchived, and the host refuses
-   * a send to it.
+   * The Orchestrator supports live chat tabs alongside Primary. Resolve
+   * them only while the host lists that Primary. Custom Bot pages still
+   * address only their registered Primary and Tasks.
    */
   const findEntry = async (
     projectId: string,
@@ -479,7 +478,7 @@ export function createOrchestratorHandlers(
         if (holds(await readEntry({ projectId, entryId: entry.id })))
           return entry.id;
       }
-      return (await visibleOrchestrator())?.primaryChatId === chatId &&
+      return (await visibleOrchestrator()) !== null &&
         holds(await readEntry(primary))
         ? primary.entryId
         : null;
@@ -582,10 +581,11 @@ export function createOrchestratorHandlers(
       const unread = new Set(
         (entry?.unreadChats ?? []).map((chat) => chat.chatId),
       );
-      // The Primary scope shows only the registry's current Primary.
+      // Match findEntry for open Orchestrator tabs beside Primary.
       const tabs = state.tabsFile.tabs.filter(
         (tab) =>
-          isChatTab(tab) && (entry !== null || tab.id === bot?.primaryChatId),
+          isChatTab(tab) &&
+          (entry !== null || defaultBot || tab.id === bot?.primaryChatId),
       );
       for (const [order, tab] of tabs.entries()) {
         const runtime = state.runtimeByChatId?.[tab.id];

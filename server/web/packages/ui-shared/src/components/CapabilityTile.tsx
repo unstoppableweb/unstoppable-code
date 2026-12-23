@@ -435,7 +435,7 @@ export const CapabilityTile = memo(function CapabilityTile({
           action.onActivate();
         }}
         presentation="capability-trigger"
-        appearance={{ row }}
+        appearance={{ layout: row ? 'row' : 'tile' }}
         data-testid={testId}
       >
         {body}

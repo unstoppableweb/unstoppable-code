@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { ListRow } from '../primitives/ListRow';
 import { Stack, type SpaceRole } from '../primitives/Stack';
 import {
   Children,
@@ -412,6 +412,8 @@ export interface SharedTargetPickerProps<T> {
   isSelected: (item: T) => boolean;
   onSelect: (item: T) => void;
   renderRow: (item: T) => ReactNode;
+  /** One secondary line under the row's name. */
+  getDescription?: (item: T) => string | undefined;
   /**
    * Display name for the row's round initials avatar.
    *
@@ -451,6 +453,7 @@ export function SharedTargetPicker<T>({
   isSelected,
   onSelect,
   renderRow,
+  getDescription,
   getAvatarLabel,
   targetSubject = 'person',
   dataTestId,
@@ -552,9 +555,11 @@ export function SharedTargetPicker<T>({
               const avatarLabel = getAvatarLabel?.(item);
               return (
                 <li key={key} role="none">
-                  <ControlButton
-                    type="button"
+                  <ListRow
+                    size="lg"
+                    focusInset
                     disabled={disabled}
+                    selected={selected}
                     onClick={() => onSelect(item)}
                     role="radio"
                     aria-checked={selected}
@@ -568,21 +573,24 @@ export function SharedTargetPicker<T>({
                         ? undefined
                         : `${dataTestId}-option-${key}`
                     }
-                    presentation="share-scope-option"
-                    appearance={{ selected }}
-                  >
-                    {avatarLabel !== undefined && (
-                      <TargetAvatar
-                        label={avatarLabel}
-                        subject={targetSubject}
+                    description={getDescription?.(item) || undefined}
+                    icon={
+                      avatarLabel !== undefined ? (
+                        <TargetAvatar
+                          label={avatarLabel}
+                          subject={targetSubject}
+                        />
+                      ) : undefined
+                    }
+                    trailing={
+                      <SelectionIndicator
+                        selected={selected}
+                        disabled={disabled}
                       />
-                    )}
-                    <span className="min-w-0 flex-1">{renderRow(item)}</span>
-                    <SelectionIndicator
-                      selected={selected}
-                      disabled={disabled}
-                    />
-                  </ControlButton>
+                    }
+                  >
+                    {renderRow(item)}
+                  </ListRow>
                 </li>
               );
             })}
@@ -671,18 +679,8 @@ export function OrgTeamPicker<T extends ShareTarget = ShareTarget>({
       getKey={(item) => item.id}
       isSelected={(item) => item.id === selectedId}
       onSelect={onSelect}
-      renderRow={(item) => (
-        <>
-          <span className="block text-s font-medium fg-primary">
-            {item.name}
-          </span>
-          {item.secondaryLabel !== undefined && item.secondaryLabel !== '' && (
-            <span className="block text-xs fg-secondary">
-              {item.secondaryLabel}
-            </span>
-          )}
-        </>
-      )}
+      renderRow={(item) => <span className="font-medium">{item.name}</span>}
+      getDescription={(item) => item.secondaryLabel}
       getAvatarLabel={(item) => item.name}
       targetSubject="group"
       dataTestId={dataTestId}

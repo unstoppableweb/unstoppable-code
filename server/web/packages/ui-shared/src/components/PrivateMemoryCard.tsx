@@ -1,6 +1,6 @@
 import { useId, type JSX } from 'react';
 import { InfoIcon } from '../icons/InfoIcon';
-import { ControlButton } from '../primitives/Button';
+import { Button } from '../primitives/Button';
 import { Disclosure } from '../primitives/Disclosure';
 import { SettingsRowsRow } from './settings/SettingsRows';
 import { Stack } from '../primitives/Stack';
@@ -153,7 +153,12 @@ export function PrivateMemoryInlineToggle({
   dataTestId = 'private-memory',
 }: PrivateMemoryInlineToggleProps): JSX.Element {
   return (
-    <div data-testid={dataTestId} className="flex min-w-0 items-center">
+    // On a touch screen the gap keeps the info button's 44px hit area clear of
+    // the switch's label.
+    <div
+      data-testid={dataTestId}
+      className="flex min-w-0 items-center gap-1 pointer-coarse:gap-3"
+    >
       <ToggleSwitchField
         checked={checked}
         disabled={disabled}
@@ -175,16 +180,15 @@ export function PrivateMemoryInlineToggle({
         showOnTouch
         showOnPress
       >
-        <ControlButton
-          type="button"
-          presentation="workflow-scope-info"
+        <Button
+          variant="ghost"
+          size="2xs"
+          iconOnly
           data-testid={`${dataTestId}-info`}
           aria-label={`About ${PRIVATE_MEMORY_LABEL}`}
         >
-          <span className="inline-flex size-7 items-center justify-center fg-tertiary transition-colors hover:fg-secondary pointer-coarse:size-11">
-            <InfoIcon />
-          </span>
-        </ControlButton>
+          <InfoIcon />
+        </Button>
       </Tooltip>
     </div>
   );

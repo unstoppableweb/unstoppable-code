@@ -19,7 +19,8 @@ export type AiGatewayModelCatalogVersion =
   | 7
   | 8
   | 9
-  | 10;
+  | 10
+  | 11;
 
 /**
  * Every wire shape this service can still serve, oldest first.
@@ -43,7 +44,7 @@ export type AiGatewayModelCatalogVersion =
  * Only remove a version once no supported client still requests it.
  */
 export const AI_GATEWAY_MODEL_CATALOG_SUPPORTED_VERSIONS: readonly AiGatewayModelCatalogVersion[] =
-  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
 /**
  * The first catalog version whose clients accept any registry family key.

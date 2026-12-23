@@ -29,6 +29,32 @@ const route = z.strictObject({
 });
 
 /**
+ * A `gateway` route's gateway as the launch observed it (CAN-10602): the
+ * account's or this computer's, its organization and named gateway. No URL,
+ * key, generation or account id: the daemon builds the binding from its own
+ * state and only checks that it names the same gateway.
+ */
+const routeGateway = z.strictObject({
+  variant: z.enum(['account', 'device']),
+  organizationId: id,
+  gatewayId: id.optional(),
+});
+const evidenceRoute = route.extend({
+  /** Revision 2 of `worker.pipeline.execution.start` only; see below. */
+  gateway: routeGateway.optional(),
+});
+
+/**
+ * Minor schema revisions of the pipeline start (CAN-10602). Revision 2 admits
+ * a route's `gateway` member in the host-local `nativeRouteEvidence`; a
+ * desktop sends it only to a daemon that advertises 2, and strips it for any
+ * other, which then pauses the run on `gateway` as before.
+ */
+export const WORKER_PIPELINE_EXECUTION_START_SCHEMA_REVISIONS = {
+  'worker.pipeline.execution.start': 2,
+} as const;
+
+/**
  * Non-secret evidence supplied only by trusted launch admission, never by an
  * owner request or ordinary observer. A native provider name is not evidence.
  * The desktop records resolver observations at launch; a daemon composition
@@ -63,7 +89,7 @@ export const WorkerPipelineNativeRouteEvidenceSchema = z.strictObject({
   accountProxy: dependency,
   aiCredits: dependency,
   futureSelections: z.enum(['closed', 'dynamic', 'unknown']),
-  routes: z.array(route).min(1).max(256),
+  routes: z.array(evidenceRoute).min(1).max(256),
 });
 
 export type WorkerPipelineNativeRouteEvidence = z.infer<
@@ -109,6 +135,52 @@ export function resolvePipelineGovernedModelId(
       catalog.policyModelIds?.[requestModel] ??
       requestModel
     );
+  } catch {
+    return undefined;
+  }
+}
+
+const ORGANIZATION_GATEWAY_MODEL =
+  /^(.+)@([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * An organization or Personal gateway model a selection names in the launch
+ * catalog (CAN-10602): `<id>@<orgId>`, or a bare id the catalog aliases to
+ * one (one hop, as the executor resolves it), and the slug its route sends.
+ * Undefined for a native, hosted or ambiguous model.
+ */
+export function resolveGatewayPipelineModel(
+  selection: string,
+  snapshot: Readonly<Record<string, string | undefined>> | undefined,
+):
+  | {
+      readonly requestModel: string;
+      /** The gateway's slug for it, as the route forwards it. */
+      readonly runtimeModel: string;
+      readonly organizationId: string;
+    }
+  | undefined {
+  try {
+    const catalog = governedCatalog.parse(
+      JSON.parse(snapshot?.MODEL_CATALOG ?? ''),
+    );
+    const requestModel = catalog.modelAliases[selection] ?? selection;
+    if ((catalog.modelAliases[requestModel] ?? requestModel) !== requestModel)
+      return undefined;
+    const match = ORGANIZATION_GATEWAY_MODEL.exec(requestModel);
+    const organizationId = match?.[2]?.toLowerCase();
+    if (
+      organizationId === undefined ||
+      catalog.claudeModels.includes(requestModel) ||
+      catalog.codexModels.includes(requestModel)
+    )
+      return undefined;
+    const routes = catalog.gatewayRoutes.filter(
+      (candidate) => candidate.modelId === requestModel,
+    );
+    const [only] = routes;
+    if (routes.length !== 1 || only === undefined) return undefined;
+    return { requestModel, runtimeModel: only.gatewayId, organizationId };
   } catch {
     return undefined;
   }

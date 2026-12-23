@@ -88,6 +88,7 @@ export function RemoteControlPanelAddTabMenu({
   onSelect,
   onClose,
   onCreateChat,
+  opensChatPanel,
   onCreateTerminal,
   providerQuotasEnabled,
   excludeKinds,
@@ -125,6 +126,31 @@ export function RemoteControlPanelAddTabMenu({
     ) !== null;
 
   const recoveryEntries = [
+    // "New chat" issues the real create-tab command. The old entry added an
+    // unbound pane instead, which reconciliation immediately closed.
+    ...(onCreateChat
+      ? [
+          {
+            testId: 'panel-add-menu-item-new-chat',
+            label: opensChatPanel ? 'Open chat panel' : 'New chat',
+            icon: <ChatIcon />,
+            onActivate: (): void => {
+              onCreateChat();
+            },
+          },
+        ]
+      : chatOpen
+        ? []
+        : [
+            {
+              testId: 'panel-add-menu-item-chat',
+              label: 'Chat',
+              icon: <ChatIcon />,
+              onActivate: (): void => {
+                onSelect('chat', { instance: chatInstance });
+              },
+            },
+          ]),
     ...(providerQuotasEnabled === true &&
     !usageOpen &&
     !excludeKinds?.includes('usage')
@@ -160,31 +186,6 @@ export function RemoteControlPanelAddTabMenu({
             },
           },
         ]),
-    // "New chat" issues the real create-tab command. The old entry added an
-    // unbound pane instead, which reconciliation immediately closed.
-    ...(onCreateChat
-      ? [
-          {
-            testId: 'panel-add-menu-item-new-chat',
-            label: 'New chat',
-            icon: <ChatIcon />,
-            onActivate: (): void => {
-              onCreateChat();
-            },
-          },
-        ]
-      : chatOpen
-        ? []
-        : [
-            {
-              testId: 'panel-add-menu-item-chat',
-              label: 'Chat',
-              icon: <ChatIcon />,
-              onActivate: (): void => {
-                onSelect('chat', { instance: chatInstance });
-              },
-            },
-          ]),
     ...(activityOpen
       ? []
       : [

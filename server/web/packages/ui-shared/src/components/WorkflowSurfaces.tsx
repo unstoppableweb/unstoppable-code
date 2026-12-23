@@ -32,24 +32,6 @@ export function WorkflowReportRegion(props: DivProps): JSX.Element {
   return <div {...props} className="focus-ring focus-ring-inset rounded-xl" />;
 }
 
-export function WorkflowCreateCluster(props: DivProps): JSX.Element {
-  return (
-    <div
-      {...props}
-      className="inline-flex h-7 items-stretch rounded-full bg-accent fg-emphasis"
-    />
-  );
-}
-
-export function SplitActionDivider(): JSX.Element {
-  return (
-    <span
-      aria-hidden="true"
-      className="h-4 w-px self-center bg-current opacity-30"
-    />
-  );
-}
-
 export function AdvisorCodeExcerpt(
   props: Omit<ComponentPropsWithRef<'span'>, 'className'>,
 ): JSX.Element {

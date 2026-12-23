@@ -2,7 +2,7 @@
 title: 'Choose an approval mode'
 description: 'Pick how often an agent asks before it acts: Ask, Accept edits, or Full access. Set your default in Permissions, change one chat, and add rules.'
 date: 2026-10-05
-updated: 2026-12-22
+updated: 2026-12-23
 author: aaron-quirk
 category: privacy-and-security
 keywords:
@@ -55,6 +55,10 @@ Every new chat starts in **Full access** until you change the default.
 
 New chats start in this mode, in every project. Chats you already started keep their own mode. A Code project's repository can make its chats start in a stricter mode than your default. See [How approval rules apply](/support/privacy-and-security/approvals-across-projects-and-chats).
 
+## Modes for Bots
+
+When Bots are available on your account, each Bot also has a Bot mode, from **Read-only** to **Autopilot**, that sets what it does without asking you. A chat a Bot starts while it's below **Autopilot** begins in **Accept edits** instead of **Full access**. See [Choose a Bot mode](/support/privacy-and-security/choose-a-bot-mode).
+
 ## When an agent asks
 
 When a mode calls for approval, the agent pauses until you answer. The request appears above the composer. If a long command is cut short, select **View full command** to read all of it first.
@@ -84,6 +88,7 @@ Some commands, such as inline scripts, ask even when a rule seems to match.
 
 ## Next steps
 
+- [Choose a Bot mode](/support/privacy-and-security/choose-a-bot-mode)
 - [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats)
 - [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model)
 - [Start your first task](/support/getting-started/start-your-first-task)

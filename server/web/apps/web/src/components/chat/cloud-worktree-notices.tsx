@@ -98,6 +98,65 @@ export interface CloudWorktreeNoticeActions {
   ) => Promise<void>;
 }
 
+export function CloudHeldFirstMessageKeyNotice({
+  message,
+  settings,
+  retry,
+}: {
+  readonly message: string;
+  readonly settings:
+    | { readonly label: string; readonly open: () => void }
+    | undefined;
+  readonly retry: () => Promise<void>;
+}): JSX.Element {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const tryAgain = async (): Promise<void> => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await retry();
+    } catch (failure) {
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : 'Could not send your message.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Notice
+      intent="attention"
+      title="Your first message is saved."
+      detail={error}
+      actions={
+        <>
+          {settings && (
+            <NoticeButton
+              variant="secondary"
+              disabled={busy}
+              onClick={settings.open}
+            >
+              {settings.label}
+            </NoticeButton>
+          )}
+          <NoticeButton
+            variant="primary"
+            busy={busy}
+            onClick={() => void tryAgain()}
+          >
+            Try again
+          </NoticeButton>
+        </>
+      }
+    >
+      {message}
+    </Notice>
+  );
+}
+
 /**
  * The server retains this message; Retry advances its existing worktree. The
  * shared AI Credits notice offers the purchase for the project's owner beside

@@ -148,12 +148,9 @@ export function LedgerOwnerPicker({
             aria-expanded={open}
             aria-label={inlineAriaLabel}
             data-testid={triggerTestId}
-            // The trigger's -mx-1 makes its wrapper 0.5rem narrower than it;
-            // `max-w-full` alone would cut a short name such as You.
-            extent="flush-owner"
             onClick={onTriggerClick}
           >
-            <span className="flex min-w-0 items-center gap-1 text-2xs">
+            <span className="flex min-w-0 items-center gap-1">
               <span className="shrink-0 fg-tertiary">Owner:</span>
               {triggerLabel === undefined ? (
                 <span

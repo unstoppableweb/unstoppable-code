@@ -33,10 +33,10 @@ import {
   type JSX,
 } from 'react';
 import {
+  ListRow,
   ChoiceField,
   FormField,
   Button,
-  ControlButton,
   ProjectRepositoryPicker,
   LoadingSpinner,
   Notice,
@@ -880,30 +880,27 @@ function AccountChoices({
                 ? 'all repositories'
                 : 'selected repositories';
             return (
-              <ControlButton
-                presentation="cloud-repository-account"
+              <ListRow
                 key={target.id}
-                type="button"
+                shape="square"
+                selected={selected}
                 aria-pressed={selected}
                 data-testid={`chat-add-workspace-account-${target.installationId}`}
                 data-target-state={target.state}
                 onClick={() => state.selectAccount(target.installationId)}
+                description={`${kind}, ${coverage}`}
+                trailing={
+                  label ? (
+                    <span className={`font-medium ${label.ink}`}>
+                      {label.label}
+                    </span>
+                  ) : undefined
+                }
               >
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span
-                    title={target.accountLogin}
-                    className="truncate text-s font-medium fg-primary"
-                  >
-                    {target.accountLogin}
-                  </span>
-                  <span className="text-xs fg-tertiary">{`${kind}, ${coverage}`}</span>
+                <span title={target.accountLogin} className="font-medium">
+                  {target.accountLogin}
                 </span>
-                {label ? (
-                  <span className={`shrink-0 text-xs font-medium ${label.ink}`}>
-                    {label.label}
-                  </span>
-                ) : null}
-              </ControlButton>
+              </ListRow>
             );
           })}
         </div>

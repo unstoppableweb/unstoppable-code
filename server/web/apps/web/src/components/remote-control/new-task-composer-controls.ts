@@ -82,6 +82,7 @@ export interface NewTaskComposerControlsInput {
   readonly pluginSelections?: RemoteControlChatTabPluginSelections;
   /** The destination starts from its project's default plugins (cloud). */
   readonly cloudDefaults: boolean;
+  readonly catalogPending?: boolean;
   readonly cloudDefaultPluginSelections?: RemoteControlChatTabPluginSelections;
 }
 
@@ -350,7 +351,9 @@ export function resolveNewTaskComposerControls(
       controlsWorktree?.availableModels ??
       (targetIsCloud ? carrierCatalog.availableModels : undefined) ??
       shellFallbackModels);
-  const availableModels = borrowedModels && withoutPersistent(borrowedModels);
+  const availableModels = input.catalogPending
+    ? []
+    : borrowedModels && withoutPersistent(borrowedModels);
   const providerAvailability = isCowork
     ? (coworkReferenceChat?.providerAvailability ??
       carrierCatalog.providerAvailability ??
@@ -388,6 +391,7 @@ export function resolveNewTaskComposerControls(
     targetIsCloud &&
     (selectedModel === undefined
       ? input.isGuest ||
+        input.catalogPending ||
         availableModels?.find((option) => option.id === referenceModel)
           ?.libraryEligibility === 'locked'
       : availableModels !== undefined &&

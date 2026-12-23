@@ -35,10 +35,14 @@ import { CORE_TERMINAL_CLAUDE_LAUNCH_MAX_SESSION_RULES } from './claude-launch';
  * (`claudeTerminal.launch.credentials` on `worker.agent.hostRequests`). It keeps
  * the token in memory only and never writes or logs it.
  *
- * Only ordinary project worktree chats take this path
- * ({@link isClaudeTerminalDaemonHookScope}). Bot, App Advisor and other
- * app-scope terminals keep Electron main's own hook handling, because their
- * Bot modes, App Advisor tools and Bot memory are main services.
+ * Ordinary project worktree chats take this path
+ * ({@link isClaudeTerminalDaemonHookScope}), and so do the two indirect
+ * policy scopes, standalone (cowork) and code review chats, whose approval
+ * policy belongs to another workspace that core-daemon verifies
+ * ({@link resolveIndirectPolicyBinding}). Bot, App Advisor, pipeline editor
+ * and other app-scope terminals keep Electron main's own hook handling,
+ * because their Bot modes, App Advisor tools, Bot memory and own policy
+ * identity are main services. Plan Explore chats are retired and refused.
  *
  * Only Electron main's trusted desktop peer may call these operations.
  */
@@ -62,28 +66,146 @@ export const CORE_TERMINAL_CLAUDE_HOOK_ERROR_CODES = [
 
 /**
  * Whether a chat's Claude terminal hooks and launch belong to core-daemon:
- * an ordinary project worktree. Bot, App Advisor, app-scope sentinel and
- * cowork home chats take their policy from Electron main.
+ * an ordinary project worktree, or an indirect policy scope
+ * ({@link claudeTerminalIndirectPolicyKind}) whose binding the daemon
+ * verifies at open. Bot, App Advisor, pipeline editor, Plan Explore,
+ * app-scope sentinel and cowork home chats take their policy from Electron
+ * main.
  */
 export function isClaudeTerminalDaemonHookScope(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
 }): boolean {
   return (
-    !INDIRECT_POLICY_PROJECT_IDS.has(scope.projectId) &&
+    isDirectPolicyScope(scope) ||
+    claudeTerminalIndirectPolicyKind(scope) !== undefined
+  );
+}
+
+/** An ordinary project worktree: its own workspace holds its policy. */
+function isDirectPolicyScope(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): boolean {
+  return (
+    !SENTINEL_POLICY_PROJECT_IDS.has(scope.projectId) &&
     !isReservedProjectId(scope.projectId) &&
     scope.worktreeId !== COWORK_HOME_WORKTREE_ID
   );
 }
 
 /** Sentinel chats whose approval policy and surface main resolves. */
-const INDIRECT_POLICY_PROJECT_IDS: ReadonlySet<string> = new Set([
+const SENTINEL_POLICY_PROJECT_IDS: ReadonlySet<string> = new Set([
   STANDALONE_CHAT_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
   APP_ADVISOR_PROJECT_ID,
 ]);
+
+/**
+ * The sentinel chats whose approval policy lives in another workspace the
+ * daemon can verify: a standalone chat's cowork workspace (named by the
+ * cowork migration map), and a code review chat's reviewed project (named by
+ * main's code review registry). The pipeline editor keeps its own policy
+ * identity and Plan Explore is retired, so neither is indirect.
+ */
+export type ClaudeTerminalIndirectPolicyKind = 'standalone' | 'code_review';
+
+export function claudeTerminalIndirectPolicyKind(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): ClaudeTerminalIndirectPolicyKind | undefined {
+  if (scope.worktreeId === COWORK_HOME_WORKTREE_ID) return undefined;
+  if (scope.projectId === STANDALONE_CHAT_PROJECT_ID) return 'standalone';
+  if (scope.projectId === CODE_REVIEW_CHAT_PROJECT_ID) return 'code_review';
+  return undefined;
+}
+
+/**
+ * The facts a host reads to bind an indirect scope; each answers undefined
+ * when its target is missing, unreadable or not live.
+ */
+export interface ClaudeTerminalIndirectPolicyFacts {
+  /** The cowork workspace a standalone chat's legacy id maps to. */
+  coworkWorkspaceId(legacyWorktreeId: string): Promise<string | undefined>;
+  /** The live project and worktree a code review chat reviews. */
+  codeReviewTarget(scopeKey: string): Promise<
+    | {
+        readonly projectId: string;
+        readonly worktreeId: string;
+      }
+    | undefined
+  >;
+}
+
+/**
+ * A verified binding from an indirect scope's stored chat scope to the
+ * workspace whose approval rules it reads and saves. `bindingRevision`
+ * names the target it was verified against: a later resolution with another
+ * revision, or none, means the target was replaced or went missing, and the
+ * binding is invalid.
+ */
+export interface ClaudeTerminalIndirectPolicyBinding {
+  readonly kind: ClaudeTerminalIndirectPolicyKind;
+  readonly storedScope: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+  };
+  readonly policyWorkspaceId: string;
+  readonly targetWorktreeId: string;
+  readonly bindingRevision: string;
+}
+
+/**
+ * Binds an indirect policy scope to its policy workspace, or undefined when
+ * the scope is not indirect or its target cannot be verified. The policy
+ * workspace must be an ordinary project workspace, never a sentinel, a Bot
+ * or another reserved id.
+ */
+export async function resolveIndirectPolicyBinding(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  facts: ClaudeTerminalIndirectPolicyFacts,
+): Promise<ClaudeTerminalIndirectPolicyBinding | undefined> {
+  const kind = claudeTerminalIndirectPolicyKind(scope);
+  if (kind === undefined) return undefined;
+  let target:
+    | { readonly projectId: string; readonly worktreeId: string }
+    | undefined;
+  try {
+    if (kind === 'standalone') {
+      const workspaceId = await facts.coworkWorkspaceId(scope.worktreeId);
+      target =
+        workspaceId === undefined
+          ? undefined
+          : { projectId: workspaceId, worktreeId: COWORK_HOME_WORKTREE_ID };
+    } else {
+      target = await facts.codeReviewTarget(scope.worktreeId);
+    }
+  } catch {
+    return undefined;
+  }
+  if (
+    target === undefined ||
+    target.projectId.length === 0 ||
+    target.worktreeId.length === 0 ||
+    SENTINEL_POLICY_PROJECT_IDS.has(target.projectId) ||
+    isReservedProjectId(target.projectId)
+  )
+    return undefined;
+  return {
+    kind,
+    storedScope: { projectId: scope.projectId, worktreeId: scope.worktreeId },
+    policyWorkspaceId: target.projectId,
+    targetWorktreeId: target.worktreeId,
+    bindingRevision: JSON.stringify([
+      kind,
+      scope.worktreeId,
+      target.projectId,
+      target.worktreeId,
+    ]),
+  };
+}
 
 const id = z.string().min(1).max(256);
 const hostPath = z.string().min(1).max(4096);

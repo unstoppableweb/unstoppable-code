@@ -450,64 +450,68 @@ const UnifiedTableRowView = memo(function UnifiedTableRowView({
               aria-pressed={locked || checked}
               // The checkbox is the tab stop; this is its larger click target.
               tabIndex={row.selectionAction && !checked ? undefined : -1}
-              presentation="table-filter-toggle"
-              appearance={{
-                disabled: !!disabled,
-                toggleMode:
-                  toggleMode === 'unsupported' ? 'unsupported' : 'supported',
-              }}
+              presentation="disclosure-inline"
+              appearance={{ extent: 'fill' }}
             >
-              <span className="shrink-0 fg-secondary">
-                {KIND_GLYPHS[row.kind] ??
-                  (row.kind === 'mcp' && renderMcpLogo ? (
-                    renderMcpLogo(row)
-                  ) : (
-                    <DisplayAvatar name={row.name} size="xs" subject="group" />
-                  ))}
-              </span>
-              <Stack as="span" gap="tight" className="min-w-0 flex-1">
-                {row.badges && row.badges.length > 0 && (
-                  <span className="flex flex-wrap gap-1">
-                    {row.badges.map((badge, index) => (
-                      <Badge
-                        key={`${badge.label}-${String(index)}`}
-                        tone={badge.tone}
-                      >
-                        {badge.label}
-                      </Badge>
-                    ))}
-                  </span>
-                )}
-                <span className="block">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className="block min-w-0 truncate text-s font-medium fg-primary"
-                      title={row.name}
-                    >
-                      {row.name}
-                    </span>
-                    {row.kind === 'plugin' && row.providerSupport && (
-                      <ProviderSupportIcons
-                        support={row.providerSupport}
-                        codexCompatDisabled={row.codexCompatDisabled}
-                        scope={providerIconScope}
-                        size={12}
-                        className="shrink-0"
+              <span
+                className={`flex min-w-0 flex-1 items-center gap-2 ${toggleMode === 'unsupported' ? 'opacity-70' : ''}`}
+              >
+                <span className="shrink-0 fg-secondary">
+                  {KIND_GLYPHS[row.kind] ??
+                    (row.kind === 'mcp' && renderMcpLogo ? (
+                      renderMcpLogo(row)
+                    ) : (
+                      <DisplayAvatar
+                        name={row.name}
+                        size="xs"
+                        subject="group"
                       />
-                    )}
-                  </span>
-                  {row.description && (
-                    // A block, so the ellipsis cuts it at the cell's edge;
-                    // inline, it ran on over the Source column.
-                    <span
-                      className="block min-w-0 truncate text-xs fg-secondary pointer-coarse:line-clamp-2 pointer-coarse:whitespace-normal"
-                      title={row.description}
-                    >
-                      {row.description}
+                    ))}
+                </span>
+                <Stack as="span" gap="tight" className="min-w-0 flex-1">
+                  {row.badges && row.badges.length > 0 && (
+                    <span className="flex flex-wrap gap-1">
+                      {row.badges.map((badge, index) => (
+                        <Badge
+                          key={`${badge.label}-${String(index)}`}
+                          tone={badge.tone}
+                        >
+                          {badge.label}
+                        </Badge>
+                      ))}
                     </span>
                   )}
-                </span>
-              </Stack>
+                  <span className="block">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="block min-w-0 truncate text-s font-medium fg-primary"
+                        title={row.name}
+                      >
+                        {row.name}
+                      </span>
+                      {row.kind === 'plugin' && row.providerSupport && (
+                        <ProviderSupportIcons
+                          support={row.providerSupport}
+                          codexCompatDisabled={row.codexCompatDisabled}
+                          scope={providerIconScope}
+                          size={12}
+                          className="shrink-0"
+                        />
+                      )}
+                    </span>
+                    {row.description && (
+                      // A block, so the ellipsis cuts it at the cell's edge;
+                      // inline, it ran on over the Source column.
+                      <span
+                        className="block min-w-0 truncate text-xs font-normal fg-secondary pointer-coarse:line-clamp-2 pointer-coarse:whitespace-normal"
+                        title={row.description}
+                      >
+                        {row.description}
+                      </span>
+                    )}
+                  </span>
+                </Stack>
+              </span>
             </ControlButton>
             {row.members && row.members.length > 0 && (
               <Disclosure

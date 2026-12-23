@@ -365,6 +365,8 @@ export const CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS =
       version: 2,
       placement: 'core-only',
       idempotency: 'keyed',
+      // An apply aborted after it was sent may still commit on the daemon.
+      abandonedRetry: 'same_idempotency_key',
       requiredGrants: [CORE_CATALOG_PLUGIN_WRITE_GRANTS.local],
       params: CatalogRecommendedPluginsApplyParamsSchema,
       result: CatalogRecommendedPluginsApplyResultSchema,

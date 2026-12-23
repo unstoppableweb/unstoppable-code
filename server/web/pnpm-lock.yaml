@@ -175,6 +175,7 @@ overrides:
 patchedDependencies:
   better-auth@1.7.16: 926e979203884f201c6d6fe0c8a90cc17911d8155ccfe0e62752d0158c96db85
   playwright-core@1.64.1: 26fb2b68a441cf0d29b3561c0754a3956ddaed453e1512d45a216b6ef07b2f45
+  playwright@1.64.1: 76a6490329389a338c385d9ea3eb660babaff8bda94e17adb16e13411ea0d459
 
 importers:
 
@@ -9786,7 +9787,7 @@ snapshots:
 
   '@playwright/test@1.64.1':
     dependencies:
-      playwright: 1.64.1
+      playwright: 1.64.1(patch_hash=76a6490329389a338c385d9ea3eb660babaff8bda94e17adb16e13411ea0d459)
 
   '@prisma/adapter-pg@7.10.1':
     dependencies:
@@ -14493,7 +14494,7 @@ snapshots:
 
   playwright-core@1.64.1(patch_hash=26fb2b68a441cf0d29b3561c0754a3956ddaed453e1512d45a216b6ef07b2f45): {}
 
-  playwright@1.64.1:
+  playwright@1.64.1(patch_hash=76a6490329389a338c385d9ea3eb660babaff8bda94e17adb16e13411ea0d459):
     dependencies:
       playwright-core: 1.64.1(patch_hash=26fb2b68a441cf0d29b3561c0754a3956ddaed453e1512d45a216b6ef07b2f45)
 

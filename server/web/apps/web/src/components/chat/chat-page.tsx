@@ -123,6 +123,7 @@ import { conversationHistoryNotice } from './conversation-history-notice';
 import {
   cloudModelCatalogOwnerOf,
   isSameCloudModelCatalogOwner,
+  type CloudModelCatalogOwner,
 } from '@/lib/cloud-client/cloud-model-catalog-owner';
 import type { RemoteControlSidebarTarget } from '@/components/remote-control/remote-control-target-types';
 import type { ChatRouteSharedChat } from '@/lib/chat-route';
@@ -199,6 +200,7 @@ import {
   type CloudComposerWallet,
 } from './use-cloud-composer-ai-credits-balance';
 import { useSidebarAiCreditsBalance } from './use-sidebar-ai-credits-balance';
+import { useSidebarAccountUsage } from './use-sidebar-account-usage';
 import { useSendFundingHold } from './send-funding-hold-store';
 import { SendFundingNotice } from './SendFundingNotice';
 import {
@@ -330,6 +332,7 @@ import type { CloudTryItSetupPort } from './use-cloud-try-it-setup';
 import { useGuestGate } from '@/components/guest-gate';
 import {
   CloudHeldFirstMessageCreditNotice,
+  CloudHeldFirstMessageKeyNotice,
   CloudProjectArchivePendingNotice,
   CloudWorktreeAttentionNotice,
 } from './cloud-worktree-notices';
@@ -1001,31 +1004,29 @@ export function ChatPage({
   // when the first screen read that project's catalog or its reads are still
   // on their way (the server scopes that read to the same project); otherwise
   // it is resolved as before, once the surface has mounted.
-  const [activeCloudModelOwner, setActiveCloudModelOwner] = useState<{
-    readonly workspaceId?: string;
-    readonly organizationId?: string;
-  }>(() => {
-    if (restoredTarget === undefined) return {};
-    const workspaceLocalId =
-      restoredTarget?.kind === 'workspace' ||
-      restoredTarget?.kind === 'worktree'
-        ? restoredTarget.workspaceLocalId
-        : null;
-    const workspaceId =
-      workspaceLocalId !== null
-        ? cloudCapabilityCatalogWorkspaceId(workspaceLocalId) === undefined
-          ? undefined
-          : cloudExternalIdOf(workspaceLocalId)
-        : chatFirstScreenProject(
-            listedCloudWorkspaces(firstScreen?.peek(CLOUD_WORKSPACES_PATH)),
-            null,
-          );
-    return workspaceId !== undefined &&
-      (firstScreen?.pending === true ||
-        firstScreen?.peek(modelCatalogPath({ workspaceId })) !== undefined)
-      ? { workspaceId }
-      : {};
-  });
+  const [shellCloudModelOwner, setShellCloudModelOwner] =
+    useState<CloudModelCatalogOwner>(() => {
+      if (restoredTarget === undefined) return {};
+      const workspaceLocalId =
+        restoredTarget?.kind === 'workspace' ||
+        restoredTarget?.kind === 'worktree'
+          ? restoredTarget.workspaceLocalId
+          : null;
+      const workspaceId =
+        workspaceLocalId !== null
+          ? cloudCapabilityCatalogWorkspaceId(workspaceLocalId) === undefined
+            ? undefined
+            : cloudExternalIdOf(workspaceLocalId)
+          : chatFirstScreenProject(
+              listedCloudWorkspaces(firstScreen?.peek(CLOUD_WORKSPACES_PATH)),
+              null,
+            );
+      return workspaceId !== undefined &&
+        (firstScreen?.pending === true ||
+          firstScreen?.peek(modelCatalogPath({ workspaceId })) !== undefined)
+        ? { workspaceId }
+        : {};
+    });
   // The cloud hook reports a refused model selection before the recovery
   // below, which reads the hook's own access, exists; a ref joins the two.
   const modelLibraryRefusalRef = useRef<
@@ -1036,6 +1037,9 @@ export function ChatPage({
       modelLibraryRefusalRef.current?.(refusal),
     [],
   );
+  const [newTaskModelOwner, setNewTaskModelOwner] =
+    useState<CloudModelCatalogOwner | null>(null);
+  const activeCloudModelOwner = newTaskModelOwner ?? shellCloudModelOwner;
   const cloud = useCloudWorkspaces({
     enabled: cloudAgentsEnabled,
     trashEnabled: cloudTrashEnabled,
@@ -2187,7 +2191,7 @@ export function ChatPage({
         workspaceLocalId,
         sharedCloudRowOf(workspaceLocalId),
       );
-      setActiveCloudModelOwner((current) =>
+      setShellCloudModelOwner((current) =>
         isSameCloudModelCatalogOwner(current, next) ? current : next,
       );
     },
@@ -2200,6 +2204,7 @@ export function ChatPage({
   const firstScreenShellState = useMemo(
     (): FirstScreenShellState => ({
       served: cloud.firstScreenShellState,
+      setNewTaskModelOwner,
       catalogLanded: (workspaceLocalId) =>
         firstScreenModelCatalogOwner !== null &&
         isSameCloudModelCatalogOwner(
@@ -2274,6 +2279,8 @@ export function ChatPage({
   // task while that project is the target, and above its worktrees' chats.
   const projectArchiveBlock = cloud.projectArchiveBlock;
   const worktreeLifecycle = cloud.worktreeLifecycle;
+  const retryHeldFirstMessage = cloud.retryHeldFirstMessage;
+  const modelGatewayNotice = cloud.modelGatewayNotice;
   const renderProjectArchiveBlock = useCallback(
     (workspaceLocalId: string | undefined): ReactNode =>
       projectArchiveBlock !== null &&
@@ -2372,10 +2379,16 @@ export function ChatPage({
         (row) =>
           row.localId === worktreeLocalId &&
           row.cloudFirstMessage?.status === 'held' &&
-          row.cloudFirstMessage.error?.code === 'INSUFFICIENT_CREDITS' &&
+          (row.cloudFirstMessage.error?.code === 'INSUFFICIENT_CREDITS' ||
+            row.cloudFirstMessage.error?.code === 'model-key-missing') &&
           (worktreeLocalIdOfProvisionalChatId(chatId) === worktreeLocalId ||
             chatId === `cloud:${row.cloudFirstMessage.chatId}`),
       )?.cloudFirstMessage;
+      const catalogReady =
+        workspaceLocalId !== undefined &&
+        firstScreenShellState.catalogLanded(workspaceLocalId);
+      const gateway = catalogReady ? modelGatewayNotice : undefined;
+      const href = gateway ? gateway.href : MODEL_PROVIDERS_SETTINGS_PATH;
       return (
         <>
           {attention === undefined ? null : (
@@ -2386,7 +2399,28 @@ export function ChatPage({
               />
             </ComposerNoticeRank>
           )}
-          {heldFirstMessage !== undefined ? (
+          {heldFirstMessage?.error?.code === 'model-key-missing' ? (
+            <ComposerNoticeRank kind="credits-held">
+              <CloudHeldFirstMessageKeyNotice
+                key={heldFirstMessage.chatId}
+                message={gateway?.message ?? heldFirstMessage.error.message}
+                settings={
+                  catalogReady && href
+                    ? {
+                        label: gateway?.linkLabel ?? OPEN_MODEL_PROVIDERS_LABEL,
+                        open: () => router.push(href),
+                      }
+                    : undefined
+                }
+                retry={() =>
+                  retryHeldFirstMessage(
+                    worktreeLocalId,
+                    heldFirstMessage.chatId,
+                  )
+                }
+              />
+            </ComposerNoticeRank>
+          ) : heldFirstMessage !== undefined ? (
             // The held first message's credits notice: the web twin of the
             // queue's held-message notice.
             <ComposerNoticeRank key={worktreeLocalId} kind="credits-held">
@@ -2426,11 +2460,15 @@ export function ChatPage({
       );
     },
     [
+      firstScreenShellState,
       heldFirstMessageModel,
+      modelGatewayNotice,
       moveCloudChatToModel,
       projectedShellState,
       refreshCatalogAfterKeyChange,
       renderProjectArchiveBlock,
+      retryHeldFirstMessage,
+      router,
       worktreeAttention,
       worktreeLifecycle,
     ],
@@ -3298,6 +3336,14 @@ export function ChatPage({
   );
   const selectDirect = direct.select;
   const retrySelected = direct.retry;
+  // The paired computer's agent accounts under the account row (CAN-10864),
+  // from the gated shell state, so they leave with the computer's leg.
+  const sidebarAccountUsage = useSidebarAccountUsage({
+    projection: shellState.providerUsage,
+    client: remote.client,
+    controls: remote.providerUsage,
+    commandsDisabled: remote.commandsDisabled,
+  });
   const sidebarAccountFooter = useMemo(() => {
     if (!account) return undefined;
     const accountMenu = (
@@ -3305,6 +3351,7 @@ export function ChatPage({
         user={account}
         billing={billing}
         ownKeysOffered={providerKeysEnabled}
+        usage={sidebarAccountUsage}
       />
     );
     if (computerPicker === null) return accountMenu;
@@ -3343,6 +3390,7 @@ export function ChatPage({
     account,
     billing,
     providerKeysEnabled,
+    sidebarAccountUsage,
     computerPicker,
     selectDirect,
     retrySelected,

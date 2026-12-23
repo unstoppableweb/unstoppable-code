@@ -1,7 +1,7 @@
 'use client';
 
+import { countActivityPullRequests } from '@canopy/protocol/pull-requests';
 import {
-  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -39,6 +39,8 @@ import {
 } from '@canopy/app-state';
 import {
   ActivityCardActionContext,
+  ActivityCardShowMore,
+  ActivityCardText,
   EmptyState,
   Stack,
   HeaderActionButton,
@@ -49,7 +51,6 @@ import {
   type CollapsedIconColor,
   type RailTabBarTab,
   type SpaceRole,
-  PanelSectionHeaderActionSlotContext,
 } from '@canopy/ui-shared/components';
 import {
   formatRelativeTime,
@@ -100,10 +101,16 @@ import {
   ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
   ActivityCardStyle,
   ActivityCardView,
+  useSectionAlignment,
   VERTICAL_AUTO_SCROLL,
   type ActivityCardRow,
   type ActivityCardRowGroup,
 } from './ActivityCardView';
+import {
+  EnvironmentRows,
+  WorkspaceActions,
+  useWorktreeActivity,
+} from './WorktreeActivity';
 import { useActivityCardSettle } from './useActivityCardSettle';
 import { FilesTab, type FilesTabRoot } from './FilesTab';
 import { SummarySectionBody } from './SummarySectionBody';
@@ -336,14 +343,14 @@ function prPresent(context: ActivitySectionContext): boolean {
 /**
  * PR count for the section subtitle, mirroring the desktop
  * `usePullRequestHeaderChrome`: with the CAN-1528 L2 `repos` array present,
- * count the repos that actually carry a PR; otherwise fall back to the flat
+ * count all the branch PRs; otherwise fall back to the flat
  * primary-repo presence check.
  */
 function prCount(context: ActivitySectionContext): number {
   const pr = context.snapshot?.prStatuses[context.worktreeLocalId];
   if (!pr) return 0;
   if (pr.repos !== undefined && pr.repos.length > 0) {
-    return pr.repos.filter((repo) => repo.status != null).length;
+    return countActivityPullRequests(pr.repos);
   }
   return prPresent(context) ? 1 : 0;
 }
@@ -751,6 +758,8 @@ export interface ActivityPanelProps {
   readonly summaryRefreshEnabled?: boolean;
   /** Host-projected generation state, including before a summary exists. */
   readonly summaryGenerating?: boolean;
+  /** A confirmed failure of this worktree's latest summary attempt. */
+  readonly summaryGenerationFailed?: boolean;
   /** Rich host projection; falls back to the hydrated portal snapshot. */
   readonly scriptsSection?: ScriptsSectionHostModel;
   /** Rich host projection; falls back to the hydrated portal snapshot. */
@@ -1272,6 +1281,7 @@ export function ActivityPanel({
   todoLists,
   summaryRefreshEnabled,
   summaryGenerating,
+  summaryGenerationFailed,
   scriptsSection,
   hooksSection,
   changedFilesSection,
@@ -1310,9 +1320,12 @@ export function ActivityPanel({
   onSectionOrderChange,
   sectionBodyOnly,
 }: ActivityPanelProps): JSX.Element {
+  const context = useWorktreeActivity(worktreeLocalId);
+  const worktree = layout === 'card' ? context : null;
   const [tab, setTab] = useState<ActivityTab>('activity');
+  const [customOrder, setCustomOrder] = useState<readonly string[]>([]);
   const [expandedCardKeys, setExpandedCardKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
+    () => new Set(worktree ? ['actions', 'pull-request'] : []),
   );
   // The card's retained section bodies, one detached node per section (see
   // `RetainedBodySlot`).
@@ -1338,22 +1351,6 @@ export function ActivityPanel({
   useEffect(() => {
     if (cardActionKey !== null) setCardActionKey(null);
   }, [cardActionKey]);
-  // Open sections' header action slots, for bodies rendered outside the card.
-  const [cardHeaderSlots, setCardHeaderSlots] = useState<
-    ReadonlyMap<string, HTMLElement>
-  >(() => new Map());
-  const setCardHeaderSlot = useCallback(
-    (key: string, slot: HTMLElement | null): void => {
-      setCardHeaderSlots((current) => {
-        if ((current.get(key) ?? null) === slot) return current;
-        const next = new Map(current);
-        if (slot === null) next.delete(key);
-        else next.set(key, slot);
-        return next;
-      });
-    },
-    [],
-  );
   const cardBody = (id: string, body: ReactNode): JSX.Element => (
     <ActivityCardActionContext.Provider
       value={{ runOnMount: cardActionKey === id }}
@@ -1536,6 +1533,7 @@ export function ActivityPanel({
     hydrating: hydrating === true,
   });
 
+  const alignment = useSectionAlignment();
   const sensors = useSensors(
     useSensor(PointerSensor, {
       activationConstraint: ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
@@ -1705,7 +1703,10 @@ export function ActivityPanel({
           const { supplementaryContent, ...bodyProps } = scriptsSection;
           return (
             <>
-              <ScriptsSectionBody {...bodyProps} />
+              <ScriptsSectionBody
+                {...bodyProps}
+                separateLaunch={Boolean(worktree)}
+              />
               {supplementaryContent}
             </>
           );
@@ -1726,6 +1727,7 @@ export function ActivityPanel({
         return (
           <ScriptsSectionBody
             identityKey={`${workspaceLocalId}/${worktreeLocalId}`}
+            separateLaunch={Boolean(worktree)}
             entries={model.entries}
             runs={model.runs}
             onRun={
@@ -1955,6 +1957,20 @@ export function ActivityPanel({
       const snapshotGenerating = summary?.generating === true;
       const generating = summaryGenerating ?? snapshotGenerating;
       const refreshEnabled = summaryRefreshEnabled ?? true;
+      // The card already offers Refresh inside Show more. Only surface
+      // recovery here when the host confirms that generation failed.
+      if (layout === 'card') {
+        if (!summaryGenerationFailed || generating || !refreshEnabled)
+          return undefined;
+        return (
+          <>
+            <ActivityCardText>Couldn't generate the summary.</ActivityCardText>
+            <ActivityCardShowMore onClick={hostActions.onRefreshSummary}>
+              Try again
+            </ActivityCardShowMore>
+          </>
+        );
+      }
       if (!refreshEnabled && !generating) return undefined;
       return (
         <RefreshButton
@@ -2053,7 +2069,8 @@ export function ActivityPanel({
           title: actionTitle ?? name,
           icon: chrome.icon,
           value,
-          headerAction: chrome.headerAction,
+          headerAction:
+            hasContent && !waiting ? chrome.headerAction : undefined,
           renderBody: (): ReactNode => {
             const node = retainedBodies.get(id);
             return node ? (
@@ -2079,6 +2096,105 @@ export function ActivityPanel({
                 ?.actionCard) === true,
         };
       });
+    if (worktree && !cardSettle.loading) {
+      // The setup section stays available as its own panel. In the card its
+      // content, confirmations and settings live together with the actions.
+      const scripts = rows.find((row) => row.key === 'scripts');
+      if (scripts && scripts.group !== 'add')
+        rows.splice(rows.indexOf(scripts), 1);
+      const pr = rows.find(
+        (row) => row.key === 'pull-request' && row.group !== 'add',
+      );
+      if (pr) rows.splice(rows.indexOf(pr), 1);
+      const pullRequests: ActivityCardRow | undefined = pr && {
+        ...pr,
+        renderBody: () => (
+          <>
+            {pr.renderBody()}
+            {worktree.pullRequestActions}
+          </>
+        ),
+      };
+      const changes = rows.find((row) => row.key === 'changed-files');
+      if (
+        changes &&
+        changes.group !== 'add' &&
+        !cardSettle.pending.has(changes.key) &&
+        worktree.onViewChanges
+      ) {
+        const body = changes.renderBody;
+        rows[rows.indexOf(changes)] = {
+          ...changes,
+          renderBody: (): JSX.Element => (
+            <>
+              {body()}
+              <ActivityCardShowMore onClick={worktree.onViewChanges}>
+                View all changes
+              </ActivityCardShowMore>
+            </>
+          ),
+        };
+      }
+      const environment: ActivityCardRow = {
+        key: 'environment',
+        label: 'Environment',
+        title: 'Environment',
+        icon: null,
+        value: expandedCardKeys.has('environment') ? null : worktree.branch,
+        group: 'work',
+        block: 'work',
+        renderBody: () => <EnvironmentRows {...worktree} />,
+        headerAction: worktree.projectSettings,
+      };
+      const actions: ActivityCardRow = {
+        key: 'actions',
+        label: 'Actions',
+        title: 'Actions',
+        icon: null,
+        group: 'work',
+        block: 'work',
+        headerAction: scripts?.headerAction,
+        renderBody: () => (
+          <>
+            <WorkspaceActions {...worktree} />
+            {/* A host can supply actions before the PR data arrives. */}
+            {!pr && worktree.pullRequestActions}
+            {scripts && scripts.group !== 'add' ? scripts.renderBody() : null}
+          </>
+        ),
+      };
+      rows.unshift(
+        environment,
+        ...(pullRequests ? [pullRequests] : []),
+        actions,
+      );
+      if (customOrder.length) {
+        const rank = (row: ActivityCardRow): number => {
+          const index = customOrder.indexOf(row.key);
+          return index < 0 ? customOrder.length : index;
+        };
+        rows.sort((a, b) => rank(a) - rank(b));
+      }
+    }
+    const reorderCard = (active: string, over: string): void => {
+      if (!worktree) {
+        reorderSections(active, over);
+        return;
+      }
+      const keys = rows.map((row) => row.key);
+      const from = keys.indexOf(active);
+      const to = keys.indexOf(over);
+      if (from < 0 || to < 0 || from === to) return;
+      const next = arrayMove(keys, from, to);
+      setCustomOrder(next);
+      // Only real section identifiers belong in the persisted section list.
+      const persisted = mergeVisibleOrder(
+        order,
+        next.filter((id) => visibleOrder.includes(id)),
+      );
+      if (onSectionOrderChange) onSectionOrderChange(persisted);
+      else setSectionOrder(workspaceLocalId, persisted);
+    };
     // Retained bodies not shown in an expanded row wait in a hidden slot.
     const parked = [...retainedBodies].filter(
       ([id]) => hiddenWhileMounted.includes(id) || !expandedCardKeys.has(id),
@@ -2090,14 +2206,13 @@ export function ActivityPanel({
           rows={rows}
           expandedKeys={expandedCardKeys}
           onToggleExpanded={toggleCardSection}
-          onReorder={reorderSections}
+          onReorder={reorderCard}
           {...(cardEmptyTitle === undefined
             ? {}
             : { emptyTitle: cardEmptyTitle })}
           loading={cardSettle.loading}
           onRunAction={setCardActionKey}
           onMoreOpen={(): void => setActionBodiesMounted(true)}
-          onHeaderActionSlotChange={setCardHeaderSlot}
         />
         {parked.map(([id, node]) => (
           <div key={id} hidden>
@@ -2123,13 +2238,7 @@ export function ActivityPanel({
         {[...retainedBodies].map(([id, node]) =>
           createPortal(
             <ActivityCardStyle>
-              {/* Rendered outside the card, so its header action reaches
-                  the open header through the slot the card reports. */}
-              <PanelSectionHeaderActionSlotContext.Provider
-                value={cardHeaderSlots.get(id) ?? null}
-              >
-                {cardBody(id, renderBody(id))}
-              </PanelSectionHeaderActionSlotContext.Provider>
+              {cardBody(id, renderBody(id))}
             </ActivityCardStyle>,
             node,
             id,
@@ -2163,6 +2272,8 @@ export function ActivityPanel({
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}
+          onDragStart={alignment.onDragStart}
+          onDragOver={alignment.onDragOver}
           autoScroll={VERTICAL_AUTO_SCROLL}
           onDragEnd={handleDragEnd}
         >

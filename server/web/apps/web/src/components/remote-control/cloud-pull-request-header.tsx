@@ -194,7 +194,9 @@ function useCloudPullRequestHeader({
 
 /** The status run: PR and CI badges, then the git and PR actions. */
 export function CloudPullRequestStatusActions(
-  props: CloudPullRequestHeaderProps,
+  props: CloudPullRequestHeaderProps & {
+    readonly section?: 'actions' | 'pull-request';
+  },
 ): JSX.Element | null {
   const header = useCloudPullRequestHeader(props);
   // Merge on a PR with unresolved (or unknown) review threads asks first, as
@@ -219,6 +221,7 @@ export function CloudPullRequestStatusActions(
     <>
       <PullRequestActions
         {...actions}
+        section={props.section}
         onAction={(request): void => {
           if (
             request.kind === 'merge' &&

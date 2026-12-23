@@ -149,13 +149,25 @@ export async function reconcileWorktreeSetup(
           (repository) => repository.coreRepoId === active.repoId,
         );
 
+  let snapshot: ReturnType<CoreFacade['getSandbox']> | undefined;
+  const checkout: Pick<CoreFacade, 'getSandbox'> = {
+    getSandbox: (...args) => (snapshot ??= core.getSandbox(...args)),
+  };
   let current = row;
   for (const repository of repositories) {
     const observed = projectRepositorySetup(current, repository.externalId);
     if (attempt(current) === null && (observed === null || observed.manual))
       continue;
+    if (
+      current !== row &&
+      !isDeepStrictEqual(
+        observed,
+        projectRepositorySetup(row, repository.externalId),
+      )
+    )
+      continue;
     const outcome = await reconcileRepositorySetup(
-      core,
+      checkout,
       current,
       repository.externalId,
     );
@@ -164,7 +176,16 @@ export async function reconcileWorktreeSetup(
       row.cloudWorkspace.account.userId,
       row.externalId,
     );
-    if (refreshed === null) return;
+    if (
+      refreshed === null ||
+      refreshed.coreSandboxId !== row.coreSandboxId ||
+      refreshed.sandboxRevision !== row.sandboxRevision ||
+      refreshed.lastProviderSessionId !== row.lastProviderSessionId ||
+      refreshed.lifecycleRevision !== row.lifecycleRevision ||
+      refreshed.cloudWorkspace.account.coreContextAccountId !==
+        row.cloudWorkspace.account.coreContextAccountId
+    )
+      return;
     current = refreshed;
     if (attempt(current) !== null) return;
   }

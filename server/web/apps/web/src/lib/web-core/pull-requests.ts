@@ -1305,7 +1305,7 @@ export async function alignWebCorePullRequestBase(
             : refreshResult(
                 target,
                 view,
-                CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION,
+                2, // The align-base response still promises the revision 2 shape.
               ),
       };
     },
@@ -1366,6 +1366,13 @@ function refreshSummary(
     mergeReady: status.mergeReady === true,
     unresolvedReviewThreadCount: status.unresolvedReviewThreadCount ?? null,
     revision: updated,
+    ...(revision === CORE_PULL_REQUEST_REFRESH_SCHEMA_REVISION
+      ? {
+          additions: status.additions,
+          deletions: status.deletions,
+          relatedPullRequests: status.relatedPullRequests,
+        }
+      : {}),
     // Revision 2: what the panel shows that the summary leaves out.
     ...(revision === undefined
       ? {}

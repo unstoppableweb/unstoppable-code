@@ -15,10 +15,10 @@ export {
   getPanelInstanceKey,
   getPanelLayoutViewModel,
   isAuxPanelLayoutKey,
+  isGroupFoldedForWidth,
   isSingletonPanelKind,
   makeAuxPanelLayoutKey,
   makeWorktreePanelKey,
-  panelTabIndexForShownIndex,
   PRUNABLE_BOUND_PANEL_KINDS,
   pruneInvalidBoundPanelEntries,
   readPanelGroupRevealState,
@@ -45,8 +45,6 @@ export {
   type SplitGroupSeed,
   type WorktreePanelLayout,
 } from './code/panels/panel-layout-store';
-export { rememberChatSideViewOpen } from './code/panels/chat-scoped-collapse';
-export { isTabScopedOut } from './code/panels/panel-chat-scope';
 export {
   CHAT_SIBLING_CONTENT_KINDS,
   createChatSiblingGroupToRight,
@@ -65,3 +63,7 @@ export {
   rebindChatVisualsPanel,
   type OpenChatVisualsPanelRequest,
 } from './code/panels/chat-visuals-panel-open';
+export {
+  createNamedPanelLayouts,
+  type NamedPanelLayouts,
+} from './code/panels/named-panel-layouts';

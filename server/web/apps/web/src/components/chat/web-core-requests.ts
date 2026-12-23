@@ -1090,25 +1090,30 @@ export async function requestWorktreeRetry(
   signal?: AbortSignal,
 ): Promise<CloudRouteAnswer> {
   if (webCore !== null) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    signal?.throwIfAborted();
+    const attempt = new AbortController();
+    const cancel = (): void => attempt.abort(signal?.reason);
+    signal?.addEventListener('abort', cancel, { once: true });
+    const timer = setTimeout(
+      () => attempt.abort(new Error('The worktree retry did not answer.')),
+      WORKTREE_RETRY_ATTEMPT_MS,
+    );
     try {
       return routeAnswer(
         await Promise.race([
-          webCoreRequest(webCore, 'core.worktree.retry', {
-            worktreeId,
-            _meta: { idempotencyKey },
-          }),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error('The worktree retry did not answer.')),
-              WORKTREE_RETRY_ATTEMPT_MS,
-            );
-          }),
-          ...(signal === undefined ? [] : [aborted(signal)]),
+          aborted(attempt.signal),
+          webCoreRequest(
+            webCore,
+            'core.worktree.retry',
+            { worktreeId, _meta: { idempotencyKey } },
+            undefined,
+            attempt.signal,
+          ),
         ]),
       );
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
     }
   }
   return requestJson(`${cloudWorktreePath(worktreeId)}/retry`, {
@@ -1207,10 +1212,10 @@ export async function requestWorktreeLifecycle(
   };
 }
 
-/** Rejects once `signal` aborts; the invoker itself takes no signal. */
+/** Rejects on abort even if the invoker hasn't settled yet. */
 function aborted(signal: AbortSignal): Promise<never> {
   return new Promise((_, reject) => {
-    if (signal.aborted) reject(signal.reason);
+    if (signal.aborted) return reject(signal.reason);
     signal.addEventListener('abort', () => reject(signal.reason), {
       once: true,
     });
@@ -1230,6 +1235,7 @@ const CATALOG_ONLY = new Set([
   'archivedAt',
   'expiresAt',
   'creation',
+  'creationBlockedBy',
 ]);
 
 /**
@@ -1250,7 +1256,14 @@ export async function requestWorktreeRead(
         signal === undefined ? {} : { signal },
       )
     ).body;
-  const read = webCoreRequest(webCore, 'core.worktree.get', { worktreeId });
+  signal?.throwIfAborted();
+  const read = webCoreRequest(
+    webCore,
+    'core.worktree.get',
+    { worktreeId },
+    undefined,
+    signal,
+  );
   const result = await (signal === undefined
     ? read
     : Promise.race([read, aborted(signal)]));
@@ -1278,7 +1291,10 @@ export async function requestWorktreeRead(
       archivedAtMs: ms(archivedAt),
       expiresAtMs: ms(expiresAt),
     },
-    creation,
+    creation:
+      isRecord(creation) && typeof result.creationBlockedBy === 'string'
+        ? { ...creation, blockedBy: result.creationBlockedBy }
+        : creation,
   };
 }
 

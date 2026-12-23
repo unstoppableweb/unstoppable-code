@@ -9,7 +9,6 @@ import {
   ModelPickerMenu,
   modelLibraryRowLock,
   modelPickerHarnessSetupReason,
-  Notice,
   preferredGatewayTabId,
   resolveModelPickerRowCue,
   type ModelCatalog,
@@ -24,7 +23,6 @@ import {
   type ModelPickerSelectionContext,
   UNAVAILABLE_MODEL_PRESET_REASON,
 } from '@canopy/ui-shared';
-import { Button } from '@canopy/ui-shared/components';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import {
   resolveModelSelectionMetadata,
@@ -37,6 +35,10 @@ import {
   ORG_GATEWAY_VENDOR_PREFIX,
   isOrgGatewayVendor,
 } from '@canopy/protocol/model-gateway/vendor';
+import {
+  ModelGatewayNotice,
+  type ModelGatewayNoticeContent,
+} from './ModelGatewayNotice';
 
 export interface RemoteControlModelPickerProps {
   /** Custom Agents run only in local and paired-desktop scopes. */
@@ -121,14 +123,7 @@ export interface RemoteControlModelPickerProps {
     ModelPickerMenuProps['harnessTabs']
   >['emptyCatalog'];
   /** Why the work owner's AI gateway models are missing, with where to fix it. */
-  readonly gatewayNotice?: {
-    /** The state in a few words, shown ahead of the message. */
-    readonly title: string;
-    readonly message: string;
-    /** Omitted when the viewer can't open the settings page. */
-    readonly href?: string;
-    readonly linkLabel?: string;
-  };
+  readonly gatewayNotice?: ModelGatewayNoticeContent;
 }
 
 const CLAUDE_SORT_ORDER = 100;
@@ -1026,28 +1021,7 @@ export function RemoteControlModelPicker({
       {...(gatewayNotice
         ? {
             footer: (): JSX.Element => (
-              <Notice
-                intent="neutral"
-                role="none"
-                data-testid="remote-control-chat-model-gateway-notice"
-                title={gatewayNotice.title}
-                actions={
-                  gatewayNotice.href && gatewayNotice.linkLabel ? (
-                    <Button
-                      target={undefined}
-                      rel={undefined}
-                      href={gatewayNotice.href}
-                      variant="secondary"
-                      size="sm"
-                      className="max-w-full whitespace-nowrap"
-                    >
-                      {gatewayNotice.linkLabel}
-                    </Button>
-                  ) : undefined
-                }
-              >
-                {gatewayNotice.message}
-              </Notice>
+              <ModelGatewayNotice notice={gatewayNotice} inPicker />
             ),
           }
         : {})}

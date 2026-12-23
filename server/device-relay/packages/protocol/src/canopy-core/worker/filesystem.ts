@@ -396,6 +396,12 @@ export const WorkerFilesystemSearchParamsSchema = z.strictObject({
     .optional(),
   maxBytesPerMatch: z.number().int().min(0).max(65536).optional(),
   catalogRevision: CATALOG_REVISION_SCHEMA.optional(),
+  /**
+   * The caller whose paused walks this search joins, set by the core that
+   * forwards it to a worker (CAN-10850). A caller's own value is replaced.
+   * Room for a principal and a client instance id, 512 each, and a separator.
+   */
+  owner: z.string().min(1).max(1025).optional(),
 });
 
 export type WorkerFilesystemSearchParams = z.output<

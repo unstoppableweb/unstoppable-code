@@ -360,6 +360,12 @@
   height: 100%;
 }
 
+/* Focus can scroll an overflow-hidden grid by the sash overhang, shifting
+   the panels away from their drop preview. Only the inner split views scroll. */
+[data-workspace-grid] > .canopy-grid-view {
+  overflow: clip;
+}
+
 .canopy-grid-branch-node {
   width: 100%;
   height: 100%;
@@ -825,7 +831,7 @@
   padding: 0 0 0 2px;
 }
 
-.canopy-panel-add-tab {
+[data-panel-control='add-tab'] {
   /* Geometry/colors come from the shared TitlebarIconButton; the strip only
      pins its vertical alignment and cursor. */
   align-self: center;
@@ -833,14 +839,14 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .canopy-panel-add-tab {
+  [data-panel-control='add-tab'] {
     transition:
       background-color 0.1s ease-out,
       color 0.1s ease-out;
   }
 }
 
-.canopy-panel-add-tab:focus-visible {
+[data-panel-control='add-tab']:focus-visible {
   outline: 2px solid var(--line-focus);
   outline-offset: -2px;
 }
@@ -1083,7 +1089,8 @@
    the tab's 13px, real titles that long run 163-181px. Around the title sit
    the line's 7px side insets, the 14px icon slot and its 8px gap, and the
    label's 5px end margin (41px), so 224px leaves 183px for the title. */
-.canopy-panel-tab-bar[data-tab-style='fill'] {
+.canopy-panel-tab-bar[data-tab-style='fill'],
+.canopy-panel-placement .canopy-panel-tab-drag-chip {
   --canopy-panel-tab-width: 224px;
 }
 
@@ -1096,7 +1103,8 @@
    The group and its title row carry `data-fill-tabs` while they hold a fill
    tab bar. A `:has()` lookup for that bar made Chromium restyle the whole
    pane on every element added or removed inside it, on each screen update. */
-.canopy-panel-group-title[data-fill-tabs] {
+.canopy-panel-group-title[data-fill-tabs],
+.canopy-panel-placement .canopy-panel-tab-drag-chip {
   --canopy-panel-tile-radius: max(
     calc(var(--inset-card-radius, 10px) - var(--canopy-panel-row-inset)),
     var(--canopy-panel-corner-floor)
@@ -1105,9 +1113,9 @@
 
 .canopy-panel-group-title[data-fill-tabs]
   :is(
-    .canopy-panel-add-tab,
+    [data-panel-control='add-tab'],
     .canopy-panel-chrome button,
-    .canopy-panel-chrome-button
+    [data-panel-control='chrome']
   ) {
   border-radius: var(--canopy-panel-tile-radius);
 }
@@ -1643,14 +1651,10 @@
   display: inline-flex;
 }
 
-.canopy-panel-chrome-button {
+[data-panel-control='chrome'] {
   /* Geometry, hover surface, and disabled treatment come from the shared
      TitlebarIconButton (same control as the tab strip's `+`). */
   cursor: default;
-}
-
-.canopy-panel-chrome-button[aria-pressed='true'] {
-  color: var(--fg-accent);
 }
 
 /* Non-interactive section header inside a chrome menu (e.g. the "Usage" group
@@ -1783,8 +1787,8 @@
 .canopy-panel-collapsed-bar
   :is(
     .canopy-panel-collapsed-tab,
-    .canopy-panel-add-tab,
-    .canopy-panel-chrome-button
+    [data-panel-control='add-tab'],
+    [data-panel-control='chrome']
   ) {
   border-radius: max(
     calc(var(--inset-card-radius, 10px) - var(--canopy-panel-rail-inset)),
@@ -1847,6 +1851,50 @@
   border-radius: var(--inset-card-radius, 10px);
   background: color-mix(in srgb, var(--fg-accent) 18%, transparent);
   transform-origin: top left;
+}
+
+/* Keep native drag targets stable while crossing rows, iframe content or
+   moving tabs. This only applies for the lifetime of a workspace tab drag. */
+[data-workspace-grid]:has(.canopy-panel-tab-dragging)
+  .canopy-panel-group-body
+  *,
+[data-workspace-grid]
+  .canopy-panel-tab-strip:has(.canopy-panel-tab-dragging)
+  * {
+  pointer-events: none;
+}
+
+.canopy-panel-tab-split {
+  position: absolute;
+  z-index: 110; /* z-exception: grid-local drop feedback above the sashes */
+  pointer-events: none;
+  border-radius: var(--inset-card-radius, 10px);
+  background: color-mix(in srgb, var(--fg-accent) 8%, transparent);
+}
+
+/* Grow into the gutter when present. A flush layout has no spare room
+   beyond the outer edge, so its ring stays within the preview. */
+.canopy-panel-tab-split::after {
+  --ring-width: 2px;
+  --outset: min(var(--ring-width), calc(var(--inset-card-gap, 0px) / 2));
+  content: '';
+  position: absolute;
+  inset: calc(-1 * var(--outset));
+  border: var(--ring-width) solid var(--fg-accent);
+  border-radius: calc(var(--inset-card-radius, 10px) + var(--outset));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Fade in at the projected size. Move the edges of this empty overlay
+     between targets so the stroke and corners keep their thickness. */
+  .canopy-panel-tab-split {
+    transition-property: opacity, left, top, width, height;
+    transition-duration: 70ms, 100ms, 100ms, 100ms, 100ms;
+    transition-timing-function: ease-out;
+    @starting-style {
+      opacity: 0;
+    }
+  }
 }
 
 /* Static per-edge hit zones (rendered only in `showZones` mode). Geometry
@@ -2324,4 +2372,143 @@
 .canopy-panel-tab:where([data-tab-style='fill'] *) {
   container-type: inline-size;
   container-name: panel-tab;
+}
+
+/* Keep a little bare strip beside the tabs when a row fills up. The tab
+   list still scrolls horizontally, and each control keeps its own cursor. */
+.canopy-panel-group-title[data-panel-movable] > .canopy-panel-tab-bar {
+  margin-inline-end: 12px;
+  touch-action: pan-x;
+  cursor: grab;
+}
+
+.canopy-panel-group-title[data-panel-movable]
+  .canopy-panel-tab[draggable='false'] {
+  touch-action: none;
+  cursor: grab;
+}
+
+.canopy-panel-group-title[data-panel-movable]:active > .canopy-panel-tab-bar,
+.canopy-panel-group-title[data-panel-movable]
+  .canopy-panel-tab[draggable='false']:active,
+.canopy-panel-placement[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.canopy-panel-placement {
+  position: absolute;
+  inset: 0;
+  z-index: 110; /* z-exception: same isolated grid layer as root drop feedback */
+  user-select: none;
+}
+
+.canopy-panel-placement[data-dragging='false'] {
+  background: color-mix(in srgb, var(--bg-base) 38%, transparent);
+}
+
+.canopy-panel-placement-region {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.canopy-panel-placement-region[data-source='true'] {
+  border-radius: var(--inset-card-radius, 10px);
+  outline: 1px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+.canopy-panel-placement-targets {
+  display: grid;
+  grid-template-areas: '. up .' 'left center right' '. down .';
+  place-items: center;
+  gap: 4px;
+}
+
+.canopy-panel-placement-targets > div {
+  pointer-events: auto;
+}
+
+.canopy-panel-placement .canopy-panel-tab-drag-chip {
+  display: flex;
+  align-items: center;
+  width: var(--canopy-panel-tab-width);
+  height: 28px;
+  padding: 0;
+  border-radius: var(--canopy-panel-tile-radius, 6px);
+  font-size: 13px;
+  line-height: 18px;
+  overflow: visible;
+  background: transparent;
+  transition-property: none;
+}
+
+/* The chip owns the shared elevation. Each tab has its own surface and
+   hairline, with the active title drawn above the two offset tabs. */
+.canopy-panel-placement .canopy-panel-tab-drag-chip > .canopy-panel-tab-main,
+.canopy-panel-placement .canopy-panel-tab-drag-chip::before,
+.canopy-panel-placement .canopy-panel-tab-drag-chip::after {
+  border: var(--border-hairline) solid var(--line-base);
+  border-radius: inherit;
+  background: var(--bg-popover);
+}
+
+.canopy-panel-placement .canopy-panel-tab-drag-chip > .canopy-panel-tab-main {
+  height: 100%;
+  align-content: center;
+}
+
+.canopy-panel-placement
+  .canopy-panel-tab-drag-chip:is([data-tabs='2'], [data-tabs='3'])::before,
+.canopy-panel-placement .canopy-panel-tab-drag-chip[data-tabs='3']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  transform: translate(4px, 4px);
+}
+
+.canopy-panel-placement .canopy-panel-tab-drag-chip[data-tabs='3']::after {
+  z-index: -2;
+  transform: translate(8px, 8px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .canopy-panel-placement[data-dragging='true'] .canopy-panel-tab-drag-chip {
+    transform-origin: top left;
+    transition:
+      opacity 100ms ease-out,
+      scale 100ms ease-out;
+    @starting-style {
+      opacity: 0;
+      scale: 0.96;
+    }
+  }
+}
+
+.canopy-panel-placement-hint,
+.canopy-panel-placement-actions {
+  background: var(--bg-base);
+  color: var(--fg-primary);
+  border: var(--border-hairline) solid var(--line-base);
+  border-radius: var(--inset-card-radius, 10px);
+}
+
+.canopy-panel-placement-hint {
+  padding: 4px 8px;
+}
+
+.canopy-panel-placement-actions {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  padding: 4px;
+  max-width: 100%;
+  width: max-content;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
 }

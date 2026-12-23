@@ -1,6 +1,5 @@
 'use client';
 
-import { SidebarModeToggleFrame } from '@canopy/ui-shared/components';
 import type { JSX } from 'react';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { useSidebarActivityModeStore } from '@canopy/app-state';
@@ -38,9 +37,8 @@ export function SidebarActivityModeToggle({
   const toggle = useSidebarActivityModeStore((state) => state.toggle);
   if (host === undefined || capabilities.sidebarActivityMode !== true)
     return null;
-  // The pressed surface sits on a wrapper: the button owns its own ink.
   return (
-    <SidebarModeToggleFrame active={active} className={className}>
+    <span className={`inline-flex ${className ?? ''}`}>
       <TitlebarIconButton
         icon={BellIcon}
         aria-label="Activity"
@@ -54,6 +52,6 @@ export function SidebarActivityModeToggle({
           )
         }
       />
-    </SidebarModeToggleFrame>
+    </span>
   );
 }

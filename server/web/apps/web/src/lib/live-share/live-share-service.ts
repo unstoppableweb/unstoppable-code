@@ -85,7 +85,9 @@ export type LiveShareErrorKind =
   | 'outside_sharing_disabled'
   | 'rate_limited'
   | 'workspace_unverified'
-  | 'organization_changed';
+  | 'organization_changed'
+  /** Something the add needs couldn't be read; the same request may work. */
+  | 'unavailable';
 
 export class LiveShareError extends Error {
   constructor(
@@ -638,17 +640,34 @@ async function isMember(
   return membership !== null;
 }
 
-/** The account an entered email may become a grant for, or null. */
-async function grantableRecipient(
-  email: string,
-): Promise<{ id: number } | null> {
-  const user = await findActiveUserByVerifiedEmail(email);
-  if (user === null) return null;
-  const account = await prisma.user.findUnique({
-    where: { id: user.id },
-    select: { isServiceAccount: true },
-  });
-  return account === null || account.isServiceAccount ? null : { id: user.id };
+/**
+ * The account an entered email may become a grant for: an account, none, or
+ * unknown because the lookup failed (CAN-10741).
+ */
+type RecipientLookup =
+  | { readonly kind: 'account'; readonly id: number }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'failed' };
+
+async function lookUpRecipient(email: string): Promise<RecipientLookup> {
+  try {
+    const user = await findActiveUserByVerifiedEmail(email);
+    if (user === null) return { kind: 'none' };
+    const account = await prisma.user.findUnique({
+      where: { id: user.id },
+      select: { isServiceAccount: true },
+    });
+    return account === null || account.isServiceAccount
+      ? { kind: 'none' }
+      : { kind: 'account', id: user.id };
+  } catch (error: unknown) {
+    // Error, not warning: a lookup that keeps failing quietly sends every
+    // invitee the onboarding email.
+    log.error('Live share recipient lookup failed', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+    return { kind: 'failed' };
+  }
 }
 
 async function ownerEmails(ownerUserId: number): Promise<Set<string>> {
@@ -702,7 +721,22 @@ export async function addLiveShareViewer(
     return existing;
   }
 
-  const recipient = await grantableRecipient(email);
+  const lookup = await lookUpRecipient(email);
+  // A failed lookup reads as no account (CAN-10741): a pending invite and
+  // the onboarding email, which the account claims at its next list. A share
+  // only members may join can't tell a member from an outsider without the
+  // lookup, so it fails retryably instead of refusing a possible member.
+  if (
+    lookup.kind === 'failed' &&
+    container.organizationId !== null &&
+    !(await allowsOutsideSharing(container.organizationId))
+  ) {
+    throw new LiveShareError(
+      'unavailable',
+      "Couldn't check that address right now. Try again.",
+    );
+  }
+  const recipient = lookup.kind === 'account' ? { id: lookup.id } : null;
   const memberAudience =
     recipient !== null &&
     container.organizationId !== null &&
@@ -857,6 +891,7 @@ export async function addLiveShareViewer(
       ownerName: owner.name.trim() || owner.email,
       ownerEmail: owner.email,
       organizationName: await organizationName(container.organizationId),
+      shareId,
       existingAccount: recipient !== null,
     }).catch((error: unknown) => {
       log.warn('Live share invite email failed', {

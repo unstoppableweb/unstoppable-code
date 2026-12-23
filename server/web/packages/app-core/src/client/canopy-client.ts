@@ -7,7 +7,7 @@ import type {
   InspectMcpRemovalRequest,
   InspectMcpRemovalResult,
   ForceMcpRemovalRequest,
-  ForceMcpRemovalResult,
+  ForceMcpRemovalWindowResult,
 } from '@canopy/protocol/mcp-removal';
 import type {
   SecretRequestSettleParams,
@@ -284,6 +284,12 @@ export interface SessionSnapshotArgs {
    * return the full snapshot.
    */
   readonly noticesOnly?: boolean;
+  /**
+   * Leave each chat row's model catalog, provider availability, plugin
+   * details, Claude connector availability and input delivery out, for lists
+   * that read none of them. Hosts that predate it send the full rows.
+   */
+  readonly compactChats?: boolean;
 }
 
 /** One composer attachment for `chat.attachments.upload`. */
@@ -1317,7 +1323,9 @@ export interface CanopyClient {
     inspect(
       request: InspectMcpRemovalRequest,
     ): Promise<InspectMcpRemovalResult>;
-    force(request: ForceMcpRemovalRequest): Promise<ForceMcpRemovalResult>;
+    force(
+      request: ForceMcpRemovalRequest,
+    ): Promise<ForceMcpRemovalWindowResult>;
   };
   /** Workspace Workflows feed. Absent until the host implements it. */
   readonly workflowsPanel?: WorkflowsPanelClient;

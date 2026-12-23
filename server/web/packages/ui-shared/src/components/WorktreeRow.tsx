@@ -29,7 +29,7 @@ import {
 } from 'react';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
-import { ControlButton, Button } from '../primitives/Button';
+import { Button } from '../primitives/Button';
 import { GroupedDiffStats } from './GroupedDiffStats';
 import {
   ITEM_PREVIEW_OPEN_DELAY_MS,
@@ -2390,14 +2390,19 @@ function WorktreeRowImpl(
   const leadingMetadataIndicator = showHealthWarning ? (
     withStatusTooltip(
       healthIssue?.reason ?? 'Worktree issue',
-      <ControlButton
-        type="button"
+      <Button
+        variant="ghost"
+        size="2xs"
+        iconOnly
+        ink="warning"
+        touchArea="contained"
+        // The 20px button keeps the 16px slot the row's other badges take.
+        className="-m-0.5"
         onClick={onWarningClick}
-        presentation="worktree-health-badge"
         aria-label="Worktree issue - click for details"
       >
         <WarningIcon size="xs" />
-      </ControlButton>,
+      </Button>,
     )
   ) : showPrBadge ? (
     <span
@@ -3832,24 +3837,28 @@ function WorktreeRowImpl(
           >
             {/* No overflow-hidden here: the text child truncates on its own,
                 and clipping would cut the warning button's hover background
-                (its click padding extends 2px past the track via -m-0.5). */}
+                (it extends 2px past the track above and below via -m-1). */}
             <span className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap">
               {showHealthWarning &&
                 withStatusTooltip(
                   healthIssue?.reason ?? 'Worktree issue',
-                  <ControlButton
-                    type="button"
-                    onClick={onWarningClick}
-                    // fg-warning: the fallback triangle must still read as a
-                    // warning instead of blending into the fg-tertiary subtitle.
-                    // -m-0.5 cancels the click padding visually, so the glyph
-                    // sits exactly in the shared subtitle icon column with the
+                  <Button
+                    variant="ghost"
+                    size="2xs"
+                    iconOnly
+                    // The fallback triangle must still read as a warning
+                    // instead of blending into the fg-tertiary subtitle.
+                    ink="warning"
+                    touchArea="contained"
+                    // -m-1 leaves the 12px glyph's own slot, so it sits
+                    // exactly in the shared subtitle icon column with the
                     // plain-span badges (terminal, script, hook, …).
-                    presentation="worktree-health-warning"
+                    className="-m-1"
+                    onClick={onWarningClick}
                     aria-label="Worktree issue - click for details"
                   >
                     <WarningIcon size="xs" />
-                  </ControlButton>,
+                  </Button>,
                 )}
 
               {/* Subject badges: one glyph per subsystem, tinted by its
@@ -3981,7 +3990,7 @@ function WorktreeRowImpl(
                   so the glyph follows the line changes; it still truncates
                   first when the line runs out. */}
               <span
-                className={`block min-w-0 truncate-fade ${
+                className={`block min-w-0 truncate-fade focus-rings-inset ${
                   focusedPrKind === null ? 'flex-1' : ''
                 }`}
               >
@@ -3998,7 +4007,7 @@ function WorktreeRowImpl(
                       <span
                         tabIndex={0}
                         role="status"
-                        className="min-w-0 truncate-fade fg-secondary"
+                        className="focus-ring min-w-0 truncate-fade rounded-sm fg-secondary"
                         data-testid={withTestIdSuffix(
                           'worktree-row-creation-failure',
                           testIdSuffix,
@@ -4362,7 +4371,7 @@ function WorktreeRowImpl(
         >
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <span
-              className="block min-w-0 truncate-fade"
+              className="block min-w-0 truncate-fade focus-rings-inset"
               title={nativeTitles ? nativeSubtitleTitle : undefined}
             >
               {subtitleContent}

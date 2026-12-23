@@ -29,6 +29,7 @@ import {
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { EmailSendRequested } from '@canopy/email-events';
 import { createEmailRenderer } from '@canopy/email-templates';
+import { LIVE_COLLABORATION_SECTION_LABEL } from '@canopy/ui-app/sharing/live-collaboration-copy';
 import { z, type ZodType } from 'zod';
 
 type Row = Record<string, unknown> & { id: number };
@@ -69,6 +70,8 @@ const mockDb = {
   warnings: [] as { scope: string; message: unknown; context: unknown }[],
   /** Realtime signals published, by the account they reach (CAN-10738). */
   signals: [] as { userId: unknown; type: unknown; payload: unknown }[],
+  /** Addresses whose account lookup throws, as a database fault would. */
+  lookupFails: new Set<string>(),
 };
 
 function rows(name: string): Row[] {
@@ -543,6 +546,7 @@ jest.mock('@/lib/object-storage', () => {
 jest.mock('@/lib/verified-email-user', () => ({
   findActiveUserByVerifiedEmail: async (email: string) => {
     const lower = email.toLowerCase();
+    if (mockDb.lookupFails.has(lower)) throw new Error('lookup failed');
     const owners = (mockDb.tables.user ?? []).filter(
       (user) =>
         user.status === 'ACTIVE' &&
@@ -782,6 +786,7 @@ beforeEach(() => {
   mockDb.ownerLocks = 0;
   mockDb.warnings = [];
   mockDb.signals = [];
+  mockDb.lookupFails = new Set();
   addUser(OWNER, 'owner@example.com');
   addUser(MEMBER, 'member@example.com');
   addUser(OUTSIDER, 'outsider@example.com');
@@ -2013,22 +2018,63 @@ describe('live share on the web core', () => {
     ]);
     expect(mockDb.emails[0]).toMatchObject({
       templateKey: 'live-share-invite',
-      data: { existingAccount: true, ownerName: 'User 10', title: 'Fix login' },
+      data: {
+        existingAccount: true,
+        ownerName: 'User 10',
+        title: 'Fix login',
+        shareId,
+      },
     });
     expect(mockDb.emails[1]).toMatchObject({
       data: { existingAccount: false },
     });
-    // The worker's own template renders it. The owner picks their name and
-    // the title, so the subject names their account email and no title.
-    const rendered = await createEmailRenderer({
+    // The worker's own template renders it (CAN-10741). The owner picks
+    // their name and the title, so the subject also names their account
+    // email.
+    const renderer = createEmailRenderer({
       brandDisplayName: 'Canopy',
       publicBaseUrl: 'https://example.com',
       subjectPrefix: null,
-    }).render(mockDb.events[0] as EmailSendRequested);
-    expect(rendered.subject).toBe(
-      'User 10 (owner@example.com) shared their work with you',
+    });
+    const invitedWithAccount = await renderer.render(
+      mockDb.events[0] as EmailSendRequested,
     );
-    expect(rendered.html).toContain('https://example.com/download');
+    const subject =
+      'User 10 (owner@example.com) invited you to collaborate live on Fix login';
+    expect(invitedWithAccount.subject).toBe(subject);
+    // An account: one Join button that opens the entry in the app. No
+    // download and no onboarding.
+    expect(invitedWithAccount.html).toContain(
+      `https://example.com/share/live/${shareId}`,
+    );
+    expect(invitedWithAccount.text).toContain('Join');
+    expect(invitedWithAccount.html).not.toContain('/download');
+    expect(invitedWithAccount.text).not.toContain('Download');
+    // No account: the onboarding email, its Download button first, then the
+    // steps that end where the invite waits.
+    const invitedWithoutAccount = await renderer.render(
+      mockDb.events[1] as EmailSendRequested,
+    );
+    expect(invitedWithoutAccount.subject).toBe(subject);
+    expect(invitedWithoutAccount.html).toContain(
+      'https://example.com/download',
+    );
+    expect(invitedWithoutAccount.html).not.toContain('/share/live/');
+    const onboarding = invitedWithoutAccount.text;
+    expect(onboarding).toContain('Download Canopy');
+    for (const step of [
+      'Install Canopy.',
+      'Log in with this email address.',
+      `Find “Fix login” under ${LIVE_COLLABORATION_SECTION_LABEL}.`,
+    ])
+      expect(onboarding).toContain(step);
+    expect(onboarding.indexOf('Download Canopy')).toBeLessThan(
+      onboarding.indexOf('Install Canopy.'),
+    );
+    for (const rendered of [invitedWithAccount, invitedWithoutAccount])
+      expect(rendered.text).toContain(
+        "You'll see their work as it happens and can message them.",
+      );
     // Adding the same email again changes nothing and sends nothing.
     const repeat = await add(shareId, 'outsider@example.com');
     expect(repeat.ok && known.ok && repeat.result.viewerId).toBe(
@@ -2055,6 +2101,88 @@ describe('live share on the web core', () => {
       ok: false,
       error: { kind: 'invalid_argument' },
     });
+  });
+
+  it('sends the onboarding email when the account lookup fails, answers the owner the same, and the invite still reaches the account', async () => {
+    const shareId = await share();
+    const known = await add(shareId, 'member@example.com');
+    mockDb.lookupFails.add('outsider@example.com');
+    const failed = await add(shareId, 'outsider@example.com');
+    const shape = (answer: typeof known) =>
+      answer.ok ? Object.keys(answer.result).sort() : answer;
+    expect(shape(failed)).toEqual(shape(known));
+    // The lookup failed, so nothing became a grant: the address holds a
+    // pending invite and got the email that works with or without an
+    // account.
+    expect(
+      rows('sharedContainerPendingInvite').map((i) => i.normalizedEmail),
+    ).toEqual(['outsider@example.com']);
+    expect(mockDb.emails.map(({ to, data }) => [to, data])).toEqual([
+      [
+        'member@example.com',
+        expect.objectContaining({ existingAccount: true }),
+      ],
+      [
+        'outsider@example.com',
+        expect.objectContaining({ existingAccount: false }),
+      ],
+    ]);
+    const rendered = await createEmailRenderer({
+      brandDisplayName: 'Canopy',
+      publicBaseUrl: 'https://example.com',
+      subjectPrefix: null,
+    }).render(mockDb.events[1] as EmailSendRequested);
+    expect(rendered.html).toContain('https://example.com/download');
+    expect(rendered.html).not.toContain('/share/live/');
+    // The account behind the address claims the invite at its next list.
+    mockDb.lookupFails.clear();
+    const listed = await sharedWithMe(OUTSIDER);
+    expect(listed.ok && listed.result.shares.map((row) => row.shareId)).toEqual(
+      [shareId],
+    );
+  });
+
+  it('gives a member the same organization grant after a failed lookup, once their next list claims the invite', async () => {
+    bindWorkspace(OWNER, 'ws-10', ORG);
+    const shareId = await share();
+    mockDb.lookupFails.add('member@example.com');
+    expect((await add(shareId, 'member@example.com')).ok).toBe(true);
+    expect(rows('sharedContainerGrant')).toHaveLength(0);
+    expect(
+      rows('sharedContainerPendingInvite').map((i) => i.normalizedEmail),
+    ).toEqual(['member@example.com']);
+    mockDb.lookupFails.clear();
+    const listed = await sharedWithMe(MEMBER);
+    expect(listed.ok && listed.result.shares.map((row) => row.shareId)).toEqual(
+      [shareId],
+    );
+    expect(
+      rows('sharedContainerGrant').map((g) => [g.recipientUserId, g.audience]),
+    ).toEqual([[MEMBER, 'ORGANIZATION']]);
+    expect(rows('sharedContainerPendingInvite')).toHaveLength(0);
+  });
+
+  it('fails retryably, never with an outside-sharing refusal, when the lookup fails on a share only members may join', async () => {
+    bindWorkspace(OWNER, 'ws-10', ORG);
+    const shareId = await share();
+    rows('organizationConfig').push({
+      id: 1,
+      organizationId: ORG,
+      allowExternalLiveSharing: false,
+    });
+    // The address may be a member's, so it is neither refused nor invited.
+    mockDb.lookupFails.add('member@example.com');
+    const failed = await add(shareId, 'member@example.com');
+    expect(failed.ok).toBe(false);
+    expect(failed).not.toMatchObject({
+      error: { code: 'core.liveShare.outsideSharingDisabled' },
+    });
+    expect(rows('sharedContainerPendingInvite')).toHaveLength(0);
+    expect(rows('sharedContainerGrant')).toHaveLength(0);
+    expect(mockDb.emails).toHaveLength(0);
+    // Once the lookup works, the member is added.
+    mockDb.lookupFails.clear();
+    expect((await add(shareId, 'member@example.com')).ok).toBe(true);
   });
 
   it(`refuses the ${LIVE_SHARE_MAX_VIEWERS + 1}th person, pending invites included`, async () => {

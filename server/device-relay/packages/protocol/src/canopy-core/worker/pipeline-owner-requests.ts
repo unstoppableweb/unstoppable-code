@@ -148,6 +148,15 @@ import {
  * later request for it gets, so a resume on another worker runs what the
  * child started with.
  *
+ * `owner.chat.close.*` (CAN-9908) are core-daemon's chat close hooks, in
+ * scope `core:chat-close`. Chat secrets, delegation and background-work
+ * state, and provider sessions live in Electron main, so a close the daemon
+ * commits for any client (desktop, CLI, Remote Control) reads main's
+ * close-blocking work first (`prepare`), then revokes each closed chat's
+ * secrets (`revokeSecrets`), tears down its session (`teardown`) and records
+ * the Ledger transition for a matching archive (`handback`). With
+ * no subscribed owner that serves them, the daemon commits no close.
+ *
  * `owner.isolatedJob.*` (CAN-6892) run one variant of a read-only job as a
  * child run in a sandbox of its own (`isolatedJobs` on the launch). The
  * variant's request and its outcome are JSON documents that cross in
@@ -167,6 +176,21 @@ const id = z.string().min(1).max(512);
 const model = z.string().min(1).max(512);
 const routeSessionId = z.string().min(1).max(3072);
 const text = (max: number): z.ZodString => z.string().max(max);
+
+/** The most chats one `owner.chat.close.prepare` names: `chat.close_tabs`' cap. */
+export const CHAT_CLOSE_OWNER_MAX_CHATS = 1_000;
+
+/**
+ * Why Electron main refuses a chat's close (CAN-9908): live delegates,
+ * close-blocking background work, or a running Claude terminal automation turn.
+ */
+export const CHAT_CLOSE_OWNER_BLOCK_REASONS = [
+  'delegates',
+  'background',
+  'terminal',
+] as const;
+export type ChatCloseOwnerBlockReason =
+  (typeof CHAT_CLOSE_OWNER_BLOCK_REASONS)[number];
 /** A shared Bot version: the sha256 of its canonical document (CAN-9529). */
 const sharedBotContentHash = z.string().regex(/^[0-9a-f]{64}$/);
 
@@ -338,6 +362,10 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.multiRepo.memberStep',
   'owner.chat.modelChange.prepare',
   'owner.chat.modelChange.apply',
+  'owner.chat.close.prepare',
+  'owner.chat.close.revokeSecrets',
+  'owner.chat.close.teardown',
+  'owner.chat.close.handback',
   'owner.operation.cancel',
 ] as const;
 export type WorkerPipelineOwnerAction =
@@ -387,6 +415,7 @@ export const WORKER_PIPELINE_OWNER_SCOPES = [
   'core:plan',
   'core:multi-repo',
   'core:chat-model-change',
+  'core:chat-close',
 ] as const;
 export type WorkerPipelineOwnerScope =
   (typeof WORKER_PIPELINE_OWNER_SCOPES)[number];
@@ -512,6 +541,10 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.multiRepo.memberStep': 1,
   'owner.chat.modelChange.prepare': 1,
   'owner.chat.modelChange.apply': 1,
+  'owner.chat.close.prepare': 1,
+  'owner.chat.close.revokeSecrets': 1,
+  'owner.chat.close.teardown': 1,
+  'owner.chat.close.handback': 1,
   'owner.operation.cancel': 1,
 } as const satisfies Partial<Record<WorkerPipelineOwnerAction, number>>);
 
@@ -2441,6 +2474,51 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
     ]),
     publishGuardId: id.optional(),
   }),
+  /**
+   * CAN-9908: the live close-blocking work Electron main runs for chats a
+   * core-daemon close names (delegates, background agents or workflows, a
+   * Claude terminal automation turn), read before the daemon commits.
+   */
+  z.strictObject({
+    action: z.literal('owner.chat.close.prepare'),
+    projectId: id,
+    worktreeId: id,
+    chatIds: z.array(id).min(1).max(CHAT_CLOSE_OWNER_MAX_CHATS),
+    /** Auto-archive retains the session and its delegation scope. */
+    keepSession: z.boolean(),
+  }),
+  /**
+   * CAN-9908: durably deletes a chat's agent secrets from Electron main's
+   * vault after core-daemon closed it; a failure answers `revoked: false`.
+   */
+  z.strictObject({
+    action: z.literal('owner.chat.close.revokeSecrets'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+  }),
+  /**
+   * CAN-9908: tears down the provider session and held sends Electron main
+   * keeps for a chat core-daemon closed. `keepSession` (auto-archive) only
+   * marks it idle and releases it once idle; `archived` also cancels its
+   * deferred tools reload and removes its delegate watchers.
+   */
+  z.strictObject({
+    action: z.literal('owner.chat.close.teardown'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    keepSession: z.boolean(),
+    archived: z.boolean(),
+  }),
+  /** Ledger handback after the committed archive passes the replay fence. */
+  z.strictObject({
+    action: z.literal('owner.chat.close.handback'),
+    projectId: id,
+    worktreeId: id,
+    chatId: id,
+    archivedAt: z.iso.datetime(),
+  }),
   /*
    * CAN-9907 (core.operation.cancel on core-daemon): the daemon, which owns
    * cancel admission and the ledger, asks the owner to stop work of a kind
@@ -3479,6 +3557,30 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     kind: z.literal('chat.modelChange.apply'),
     applied: z.boolean(),
   }),
+  z.strictObject({
+    kind: z.literal('chat.close.prepare'),
+    /** The chats that may not close now, each with its first blocking reason. */
+    blocked: z
+      .array(
+        z.strictObject({
+          chatId: id,
+          reason: z.enum(CHAT_CLOSE_OWNER_BLOCK_REASONS),
+        }),
+      )
+      .max(CHAT_CLOSE_OWNER_MAX_CHATS),
+  }),
+  z.strictObject({
+    kind: z.literal('chat.close.revokeSecrets'),
+    revoked: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('chat.close.teardown'),
+    settled: z.boolean(),
+  }),
+  z.strictObject({
+    kind: z.literal('chat.close.handback'),
+    recorded: z.boolean(),
+  }),
   /*
    * `cancelled`: the domain stopped the work; `requested`: it will record the
    * terminal state when the work stops; `refused`: its rules refuse this
@@ -3627,6 +3729,10 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
   'owner.multiRepo.memberStep': 'multiRepo.memberStep',
   'owner.chat.modelChange.prepare': 'chat.modelChange.prepare',
   'owner.chat.modelChange.apply': 'chat.modelChange.apply',
+  'owner.chat.close.prepare': 'chat.close.prepare',
+  'owner.chat.close.revokeSecrets': 'chat.close.revokeSecrets',
+  'owner.chat.close.teardown': 'chat.close.teardown',
+  'owner.chat.close.handback': 'chat.close.handback',
   'owner.operation.cancel': 'operation.cancel',
 });
 

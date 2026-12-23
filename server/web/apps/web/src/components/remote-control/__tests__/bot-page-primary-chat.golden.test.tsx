@@ -25,8 +25,11 @@ import {
   type BotsSidebarActions,
 } from '@canopy/app-state/bots';
 import {
+  BOT_EMPTY_STATE_COPY,
+  BotEmptyState,
   BotSidebarRow,
   BotsSidebarSection,
+  NOTHING_STARTS_BOT,
   botRowMenuItems,
   type BotRowStatus,
   type BotsSidebarSuggestions,
@@ -1515,7 +1518,13 @@ it("shows a custom Bot's setup in its empty Primary chat, as read and without pe
   const tile = (id: string): string =>
     container.querySelector(`[data-testid="bot-empty-tile-${id}"]`)
       ?.textContent ?? '';
-  expect(tile('job')).toContain('Fixes red CI.');
+  // The job shows once, under the name, not as a tile (CAN-10885).
+  expect(
+    container.querySelector('[data-testid="bot-empty-job"]')?.textContent,
+  ).toBe('Fixes red CI.');
+  expect(
+    container.querySelector('[data-testid="bot-empty-tile-job"]'),
+  ).toBeNull();
   // Only what is on, one line each, named as the Triggers tab names it:
   // the held routine and PR merged don't start the Bot (CAN-10650).
   const startsLines = [
@@ -1542,4 +1551,43 @@ it("shows a custom Bot's setup in its empty Primary chat, as read and without pe
   expect(
     container.querySelector('[data-testid="bot-empty-tile-mode"]'),
   ).toBeNull();
+});
+
+it("opens a Bot's settings where its job is edited from the pencil after it (CAN-10885)", () => {
+  const opened: string[] = [];
+  const show = (isDefault: boolean, description: string | null): void => {
+    act(() =>
+      root.render(
+        <BotEmptyState
+          avatar={null}
+          name="CI fixer"
+          isDefault={isDefault}
+          description={description}
+          pinCount={0}
+          pinNames={[]}
+          startsWhen={NOTHING_STARTS_BOT}
+          triggersTab
+          onEdit={(tab): void => {
+            opened.push(tab);
+          }}
+          hint={BOT_EMPTY_STATE_COPY.hint}
+        />,
+      ),
+    );
+    const pencil = container.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-empty-job-change"]',
+    );
+    expect(pencil?.getAttribute('aria-label')).toBe(BOT_EMPTY_STATE_COPY.edit);
+    act(() => pencil?.click());
+  };
+  // A Bot's description is on General, so its pencil opens it, also when
+  // the Bot isn't described yet; the Orchestrator's job is shaped by its
+  // Instructions.
+  show(false, 'Fixes red CI.');
+  show(false, null);
+  expect(
+    container.querySelector('[data-testid="bot-empty-job"]')?.textContent,
+  ).toBe(BOT_EMPTY_STATE_COPY.noJob);
+  show(true, null);
+  expect(opened).toEqual(['defaults', 'defaults', 'instructions']);
 });

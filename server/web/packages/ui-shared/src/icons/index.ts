@@ -139,3 +139,5 @@ export {
 } from './AppIcons';
 
 export { CloseIcon, ForwardIcon } from './AppIcons';
+
+export { LaunchIcon } from './LaunchIcon';

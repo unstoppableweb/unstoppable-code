@@ -37,6 +37,11 @@ export const CanopyRuntimeDescriptorSchema = z.object({
   socketIdentity: z
     .object({ device: DecimalSchema, inode: DecimalSchema })
     .optional(),
+  /**
+   * CAN-10787: `service` when a service manager runs the daemon, so the app
+   * never stops it. Absent means `session`, as older daemons publish.
+   */
+  lifetime: z.literal('service').optional(),
 });
 
 export type CanopyRuntimeDescriptor = z.output<

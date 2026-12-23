@@ -16,7 +16,8 @@ import {
   InspectMcpRemovalRequestSchema,
   type InspectMcpRemovalResult,
   type ForceMcpRemovalRequest,
-  type ForceMcpRemovalResult,
+  type ForceMcpRemovalWindowResult,
+  type McpRemovalSavesHeldCause,
 } from '@canopy/protocol/mcp-removal';
 import {
   Button,
@@ -76,6 +77,18 @@ const recoveryIndexLabels = {
   pending: 'not updated yet',
   unresolved: "can't be updated",
   complete: 'updated',
+};
+
+/** Why the removal couldn't be saved, and the way out of each. */
+const savesHeldText: Record<McpRemovalSavesHeldCause, string> = {
+  starting:
+    "Nothing changed. The app isn't ready to save changes yet. Wait a moment, then check the server again.",
+  olderApp:
+    "Nothing changed. An older version of the app is using the same data, so this one can't save changes. Quit the older version, then check the server again.",
+  ownerUnreadable:
+    "Nothing changed. The app couldn't read which version saves changes on this computer. Restart the computer, then check the server again.",
+  otherOwner:
+    'Nothing changed. Another version of the app saves changes on this computer. Remove the server in that version, or update this one.',
 };
 
 /** A long name truncates; the ID that tells servers apart stays visible. */
@@ -281,7 +294,9 @@ export function McpRemovalRepair({
   const [inspection, setInspection] = useState<InspectMcpRemovalResult | null>(
     null,
   );
-  const [outcome, setOutcome] = useState<ForceMcpRemovalResult | null>(null);
+  const [outcome, setOutcome] = useState<ForceMcpRemovalWindowResult | null>(
+    null,
+  );
   // Labelled when confirmed: the host's list drops a server once it's removed.
   const [outcomeLabel, setOutcomeLabel] = useState('');
   const [confirmation, setConfirmation] =
@@ -832,23 +847,25 @@ export function McpRemovalRepair({
                     >
                       {/* Names no button: the next check decides which
                           steps show, and this notice clears when it runs. */}
-                      {outcome.code === 'previous_removal_pending'
-                        ? "An earlier removal of this server didn't finish. Check the server again to continue it."
-                        : outcome.status === 'complete'
-                          ? outcome.uninstall === 'complete'
-                            ? 'Its logins are cleared, workspaces and chats no longer use it, and a private copy of its files is kept. A damaged server list may still not load.'
-                            : outcome.uninstall === 'pending'
-                              ? 'The server is removed and a copy of its files is kept, but some workspaces or chats may still list it. Check the server again and follow any step it shows.'
-                              : 'Its logins are cleared and a private copy of its files is kept. If it was marked Cleanup incomplete, check it again and follow any step it shows.'
-                          : outcome.status === 'unresolved'
-                            ? "A copy of its files is kept, but the server list wasn't changed. Check the server again to continue."
-                            : outcome.status === 'refused'
-                              ? outcome.code === 'authorization_required'
-                                ? "Nothing changed. Remove it on the computer where it's installed."
-                                : // Also an expired check or missing saved
-                                  // removal record, not only a changed server.
-                                  "Nothing changed. Repair couldn't confirm this removal is still safe. Check the server again and follow any step it shows."
-                              : "Some steps may have run. Check the server again before you try again; repair keeps track of what's left."}
+                      {outcome.savesHeld
+                        ? savesHeldText[outcome.savesHeld]
+                        : outcome.code === 'previous_removal_pending'
+                          ? "An earlier removal of this server didn't finish. Check the server again to continue it."
+                          : outcome.status === 'complete'
+                            ? outcome.uninstall === 'complete'
+                              ? 'Its logins are cleared, workspaces and chats no longer use it, and a private copy of its files is kept. A damaged server list may still not load.'
+                              : outcome.uninstall === 'pending'
+                                ? 'The server is removed and a copy of its files is kept, but some workspaces or chats may still list it. Check the server again and follow any step it shows.'
+                                : 'Its logins are cleared and a private copy of its files is kept. If it was marked Cleanup incomplete, check it again and follow any step it shows.'
+                            : outcome.status === 'unresolved'
+                              ? "A copy of its files is kept, but the server list wasn't changed. Check the server again to continue."
+                              : outcome.status === 'refused'
+                                ? outcome.code === 'authorization_required'
+                                  ? "Nothing changed. Remove it on the computer where it's installed."
+                                  : // Also an expired check or missing saved
+                                    // removal record, not only a changed server.
+                                    "Nothing changed. Repair couldn't confirm this removal is still safe. Check the server again and follow any step it shows."
+                                : "Some steps may have run. Check the server again before you try again; repair keeps track of what's left."}
                     </Notice>
                   )}
                 </>

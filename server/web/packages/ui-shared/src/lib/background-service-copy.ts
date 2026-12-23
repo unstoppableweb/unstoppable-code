@@ -40,6 +40,22 @@ export const OPERATION_TRACKING_LOST_NOTICE_MESSAGE = `${OPERATION_TRACKING_LOST
 export const OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL =
   'Dismiss operation tracking notice';
 
+// CAN-10760: a service that was started without the app and claimed since. It
+// is Claude's own login, never the person's Cloud account, that pays.
+export const OWN_LOGIN_NOTICE_TITLE = "Chats use this computer's Claude login";
+export const OWN_LOGIN_NOTICE_MESSAGE =
+  "The background service was started on its own, outside the app. Until it stops, its chats use the Claude login on this computer, and organization chats can't run.";
+export const OWN_LOGIN_NOTICE_ELSEWHERE_TITLE =
+  "Chats use the paired computer's Claude login";
+export const OWN_LOGIN_NOTICE_ELSEWHERE_MESSAGE =
+  "The background service on the paired computer was started on its own, outside the app. Until it stops, its chats use the Claude login on that computer, and organization chats can't run.";
+export const SERVICE_CHATS_UNAVAILABLE_TITLE = 'Claude chats are unavailable';
+export const SERVICE_CHATS_UNAVAILABLE_MESSAGE =
+  "The background service started outside the app. It can't run Claude chats on this computer.";
+export const SERVICE_CHATS_UNAVAILABLE_ELSEWHERE_MESSAGE =
+  "The background service started outside the app. It can't run Claude chats on the paired computer.";
+export const OWN_LOGIN_NOTICE_DISMISS_LABEL = 'Dismiss Claude login notice';
+
 /** Names joined for a sentence: "A", "A or B", "A, B or C". */
 function namesOr(tools: readonly BackgroundServiceSecurityTool[]): string {
   const names = tools.map(securityToolName);
@@ -363,6 +379,9 @@ export function backgroundServiceDiagnostics(input: {
         : []),
       ...(status.settingsHeld ? ['Settings changes kept: yes'] : []),
       ...(status.operationTrackingLost ? ['Operation tracking lost: yes'] : []),
+      ...(status.ownLogin
+        ? ["Answers with the computer's own login: yes"]
+        : []),
       ...(status.securityTools
         ? [
             `Security software: ${status.securityTools.join(', ')}${

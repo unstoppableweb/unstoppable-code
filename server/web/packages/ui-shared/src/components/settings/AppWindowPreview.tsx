@@ -403,8 +403,8 @@ export function AppWindowChatPane({
           <span className="-ml-1.5 inline-flex min-w-0 items-center">
             <ControlButton
               type="button"
-              presentation="branch-picker"
-              appearance={false}
+              presentation="bar-picker"
+              appearance={{}}
             >
               <span className="min-w-0 truncate">{branch}</span>
             </ControlButton>
@@ -414,7 +414,11 @@ export function AppWindowChatPane({
               <ChevronRightMediumIcon size={16} />
             </span>
             <span className="inline-flex min-w-14">
-              <ControlButton type="button" presentation="base-branch-picker">
+              <ControlButton
+                type="button"
+                presentation="bar-picker"
+                appearance={{ extent: 'fill' }}
+              >
                 <span className="min-w-0 truncate">{baseBranch}</span>
               </ControlButton>
             </span>

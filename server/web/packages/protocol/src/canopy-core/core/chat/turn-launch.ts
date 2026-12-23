@@ -150,6 +150,17 @@ export const CoreChatTurnLaunchParamsSchema = z.strictObject({
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: Identifier }),
 });
 
+/**
+ * CAN-10760: `daemon` custody runs no organization's work, and never falls
+ * back to the computer's own login for it. Shown as is in the chat.
+ */
+export const ORGANIZATION_WORK_UNSERVED_MESSAGE =
+  "This is an organization's work, so it can't run while the background service runs on its own, outside the app. The service can use only this computer's own Claude login.";
+
+// Retrying the same receipt cannot recover a missing send-time owner.
+export const UNKNOWN_SEND_OWNER_MESSAGE =
+  "Couldn't verify who owned this work when the message was sent. Send the message again.";
+
 /** Closed, value-free reasons (no paths, accounts, env, exception text). */
 export const CORE_CHAT_TURN_LAUNCH_REFUSALS = [
   /** Not the proven launching desktop peer. */

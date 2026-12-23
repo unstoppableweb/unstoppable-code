@@ -157,6 +157,10 @@ export interface AiGatewayModelCatalogV10Response {
   version: 10;
   models: AiGatewayModel[];
 }
+export interface AiGatewayModelCatalogV11Response {
+  version: 11;
+  models: AiGatewayModel[];
+}
 export type AiGatewayModelCatalogVersionedResponse =
   | AiGatewayModelCatalogV1Response
   | AiGatewayModelCatalogV2Response
@@ -167,7 +171,8 @@ export type AiGatewayModelCatalogVersionedResponse =
   | AiGatewayModelCatalogV7Response
   | AiGatewayModelCatalogV8Response
   | AiGatewayModelCatalogV9Response
-  | AiGatewayModelCatalogV10Response;
+  | AiGatewayModelCatalogV10Response
+  | AiGatewayModelCatalogV11Response;
 
 function legacyThinkingLevels(
   model: AiGatewayModel,
@@ -319,6 +324,10 @@ const SERIALIZE_BY_VERSION: {
     version: 10,
     models: models.map((model) => ({ ...model })),
   }),
+  11: (models) => ({
+    version: 11,
+    models: models.map((model) => ({ ...model })),
+  }),
 };
 
 const CATALOG_TTL_MS = 10_000;
@@ -375,6 +384,9 @@ export function getActiveAiGatewayModelCatalog(
 export function getActiveAiGatewayModelCatalog(
   version: 10,
 ): Promise<AiGatewayModelCatalogV10Response>;
+export function getActiveAiGatewayModelCatalog(
+  version: 11,
+): Promise<AiGatewayModelCatalogV11Response>;
 export function getActiveAiGatewayModelCatalog(
   version: AiGatewayModelCatalogVersion,
 ): Promise<AiGatewayModelCatalogVersionedResponse>;

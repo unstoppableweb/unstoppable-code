@@ -71,6 +71,16 @@ export const NATIVE_CAPABLE_MODELS = [
   },
   {
     id: 'opus[1m]',
+    policyId: 'anthropic/claude-opus-5.6',
+    recommendedHarness: 'claude',
+  },
+  {
+    id: 'anthropic/claude-opus-5.6',
+    policyId: 'anthropic/claude-opus-5.6',
+    recommendedHarness: 'claude',
+  },
+  {
+    id: 'claude-opus-5-5',
     policyId: 'anthropic/claude-opus-5.5',
     recommendedHarness: 'claude',
   },
@@ -81,6 +91,16 @@ export const NATIVE_CAPABLE_MODELS = [
   },
   {
     id: 'sonnet',
+    policyId: 'anthropic/claude-sonnet-5.6',
+    recommendedHarness: 'claude',
+  },
+  {
+    id: 'anthropic/claude-sonnet-5.6',
+    policyId: 'anthropic/claude-sonnet-5.6',
+    recommendedHarness: 'claude',
+  },
+  {
+    id: 'claude-sonnet-5-5',
     policyId: 'anthropic/claude-sonnet-5.5',
     recommendedHarness: 'claude',
   },

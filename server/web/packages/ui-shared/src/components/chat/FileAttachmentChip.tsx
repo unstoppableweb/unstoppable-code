@@ -1,4 +1,4 @@
-import { ControlButton } from '../../primitives/Button';
+import { Button, ControlButton } from '../../primitives/Button';
 import {
   memo,
   useId,
@@ -47,7 +47,7 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
   );
   return (
     <span
-      className="inline-flex max-w-full items-center gap-1 rounded-md border bg-fg-primary/[0.04] px-2 py-1 text-xs fg-secondary"
+      className="inline-flex max-w-full items-center gap-1 pointer-coarse:gap-3 rounded-md border bg-fg-primary/[0.04] px-2 py-1 text-xs fg-secondary"
       data-testid="file-attachment-chip"
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
@@ -60,21 +60,25 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
           onClick={onOpen}
           aria-label="Open attached file"
           aria-describedby={nameId}
-          presentation="attachment-open"
+          presentation="agent-block-output"
+          appearance={{ layout: 'icon', touch: 'contained' }}
         >
           {label}
         </ControlButton>
       )}
       {onDownload !== undefined && (
-        <ControlButton
-          type="button"
+        <Button
+          variant="ghost"
+          size="2xs"
+          iconOnly
+          // The chip keeps its text's height.
+          className="-my-0.5"
           onClick={onDownload}
           aria-label="Download attached file"
           aria-describedby={nameId}
-          presentation="attachment-download"
         >
           <DownloadIcon size="sm" aria-hidden="true" />
-        </ControlButton>
+        </Button>
       )}
     </span>
   );

@@ -54,7 +54,7 @@ export function LedgerFileSearch({
         <ul
           aria-label="Matching files"
           data-testid="ledger-file-search-results"
-          className="flex max-h-40 flex-col overflow-y-auto"
+          className="flex max-h-40 flex-col overflow-y-auto focus-rings-inset"
         >
           {results.map((file) => (
             <li key={`${file.rootId}:${file.path}`}>

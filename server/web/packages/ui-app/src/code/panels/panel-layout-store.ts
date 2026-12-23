@@ -64,6 +64,7 @@ import {
   getCollapseAffordance,
   getCollapseAffordances,
   getInnerCollapseSibling,
+  getRelativeLocation,
   isGridBranchNode,
   isPanelLeafViewJson,
   Orientation,
@@ -110,18 +111,6 @@ import {
   type SerializedPoppedPanelWindow,
 } from '@canopy/protocol';
 
-import {
-  applyChatScopeToGroups,
-  collectChatTabIds,
-  groupHiddenTabPredicate,
-  isChatScopedPanelKind,
-  isPinnedReference,
-  resolveChatScope,
-  shownIndexToTabIndex,
-  type PanelChatScope,
-  type PanelChatScopeMemory,
-} from './panel-chat-scope';
-
 // Pre-migration raw plan sanitization lives in the protocol package so the
 // main-process default-layout loader and the renderer share it.
 export { sanitizeRawPlanPanelBindings } from '@canopy/protocol';
@@ -153,12 +142,6 @@ export interface PanelTabDescriptor {
    * mutation keeps this prefix invariant intact.
    */
   readonly pinned?: boolean;
-  /**
-   * The chat this content tab belongs to, even while a pin makes it visible
-   * in other chats. Persisted through `ISerializedPanelEntry.chatScope`. See
-   * `panel-chat-scope.ts`.
-   */
-  readonly chatScope?: string;
 }
 
 export interface AdoptLayoutTabsOptions {
@@ -174,10 +157,14 @@ export interface AdoptLayoutTabsOptions {
 
 /** Per-group tab state (the leaf's store-side metadata). */
 export interface PanelGroupState {
+  /** Return to this chat when moving the active document out of this group. */
+  readonly lastChatPanelId?: string;
   readonly tabs: readonly PanelTabDescriptor[];
   readonly activePanelId: string | null;
   /** Present iff this group is collapsed (edge + pre-collapse size). */
   readonly collapsed?: PanelCollapsedState;
+  /** A visible bar from a saved Advanced layout stays until the group expands. */
+  readonly keepCollapsedBar?: boolean;
 }
 
 /**
@@ -197,12 +184,6 @@ export interface SplitGroupSeed {
   readonly title?: string;
   /** Optional per-instance entity binding for the seeded tab. */
   readonly instance?: Readonly<Record<string, string>>;
-  /**
-   * The chat a seeded content tab belongs to. Omitted, it follows the source
-   * group's tab for the same entity (a plan's diagram follows its plan),
-   * else that group's active tab, else the selected chat.
-   */
-  readonly chatScope?: string;
 }
 
 /** One group seed of a {@link DefaultLayoutDescriptor}. */
@@ -258,13 +239,6 @@ export interface WorktreePanelLayout {
   /** Eagerly derived render projection — subscribe to this, not the grid. */
   readonly viewModel: PanelLayoutViewModel;
   readonly controller: PanelGridController;
-  /**
-   * The selected chat and the chats of the layout family; `null` for an
-   * auxiliary layout or one without chats, where every tab shows.
-   */
-  readonly chatScope: PanelChatScope | null;
-  /** Each group's last active tab per chat (in memory only). */
-  readonly chatScopeMemory: PanelChatScopeMemory;
 }
 
 export interface PanelLayoutState {
@@ -314,14 +288,10 @@ export interface PanelLayoutState {
       readonly panelId?: string;
       readonly title?: string;
       readonly instance?: Readonly<Record<string, string>>;
+      /** Explicit + request only. Restoring a saved layout never inserts a column. */
+      readonly openFirstChatPanel?: boolean;
       /** Set to `false` to add without selecting, focusing, or revealing. */
       readonly activate?: boolean;
-      /**
-       * The chat this content tab opens for (an agent's own chat). Omitted,
-       * a chat-scoped kind belongs to the layout's selected chat; `null`
-       * gives it no owner, so it shows for every chat.
-       */
-      readonly chatScope?: string | null;
     },
   ): string | null;
   /**
@@ -336,13 +306,8 @@ export interface PanelLayoutState {
   ): void;
   /**
    * Closes a group and its tabs. Returns false when the mutation is rejected.
-   * Other chats' hidden tabs move to a remaining group with their owners kept;
-   * when only chat groups remain, the group keeps them instead and folds,
-   * and the call returns true with the group still present, so true means
-   * this chat's tabs closed, not that the group is gone. A group holding a
-   * chat tab hides nothing, so it is always removed. Tabs the host's
-   * {@link PanelTabCloseGuard} protects stay open: the other tabs close, the
-   * group remains, and the call returns false.
+   * Tabs the host's {@link PanelTabCloseGuard} protects stay open: the other
+   * tabs close, the group remains, and the call returns false.
    */
   closeGroup(worktreeKey: string, groupId: string): boolean;
   /**
@@ -358,24 +323,9 @@ export interface PanelLayoutState {
     options?: { focus?: boolean },
   ): void;
   /**
-   * Makes `panelId` the tab its group shows for `chatTabId` once that chat is
-   * selected again, without selecting it now or moving it to the selected
-   * chat (which {@link selectTab} does). For a tab that chat owns while
-   * another chat is selected: an agent's page stays in the agent's chat.
-   * Returns whether it was remembered.
-   */
-  rememberTabForChat(
-    worktreeKey: string,
-    groupId: string,
-    panelId: string,
-    chatTabId: string,
-  ): boolean;
-  /**
    * Reorders a tab within its group. `toIndex` is the tab's final index in
-   * the group's FULL tab array (i.e. after removal from its current
-   * position), clamped to the valid range. It counts tabs hidden for another
-   * chat too; a tab strip, which shows only the selected chat's tabs,
-   * converts its drop index with {@link panelTabIndexForShownIndex}. Pure tab-metadata mutation like `addTab`:
+   * the group's tab array (i.e. after removal from its current position),
+   * clamped to the valid range. Pure tab-metadata mutation like `addTab`:
    * no topology change, so `revision` (and the controller) stay put while
    * the view-model updates. Also focuses the group (a drop is interaction).
    */
@@ -435,6 +385,13 @@ export interface PanelLayoutState {
     panelId: string,
     pinned: boolean,
   ): void;
+  /** Move an entire leaf. A null target docks at the outside of the grid. */
+  moveGroup(
+    worktreeKey: string,
+    sourceGroupId: string,
+    targetGroupId: string | null,
+    edge: PanelDropEdge,
+  ): boolean;
   /**
    * Moves a panel onto a target group: `center` docks it as a tab; edge
    * values split the target group and move the panel into the new group. A
@@ -539,8 +496,7 @@ export interface PanelLayoutState {
    * reopened automatically once it gains content. Omit it for every user
    * action: an unflagged collapse is never undone.
    *
-   * `animate: false` lays the grid out at once instead of sliding the panels
-   * (a chat switch restoring that chat's own layout).
+   * `animate: false` lays the grid out at once instead of sliding the panels.
    */
   collapseGroup(
     worktreeKey: string,
@@ -579,7 +535,10 @@ export interface PanelLayoutState {
   /** Resizes one group to the given size (drag-end commit path). */
   resizeGroup(worktreeKey: string, groupId: string, size: IViewSize): void;
   /** Serializes the layout into the protocol schema, or `null`. */
-  serializeLayout(worktreeKey: string): SerializablePanelLayoutFile | null;
+  serializeLayout(
+    worktreeKey: string,
+    options?: { readonly forPersistence?: boolean },
+  ): SerializablePanelLayoutFile | null;
   /**
    * Validates (`migratePanelLayout`) and wholesale-rebuilds the layout from
    * a persisted file. Returns `false` (no-op) for corrupt input, for files
@@ -669,6 +628,16 @@ export function setPanelLayoutFixedTopology(
   else fixedTopologyLayoutKeys.delete(worktreeKey);
   if (wasFixed === fixed) return;
 
+  syncPanelDrawerVisibility(worktreeKey, []);
+}
+
+/** Fold a drawer completely when the chat strip owns its reopen button.
+ * Keep other collapsed bars accessible, including custom groups and pop-outs. */
+export function syncPanelDrawerVisibility(
+  worktreeKey: string,
+  drawers: readonly (string | undefined)[],
+): void {
+  const fixed = hasFixedTopology(worktreeKey);
   const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
   if (!layout) return;
 
@@ -682,8 +651,10 @@ export function setPanelLayoutFixedTopology(
   for (const [groupId, group] of Object.entries(layout.groups)) {
     if (group.collapsed === undefined) continue;
     const view = layout.leafViews.get(groupId);
-    if (!view || layout.grid.isViewVisible(view) === !fixed) continue;
-    layout.grid.setViewVisible(view, !fixed);
+    const visible =
+      !fixed && (group.keepCollapsedBar === true || !drawers.includes(groupId));
+    if (!view || layout.grid.isViewVisible(view) === visible) continue;
+    layout.grid.setViewVisible(view, visible);
     visibilityChanged = true;
   }
   if (!fixed)
@@ -761,15 +732,17 @@ const FIXED_SIDE_PANEL_GROUP_ID = 'group-extras';
  * is kept in memory only: a narrow window is a passing state, not a choice,
  * and opening or closing the Side Panel by hand forgets it.
  */
-const narrowCollapsedSidePanels = new Map<
-  string,
-  {
-    /** The grid width at which every panel fits again. */
-    readonly fitsAt: number;
-    /** Whether it opens then: no when the selected chat had it closed. */
-    reopen: boolean;
-  }
->();
+const narrowCollapsedSidePanels = new Map<string, number>();
+export function isGroupFoldedForWidth(
+  worktreeKey: string,
+  groupId: string,
+): boolean {
+  return (
+    groupId === FIXED_SIDE_PANEL_GROUP_ID &&
+    narrowCollapsedSidePanels.has(worktreeKey)
+  );
+}
+
 /** True while the layout itself collapses or expands a Side Panel to fit. */
 let fittingSidePanelToWidth = false;
 /**
@@ -810,57 +783,23 @@ function fitSidePanelToWidth(worktreeKey: string, width: number): void {
       narrowCollapsedSidePanels.delete(worktreeKey);
       const minimum = layout.grid.minimumWidth;
       if (narrowed && width < minimum - 0.5) {
-        // Marked first: the store tells its subscribers (per-chat memory)
-        // inside the collapse, and they must already see why it closed.
-        narrowCollapsedSidePanels.set(worktreeKey, {
-          fitsAt: minimum,
-          reopen: true,
-        });
+        narrowCollapsedSidePanels.set(worktreeKey, minimum);
         if (!store.collapseGroup(worktreeKey, FIXED_SIDE_PANEL_GROUP_ID)) {
           narrowCollapsedSidePanels.delete(worktreeKey);
         }
       }
     } else if (
       fold !== undefined &&
-      width >= fold.fitsAt + SIDE_PANEL_REOPEN_HYSTERESIS_PX
+      width >= fold + SIDE_PANEL_REOPEN_HYSTERESIS_PX
     ) {
       narrowCollapsedSidePanels.delete(worktreeKey);
-      if (fold.reopen) {
-        store.expandGroup(worktreeKey, FIXED_SIDE_PANEL_GROUP_ID, {
-          focus: false,
-        });
-      }
+      store.expandGroup(worktreeKey, FIXED_SIDE_PANEL_GROUP_ID, {
+        focus: false,
+      });
     }
   } finally {
     fittingSidePanelToWidth = false;
   }
-}
-
-/**
- * Whether `worktreeKey`'s Side Panel is shut only because the window is too
- * narrow for it, so per-chat memory neither records nor replays it.
- */
-export function isSidePanelFoldedForWidth(worktreeKey: string): boolean {
-  // Something else (a page opened into it, a reveal) may have reopened it.
-  return (
-    narrowCollapsedSidePanels.has(worktreeKey) &&
-    usePanelLayoutStore.getState().layouts[worktreeKey]?.groups[
-      FIXED_SIDE_PANEL_GROUP_ID
-    ]?.collapsed !== undefined
-  );
-}
-
-/**
- * Whether a Side Panel folded for a narrow window opens again once the window
- * widens: the selected chat's own choice, so a chat that had it closed keeps
- * it closed. The fold itself stays until the window is wide enough.
- */
-export function setSidePanelReopenWhenWide(
-  worktreeKey: string,
-  reopen: boolean,
-): void {
-  const fold = narrowCollapsedSidePanels.get(worktreeKey);
-  if (fold) fold.reopen = reopen;
 }
 
 /**
@@ -1414,7 +1353,6 @@ function deriveViewModel(
   groups: Record<string, PanelGroupState>,
   activeGroupId: string | null,
   maximizedGroupId: string | null,
-  chatScope: PanelChatScope | null,
 ): PanelLayoutViewModel {
   // Affordances are meaningless (and geometry degenerate) while maximized —
   // only one leaf is visible/sized, so skip the snapshot entirely.
@@ -1427,28 +1365,19 @@ function deriveViewModel(
   const groupModels: PanelGroupModel[] = collectLeafOrder(grid).map(
     (groupId) => {
       const groupState = groups[groupId];
-      const tabs: PanelTabModel[] = [];
-      const hiddenTabs: PanelTabModel[] = [];
-      const isHidden =
-        groupState === undefined
-          ? (): boolean => false
-          : groupHiddenTabPredicate(groupState, chatScope);
-      for (const tab of groupState?.tabs ?? []) {
-        (isHidden(tab) ? hiddenTabs : tabs).push({
-          panelId: tab.panelId,
-          kind: tab.kind,
-          title: tab.title ?? tab.kind,
-          ...(tab.instance !== undefined ? { instance: tab.instance } : {}),
-          ...(tab.pinned === true ? { pinned: true } : {}),
-        });
-      }
+      const tabs: PanelTabModel[] = (groupState?.tabs ?? []).map((tab) => ({
+        panelId: tab.panelId,
+        kind: tab.kind,
+        title: tab.title ?? tab.kind,
+        ...(tab.instance !== undefined ? { instance: tab.instance } : {}),
+        ...(tab.pinned === true ? { pinned: true } : {}),
+      }));
       const collapsed = groupState?.collapsed;
       const collapseAffordance: PanelCollapseAffordance =
         collapseAffordances?.get(groupId) ?? { state: 'none' };
       return {
         groupId,
         tabs,
-        ...(hiddenTabs.length > 0 ? { hiddenTabs } : {}),
         // A collapsed group shows no "active" state — the remembered active
         // panel is kept in the raw store state (and restored on expand) but
         // the view model reports null so no tab reads as active/selected
@@ -1468,13 +1397,68 @@ function deriveViewModel(
 }
 
 function buildController(
-  grid: Grid<PanelLeafView>,
+  grid: SerializableGrid<PanelLeafView>,
   revision: number,
   leafViews: Map<string, PanelLeafView>,
 ): PanelGridController {
   return {
     grid,
     revision,
+    // Only on a change of drop target. Replay the grid operation against
+    // detached leaves so minimums, rounding and the space freed by a lone
+    // tab match the actual drop. No live portals or store state are changed.
+    projectEdgeDrop(targetId, edge, movingGroup) {
+      const tree = grid.serialize();
+      const leaves = new RestoredPanelLeafDeserializer(
+        new Set(leafViews.keys()),
+      );
+      const draft = {
+        grid: SerializableGrid.deserialize(tree, leaves),
+        leafViews: leaves.views,
+      };
+      try {
+        draft.grid.layout(tree.width, tree.height);
+        let moved: PanelLeafView;
+        if (movingGroup !== undefined) {
+          const source = leaves.views.get(movingGroup);
+          if (!source || !dockGroup(draft, source, targetId, edge)) return null;
+          moved = source;
+        } else {
+          moved = createLeafView('tab-preview');
+          leaves.views.set(moved.id, moved);
+          if (targetId === null) {
+            const size = edgeLeafSize(tree, edge);
+            if (!size) return null;
+            replaceGroupGrid(draft, withEdgeLeaf(tree, moved.id, edge, size));
+          } else {
+            const target = leaves.views.get(targetId);
+            if (!target) return null;
+            draft.grid.addView(
+              moved,
+              Sizing.Split,
+              target,
+              dropEdgeToDirection(edge),
+            );
+          }
+        }
+        draft.grid.layout(tree.width, tree.height);
+        const find = (
+          node: GridNode<PanelLeafView>,
+        ): GridNode<PanelLeafView>['box'] | null => {
+          if (!isGridBranchNode(node))
+            return node.view === moved ? node.box : null;
+          for (const child of node.children) {
+            const box = find(child);
+            if (box) return box;
+          }
+          return null;
+        };
+        return find(draft.grid.getViews());
+      } finally {
+        draft.grid.dispose();
+        leaves.disposeAll();
+      }
+    },
     getCollapsedBranches: (): ReturnType<
       NonNullable<PanelGridController['getCollapsedBranches']>
     > => {
@@ -1726,9 +1710,12 @@ function expandGroupInWork(
       minimumHeight: DEFAULT_PANEL_LEAF_MINIMUM_HEIGHT,
       maximumHeight: Number.POSITIVE_INFINITY,
     });
+  // The saved strip survives only until the first expansion. Later closes
+  // follow the current drawer toggles like any other group.
   work.groups[groupId] = {
-    tabs: group.tabs,
-    activePanelId: group.activePanelId,
+    ...group,
+    collapsed: undefined,
+    keepCollapsedBar: undefined,
   };
   syncCollapsedBranches(grid, work.groups, work.leafViews);
   grid.setViewVisible(view, true);
@@ -1767,10 +1754,6 @@ function expandGroupInWork(
       height: axis === 'vertical' ? collapsed.expandedSize : current.height,
     });
   }
-  work.groups[groupId] = {
-    tabs: group.tabs,
-    activePanelId: group.activePanelId,
-  };
   grid.restoreExpandedSizes();
   return true;
 }
@@ -1876,7 +1859,7 @@ function workDetachTab(
   groupId: string,
   panelId: string,
   keepEmptyGroup = false,
-  preferredChatTabId?: string,
+  moving = false,
 ): boolean {
   const group = work.groups[groupId];
   if (!group) {
@@ -1903,17 +1886,16 @@ function workDetachTab(
   let activePanelId = group.activePanelId;
   if (activePanelId === panelId) {
     const index = group.tabs.findIndex((tab) => tab.panelId === panelId);
-    // A move of the active content tab must not incidentally switch chats.
-    // Closing a tab still uses its neighboring tab, as before.
-    const selectedChat = remaining.find(
-      (tab) =>
-        preferredChatTabId !== undefined &&
-        tab.kind === 'chat' &&
-        tab.instance?.chatTabId === preferredChatTabId,
-    );
-    const neighbor =
-      selectedChat ?? group.tabs[index + 1] ?? group.tabs[index - 1];
-    activePanelId = neighbor ? neighbor.panelId : null;
+    const neighbor = group.tabs[index + 1] ?? group.tabs[index - 1];
+    const movedKind = group.tabs[index].kind;
+    const previousChat =
+      moving && movedKind !== 'chat'
+        ? remaining.find(
+            (tab) =>
+              tab.kind === 'chat' && tab.panelId === group.lastChatPanelId,
+          )
+        : undefined;
+    activePanelId = previousChat?.panelId ?? neighbor?.panelId ?? null;
   }
   work.groups[groupId] = { ...group, tabs: remaining, activePanelId };
   return false;
@@ -1958,84 +1940,9 @@ function workTakeTabs(
   return taken;
 }
 
-/**
- * A content tab another chat owns, moved to the selected chat. Ownership
- * decides, not visibility: a tab can show beside the chats yet still belong
- * to another chat, and would hide once it leaves their group. A shared
- * pin stays with its owner until the user unpins it.
- */
-function adoptTabIntoSelectedChat(
-  tab: PanelTabDescriptor,
-  scope: PanelChatScope | null,
-): PanelTabDescriptor {
-  return scope !== null &&
-    !isPinnedReference(tab) &&
-    isChatScopedPanelKind(tab.kind) &&
-    tab.chatScope !== undefined &&
-    tab.chatScope !== scope.activeChatTabId
-    ? { ...tab, chatScope: scope.activeChatTabId }
-    : tab;
-}
-
-/**
- * Selecting a tab that belongs to another chat (a reveal of an already open
- * file or browser) moves it to the selected chat, so the selection shows.
- */
-function adoptIntoSelectedChat(
-  layout: WorktreePanelLayout,
-  group: PanelGroupState,
-  panelId: string,
-): PanelGroupState {
-  const tab = group.tabs.find((candidate) => candidate.panelId === panelId);
-  if (tab === undefined) return group;
-  const adopted = adoptTabIntoSelectedChat(tab, layout.chatScope);
-  if (adopted === tab) return group;
-  return {
-    ...group,
-    tabs: group.tabs.map((candidate) =>
-      candidate === tab ? adopted : candidate,
-    ),
-  };
-}
-
-/**
- * The chat a split's seeded content tab belongs to: the seed's own, else the
- * source group's tab for the same entity (a plan's diagram follows its
- * plan), else the source group's active content tab, else the selected chat.
- */
-function splitSeedChatScope(
-  layout: WorktreePanelLayout,
-  layoutKey: string,
-  sourceGroup: PanelGroupState,
-  seed: SplitGroupSeed,
-): string | undefined {
-  if (!isChatScopedPanelKind(seed.kind)) return undefined;
-  if (seed.chatScope !== undefined) return seed.chatScope;
-  const seedInstance = Object.entries(seed.instance ?? {});
-  const scoped = (tab: PanelTabDescriptor | undefined): string | undefined =>
-    tab !== undefined && isChatScopedPanelKind(tab.kind)
-      ? tab.chatScope
-      : undefined;
-  const sameEntity = sourceGroup.tabs.find((tab) =>
-    seedInstance.some(([key, value]) => tab.instance?.[key] === value),
-  );
-  const active = sourceGroup.tabs.find(
-    (tab) => tab.panelId === sourceGroup.activePanelId,
-  );
-  return (
-    scoped(sameEntity) ??
-    scoped(active) ??
-    (isAuxPanelLayoutKey(layoutKey)
-      ? undefined
-      : layout.chatScope?.activeChatTabId)
-  );
-}
-
 function buildLayoutRecord(
   work: LayoutWork,
-  previousController: PanelGridController | undefined,
-  chatScope: PanelChatScope | null,
-  chatScopeMemory: PanelChatScopeMemory,
+  previousController?: PanelGridController,
 ): WorktreePanelLayout {
   // The engine can exit maximize as a side effect of add/remove/resize;
   // always reconcile the tracked id against the grid's own state.
@@ -2062,11 +1969,8 @@ function buildLayoutRecord(
       work.groups,
       work.activeGroupId,
       maximizedGroupId,
-      chatScope,
     ),
     controller,
-    chatScope,
-    chatScopeMemory,
   };
 }
 
@@ -2086,6 +1990,7 @@ function disposeLayoutRecord(layout: WorktreePanelLayout): void {
 function engineNodeToProtocolNode(
   node: ISerializedNode,
   groups: Record<string, PanelGroupState>,
+  saveExpandedSide: 'hidden' | 'visible' | undefined,
 ): ISerializedPanelNode | null {
   if (node.type === 'leaf') {
     if (!isPanelLeafViewJson(node.data)) {
@@ -2095,6 +2000,12 @@ function engineNodeToProtocolNode(
     if (!group) {
       return null;
     }
+    // A window-width fold is transient. Save the user's expanded choice
+    // without changing what the live grid (including Live Share) shows.
+    const expanded =
+      saveExpandedSide && node.data.id === FIXED_SIDE_PANEL_GROUP_ID
+        ? group.collapsed
+        : undefined;
     return {
       type: 'leaf',
       groupId: node.data.id,
@@ -2111,19 +2022,22 @@ function engineNodeToProtocolNode(
         ...(tab.instance !== undefined ? { instance: tab.instance } : {}),
         // Pinned state persists only when true (additive optional field).
         ...(tab.pinned === true ? { pinned: true } : {}),
-        ...(tab.chatScope !== undefined ? { chatScope: tab.chatScope } : {}),
       })),
       activePanelId: group.activePanelId,
-      ...(group.collapsed !== undefined ? { collapsed: group.collapsed } : {}),
-      size: node.size,
-      ...(node.visible !== undefined ? { visible: node.visible } : {}),
+      ...(group.collapsed !== undefined && !expanded
+        ? { collapsed: group.collapsed }
+        : {}),
+      size: expanded?.expandedSize ?? node.size,
+      ...(node.visible !== undefined
+        ? { visible: expanded ? saveExpandedSide === 'visible' : node.visible }
+        : {}),
       ...(node.maximized !== undefined ? { maximized: node.maximized } : {}),
     };
   }
 
   const children: ISerializedPanelNode[] = [];
   for (const child of node.data) {
-    const converted = engineNodeToProtocolNode(child, groups);
+    const converted = engineNodeToProtocolNode(child, groups, saveExpandedSide);
     if (!converted) {
       return null;
     }
@@ -2298,11 +2212,6 @@ interface RootEdgeMovePlan {
    * guards stay valid and a no-op leaves the maximized state untouched.
    */
   readonly probe: ISerializedGrid;
-  readonly requiredOrientation: Orientation;
-  readonly insertAtStart: boolean;
-  /** Whether the root branch already stacks along the edge's axis. */
-  readonly matched: boolean;
-  readonly axisTotal: number;
   readonly newSize: number;
 }
 
@@ -2380,8 +2289,21 @@ function planRootEdgeMove(
   }
 
   const probe = layout.grid.serialize();
+  const newSize = edgeLeafSize(
+    probe,
+    edge,
+    sourceGroup.tabs.length === 1 ? sourceGroupId : undefined,
+  );
+  return newSize ? { sourceGroupId, movedTab, probe, newSize } : null;
+}
+
+function edgeLeafSize(
+  probe: ISerializedGrid,
+  edge: PanelRootDropEdge,
+  sourceGroupId?: string,
+): number {
   if (probe.root.type !== 'branch') {
-    return null; // Engine invariant: a serialized root is a branch.
+    return 0; // Engine invariant: a serialized root is a branch.
   }
   const requiredOrientation = rootEdgeOrientation(edge);
   const insertAtStart = edge === 'top' || edge === 'left';
@@ -2389,7 +2311,7 @@ function planRootEdgeMove(
 
   // No-op: the panel already IS the sole content of a root-level group
   // at that edge.
-  if (matched && sourceGroup.tabs.length === 1) {
+  if (matched && sourceGroupId !== undefined) {
     const rootIndex = probe.root.data.findIndex(
       (child) =>
         child.type === 'leaf' &&
@@ -2402,7 +2324,7 @@ function planRootEdgeMove(
         ? rootIndex === 0
         : rootIndex === probe.root.data.length - 1)
     ) {
-      return null;
+      return 0;
     }
   }
 
@@ -2415,23 +2337,183 @@ function planRootEdgeMove(
   // The new group and the rest of the grid each need at least one leaf
   // minimum along the insertion axis.
   if (axisTotal < minimumSize * 2) {
-    return null;
+    return 0;
   }
-  const newSize = Math.min(
+  return Math.min(
     Math.max(Math.round(axisTotal * ROOT_EDGE_GROUP_FRACTION), minimumSize),
     axisTotal - minimumSize,
   );
+}
 
-  return {
-    sourceGroupId,
-    movedTab,
-    probe,
-    requiredOrientation,
-    insertAtStart,
-    matched,
-    axisTotal,
-    newSize,
+// Keep each slot's axis and size. Swapping the live grid nodes themselves
+// carries a row's vertical sizing into a column (and vice versa).
+function swapLeafIds(
+  node: ISerializedNode,
+  first: string,
+  second: string,
+): ISerializedNode {
+  if (node.type === 'branch') {
+    return {
+      ...node,
+      data: node.data.map((child) => swapLeafIds(child, first, second)),
+    };
+  }
+  if (!isPanelLeafViewJson(node.data)) return node;
+  const { id } = node.data;
+  if (id !== first && id !== second) return node;
+  return { ...node, data: { id: id === first ? second : first } };
+}
+
+type GroupGrid = Pick<LayoutWork, 'grid' | 'leafViews'>;
+
+// Both the detached preview and the live drop use the same insertion rules.
+function dockGroup(
+  work: GroupGrid,
+  source: PanelLeafView,
+  targetId: string | null,
+  edge: PanelRootDropEdge,
+): boolean {
+  const { grid, leafViews } = work;
+  if (targetId === null) {
+    const size = edgeLeafSize(grid.serialize(), edge, source.id);
+    if (!size) return false;
+    grid.removeView(source, Sizing.Auto);
+    replaceGroupGrid(
+      work,
+      withEdgeLeaf(grid.serialize(), source.id, edge, size),
+    );
+    return true;
+  }
+  const target = leafViews.get(targetId);
+  if (!target || target === source) return false;
+  const direction = dropEdgeToDirection(edge);
+  const from = grid.getViewLocation(source);
+  const to = getRelativeLocation(
+    grid.orientation,
+    grid.getViewLocation(target),
+    direction,
+  );
+  // Insertion indices are measured before removing the source. Both gaps
+  // immediately beside it would put it back in its original position.
+  if (
+    from.length === to.length &&
+    from.every(
+      (index, i) =>
+        index === to[i] || (i === from.length - 1 && index + 1 === to[i]),
+    )
+  )
+    return false;
+  grid.moveView(source, Sizing.Split, target, direction);
+  return true;
+}
+
+function replaceGroupGrid(work: GroupGrid, tree: ISerializedGrid): void {
+  const previous = work.grid;
+  work.grid = SerializableGrid.deserialize(
+    tree,
+    new LivePanelLeafDeserializer(work.leafViews),
+  );
+  work.grid.layout(tree.width, tree.height);
+  previous.dispose();
+}
+
+/** The existing grid already accounts for nested splits and collapsed groups.
+ * Check live dimensions on both menu open and activation (including async creates).
+ */
+export function canOpenFirstChatPanel(worktreeKey: string): boolean {
+  const { layouts } = usePanelLayoutStore.getState();
+  const layout = layouts[worktreeKey];
+  return (
+    !!layout &&
+    !hasFixedTopology(worktreeKey) &&
+    !isAuxPanelLayoutKey(worktreeKey) &&
+    layout.maximizedGroupId === null &&
+    layout.grid.width >=
+      layout.grid.minimumWidth + DEFAULT_PANEL_LEAF_MINIMUM_WIDTH &&
+    !collectFamilyLayoutKeys(layouts, worktreeKey).some((key) =>
+      Object.values(layouts[key].groups).some((group) =>
+        group.tabs.some((tab) => tab.kind === 'chat'),
+      ),
+    ) &&
+    Object.values(layout.groups).some((group) => group.tabs.length > 0)
+  );
+}
+
+function withEdgeLeaf(
+  engine: ISerializedGrid,
+  newGroupId: string,
+  edge: PanelRootDropEdge,
+  newSize: number,
+): ISerializedGrid {
+  if (engine.root.type !== 'branch')
+    throw new Error('Expected a grid root branch');
+  const requiredOrientation = rootEdgeOrientation(edge);
+  const matched = engine.orientation === requiredOrientation;
+  const insertAtStart = edge === 'top' || edge === 'left';
+  const axisTotal =
+    requiredOrientation === Orientation.VERTICAL ? engine.height : engine.width;
+  const newLeaf: ISerializedNode = {
+    type: 'leaf',
+    data: { id: newGroupId },
+    size: newSize,
   };
+
+  let serialized: ISerializedGrid;
+  if (matched) {
+    // Same axis: splice the new leaf into the root branch at the edge
+    // index, scaling the existing children into the remaining extent so
+    // the new group lands at exactly `newSize`.
+    const scale = (axisTotal - newSize) / axisTotal;
+    const scaled: ISerializedNode[] = engine.root.data.map((child) => ({
+      ...child,
+      size: Math.max(1, Math.round(child.size * scale)),
+    }));
+    serialized = {
+      root: {
+        ...engine.root,
+        expandedSizes: undefined,
+        data: insertAtStart ? [newLeaf, ...scaled] : [...scaled, newLeaf],
+      },
+      orientation: engine.orientation,
+      width: engine.width,
+      height: engine.height,
+    };
+  } else {
+    // Orthogonal axis: wrap — the old root becomes a branch child of a
+    // new, flipped root whose only other child is the new leaf. A
+    // single-child old root (always a lone leaf: the engine promotes a
+    // single-BRANCH-child root's child to be the root) is inlined
+    // directly to avoid creating a non-root single-child branch.
+    const remainder = axisTotal - newSize;
+    const wrapped: ISerializedNode =
+      engine.root.data.length === 1
+        ? { ...engine.root.data[0], size: remainder }
+        : {
+            type: 'branch',
+            data: engine.root.data,
+            size: remainder,
+            ...(engine.root.expandedSizes !== undefined
+              ? { expandedSizes: engine.root.expandedSizes }
+              : {}),
+          };
+    serialized = {
+      root: {
+        type: 'branch',
+        data: insertAtStart ? [newLeaf, wrapped] : [wrapped, newLeaf],
+        // A root branch's `size` is its extent ORTHOGONAL to its own
+        // stacking axis (engine serialization convention).
+        size:
+          requiredOrientation === Orientation.VERTICAL
+            ? engine.width
+            : engine.height,
+      },
+      orientation: requiredOrientation,
+      width: engine.width,
+      height: engine.height,
+    };
+  }
+
+  return serialized;
 }
 
 // ---------------------------------------------------------------------------
@@ -2478,65 +2560,24 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
     gridSashChangeSubscriptions.delete(layoutKey);
   };
 
-  /**
-   * Resolves the selected chat for a main layout and settles each group's
-   * active tab for it (see `panel-chat-scope.ts`). Auxiliary layouts are
-   * windows of their own and show every tab.
-   */
-  const settleChatScope = (
-    worktreeKey: string,
-    work: LayoutWork,
-    previous: WorktreePanelLayout | undefined,
-    pendingAuxGroups?: Readonly<Record<string, PanelGroupState>>,
-  ): { scope: PanelChatScope | null; memory: PanelChatScopeMemory } => {
-    if (isAuxPanelLayoutKey(worktreeKey)) return { scope: null, memory: {} };
-    // Only chats selectable in this window may hide its content. Keep each
-    // tab's owner: tabs of a popped-out chat show here while it is away and
-    // become scoped again when that chat returns.
-    const present = collectChatTabIds([work.groups]);
-    // A chat in another window cannot hide content here, but still owns its
-    // remembered selection for when it returns.
-    const layouts = get().layouts;
-    const liveChats = collectChatTabIds([
-      work.groups,
-      ...(pendingAuxGroups === undefined ? [] : [pendingAuxGroups]),
-      ...collectFamilyLayoutKeys(layouts, worktreeKey)
-        .filter((key) => key !== worktreeKey)
-        .map((key) => layouts[key].groups),
-    ]);
-    const previousActive = previous?.chatScope?.activeChatTabId ?? null;
-    const scope = resolveChatScope(
-      work.groups,
-      work.mruGroupIds,
-      present,
-      previousActive,
-    );
-    const settled = applyChatScopeToGroups(
-      work.groups,
-      scope,
-      previousActive,
-      previous?.chatScopeMemory ?? {},
-      liveChats,
-    );
-    work.groups = { ...settled.groups };
-    return { scope, memory: settled.memory };
-  };
-
-  const commitWork = (
-    worktreeKey: string,
-    work: LayoutWork,
-    pendingAuxGroups?: Readonly<Record<string, PanelGroupState>>,
-  ): void => {
+  const commitWork = (worktreeKey: string, work: LayoutWork): void => {
     const previous = get().layouts[worktreeKey];
-    const { scope, memory } = settleChatScope(
-      worktreeKey,
-      work,
-      previous,
-      pendingAuxGroups,
-    );
     if (!hasFixedTopology(worktreeKey) && !work.grid.hasMaximizedView())
       syncCollapsedBranches(work.grid, work.groups, work.leafViews);
-    const record = buildLayoutRecord(work, previous?.controller, scope, memory);
+    for (const [id, group] of Object.entries(work.groups)) {
+      const prior = previous?.groups[id];
+      if (
+        !prior ||
+        prior === group ||
+        prior.activePanelId === group.activePanelId
+      )
+        continue;
+      const chat = group.tabs.find(
+        (tab) => tab.kind === 'chat' && tab.panelId === prior.activePanelId,
+      );
+      if (chat) work.groups[id] = { ...group, lastChatPanelId: chat.panelId };
+    }
+    const record = buildLayoutRecord(work, previous?.controller);
     ensureGridSashChangeSubscription(worktreeKey, work.grid);
     set((state) => ({
       layouts: { ...state.layouts, [worktreeKey]: record },
@@ -2666,10 +2707,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       // NOT enforce family instance-key uniqueness — deterministic builders
       // (default layout) own their seeds; interactive creation goes through
       // `addTab`, which does enforce it.
-      const seedChatScope =
-        seed === undefined
-          ? undefined
-          : splitSeedChatScope(layout, worktreeKey, sourceGroup, seed);
       const tabs: PanelTabDescriptor[] = seed
         ? [
             {
@@ -2678,9 +2715,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
               ...(seed.title !== undefined ? { title: seed.title } : {}),
               ...(seed.instance !== undefined
                 ? { instance: seed.instance }
-                : {}),
-              ...(seedChatScope !== undefined
-                ? { chatScope: seedChatScope }
                 : {}),
             },
           ]
@@ -2728,16 +2762,11 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return null; // Seeded panel ids must be unique within the family.
       }
 
-      const chatScope =
-        !isChatScopedPanelKind(kind) || opts?.chatScope === null
-          ? undefined
-          : (opts?.chatScope ?? layout.chatScope?.activeChatTabId);
       const newTab: PanelTabDescriptor = {
         panelId,
         kind,
         ...(opts?.title !== undefined ? { title: opts.title } : {}),
         ...(opts?.instance !== undefined ? { instance: opts.instance } : {}),
-        ...(chatScope !== undefined ? { chatScope } : {}),
       };
       // Per-entity uniqueness: a tab bound to the same entity (or a second
       // singleton of the same kind) must not open twice anywhere in the
@@ -2750,6 +2779,30 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       const work = startWork(layout);
       const activate = opts?.activate !== false;
+      if (
+        kind === 'chat' &&
+        activate &&
+        opts?.openFirstChatPanel &&
+        canOpenFirstChatPanel(worktreeKey)
+      ) {
+        // Add the bound tab and the full-height column in one commit. A temporary
+        // tab in the source group would replace the user's selected editor.
+        const id = generateId('group');
+        const tree = withEdgeLeaf(
+          work.grid.serialize(),
+          id,
+          'left',
+          DEFAULT_PANEL_LEAF_MINIMUM_WIDTH,
+        );
+        work.leafViews.set(id, createLeafView(id));
+        work.groups[id] = { tabs: [newTab], activePanelId: panelId };
+        replaceGroupGrid(work, tree);
+        work.revision += 1;
+        expandStaleCollapsesInWork(work);
+        workFocusGroup(work, id);
+        commitWork(worktreeKey, work);
+        return panelId;
+      }
       if (activate && group.collapsed !== undefined) {
         expandGroupInWork(work.grid, work, groupId);
       }
@@ -2801,42 +2854,20 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
     closeGroup: (worktreeKey, groupId): boolean => {
       if (hasFixedTopology(worktreeKey)) return false;
-      const { layouts } = get();
-      const layout = layouts[worktreeKey];
-      const group = layout?.groups[groupId];
-      if (!layout || !group) return false;
-
-      // A shared pin is visible here but still belongs to its original
-      // chat, even if that chat is currently in a popped-out window.
-      const scope = layout.chatScope;
-      const isHidden = groupHiddenTabPredicate(group, scope);
-      const pinOwners =
-        scope !== null &&
-        group.tabs.some(isPinnedReference) &&
-        !group.tabs.some((tab) => tab.kind === 'chat')
-          ? collectChatTabIds(
-              collectFamilyLayoutKeys(layouts, worktreeKey).map(
-                (key) => layouts[key].groups,
-              ),
-            )
-          : undefined;
-      const keepForOtherChat = (tab: PanelTabDescriptor): boolean =>
-        isHidden(tab) ||
-        (isPinnedReference(tab) &&
-          tab.chatScope !== undefined &&
-          tab.chatScope !== scope?.activeChatTabId &&
-          pinOwners?.has(tab.chatScope) === true);
-      const protectedTabs = group.tabs.filter((tab) =>
-        isCloseProtectedTab(worktreeKey, tab),
-      );
-      if (protectedTabs.length > 0) {
-        // A busy chat keeps its group. Other chats' content stays too;
-        // close only the unprotected, shown tabs.
+      const layout = get().layouts[worktreeKey];
+      if (!layout) {
+        return false;
+      }
+      const group = layout.groups[groupId];
+      const protectedTabs =
+        group?.tabs.filter((tab) => isCloseProtectedTab(worktreeKey, tab)) ??
+        [];
+      if (group && protectedTabs.length > 0) {
+        // A protected tab (a busy chat) keeps its group: close the rest and
+        // report that the group itself stayed.
         const protectedIds = new Set(protectedTabs.map((tab) => tab.panelId));
         const closeIds = group.tabs
-          .filter(
-            (tab) => !protectedIds.has(tab.panelId) && !keepForOtherChat(tab),
-          )
+          .filter((tab) => !protectedIds.has(tab.panelId))
           .map((tab) => tab.panelId);
         if (closeIds.length > 0) {
           const work = startWork(layout);
@@ -2853,83 +2884,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return false;
       }
       const work = startWork(layout);
-      const retainedTabs = group.tabs.filter(keepForOtherChat);
-      const remainingGroupIds = collectLeafOrder(work.grid).filter(
-        (id) => id !== groupId,
-      );
-      const contentGroupId = remainingGroupIds.find(
-        (id) => !work.groups[id].tabs.some((tab) => tab.kind === 'chat'),
-      );
-      if (
-        retainedTabs.length > 0 &&
-        remainingGroupIds.length > 0 &&
-        contentGroupId === undefined
-      ) {
-        // Only chat groups remain, where another chat's tabs would show as
-        // peers of every chat. Close this chat's tabs and keep the others
-        // here, folded; the group opens again for the chat they belong to.
-        if (layout.maximizedGroupId !== null) {
-          // A maximized grid refuses to fold, and its geometry can't tell
-          // whether the group could: leave it first. A group that then can't
-          // fold is removed, which leaves maximize too, as before.
-          get().maximizeGroup(worktreeKey, layout.maximizedGroupId, false);
-          if (get().layouts[worktreeKey]?.maximizedGroupId === null) {
-            return get().closeGroup(worktreeKey, groupId);
-          }
-        }
-        // `layout` and `group` are current from here: a successful exit
-        // returned above with a fresh close, and a refused one changed
-        // nothing, so `foldable` below is false and the group is removed.
-        const snapshot = buildLayoutCollapseSnapshot(
-          layout.grid,
-          layout.groups,
-        );
-        const foldable =
-          layout.maximizedGroupId === null &&
-          (group.collapsed !== undefined ||
-            (snapshot !== null &&
-              getCollapseAffordance(snapshot, groupId).state === 'enabled'));
-        if (foldable) {
-          // The chat-scoped side view hook folds the group as the tabs close,
-          // without taking the fold for the chat's own choice; fold it here
-          // when no hook did.
-          let detached = false;
-          for (const tab of group.tabs) {
-            if (keepForOtherChat(tab)) continue;
-            workDetachTab(
-              work,
-              groupId,
-              tab.panelId,
-              keepsEmptyGroups(worktreeKey),
-            );
-            detached = true;
-          }
-          if (detached) commitWork(worktreeKey, work);
-          if (
-            get().layouts[worktreeKey]?.groups[groupId]?.collapsed === undefined
-          ) {
-            // Foldable a moment ago, so a refusal here is unexpected. The
-            // tabs are already closed, so the close still succeeded: the
-            // hook's retry, or its fold on the next chat switch, folds it.
-            get().collapseGroup(worktreeKey, groupId);
-          }
-          return true;
-        }
-        // A group that can't fold (one that touches no window edge along its
-        // split, between chat groups) is removed below, as before, so Close
-        // group always closes; other chats' tabs then join a chat group.
-      }
-      const receivingGroupId = contentGroupId ?? remainingGroupIds[0];
-      if (retainedTabs.length > 0 && receivingGroupId !== undefined) {
-        // Closing a group closes this chat's tabs, not another chat's work.
-        // Prefer a content group so the retained tabs stay scoped; keep their
-        // ownership and the receiving group's selection unchanged.
-        const receiving = work.groups[receivingGroupId];
-        work.groups[receivingGroupId] = {
-          ...receiving,
-          tabs: partitionTabsByPinned([...receiving.tabs, ...retainedTabs]),
-        };
-      }
       if (!workRemoveGroup(work, groupId)) {
         return false;
       }
@@ -2949,52 +2903,11 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
 
       const work = startWork(layout);
-      work.groups[groupId] = {
-        ...adoptIntoSelectedChat(layout, group, panelId),
-        activePanelId: panelId,
-      };
+      work.groups[groupId] = { ...group, activePanelId: panelId };
       if (options?.focus !== false) {
         workFocusGroup(work, groupId);
       }
       commitWork(worktreeKey, work);
-    },
-
-    rememberTabForChat: (worktreeKey, groupId, panelId, chatTabId): boolean => {
-      const layout = get().layouts[worktreeKey];
-      const tab = layout?.groups[groupId]?.tabs.find(
-        (candidate) => candidate.panelId === panelId,
-      );
-      if (
-        layout === undefined ||
-        tab === undefined ||
-        tab.chatScope !== chatTabId ||
-        layout.chatScope === null ||
-        layout.chatScope.activeChatTabId === chatTabId
-      ) {
-        return false;
-      }
-      const groupMemory = layout.chatScopeMemory[groupId] ?? {};
-      if (groupMemory[chatTabId] === panelId) return true;
-      set((state) => {
-        const current = state.layouts[worktreeKey];
-        if (current === undefined) return {};
-        return {
-          layouts: {
-            ...state.layouts,
-            [worktreeKey]: {
-              ...current,
-              chatScopeMemory: {
-                ...current.chatScopeMemory,
-                [groupId]: {
-                  ...(current.chatScopeMemory[groupId] ?? {}),
-                  [chatTabId]: panelId,
-                },
-              },
-            },
-          },
-        };
-      });
-      return true;
     },
 
     reorderTab: (worktreeKey, groupId, panelId, toIndex): void => {
@@ -3069,14 +2982,9 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       const previous = group.tabs[tabIndex];
       const tabs = [...group.tabs];
-      // A replacement opens for the same chat as the tab it replaces.
-      const chatScope = isChatScopedPanelKind(replacement.kind)
-        ? (replacement.chatScope ?? previous.chatScope)
-        : undefined;
       tabs[tabIndex] = {
         ...replacement,
         ...(previous.pinned === true ? { pinned: true } : {}),
-        ...(chatScope !== undefined ? { chatScope } : {}),
       };
       const work = startWork(layout);
       work.groups[groupId] = {
@@ -3212,9 +3120,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
             ...(current.instance !== undefined
               ? { instance: current.instance }
               : {}),
-            ...(current.chatScope !== undefined
-              ? { chatScope: current.chatScope }
-              : {}),
           };
       const remaining = group.tabs.filter((tab) => tab.panelId !== panelId);
       // Boundary between the pinned prefix and unpinned suffix. Pinning lands
@@ -3222,19 +3127,45 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       // unpinned partition. Both resolve to this same index.
       const insertIndex = remaining.filter((tab) => tab.pinned === true).length;
       const tabs = [...remaining];
-      // Unpinning a reference from another chat should leave it open here.
-      // Peer tabs in a chat group stay visible without changing ownership.
-      const tab =
-        !pinned &&
-        isPinnedReference(current) &&
-        !group.tabs.some((candidate) => candidate.kind === 'chat')
-          ? adoptTabIntoSelectedChat(updatedTab, layout.chatScope)
-          : updatedTab;
-      tabs.splice(insertIndex, 0, tab);
+      tabs.splice(insertIndex, 0, updatedTab);
 
       const work = startWork(layout);
       work.groups[groupId] = { ...group, tabs };
       commitWork(worktreeKey, work);
+    },
+
+    moveGroup: (worktreeKey, sourceGroupId, targetGroupId, edge): boolean => {
+      const layout = get().layouts[worktreeKey];
+      if (
+        !layout ||
+        hasFixedTopology(worktreeKey) ||
+        layout.maximizedGroupId ||
+        sourceGroupId === targetGroupId ||
+        layout.groups[sourceGroupId]?.collapsed
+      )
+        return false;
+      const source = layout.leafViews.get(sourceGroupId);
+      if (!source || layout.leafViews.size < 2) return false;
+
+      // Move the existing view, keeping every tab, its selection and its live
+      // portal together. The layout is published only once, on release.
+      const work = startWork(layout);
+      if (targetGroupId !== null && work.groups[targetGroupId]?.collapsed)
+        return false;
+      if (edge === 'center') {
+        if (targetGroupId === null || !work.leafViews.has(targetGroupId))
+          return false;
+        const tree = work.grid.serialize();
+        replaceGroupGrid(work, {
+          ...tree,
+          root: swapLeafIds(tree.root, sourceGroupId, targetGroupId),
+        });
+      } else if (!dockGroup(work, source, targetGroupId, edge)) return false;
+      work.revision += 1;
+      expandStaleCollapsesInWork(work);
+      workFocusGroup(work, sourceGroupId);
+      commitWork(worktreeKey, work);
+      return true;
     },
 
     movePanel: (
@@ -3254,12 +3185,8 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (plan === null) {
         return false;
       }
-      const { sourceGroupId, targetGroup, targetView } = plan;
+      const { sourceGroupId, movedTab, targetGroup, targetView } = plan;
       const activate = options?.activate !== false;
-      // A drop the user sees lands in the selected chat, so it stays shown.
-      const movedTab = activate
-        ? adoptTabIntoSelectedChat(plan.movedTab, layout.chatScope)
-        : plan.movedTab;
       if (
         !activate &&
         (edge !== 'center' ||
@@ -3278,11 +3205,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         if (sourceGroupId === targetGroupId) {
           // Dropping onto its own group just activates the tab.
           work.groups[targetGroupId] = {
-            ...adoptIntoSelectedChat(
-              layout,
-              work.groups[targetGroupId],
-              panelId,
-            ),
+            ...work.groups[targetGroupId],
             activePanelId: panelId,
           };
           workFocusGroup(work, targetGroupId);
@@ -3305,16 +3228,20 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           );
           tabs.splice(clampedIndex, 0, movedTab);
 
-          work.groups[targetGroupId] = activate
-            ? { tabs, activePanelId: movedTab.panelId }
-            : { ...targetGroup, tabs };
+          work.groups[targetGroupId] = {
+            ...work.groups[targetGroupId],
+            tabs,
+            activePanelId: activate
+              ? movedTab.panelId
+              : (targetGroup.activePanelId ?? movedTab.panelId),
+          };
           if (
             workDetachTab(
               work,
               sourceGroupId,
               panelId,
               keepsEmptyGroups(worktreeKey),
-              layout.chatScope?.activeChatTabId,
+              true,
             )
           ) {
             expandStaleCollapsesInWork(work);
@@ -3347,7 +3274,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           sourceGroupId,
           panelId,
           keepsEmptyGroups(worktreeKey),
-          layout.chatScope?.activeChatTabId,
+          true,
         )
       ) {
         expandStaleCollapsesInWork(work);
@@ -3367,20 +3294,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (!plan) {
         return false;
       }
-      const {
-        sourceGroupId,
-        probe,
-        requiredOrientation,
-        insertAtStart,
-        matched,
-        axisTotal,
-        newSize,
-      } = plan;
-      // The new edge group shows the moved tab, so it joins the selected chat.
-      const movedTab = adoptTabIntoSelectedChat(
-        plan.movedTab,
-        layout.chatScope,
-      );
+      const { sourceGroupId, movedTab, probe, newSize } = plan;
 
       // Mirror movePanel/addView semantics: topology mutations exit any
       // maximized state — and the rebuild must serialize WITHOUT hidden/
@@ -3395,66 +3309,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
 
       const newGroupId = generateId('group');
-      const newLeaf: ISerializedNode = {
-        type: 'leaf',
-        data: { id: newGroupId },
-        size: newSize,
-      };
-
-      let serialized: ISerializedGrid;
-      if (matched) {
-        // Same axis: splice the new leaf into the root branch at the edge
-        // index, scaling the existing children into the remaining extent so
-        // the new group lands at exactly `newSize`.
-        const scale = (axisTotal - newSize) / axisTotal;
-        const scaled: ISerializedNode[] = engine.root.data.map((child) => ({
-          ...child,
-          size: Math.max(1, Math.round(child.size * scale)),
-        }));
-        serialized = {
-          root: {
-            ...engine.root,
-            expandedSizes: undefined,
-            data: insertAtStart ? [newLeaf, ...scaled] : [...scaled, newLeaf],
-          },
-          orientation: engine.orientation,
-          width: engine.width,
-          height: engine.height,
-        };
-      } else {
-        // Orthogonal axis: wrap — the old root becomes a branch child of a
-        // new, flipped root whose only other child is the new leaf. A
-        // single-child old root (always a lone leaf: the engine promotes a
-        // single-BRANCH-child root's child to be the root) is inlined
-        // directly to avoid creating a non-root single-child branch.
-        const remainder = axisTotal - newSize;
-        const wrapped: ISerializedNode =
-          engine.root.data.length === 1
-            ? { ...engine.root.data[0], size: remainder }
-            : {
-                type: 'branch',
-                data: engine.root.data,
-                size: remainder,
-                ...(engine.root.expandedSizes !== undefined
-                  ? { expandedSizes: engine.root.expandedSizes }
-                  : {}),
-              };
-        serialized = {
-          root: {
-            type: 'branch',
-            data: insertAtStart ? [newLeaf, wrapped] : [wrapped, newLeaf],
-            // A root branch's `size` is its extent ORTHOGONAL to its own
-            // stacking axis (engine serialization convention).
-            size:
-              requiredOrientation === Orientation.VERTICAL
-                ? engine.width
-                : engine.height,
-          },
-          orientation: requiredOrientation,
-          width: engine.width,
-          height: engine.height,
-        };
-      }
+      const serialized = withEdgeLeaf(engine, newGroupId, edge, newSize);
 
       const newView = createLeafView(newGroupId);
       const liveViews = new Map(layout.leafViews);
@@ -3492,7 +3347,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         sourceGroupId,
         panelId,
         keepsEmptyGroups(worktreeKey),
-        layout.chatScope?.activeChatTabId,
+        true,
       );
       // The grid was rebuilt (a root-edge insertion can shift adjacency for
       // OTHER already-collapsed leaves, not just the source group), so the
@@ -3770,7 +3625,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
             const group = work.groups[groupId];
             if (group.tabs.some((tab) => tab.panelId === activatePanelId)) {
               work.groups[groupId] = {
-                ...adoptIntoSelectedChat(layout, group, activatePanelId),
+                ...group,
                 activePanelId: activatePanelId,
               };
             }
@@ -3896,14 +3751,26 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
     },
 
-    serializeLayout: (worktreeKey): SerializablePanelLayoutFile | null => {
+    serializeLayout: (
+      worktreeKey,
+      options,
+    ): SerializablePanelLayoutFile | null => {
       const layout = get().layouts[worktreeKey];
       if (!layout || layout.activeGroupId === null) {
         return null;
       }
 
       const engine = layout.grid.serialize();
-      const root = engineNodeToProtocolNode(engine.root, layout.groups);
+      const root = engineNodeToProtocolNode(
+        engine.root,
+        layout.groups,
+        options?.forPersistence === true &&
+          narrowCollapsedSidePanels.has(worktreeKey)
+          ? layout.maximizedGroupId === null
+            ? 'visible'
+            : 'hidden'
+          : undefined,
+      );
       if (!root) {
         return null;
       }
@@ -4023,11 +3890,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
               : {}),
             ...(instance !== undefined ? { instance } : {}),
             ...(panel.pinned === true ? { pinned: true } : {}),
-            ...(panel.chatScope !== undefined &&
-            panel.chatScope.length > 0 &&
-            isChatScopedPanelKind(panel.kind)
-              ? { chatScope: panel.chatScope }
-              : {}),
           };
           const instanceKey = getPanelInstanceKey(descriptor);
           if (seenInstanceKeys.has(instanceKey)) {
@@ -4148,7 +4010,15 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           ) {
             return;
           }
-          groups[groupId] = { ...group, collapsed: claim };
+          // Advanced saved a visible, compact strip. A drawer hidden by its
+          // toggle has visible=false. Keep that distinction on the first mount
+          // and subsequent focus changes without changing the saved format.
+          groups[groupId] = {
+            ...group,
+            collapsed: claim,
+            keepCollapsedBar:
+              !hasFixedTopology(worktreeKey) && grid.isViewVisible(view),
+          };
           grid.setViewVisible(view, !hasFixedTopology(worktreeKey));
           if (collapseEdgeAxis(edge) === 'horizontal') {
             view.setConstraints({
@@ -4184,6 +4054,12 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         ? (leaves.find((leaf) => leaf.maximized === true)?.groupId ?? null)
         : null;
 
+      // Rebuilding a live grid can carry its temporary width fold through.
+      // An expanded restore has to fit again at the next measured width.
+      if (!groups[FIXED_SIDE_PANEL_GROUP_ID]?.collapsed) {
+        narrowCollapsedSidePanels.delete(worktreeKey);
+        lastFittedWidths.delete(worktreeKey);
+      }
       commitWork(worktreeKey, {
         grid,
         leafViews: deserializer.views,
@@ -4197,6 +4073,8 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
     },
 
     disposeLayout: (worktreeKey): void => {
+      narrowCollapsedSidePanels.delete(worktreeKey);
+      lastFittedWidths.delete(worktreeKey);
       const layout = get().layouts[worktreeKey];
       if (!layout) {
         return;
@@ -4254,9 +4132,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       });
       targetGrid.layout(DEFAULT_CONTAINER_WIDTH, DEFAULT_CONTAINER_HEIGHT);
 
-      // The auxiliary record is committed next; include its chats now so
-      // extracting them never drops their remembered content selection.
-      commitWork(worktreeKey, sourceWork, { [groupId]: group });
+      commitWork(worktreeKey, sourceWork);
       commitWork(targetLayoutKey, {
         grid: targetGrid,
         leafViews: targetLeafViews,
@@ -4316,9 +4192,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       });
       targetGrid.layout(DEFAULT_CONTAINER_WIDTH, DEFAULT_CONTAINER_HEIGHT);
 
-      commitWork(worktreeKey, sourceWork, {
-        [auxGroupId]: { tabs: [tab], activePanelId: panelId },
-      });
+      commitWork(worktreeKey, sourceWork);
       commitWork(targetLayoutKey, {
         grid: targetGrid,
         leafViews: new Map([[auxGroupId, targetView]]),
@@ -4445,6 +4319,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         ? sourceActivePanelId
         : (adopted[0]?.panelId ?? targetGroup.activePanelId);
       work.groups[targetGroupId] = {
+        ...targetGroup,
         // Keep the pinned prefix intact after adopting the source's tabs.
         tabs: partitionTabsByPinned([...targetGroup.tabs, ...adopted]),
         activePanelId,
@@ -4503,28 +4378,6 @@ export function makeWorktreePanelKey(
  * `/^[a-z0-9][a-z0-9-]*$/`), so aux keys are unambiguous.
  */
 const AUX_LAYOUT_KEY_SEPARATOR = '#aux:';
-
-/**
- * Converts a tab strip's drop index, which counts only the tabs shown for
- * the selected chat, to the full-array index `reorderTab` and `movePanel`
- * take. `panelId` is the dragged tab; it is left out of the count, as both
- * take the index after its removal.
- */
-export function panelTabIndexForShownIndex(
-  layoutKey: string,
-  groupId: string,
-  panelId: string,
-  shownIndex: number,
-): number {
-  const layout = usePanelLayoutStore.getState().layouts[layoutKey];
-  const group = layout?.groups[groupId];
-  if (layout === undefined || group === undefined) return shownIndex;
-  return shownIndexToTabIndex(
-    group.tabs.filter((tab) => tab.panelId !== panelId),
-    Math.trunc(shownIndex),
-    groupHiddenTabPredicate(group, layout.chatScope),
-  );
-}
 
 /**
  * Builds the layout key for a pulled-out (auxiliary window) layout of a

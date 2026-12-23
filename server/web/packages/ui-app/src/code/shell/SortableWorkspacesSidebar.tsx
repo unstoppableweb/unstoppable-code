@@ -305,9 +305,8 @@ function WorkspaceDragHandle({
     <ControlButton
       aria-label={`Reorder ${context.workspace.name}`}
       aria-roledescription="sortable"
-      // The icon reads as the workspace glyph, not a grip: desktop keeps the
-      // default cursor on both activators and lets the drag itself signal.
-      presentation="sidebar-project-reorder"
+      presentation="workspace-drag-handle"
+      appearance={{ mark: 'icon' }}
       data-workspace-drag-activator="icon"
       // No click swallowing here: a pointer click that never became a drag
       // must bubble to the header's row-background handler, which is what
@@ -337,7 +336,8 @@ function WorktreeDragHandle({
       // prefix inside the workspace root — where these rows also live.
       aria-label={`Move ${sidebarRowLabel(context.workspace, context.worktree)}`}
       aria-roledescription="sortable"
-      presentation="sidebar-worktree-reorder"
+      presentation="workspace-drag-handle"
+      appearance={{ mark: 'icon' }}
       onClick={(event) => event.stopPropagation()}
       {...sortable?.attributes}
       {...sortable?.listeners}

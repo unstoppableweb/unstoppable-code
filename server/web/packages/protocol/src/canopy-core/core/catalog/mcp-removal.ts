@@ -7,6 +7,8 @@ import {
   ForceMcpRemovalResultSchema,
   InspectMcpRemovalRequestSchema,
   InspectMcpRemovalResultSchema,
+  McpRemovalSavesHeldCauseSchema,
+  type McpRemovalSavesHeldCause,
 } from '../../../mcp-removal';
 import {
   defineCanopyInstruction,
@@ -14,8 +16,12 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
-import { CanopyErrorPayloadSchema } from '../../errors';
+import {
+  CanopyErrorPayloadSchema,
+  type CanopyErrorPayload,
+} from '../../errors';
 import { CanopyQueryRequestMetadataSchema } from '../../common';
+import { CONFIG_DOCUMENT_WRITES_HELD_REASON } from '../config/document';
 import { inherentOperationErrorSchema } from '../shared';
 import { CATALOG_GRANTS } from './operations';
 
@@ -87,6 +93,40 @@ const forcedRemovalErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z.literal('core.catalog.mcpServer.removalUnavailable').optional(),
   retry: z.strictObject({ kind: z.literal('never') }),
 });
+
+/**
+ * `details` of a `removalUnavailable` refusal because the core holds
+ * preference saves (CAN-9911). In `details`, not a code of its own: a client
+ * from an earlier build answers an undeclared code as `internal`.
+ */
+export function mcpRemovalSavesHeldDetails(cause: McpRemovalSavesHeldCause): {
+  reason: typeof CONFIG_DOCUMENT_WRITES_HELD_REASON;
+  cause: McpRemovalSavesHeldCause;
+} {
+  return { reason: CONFIG_DOCUMENT_WRITES_HELD_REASON, cause };
+}
+
+/**
+ * Why `payload` says saves are held, or undefined for any other refusal. A
+ * cause this build doesn't know reads as `starting`, which claims the least.
+ */
+export function readMcpRemovalSavesHeld(
+  payload: CanopyErrorPayload,
+): McpRemovalSavesHeldCause | undefined {
+  const { code, details } = payload;
+  if (
+    code !== 'core.catalog.mcpServer.removalUnavailable' ||
+    typeof details !== 'object' ||
+    details === null ||
+    Array.isArray(details) ||
+    Reflect.get(details, 'reason') !== CONFIG_DOCUMENT_WRITES_HELD_REASON
+  )
+    return undefined;
+  const cause = McpRemovalSavesHeldCauseSchema.safeParse(
+    Reflect.get(details, 'cause'),
+  );
+  return cause.success ? cause.data : 'starting';
+}
 
 export const CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {

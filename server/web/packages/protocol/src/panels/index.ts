@@ -551,15 +551,7 @@ export interface ISerializedPanelEntry {
    * `title` type-only check.
    */
   readonly pinned?: boolean;
-  /**
-   * The chat tab (`chatTabId`) this content tab belongs to (additive field,
-   * doc 12 §4 additive-first rule — no version bump; files without it stay
-   * valid and the tab shows for every chat). While another chat of the same
-   * layout is selected, the tab is hidden but kept, so each chat keeps its
-   * own browser, file and plan tabs. Only content kinds use it; see
-   * `CHAT_SCOPED_PANEL_KINDS` in `@canopy/ui-app`. Validation rejects the
-   * file only on a WRONG TYPE, matching `title` and `pinned`.
-   */
+  /** Accepted in older layouts. The grid ignores chat ownership on restore. */
   readonly chatScope?: string;
 }
 

@@ -393,46 +393,46 @@ export function AgentRow({
       ? 'Not used yet'
       : `Used ${formatRelativeTime(connection.lastUsedAt)}`;
 
-  // The divider draws on this wrapper (it curved on the rounded button); the
-  // button's -my-3 py-3 reclaims the group's row padding so the whole row clicks.
   return (
-    <div>
+    <div className="group/settings-button-row flex">
       <ControlButton
         data-settings-control="row"
         onClick={onOpen}
-        presentation="settings-agent-row"
+        presentation="settings-select-row"
         data-testid="external-agent-row"
         data-connection-id={connection.id}
       >
-        <McpServerLogo
-          name={connection.clientName}
-          size={32}
-          fallback="monogram"
-        />
-        <span className="min-w-0 flex-1 flex flex-col gap-0.5">
-          <span className="flex min-w-0 flex-wrap items-center gap-2">
-            <span className="min-w-0 text-s font-medium fg-primary">
-              {externalAgentDisplayName(connection)}
+        <span className="flex w-full min-w-0 items-center gap-3">
+          <McpServerLogo
+            name={connection.clientName}
+            size={32}
+            fallback="monogram"
+          />
+          <span className="min-w-0 flex-1 flex flex-col gap-0.5">
+            <span className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="min-w-0 text-s font-medium fg-primary">
+                {externalAgentDisplayName(connection)}
+              </span>
+              {status ? (
+                <Badge data-testid="external-agent-row-status">{status}</Badge>
+              ) : null}
+              {!connection.verified ? (
+                <Badge tone="warning">Unverified</Badge>
+              ) : null}
             </span>
-            {status ? (
-              <Badge data-testid="external-agent-row-status">{status}</Badge>
-            ) : null}
-            {!connection.verified ? (
-              <Badge tone="warning">Unverified</Badge>
-            ) : null}
+            <span className="block text-xs text-pretty fg-secondary">
+              {`${serverTitle} · ${lastUsed}`}
+            </span>
+            <span className="block text-xs text-pretty fg-secondary">
+              {connectionAccessLine(connection)}
+            </span>
           </span>
-          <span className="block text-xs text-pretty fg-secondary">
-            {`${serverTitle} · ${lastUsed}`}
-          </span>
-          <span className="block text-xs text-pretty fg-secondary">
-            {connectionAccessLine(connection)}
-          </span>
+          <ChevronRightIcon
+            size={16}
+            aria-hidden
+            className="shrink-0 fg-tertiary"
+          />
         </span>
-        <ChevronRightIcon
-          size={16}
-          aria-hidden
-          className="shrink-0 fg-tertiary"
-        />
       </ControlButton>
     </div>
   );

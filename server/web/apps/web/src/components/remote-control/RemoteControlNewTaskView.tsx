@@ -127,6 +127,7 @@ import {
   shellModelCatalog,
 } from './new-task-composer-controls';
 import {
+  FirstScreenShellStateContext,
   NewTaskControlsFromFirstScreen,
   type NewTaskControlsBase,
 } from './new-task-first-screen-controls';
@@ -135,6 +136,7 @@ import {
   ComposerWorkspacePlaceholder,
 } from './chat/composer-footer';
 import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
+import { cloudModelCatalogOwnerOf } from '@/lib/cloud-client/cloud-model-catalog-owner';
 import { cloudExternalIdOf } from '@/lib/cloud-client/cloud-snapshot';
 import {
   FirstScreenRegion,
@@ -949,10 +951,13 @@ export function RemoteControlNewTaskView({
   // connects): applied once, as a manual pick.
   // The model a requested send waits for, sent once the pick has rendered.
   const sendOnModelRef = useRef<string | null>(null);
+  useEffect(() => {
+    sendOnModelRef.current = null;
+  }, [workspaceLocalId]);
   useEffect(
     () =>
       subscribeNewTaskModelRequests((request) => {
-        if (request.send === true) sendOnModelRef.current = request.modelId;
+        sendOnModelRef.current = request.send === true ? request.modelId : null;
         setSelectedModel(request.modelId);
         setSelectedHarness(request.harness);
         setModelSelectionMode('manual');
@@ -1427,6 +1432,20 @@ export function RemoteControlNewTaskView({
   const [thinkingLevelOverride, setThinkingLevelOverride] =
     useState<ThinkingLevel>();
   const [fastModeOverride, setFastModeOverride] = useState<boolean>();
+  const selectManualModel = (
+    model: string | undefined,
+    harness?: AgentExecutionHarness,
+  ): void => {
+    sendOnModelRef.current = null;
+    setSelectedModel(model);
+    setSelectedHarness(harness);
+    setModelSelectionMode('manual');
+    setFastModeOverride(undefined);
+  };
+  const selectAutoModel = (): void => {
+    sendOnModelRef.current = null;
+    setModelSelectionMode('auto');
+  };
   const [controlHydration, setControlHydration] = useState<{
     key: string;
     commandId: string | null;
@@ -1477,6 +1496,7 @@ export function RemoteControlNewTaskView({
       nextBaseTarget: BaseBranchTarget = DEFAULT_BASE_TARGET,
       preserveComposer = false,
     ): void => {
+      sendOnModelRef.current = null;
       setBaseTarget(nextBaseTarget);
       if (!preserveComposer) {
         setComposerDraft({ text: '', fileReferences: [] });
@@ -1735,6 +1755,33 @@ export function RemoteControlNewTaskView({
     isCloudLocalId(selectedWorkspaceLocalId)
       ? selectedWorkspaceLocalId
       : undefined;
+  const firstScreenShell = useContext(FirstScreenShellStateContext);
+  const setNewTaskModelOwner = firstScreenShell?.setNewTaskModelOwner;
+  const {
+    workspaceId: catalogWorkspaceId,
+    organizationId: catalogOrganizationId,
+  } = cloudModelCatalogOwnerOf(
+    cloudDefaultsWorkspaceLocalId,
+    selectedWorkspace?.sharedFrom === true ? selectedWorkspace : null,
+  );
+  useLayoutEffect(() => {
+    if (!setNewTaskModelOwner || cloudDefaultsWorkspaceLocalId === undefined)
+      return;
+    setNewTaskModelOwner({
+      ...(catalogWorkspaceId !== undefined && {
+        workspaceId: catalogWorkspaceId,
+      }),
+      ...(catalogOrganizationId !== undefined && {
+        organizationId: catalogOrganizationId,
+      }),
+    });
+    return () => setNewTaskModelOwner(null);
+  }, [
+    cloudDefaultsWorkspaceLocalId,
+    catalogWorkspaceId,
+    catalogOrganizationId,
+    setNewTaskModelOwner,
+  ]);
   // The first screen's reads, when they were still on their way at mount and
   // held no defaults: the first defaults read waits for them. The opened
   // project may only become known as they land (its rows arrive with them);
@@ -2069,7 +2116,12 @@ export function RemoteControlNewTaskView({
   const hydrationRefreshesRootsOnly =
     selectedWorkspace !== undefined &&
     isCloudLocalId(selectedWorkspace.localId);
-  const controlsHydrating = hydrationPending && !hydrationRefreshesRootsOnly;
+  const catalogPending =
+    cloudDefaultsWorkspaceLocalId !== undefined &&
+    firstScreenShell?.catalogLanded(cloudDefaultsWorkspaceLocalId) === false;
+  const controlsHydrating =
+    (hydrationPending && !hydrationRefreshesRootsOnly) ||
+    (catalogPending && modelSelectionMode === 'manual');
   const rootsRefreshing = hydrationPending && hydrationRefreshesRootsOnly;
   const latestFileRoots = useRef(state.fileRoots);
   useLayoutEffect(() => {
@@ -2239,6 +2291,7 @@ export function RemoteControlNewTaskView({
   };
   const controlsInput = {
     ...controlsBase,
+    catalogPending,
     ...(referenceChat === undefined ? {} : { referenceChat }),
     ...(coworkReferenceChat === undefined ? {} : { coworkReferenceChat }),
     ...(controlsWorktree === undefined ? {} : { controlsWorktree }),
@@ -2843,14 +2896,14 @@ export function RemoteControlNewTaskView({
   // After the effect above, so the send uses the model just picked.
   useEffect(() => {
     if (sendOnModelRef.current === null) return;
-    if (sendOnModelRef.current !== selectedModel) return;
+    if (sendOnModelRef.current !== selectedModel || controlsHydrating) return;
     sendOnModelRef.current = null;
     const draft = composerDraftRef.current;
     void submitRef.current?.({
       text: draft.text,
       fileReferences: [...draft.fileReferences],
     });
-  }, [selectedModel]);
+  }, [controlsHydrating, selectedModel]);
 
   // `showsAddProjectScreen` (above) names the one branch below that mounts no
   // composer, shared with the branch itself so the rows gate cannot drift.
@@ -3020,17 +3073,12 @@ export function RemoteControlNewTaskView({
               modelHarnessLocked={false}
               availableModels={availableModels}
               providerAvailability={providerAvailability}
-              onSelectModel={(model, harness): void => {
-                setSelectedModel(model);
-                setSelectedHarness(harness);
-                setModelSelectionMode('manual');
-                setFastModeOverride(undefined);
-              }}
+              onSelectModel={selectManualModel}
               modelSelectionMode={
                 modelSelectionMode === 'auto' ? 'auto' : undefined
               }
               modelRoutingSupported={targetIsCloud}
-              onSelectAuto={(): void => setModelSelectionMode('auto')}
+              onSelectAuto={selectAutoModel}
               chatControlsVisible
               canUsePlanMode={false}
               planMode={false}
@@ -3616,17 +3664,12 @@ export function RemoteControlNewTaskView({
                     )
                   : undefined
               }
-              onSelectModel={(model, harness): void => {
-                setSelectedModel(model);
-                setSelectedHarness(harness);
-                setModelSelectionMode('manual');
-                setFastModeOverride(undefined);
-              }}
+              onSelectModel={selectManualModel}
               modelSelectionMode={
                 modelSelectionMode === 'auto' ? 'auto' : undefined
               }
               modelRoutingSupported={modelRoutingSupported}
-              onSelectAuto={(): void => setModelSelectionMode('auto')}
+              onSelectAuto={selectAutoModel}
               inheritWorkspacePluginSelections={pluginSelections === undefined}
               onChangePluginSelections={
                 isCowork ? undefined : changePluginSelections

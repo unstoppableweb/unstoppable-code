@@ -156,12 +156,6 @@ export interface PanelGroupModel {
   readonly groupId: string;
   /** Tabs in display order. */
   readonly tabs: readonly PanelTabModel[];
-  /**
-   * Tabs that belong to a chat other than the selected one. The tab strip
-   * never shows them; their content stays mounted (hidden) so switching back
-   * to their chat keeps its state. Absent means none.
-   */
-  readonly hiddenTabs?: readonly PanelTabModel[];
   /** Selected tab of this group, or `null` for an empty group. */
   readonly activePanelId: string | null;
   /**
@@ -239,6 +233,12 @@ export interface PanelIntentCallbacks {
   canBatchCloseTab?(tab: PanelTabModel): boolean;
   /** Close a whole group and all of its tabs. */
   onCloseGroup(groupId: string): void;
+  /** Dock or swap an intact group. A null target means the outer grid edge. */
+  onMoveGroup?(
+    source: string,
+    target: string | null,
+    edge: PanelDropEdge,
+  ): void;
   /** Split a group, creating a new group next to it. */
   onSplitGroup(groupId: string, direction: PanelSplitDirection): void;
   /** Maximize (`true`) or restore (`false`) a group. */

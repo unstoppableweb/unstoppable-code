@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { Button, ControlButton } from '../primitives/Button';
 import {
   useMemo,
   useState,
@@ -61,7 +61,7 @@ export function FileTab({
       data-testid={dataTestId}
       data-path={dataPath}
       data-active={active ? 'true' : undefined}
-      className={`group inline-flex shrink-0 items-center rounded-md border text-xs transition-colors ${onClose ? 'pr-1' : ''} ${active ? 'bg-secondary fg-primary' : 'border-transparent fg-secondary hover:fg-primary hover:bg-muted'}`}
+      className={`group inline-flex shrink-0 items-center rounded-md border text-xs transition-colors ${onClose ? 'pr-1 pointer-coarse:gap-2 pointer-coarse:pr-3' : ''} ${active ? 'bg-secondary fg-primary' : 'border-transparent fg-secondary hover:fg-primary hover:bg-muted'}`}
     >
       <HoverCard
         content={title}
@@ -79,14 +79,15 @@ export function FileTab({
         </ControlButton>
       </HoverCard>
       {onClose && (
-        <ControlButton
-          type="button"
+        <Button
+          variant="ghost"
+          size="2xs"
+          iconOnly
           onClick={onClose}
           aria-label={`Close ${label}`}
-          presentation="skill-file-close"
         >
           <AppCatalogCloseIcon size="sm" />
-        </ControlButton>
+        </Button>
       )}
     </div>
   );
@@ -103,11 +104,7 @@ export interface SkillFileTabBarProps {
   onSelectMain: () => void;
   onSelectTab: (key: string) => void;
   onCloseTab: (key: string) => void;
-  treeToggle?: {
-    open: boolean;
-    onToggle: () => void;
-    presentation?: 'toolbar' | 'detail';
-  };
+  treeToggle?: { open: boolean; onToggle: () => void };
   trailing?: ReactNode;
 }
 
@@ -127,23 +124,20 @@ export function SkillFileTabBar({
       data-testid="skill-file-tab-bar"
     >
       {treeToggle && (
-        <div
-          className={treeToggle.presentation !== 'detail' ? 'pr-1' : undefined}
-        >
+        <div className="pr-1">
           <Tooltip label={treeToggle.open ? 'Hide files' : 'Show files'}>
-            <ControlButton
-              type="button"
+            <Button
+              variant="ghost"
+              size="sm"
+              iconOnly
+              iconShape="nested"
+              aria-label="Files"
               onClick={treeToggle.onToggle}
               aria-pressed={treeToggle.open}
               data-testid="skill-file-tree-toggle"
-              presentation="skill-file-tree"
-              appearance={{
-                presentation: treeToggle.presentation ?? 'toolbar',
-                open: treeToggle.open,
-              }}
             >
               <FolderIcon size="sm" />
-            </ControlButton>
+            </Button>
           </Tooltip>
         </div>
       )}
@@ -174,7 +168,7 @@ export function SkillFileTabBar({
         />
         <div
           ref={scroll.ref}
-          className="canopy-hide-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto overflow-y-hidden"
+          className="canopy-hide-scrollbar flex min-w-0 items-center gap-1 overflow-x-auto overflow-y-hidden focus-rings-inset"
           data-testid="skill-file-tab-scroll"
         >
           {tabs.map((tab) => (

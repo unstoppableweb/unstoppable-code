@@ -1,5 +1,6 @@
 'use client';
 
+import type { PullRequestActivity } from '@canopy/protocol/pull-requests';
 import { TextLink, ControlButton } from '@canopy/ui-shared/components';
 import { Badge, type BadgeTone } from '@canopy/ui-shared/primitives/Badge';
 import {
@@ -73,7 +74,7 @@ export interface PullRequestSectionLabel {
   readonly description: string | null;
 }
 
-export interface PullRequestSectionPrStatus {
+export interface PullRequestSectionPrStatus extends PullRequestActivity {
   readonly prNumber: number;
   readonly prUrl: string;
   readonly state: PullRequestSectionPrState;
@@ -631,7 +632,8 @@ export function PullRequestSectionBody({
                 <div className="flex items-center gap-1">
                   <ControlButton
                     onClick={() => toggleRepo(repo.repoId)}
-                    presentation="repository-disclosure"
+                    presentation="disclosure-inline"
+                    appearance={{ extent: 'fill' }}
                     aria-expanded={expandedRepos.has(repo.repoId)}
                   >
                     <AppCatalogChevronRightMediumIcon
@@ -712,7 +714,8 @@ export function PullRequestSectionBody({
               <div className="flex items-center gap-1">
                 <ControlButton
                   onClick={() => toggleRepo(repo.repoId)}
-                  presentation="repository-disclosure"
+                  presentation="disclosure-inline"
+                  appearance={{ extent: 'fill' }}
                   aria-expanded={expandedRepos.has(repo.repoId)}
                 >
                   <AppCatalogChevronRightMediumIcon

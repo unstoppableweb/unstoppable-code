@@ -95,6 +95,11 @@ function mapError(error: unknown): unknown {
         return refuse('failed_precondition', error.message, {
           code: LIVE_SHARE_ERROR_CODES.organizationChanged,
         });
+      case 'unavailable':
+        return refuse('unavailable', error.message, {
+          code: LIVE_SHARE_ERROR_CODES.storeUnavailable,
+          retry: { kind: 'same_request' },
+        });
     }
   }
   if (classifyDatabaseRequestError(error) !== undefined) {

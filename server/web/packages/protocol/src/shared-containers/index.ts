@@ -107,6 +107,13 @@ export type SharedContainerLinkAudience =
   (typeof SHARED_CONTAINER_LINK_AUDIENCES)[number];
 
 export const SHARED_CONTAINER_LINK_PATH_PREFIX = '/share/view';
+
+/**
+ * Where the live collaboration invite email's Join lands (CAN-10741):
+ * `/share/live/<shareId>`. Anonymous, since the page reads nothing and the
+ * desktop decides access.
+ */
+export const LIVE_COLLABORATION_JOIN_PATH_PREFIX = '/share/live';
 export const SHARED_CONTAINER_LINK_TOKEN_PATTERN =
   /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 

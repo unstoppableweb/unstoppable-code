@@ -655,6 +655,20 @@ export {
   type SidebarAccountIdentityTone,
   type SidebarAccountRowProps,
 } from './code/shell/SidebarAccountFooter';
+export type {
+  SidebarAccountUsage,
+  SidebarUsageAccount,
+  SidebarUsageAccountStatus,
+  SidebarUsageIssue,
+  SidebarUsageLimit,
+} from './code/shell/sidebar-account-usage';
+export {
+  buildSidebarAccountUsage,
+  sidebarUsageSourcesFromProjection,
+  type SidebarUsageSnapshot,
+  type SidebarUsageSource,
+  type SidebarUsageSourceWindow,
+} from './code/shell/sidebar-account-usage-source';
 export {
   getSidebarNavItemDefs,
   type SidebarNavItemDef,
@@ -1060,6 +1074,7 @@ export {
   RemoteControlDirectoryPicker,
   type DirectoryPickerOption,
 } from './code/composer/RemoteControlDirectoryPicker';
+export { ModelGatewayNotice } from './code/composer/ModelGatewayNotice';
 export {
   RemoteControlModelPicker,
   type RemoteControlModelPickerProps,
@@ -1192,3 +1207,11 @@ export {
 } from './code/shell/SidebarAutoDelete';
 
 export { delegateTrayAgent } from './code/activity/background-tray/AgentRow';
+
+export {
+  WorktreeActivityProvider,
+  WorkingFolder,
+  useWorktreeActivity,
+} from './code/activity/WorktreeActivity';
+
+export { useWorkspaceDrawers } from './code/panels/WorkspaceDrawers';

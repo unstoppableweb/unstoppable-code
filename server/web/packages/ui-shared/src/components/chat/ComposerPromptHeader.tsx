@@ -59,7 +59,6 @@ export function ComposerPromptHeader({
     >
       {back && (
         <ComposerIconButton
-          capsule
           tone="strong"
           aria-label={back.label}
           onClick={back.onBack}
@@ -82,7 +81,6 @@ export function ComposerPromptHeader({
           {actions}
           {close && (
             <ComposerIconButton
-              capsule
               tone="strong"
               aria-label="Close"
               onClick={close.onClose}

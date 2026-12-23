@@ -723,11 +723,8 @@ export function HooksSectionBody({
                   )
                 }
                 aria-expanded={expanded}
-                presentation={
-                  compact
-                    ? 'activity-group-disclosure-compact'
-                    : 'activity-group-disclosure'
-                }
+                presentation="disclosure-inline"
+                appearance={{ extent: 'fill' }}
               >
                 <ChevronIcon open={expanded} />
                 <span className="flex-1">{row.group.repoName}</span>

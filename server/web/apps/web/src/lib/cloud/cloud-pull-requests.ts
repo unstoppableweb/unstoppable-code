@@ -1,3 +1,4 @@
+import { BRANCH_PR_LIMIT } from '@canopy/protocol/pull-requests';
 // ---------------------------------------------------------------------------
 // Pull requests for cloud repository worktrees (REG-3025). Server-only.
 //
@@ -354,17 +355,34 @@ async function findPullForHead(
   target: CloudPullRequestTarget,
   client: GitHubUserClient,
   branch: string,
-): Promise<GitHubPull | null> {
-  const ref = { owner: target.repository.owner, repo: target.repository.name };
-  const open = selectPull(
-    await listPullRequestsForHead(client, { ...ref, branch, state: 'open' }),
-    target,
-  );
-  if (open?.state === 'open') return open;
-  return selectPull(
-    await listPullRequestsForHead(client, { ...ref, branch, state: 'all' }),
-    target,
-  );
+): Promise<{ primary: GitHubPull; related: GitHubPull[] } | null> {
+  const ref = {
+    owner: target.repository.owner,
+    repo: target.repository.name,
+    branch,
+  };
+  const recent = await listPullRequestsForHead(client, {
+    ...ref,
+    state: 'all',
+  });
+  let primary = selectPull(recent, target);
+  if (primary?.state !== 'open' && recent.length >= 10) {
+    primary =
+      selectPull(
+        await listPullRequestsForHead(client, { ...ref, state: 'open' }),
+        target,
+      ) ?? primary;
+  }
+  if (!primary) return null;
+  const number = primary.number;
+  const related = recent
+    .filter(
+      (item) =>
+        item.number !== number &&
+        item.headRepositoryId === target.repository.githubRepositoryId,
+    )
+    .slice(0, BRANCH_PR_LIMIT - 1);
+  return { primary, related };
 }
 
 function lastPullRequestOf(
@@ -434,14 +452,27 @@ async function readPullRequest(
   checksComplete: boolean;
 } | null> {
   const ref = { owner: target.repository.owner, repo: target.repository.name };
-  const listed = await findPullForHead(target, client, branch);
-  if (listed === null) return null;
+  const found = await findPullForHead(target, client, branch);
+  if (found === null) return null;
+  const { primary: listed, related } = found;
   const open = listed.state === 'open';
-  const [pull, reviews] = await Promise.all([
+  // Lists omit the diff. Optional reads must not turn a missing count into
+  // a failed primary refresh or change the PR targeted by a write.
+  const withCounts = async (item: GitHubPull): Promise<GitHubPull> => {
+    const details = await getPullRequest(client, {
+      ...ref,
+      number: item.number,
+    }).catch(() => null);
+    return details?.number === item.number
+      ? { ...item, additions: details.additions, deletions: details.deletions }
+      : item;
+  };
+  const [pull, reviews, relatedPulls] = await Promise.all([
     open
       ? getPullRequest(client, { ...ref, number: listed.number })
-      : Promise.resolve(listed),
+      : withCounts(listed),
     listReviews(client, { ...ref, number: listed.number }),
+    Promise.all(related.map(withCounts)),
   ]);
   const [checkRuns, combinedStatus, unresolvedReviewThreadCount] = open
     ? await Promise.all([
@@ -452,6 +483,7 @@ async function readPullRequest(
     : [{ items: [], complete: true }, null, null];
   const status = projectPullRequestStatus({
     pull,
+    relatedPulls,
     checkRuns: checkRuns.items,
     checkRunsComplete: checkRuns.complete,
     combinedStatus,

@@ -217,6 +217,7 @@ export const WORKER_GIT_BRANCH_DELETE_ERROR_CODES = [
   'worker.git.branch.invalidName',
   'worker.git.branch.checkedOut',
   'worker.git.branch.protected',
+  'worker.git.branch.headChanged',
 ] as const;
 
 export type WorkerGitBranchDeleteErrorCode =
@@ -230,13 +231,19 @@ export const WorkerGitObjectIdSchema = z
 /**
  * How the branch is deleted: `merged` lets Git refuse a branch not merged
  * into its upstream or `HEAD` (`branch -d`), `force` does not (`branch -D`),
- * and `tip` deletes only while the branch still points at `tip` and no
- * worktree has it checked out (`update-ref -d`).
+ * `tip` deletes only while the branch still points at `tip` and no
+ * worktree has it checked out (`update-ref -d`), and `forceAtTip` reads the
+ * branch's tip and, only when it is `tip`, runs `branch -D`, so Git's own
+ * refusal keeps a branch any worktree uses (CAN-10710).
  */
 export const WorkerGitBranchDeletionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('merged') }),
   z.strictObject({ kind: z.literal('force') }),
   z.strictObject({ kind: z.literal('tip'), tip: WorkerGitObjectIdSchema }),
+  z.strictObject({
+    kind: z.literal('forceAtTip'),
+    tip: WorkerGitObjectIdSchema,
+  }),
 ]);
 
 export type WorkerGitBranchDeletion = z.output<

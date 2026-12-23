@@ -882,7 +882,7 @@ function ConnectingRow({
             className="grid transition-[grid-template-rows] duration-200 ease-drawer motion-reduce:transition-none"
             style={{ gridTemplateRows: open ? '1fr' : '0fr' }}
           >
-            <div className="min-h-0 overflow-hidden">
+            <div className="min-h-0 overflow-hidden focus-rings-inset">
               {keptCode !== undefined && (
                 <span
                   className={`flex items-center gap-1 pb-0.5 pt-2 text-xs ${FADE} ${open ? '' : 'opacity-0'}`}
@@ -914,7 +914,7 @@ function ConnectingRow({
           className="grid transition-[grid-template-rows] duration-200 ease-drawer motion-reduce:transition-none"
           style={{ gridTemplateRows: unfolded ? '1fr' : '0fr' }}
         >
-          <div className="min-h-0 overflow-hidden">
+          <div className="min-h-0 overflow-hidden focus-rings-inset">
             <div
               className={`relative flex flex-col gap-3 pl-17 pr-4 ${FADE} ${unfolded ? '' : 'opacity-0'}`}
             >

@@ -233,7 +233,7 @@ export const VAULT_ERROR_SPECS = {
     retry: NEVER,
     message: 'This core does not serve a seed for this family.',
     meaning:
-      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). `user-environment-secrets` and `workflow-vault-keys` (CAN-10549) are served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
+      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` only by a family that merges its own document). `user-environment-secrets` and `workflow-vault-keys` (CAN-10549) are served, and on Windows `remote-control-device-key.mirror` (CAN-5865); every other family answers this code. The caller keeps its legacy store.",
     required: [],
     optional: [],
   },

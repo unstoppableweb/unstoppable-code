@@ -1165,9 +1165,7 @@ export const BOT_CONVERSATIONS_COPY = {
   primaryChat: 'Primary chat',
   primaryChatDetail: 'Your ongoing conversation',
   open: 'Conversations',
-  newChat: 'New chat',
   panelLabel: (botName: string): string => `${botName} conversations`,
-  close: 'Close conversations',
   searchLabel: 'Search conversations',
   searchPlaceholder: 'Search conversations',
   filterLabel: 'Show',
@@ -1178,16 +1176,27 @@ export const BOT_CONVERSATIONS_COPY = {
   filterAttention: 'Needs you',
   sourceChat: 'Chat',
   sourceTask: 'Task',
+  /** A Task's chat count in its row, when it has more than one. */
+  taskChats: (count: number): string => `${count} chats`,
   noMatches: 'No conversations match.',
+  /** The row closing a list capped to its most recent conversations. */
+  showAll: 'Show all conversations',
+  /** How many conversations that row holds back. */
+  hiddenCount: (count: number): string => `${count} more`,
   /** A conversation's ••• menu beside its row. */
   rowActions: 'Conversation actions',
+  /** A conversation tab's menu: takes the tab off the strip, archives nothing. */
+  closeTab: 'Close tab',
   archive: 'Archive',
   working: 'Working',
   unread: 'Unread',
   needsAttention: 'Needs your answer',
+  /** A conversation tab whose chat asks the person something: the grid's own label. */
+  questionWaiting: 'Question waiting',
   /**
-   * The Conversations button's count of other conversations with something
-   * new, spoken after its label: a waiting answer outranks unread replies.
+   * What the ⌄'s dot stands for, spoken after its name: the other
+   * conversations with something new, a waiting answer outranking unread
+   * replies.
    */
   countLabel: (count: number, needsAttention: boolean): string =>
     needsAttention
@@ -1245,6 +1254,10 @@ export const BOT_SCHEDULES_COPY = {
     weekdays: 'Every weekday',
     weekly: 'Every week',
     custom: 'Custom',
+    // Custom's own field, where a host shows none of its own.
+    cron: 'Cron expression',
+    cronHint:
+      'Minute, hour, day of month, month, day of week. Example: 0 9 * * 1-5',
     day: 'Day',
     time: 'Time',
     days: [

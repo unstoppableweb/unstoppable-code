@@ -54,7 +54,10 @@ import {
   sharedContainerListPath,
 } from '@/lib/first-screen/first-screen-paths';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
-import { OLDER_FORMAT_CHAT_NOTICE_COPY } from '@canopy/ui-shared/components';
+import {
+  OLDER_FORMAT_CHAT_NOTICE_COPY,
+  ownKeyLimitMessage,
+} from '@canopy/ui-shared/components';
 
 // ---------------------------------------------------------------------------
 // Cloud (agentic-core) half of the unified `/chat` tab.
@@ -178,6 +181,7 @@ import {
 import type { CloudWorkspaceExecutionSummary } from '@/lib/cloud/cloud-repository-contracts';
 import {
   isCloudWorktreeErrorCode,
+  type CloudWorktreeCreationRead,
   type CloudWorktreeFirstMessageDto,
   type CloudWorktreeSummaryDto,
 } from '@/lib/cloud/cloud-worktree-contracts';
@@ -465,6 +469,7 @@ import { fetchBackendUrl } from '@/lib/backend-api/base';
 import { clientLoggerFor } from '@/lib/client-logger';
 import {
   clearSendFundingMemo,
+  ownKeyResetDayLabel,
   ownSourcesCanFundOf,
   readSendFunding,
 } from '@/lib/cloud-client/send-funding';
@@ -640,15 +645,15 @@ const BACKGROUND_READ_DELAYS_MS: readonly number[] = [
 ];
 
 /**
- * Advancing a pending repository worktree create (REG-3022, R42). Until a
- * server job does it, only `POST /cloud/worktrees/<id>/retry` moves a pending
- * create on (D10: reads never do), so the client asks for it: first after the
- * answer's `Retry-After` (2 s by default), then backing off exponentially to
- * a 15 s cap, for at most three minutes.
+ * Advance a pending create for three minutes (REG-3022, R42). Then follow
+ * the server sweep with reads only: checkout and setup can outlast retries,
+ * and another retry could restart a failed create.
  */
 const WORKTREE_CREATION_RETRY_BASE_MS = 2_000;
 const WORKTREE_CREATION_RETRY_MAX_MS = 15_000;
-const WORKTREE_CREATION_FOLLOW_LIMIT_MS = 180_000;
+const WORKTREE_CREATION_RETRY_LIMIT_MS = 180_000;
+const WORKTREE_CREATION_STATUS_TIMEOUT_MS = 10_000;
+const WORKTREE_CREATION_FOLLOW_LIMIT_MS = 41 * 60_000;
 /**
  * How many conversation bindings a chat started for a message in an empty
  * worktree waits through before its send goes ahead (REG-3022). A binding
@@ -671,11 +676,14 @@ class ConversationBindingClosedError extends Error {
 
 /** A pending repository worktree create that never produced its first chat. */
 const CLOUD_WORKTREE_CREATION_STALLED_MESSAGE =
-  'This worktree is taking longer than expected to set up. Try again in a moment.';
+  'Setup is taking longer than expected. Reload to check this worktree before trying again.';
 
 /** A pending repository worktree create failed in a way with no copy of its own. */
 const CLOUD_WORKTREE_CREATION_FAILED_MESSAGE =
   "Couldn't finish setting up this worktree. Try again.";
+
+const CLOUD_WORKTREE_CREATION_KEY_MISSING_MESSAGE =
+  'Check the API key for this model, then try again.';
 
 /** The first chat of a pending worktree create will not come. */
 const CLOUD_WORKTREE_FIRST_CHAT_UNAVAILABLE_MESSAGE =
@@ -1161,9 +1169,10 @@ function payloadFirstMessageText(
 }
 
 /** Whether the server still waits to post a worktree's first message. */
-function holdsFirstMessage(worktree: CloudWorktreeSummaryDto): boolean {
-  const status = worktree.firstMessage?.status;
-  return status === 'held' || status === 'sending';
+function isPendingFirstMessage(
+  message: CloudWorktreeSummaryDto['firstMessage'],
+): boolean {
+  return message?.status === 'held' || message?.status === 'sending';
 }
 
 /**
@@ -1189,6 +1198,7 @@ function readFirstMessageWithdrawal(value: unknown): {
  * see `followWorktreeCreation`.
  */
 interface PendingWorktreeCreation {
+  retryKey: string;
   /** The first chat the create claimed; unknown for a row a reload found. */
   readonly chatExternalId: string | undefined;
   /**
@@ -1479,6 +1489,10 @@ export interface CloudWorkspaces {
   readonly projectArchiveBlock: CloudProjectArchiveBlock | null;
   /** What the worktree and project notices can do (REG-3022 C7). */
   readonly worktreeLifecycle: CloudWorktreeLifecycleActions;
+  readonly retryHeldFirstMessage: (
+    worktreeLocalId: string,
+    chatExternalId: string,
+  ) => Promise<void>;
   /**
    * The newest DTO the page holds for a repository worktree row: what Add
    * repository reads its `lifecycleRevision` and saved `activeCombine` from.
@@ -3121,6 +3135,7 @@ function waitForDelay(delayMs: number, signal: AbortSignal): Promise<boolean> {
 interface WorktreeCreationAnswer {
   readonly worktree: CloudWorktreeSummaryDto | null;
   readonly pending: boolean;
+  readonly blockedBy?: CloudWorktreeCreationRead['creation']['blockedBy'];
   readonly chat: unknown;
 }
 
@@ -3133,6 +3148,15 @@ function readWorktreeCreationAnswer(
   return {
     worktree: readWorktreeSummary(value.worktree),
     pending: creation.pending,
+    ...((creation.blockedBy === 'insufficient-credits' ||
+      creation.blockedBy === 'own-key-compute-limit' ||
+      creation.blockedBy === 'model-policy-blocked' ||
+      creation.blockedBy === 'model-policy-denied' ||
+      creation.blockedBy === 'model-key-missing' ||
+      creation.blockedBy === 'model-unavailable' ||
+      creation.blockedBy === 'auto-routing-unavailable') && {
+      blockedBy: creation.blockedBy,
+    }),
     chat: creation.chat ?? null,
   };
 }
@@ -3171,6 +3195,7 @@ type WorktreeCreationRetryFailure =
       readonly kind: 'terminal';
       readonly message: string;
       readonly reload: boolean;
+      readonly missingKey?: boolean;
     };
 
 function classifyWorktreeCreationRetryFailure(
@@ -3203,6 +3228,24 @@ function classifyWorktreeCreationRetryFailure(
           reload: false,
         };
   }
+  if (
+    error.code === 'gateway_key_missing' ||
+    error.code === 'provider_key_missing'
+  ) {
+    return {
+      kind: 'terminal',
+      message: CLOUD_WORKTREE_CREATION_KEY_MISSING_MESSAGE,
+      reload: false,
+      missingKey: true,
+    };
+  }
+  if (error.code === MODEL_POLICY_BLOCKED_CODE) {
+    return {
+      kind: 'terminal',
+      message: MODEL_POLICY_BLOCKED_MESSAGE,
+      reload: false,
+    };
+  }
   if ([401, 403, 404].includes(error.status)) {
     return {
       kind: 'terminal',
@@ -3217,17 +3260,19 @@ function classifyWorktreeCreationRetryFailure(
   ) {
     return transient();
   }
+  if (error.ownKeyLimit) {
+    return {
+      kind: 'terminal',
+      message: ownKeyLimitMessage(
+        ownKeyResetDayLabel(error.ownKeyLimit.resetsAt),
+      ),
+      reload: false,
+    };
+  }
   if (error.code === INSUFFICIENT_CREDITS_CODE) {
     return {
       kind: 'terminal',
       message: INSUFFICIENT_CREDITS_MESSAGE,
-      reload: false,
-    };
-  }
-  if (error.code === MODEL_POLICY_BLOCKED_CODE) {
-    return {
-      kind: 'terminal',
-      message: MODEL_POLICY_BLOCKED_MESSAGE,
       reload: false,
     };
   }
@@ -4620,11 +4665,6 @@ export function useCloudWorkspaces({
     retainWorktrees: retainWorktreeChanges,
   } = worktreeChanges;
   const [sendError, setSendError] = useState<string | null>(null);
-  // Who may take the banner back, and what they said: only the worktree
-  // lifecycle names an owner (a paused archive, by worktree and block, never
-  // by its text, since two worktrees can share a name). Any other write
-  // replaces the message, so the owner's later clear finds it changed and
-  // leaves it.
   const sendErrorOwnerRef = useRef<{
     readonly owner: string;
     readonly message: string;
@@ -5344,26 +5384,25 @@ export function useCloudWorkspaces({
 
   const applyShellState = useCallback(
     (next: RemoteControlSessionShellState | null): void => {
-      // A listing cannot repeat the create route's credit refusal. Keep
-      // its recovery while that same server-owned message is still held.
-      const creditRefusals = new Map(
+      const heldRefusals = new Map(
         (shellStateRef.current?.worktrees ?? [])
           .filter(
             (row) =>
-              row.cloudFirstMessage?.error?.code === INSUFFICIENT_CREDITS_CODE,
+              row.cloudFirstMessage?.error?.code ===
+                INSUFFICIENT_CREDITS_CODE ||
+              row.cloudFirstMessage?.error?.code === 'model-key-missing',
           )
           .map((row) => [row.localId, row.cloudFirstMessage] as const),
       );
-      if (next !== null && creditRefusals.size > 0) {
+      if (next !== null && heldRefusals.size > 0) {
         next = {
           ...next,
           worktrees: next.worktrees.map((row) => {
-            const previous = creditRefusals.get(row.localId);
+            const previous = heldRefusals.get(row.localId);
             return (row.cloudFirstMessage?.status === 'held' ||
               row.cloudFirstMessage?.status === 'sending') &&
               row.cloudFirstMessage.error === null &&
-              previous?.chatId === row.cloudFirstMessage.chatId &&
-              previous.error?.code === INSUFFICIENT_CREDITS_CODE
+              previous?.chatId === row.cloudFirstMessage.chatId
               ? {
                   ...row,
                   cloudFirstMessage: {
@@ -10541,6 +10580,7 @@ export function useCloudWorkspaces({
       if (worktree == null || message == null || message.status !== 'sent')
         return;
       const chatId = cloudChatLocalId(message.chatId);
+      clearOwnedSendError(`first-message:${worktree.externalId}`);
       if (creditRecoveryChatIdRef.current === chatId) {
         dismissCreditRecovery();
         setSendError((current) =>
@@ -10577,7 +10617,7 @@ export function useCloudWorkspaces({
         },
       });
     },
-    [dismissCreditRecovery],
+    [clearOwnedSendError, dismissCreditRecovery],
   );
 
   /**
@@ -10607,24 +10647,29 @@ export function useCloudWorkspaces({
     [],
   );
 
-  const reportHeldFirstMessageCreditRefusal = useCallback(
-    (worktreeExternalId: string, chatExternalId: string): void => {
-      setSendError(INSUFFICIENT_CREDITS_MESSAGE);
-      showCreditRecovery(cloudChatLocalId(chatExternalId), 'chat', 'create');
+  const reportHeldFirstMessageRefusal = useCallback(
+    (
+      worktreeExternalId: string,
+      chatExternalId: string,
+      code: string = INSUFFICIENT_CREDITS_CODE,
+      message: string = INSUFFICIENT_CREDITS_MESSAGE,
+    ): void => {
+      if (code === INSUFFICIENT_CREDITS_CODE) {
+        setSendError(message);
+        showCreditRecovery(cloudChatLocalId(chatExternalId), 'chat', 'create');
+      }
       patchShellState((state) => ({
         ...state,
         worktrees: state.worktrees.map((row) =>
           row.localId !== cloudWorktreeLocalId(worktreeExternalId) ||
-          row.cloudFirstMessage == null
+          row.cloudFirstMessage?.chatId !== chatExternalId ||
+          !isPendingFirstMessage(row.cloudFirstMessage)
             ? row
             : {
                 ...row,
                 cloudFirstMessage: {
                   ...row.cloudFirstMessage,
-                  error: {
-                    code: INSUFFICIENT_CREDITS_CODE,
-                    message: INSUFFICIENT_CREDITS_MESSAGE,
-                  },
+                  error: { code, message },
                 },
               },
         ),
@@ -10671,15 +10716,14 @@ export function useCloudWorkspaces({
    * existed (REG-3022): `202` with `chat: null`, a create another request is
    * already advancing, or one a reload found still pending.
    *
-   * Until a server job does it, only `POST /cloud/worktrees/<id>/retry` moves
-   * a pending create on (D10, R42), so the follow asks for it, with no body
+   * `POST /cloud/worktrees/<id>/retry` advances a pending create, with no body
    * (the stored request, first chat id and defaults are the server's): after
    * the answer's `Retry-After` (2 s by default), then backing off to a 15 s
-   * cap, for at most `WORKTREE_CREATION_FOLLOW_LIMIT_MS`. Work still running,
-   * dropped or
-   * untyped server failures are tried again; a typed refusal ends it. A
-   * reload first reads where the create stands (`GET`, read-only), unless
-   * the caller already has.
+   * cap, for at most `WORKTREE_CREATION_RETRY_LIMIT_MS`. After that the
+   * server sweep advances it and the client only reads status. Work still
+   * running, dropped or untyped failures are tried again; a typed refusal
+   * ends it. A reload first reads where the create stands (`GET`, read-only),
+   * unless the caller already has.
    *
    * Each answer moves the row on (still being set up, or FAILED) but never
    * shows a READY row before its chat exists, so the shell, which waits for
@@ -10716,6 +10760,7 @@ export function useCloudWorkspaces({
       const registry = pendingWorktreeCreationsRef.current;
       const following = registry.get(worktreeLocalId);
       if (following !== undefined) {
+        if (input.retryKey !== undefined) following.retryKey = input.retryKey;
         // Already followed: a retry of the same submission waits on it too.
         if (input.commandId !== undefined) {
           following.commandIds.add(input.commandId);
@@ -10737,6 +10782,7 @@ export function useCloudWorkspaces({
       // A send may never ask for it; its failure is reported elsewhere.
       chat.catch(() => undefined);
       const pending: PendingWorktreeCreation = {
+        retryKey: input.retryKey ?? crypto.randomUUID(),
         chatExternalId: input.chatExternalId,
         commandIds: new Set(
           input.commandId === undefined ? [] : [input.commandId],
@@ -10756,6 +10802,7 @@ export function useCloudWorkspaces({
         outcome: { readonly chatId: string } | { readonly error: Error },
       ): void => {
         if (registry.get(worktreeLocalId) !== pending) return;
+        clearTimeout(deadline);
         registry.delete(worktreeLocalId);
         create.release();
         if (lastWorktree !== null) {
@@ -10778,7 +10825,7 @@ export function useCloudWorkspaces({
             recordFailedCommand(commandId, message);
           }
         } else {
-          setSendError(message);
+          reportOwnedSendError(message, `first-message:${worktreeExternalId}`);
         }
         finish({ error: new Error(message) });
         // Show the row as it now stands: the READY row last answered (its
@@ -10788,9 +10835,78 @@ export function useCloudWorkspaces({
           patchWorktreeRow(lastWorktree);
         }
       };
+      const deadline = setTimeout(() => {
+        fail(CLOUD_WORKTREE_CREATION_STALLED_MESSAGE, true);
+        controller.abort();
+      }, WORKTREE_CREATION_FOLLOW_LIMIT_MS);
+      controller.signal.addEventListener(
+        'abort',
+        () => clearTimeout(deadline),
+        { once: true },
+      );
+      const reportRefusal = (code: string, message: string): void => {
+        const chatExternalId =
+          input.chatExternalId ?? lastWorktree?.firstMessage?.chatId;
+        if (chatExternalId !== undefined)
+          reportHeldFirstMessageRefusal(
+            worktreeExternalId,
+            chatExternalId,
+            code,
+            message,
+          );
+      };
+      const boundedRequest = async <Result>(
+        timeoutMs: number,
+        request: (signal: AbortSignal) => Promise<Result>,
+      ): Promise<Result> => {
+        const attempt = new AbortController();
+        const abort = (): void => attempt.abort();
+        controller.signal.throwIfAborted();
+        controller.signal.addEventListener('abort', abort, { once: true });
+        const timeout = setTimeout(abort, timeoutMs);
+        try {
+          return await request(attempt.signal);
+        } finally {
+          clearTimeout(timeout);
+          controller.signal.removeEventListener('abort', abort);
+        }
+      };
+      const readStatus = (): Promise<unknown> =>
+        boundedRequest(WORKTREE_CREATION_STATUS_TIMEOUT_MS, (signal) =>
+          requestWorktreeRead(
+            webCoreUnlessRefused(webCoreRef.current),
+            worktreeExternalId,
+            signal,
+          ),
+        );
       const apply = async (
         answer: WorktreeCreationAnswer,
       ): Promise<'pending' | 'settled'> => {
+        if (answer.blockedBy && answer.pending && answer.chat === null) {
+          const blocked = answer.worktree;
+          if (blocked === null) return 'pending';
+          const projected = shellStateRef.current?.worktrees.find(
+            (row) =>
+              row.localId === worktreeLocalId &&
+              row.workspaceLocalId === workspaceLocalId,
+          );
+          const latestRevision = Math.max(
+            worktreeRevisionFloorRef.current.get(worktreeExternalId) ?? 0,
+            projected?.cloudWorktreeRevision ?? 0,
+            lastWorktree?.revision ?? 0,
+          );
+          const chatId = input.chatExternalId ?? blocked.firstMessage?.chatId;
+          if (
+            blocked.revision < latestRevision ||
+            [blocked.firstMessage, projected?.cloudFirstMessage].some(
+              (message) =>
+                message != null &&
+                (message.chatId !== chatId || !isPendingFirstMessage(message)),
+            )
+          ) {
+            return 'pending';
+          }
+        }
         if (answer.worktree !== null) lastWorktree = answer.worktree;
         if (answer.chat !== null) {
           const adopted = readChatSummary(answer.chat);
@@ -10820,6 +10936,7 @@ export function useCloudWorkspaces({
             answer.chat,
             create,
           );
+          if (!isCurrent()) return 'settled';
           // A chat cannot sit on a row the projection does not carry: an
           // unreadable row is brought in, with its chat, by a refetch.
           if (answer.worktree === null) requestReload();
@@ -10828,10 +10945,10 @@ export function useCloudWorkspaces({
             return 'settled';
           }
           armWorktreeUpgrade(chatId);
-          if (input.sidebarItemGroupId !== undefined) {
-            await refreshCloudGroups(workspaceLocalId);
-          }
           finish({ chatId });
+          if (input.sidebarItemGroupId !== undefined) {
+            void refreshCloudGroups(workspaceLocalId);
+          }
           return 'settled';
         }
         if (!answer.pending) {
@@ -10855,6 +10972,28 @@ export function useCloudWorkspaces({
         if (answer.worktree !== null && answer.worktree.state !== 'READY') {
           patchWorktreeRow(answer.worktree);
         }
+        if (answer.blockedBy) {
+          const message = {
+            'own-key-compute-limit': ownKeyLimitMessage(null),
+            'insufficient-credits': INSUFFICIENT_CREDITS_MESSAGE,
+            'model-policy-blocked': MODEL_POLICY_BLOCKED_MESSAGE,
+            'model-policy-denied':
+              'You can’t use this model. Check your model access or pick another model.',
+            'model-key-missing': CLOUD_WORKTREE_CREATION_KEY_MISSING_MESSAGE,
+            'model-unavailable':
+              'This model is unavailable. Pick another model.',
+            'auto-routing-unavailable':
+              'Automatic model selection is unavailable. Pick a model to continue.',
+          }[answer.blockedBy];
+          fail(message);
+          reportRefusal(
+            answer.blockedBy === 'insufficient-credits'
+              ? INSUFFICIENT_CREDITS_CODE
+              : answer.blockedBy,
+            message,
+          );
+          return 'settled';
+        }
         return 'pending';
       };
       const worktreePath = `/cloud/worktrees/${encodeURIComponent(
@@ -10865,19 +11004,20 @@ export function useCloudWorkspaces({
         if (input.read !== undefined) {
           if ((await apply(input.read)) === 'settled') return;
         } else if (input.readFirst === true) {
+          const { retryKey } = pending;
           try {
-            const read = readWorktreeCreationAnswer(
-              await requestWorktreeRead(
-                webCoreUnlessRefused(webCoreRef.current),
-                worktreeExternalId,
-                controller.signal,
-              ),
-            );
+            const read = readWorktreeCreationAnswer(await readStatus());
             if (!isCurrent()) return;
-            if (read !== null && (await apply(read)) === 'settled') return;
+            if (
+              retryKey === pending.retryKey &&
+              read !== null &&
+              (await apply(read)) === 'settled'
+            )
+              return;
           } catch (error) {
             if (!isCurrent()) return;
             if (
+              retryKey === pending.retryKey &&
               error instanceof CloudRequestError &&
               [401, 403, 404].includes(error.status)
             ) {
@@ -10891,56 +11031,72 @@ export function useCloudWorkspaces({
         let retryAfterSeconds = input.retryAfterSeconds ?? null;
         // Over the web core every ask is the same keyed retry, resumed while
         // its answer is pending (CAN-6110).
-        const retryKey = input.retryKey ?? crypto.randomUUID();
+        const retryUntil = startedAt + WORKTREE_CREATION_RETRY_LIMIT_MS;
+        let polling = false;
         for (let attempt = 0; ; attempt += 1) {
-          const delay = worktreeCreationRetryDelayMs(
-            attempt,
-            retryAfterSeconds,
-          );
+          let delay = worktreeCreationRetryDelayMs(attempt, retryAfterSeconds);
+          if (!polling) delay = Math.min(delay, retryUntil - Date.now());
           if (!(await waitForDelay(delay, controller.signal))) return;
           if (!isCurrent()) return;
+          const elapsed = Date.now() - startedAt;
+          if (elapsed >= WORKTREE_CREATION_FOLLOW_LIMIT_MS) {
+            fail(CLOUD_WORKTREE_CREATION_STALLED_MESSAGE, true);
+            return;
+          }
+          const { retryKey } = pending;
           try {
+            if (polling || elapsed >= WORKTREE_CREATION_RETRY_LIMIT_MS) {
+              polling = true;
+              const read = await readStatus();
+              if (!isCurrent()) return;
+              if (retryKey !== pending.retryKey) continue;
+              const answer = readWorktreeCreationAnswer(read);
+              if (answer !== null && (await apply(answer)) === 'settled')
+                return;
+              retryAfterSeconds = null;
+              continue;
+            }
             const connection = webCoreUnlessRefused(webCoreRef.current);
-            const retried =
-              connection === null
-                ? await fetchJsonAnswer<unknown>(`${worktreePath}/retry`, {
-                    method: 'POST',
-                    signal: controller.signal,
-                  })
-                : await requestWorktreeRetry(
-                    connection,
-                    worktreeExternalId,
-                    retryKey,
-                    controller.signal,
-                  );
+            const retried = await boundedRequest(
+              WORKTREE_CREATION_RETRY_LIMIT_MS - elapsed,
+              (signal) =>
+                connection === null
+                  ? fetchJsonAnswer<unknown>(`${worktreePath}/retry`, {
+                      method: 'POST',
+                      signal,
+                    })
+                  : requestWorktreeRetry(
+                      connection,
+                      worktreeExternalId,
+                      retryKey,
+                      signal,
+                    ),
+            );
             if (!isCurrent()) return;
+            if (retryKey !== pending.retryKey) continue;
             const answer = readWorktreeCreationAnswer(retried.body);
             if (answer !== null && (await apply(answer)) === 'settled') return;
             retryAfterSeconds = retried.retryAfterSeconds;
           } catch (error) {
             if (!isCurrent()) return;
+            if (retryKey !== pending.retryKey) continue;
             const failure = classifyWorktreeCreationRetryFailure(error);
-            if (isInsufficientCreditsRefusal(error)) {
-              // The command may already be complete; its error map no
-              // longer reaches the held message's recovery surface.
-              const chatExternalId =
-                input.chatExternalId ?? lastWorktree?.firstMessage?.chatId;
-              if (chatExternalId !== undefined) {
-                reportHeldFirstMessageCreditRefusal(
-                  worktreeExternalId,
-                  chatExternalId,
-                );
-              }
-            }
             if (failure.kind === 'terminal') {
               fail(failure.message, failure.reload);
+              if (error instanceof CloudRequestError && error.ownKeyLimit) {
+                reportRefusal('own-key-compute-limit', failure.message);
+              } else if (failure.missingKey) {
+                reportRefusal('model-key-missing', failure.message);
+              } else if (
+                error instanceof CloudRequestError &&
+                error.code &&
+                !failure.reload
+              ) {
+                reportRefusal(error.code, failure.message);
+              }
               return;
             }
             retryAfterSeconds = failure.retryAfterSeconds;
-          }
-          if (Date.now() - startedAt >= WORKTREE_CREATION_FOLLOW_LIMIT_MS) {
-            fail(CLOUD_WORKTREE_CREATION_STALLED_MESSAGE);
-            return;
           }
         }
       };
@@ -10957,9 +11113,31 @@ export function useCloudWorkspaces({
       refreshCloudGroups,
       requestReload,
       settleCreatedChat,
-      reportHeldFirstMessageCreditRefusal,
+      reportHeldFirstMessageRefusal,
+      reportOwnedSendError,
       trackChatCreate,
     ],
+  );
+
+  const retryHeldFirstMessage = useCallback(
+    async (worktreeLocalId: string, chatExternalId: string): Promise<void> => {
+      const row = shellStateRef.current?.worktrees.find(
+        (candidate) => candidate.localId === worktreeLocalId,
+      );
+      if (
+        row?.cloudFirstMessage?.chatId !== chatExternalId ||
+        row.cloudFirstMessage.status !== 'held' ||
+        row.cloudFirstMessage.error?.code !== 'model-key-missing'
+      )
+        return;
+      followWorktreeCreation({
+        workspaceExternalId: cloudExternalIdOf(row.workspaceLocalId),
+        worktreeExternalId: cloudExternalIdOf(worktreeLocalId),
+        chatExternalId,
+      });
+      await pendingWorktreeCreationsRef.current.get(worktreeLocalId)?.chat;
+    },
+    [followWorktreeCreation],
   );
 
   /**
@@ -11087,7 +11265,7 @@ export function useCloudWorkspaces({
       for (const worktree of workspace.worktrees ?? []) {
         // A first chat whose New Task message the server still holds is
         // followed like one not made yet, until the message is in it (REG-3094).
-        const held = holdsFirstMessage(worktree);
+        const held = isPendingFirstMessage(worktree.firstMessage);
         if (
           worktree.lifecycle !== 'active' ||
           (withChats.has(worktree.externalId) && !held) ||
@@ -12731,10 +12909,7 @@ export function useCloudWorkspaces({
                     // The server still owns this executable message: keep
                     // it held while the user funds it and explicitly retries.
                     patchWorktreeRow(held.worktree);
-                    reportHeldFirstMessageCreditRefusal(
-                      worktreeClaim,
-                      chatClaim,
-                    );
+                    reportHeldFirstMessageRefusal(worktreeClaim, chatClaim);
                     abandonedWorktreeCreationsRef.current.add(worktreeClaim);
                     recordCompletedCommand(commandId);
                     return {
@@ -14034,7 +14209,7 @@ export function useCloudWorkspaces({
       dropUnansweredWorktreeRow,
       echoSentFirstMessage,
       readCloudWorktreeCreation,
-      reportHeldFirstMessageCreditRefusal,
+      reportHeldFirstMessageRefusal,
       recordCompletedCommand,
       loadFileDirectory,
       publishFileRoots,
@@ -14680,6 +14855,7 @@ export function useCloudWorkspaces({
       ? worktreeLifecycleState.projectArchiveBlock
       : null,
     worktreeLifecycle: worktreeLifecycleState.lifecycle,
+    retryHeldFirstMessage,
     readWorktreeDto: worktreeLifecycleState.readWorktree,
     applyWorktreeDto: patchWorktreeRow,
     retentionByWorkspace,

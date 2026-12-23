@@ -44,6 +44,7 @@ import { AiGatewayRefreshDialog } from './AiGatewayRefreshDialog';
 import { EditGatewayModelDialog } from './EditGatewayModelDialog';
 import {
   CloudChatsKeySection,
+  type CloudChatsKeyState,
   useCloudChatsKeyState,
 } from './CloudChatsKeySection';
 import { AiGatewaySurfaceStatus } from './AiGatewaySurfaceStatus';
@@ -165,6 +166,8 @@ interface ConfiguredAiGatewayProps {
    * list shows above it. Removal asks the list, which confirms it.
    */
   readonly variant?: 'single' | 'list';
+  readonly listCloudKey?: CloudChatsKeyState | null;
+  readonly onKeySaved?: () => void;
   readonly onRequestRemove?: () => void;
 }
 
@@ -174,6 +177,8 @@ export function ConfiguredAiGateway({
   onConfigChange,
   setupRef,
   variant = 'single',
+  listCloudKey,
+  onKeySaved,
   onRequestRemove,
 }: ConfiguredAiGatewayProps): JSX.Element {
   const errorCopy = useSettingsErrorCopy(AI_GATEWAY_ERROR_SCOPE);
@@ -188,11 +193,14 @@ export function ConfiguredAiGateway({
   const [refreshOpen, setRefreshOpen] = useState(false);
   const [editing, setEditing] = useState<ModelGatewayModel | null>(null);
   // Known even while the gateway is off, when the section below isn't shown.
-  const [cloudKey, setCloudKey] = useCloudChatsKeyState(
-    adapter.organizationId,
+  const [singleCloudKey, setCloudKey] = useCloudChatsKeyState(
+    variant === 'list' ? undefined : adapter.organizationId,
+    config.enabled,
+    config.gatewayId,
     config.baseUrl,
     keyRevision,
   );
+  const cloudKey = variant === 'list' ? (listCloudKey ?? null) : singleCloudKey;
   const cloudKeys = cloudKey === null ? null : cloudKey !== 'off';
   const [removeOpen, setRemoveOpen] = useState(false);
 
@@ -335,7 +343,10 @@ export function ConfiguredAiGateway({
             if (ok) setRefreshOpen(false);
             return ok;
           }}
-          onKeySaved={() => setKeyRevision((revision) => revision + 1)}
+          onKeySaved={() => {
+            setKeyRevision((revision) => revision + 1);
+            onKeySaved?.();
+          }}
         />
       ) : null}
       {editing ? (
@@ -474,9 +485,13 @@ export function ConfiguredAiGateway({
 
       {config.enabled ? (
         <CloudChatsKeySection
+          personal={personal}
           organizationId={adapter.organizationId}
+          gatewayName={label}
+          {...(config.gatewayId ? { gatewayId: config.gatewayId } : {})}
           baseUrl={config.baseUrl}
           revision={keyRevision}
+          onInvalidate={() => setKeyRevision((revision) => revision + 1)}
           onStatusChange={setCloudKey}
         />
       ) : null}

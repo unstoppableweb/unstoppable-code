@@ -3,7 +3,8 @@
 /**
  * The New Bot setup's "How should I start working?" step (CAN-10622): one
  * block of three choices. Messages are always on; On a schedule uses the
- * Schedules tab's preset picker and shows the routine Turn on would start;
+ * Schedules tab's preset picker, with a cron field for Custom, and shows the
+ * routine Turn on would start;
  * When something happens shows the Triggers tab's sources and events, with a
  * source's setup in place of its events while it needs one. Telegram sits
  * with them (CAN-10623): its one event is Answer Telegram messages, and its
@@ -11,13 +12,15 @@
  * until Turn on, and the host does the writing: this only shows the choice,
  * what the host read, and each part's last result.
  */
-import { useState, type JSX, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { BOT_TRIGGER_EVENT_KINDS } from '@canopy/protocol/bots/bot-triggers';
 import {
   Button,
   ChoiceField,
   EmptyState,
+  FormField,
   Surface,
+  TextInput,
   type SelectOption,
 } from '@canopy/ui-shared/components';
 import { TranscriptCard } from '@canopy/ui-shared/components/chat';
@@ -29,6 +32,7 @@ import {
   type BotStartSource,
 } from './bot-starts-when';
 import {
+  BOT_SCHEDULES_COPY,
   BOT_START_COPY,
   BOT_TRIGGERS_COPY,
   NEW_BOT_SETUP_COPY,
@@ -37,6 +41,7 @@ import { BotSchedulePresetPicker } from './schedules/BotSchedulePresetPicker';
 import { SOURCE_GLYPHS } from './triggers/BotTriggersPanel';
 
 const COPY = BOT_START_COPY;
+const PICKER_COPY = BOT_SCHEDULES_COPY.picker;
 
 /** The sources step 4 offers, in the chips' order. */
 export const BOT_START_SOURCES: readonly BotStartSource[] = [
@@ -121,6 +126,12 @@ export interface BotStartOptionsProps {
   readonly sources?: readonly BotStartSource[];
   readonly timeOptions: (keep: string) => readonly SelectOption[];
   readonly timeZoneNote: string;
+  /**
+   * Why a schedule's cron can't be saved, as the host's scheduler reads it
+   * (syntax, or no run ahead); null when it can. Turn on waits for it, and
+   * Custom's field shows it.
+   */
+  readonly cronProblem: (expression: string) => Promise<string | null>;
   /** Null when the source can start the Bot now. */
   readonly setupFor: (source: BotStartSource) => BotStartSetup | null;
   /** A line under a ready source's events (Gmail's connector). */
@@ -191,7 +202,11 @@ function RoutinePreview({
       <span className="text-xs fg-tertiary">{COPY.routineHeading}</span>
       <span className="text-s fg-primary" data-testid="bot-start-routine-name">
         <span className={REPLAY_BLOCK_CLASS}>{routine.name}</span>
-        <span className="fg-tertiary"> · {scheduleWords(expression)}</span>
+        {/* A custom cron is the person's text, as typed. */}
+        <span className={`fg-tertiary ${REPLAY_BLOCK_CLASS}`}>
+          {' '}
+          · {scheduleWords(expression)}
+        </span>
       </span>
       <p
         className={`whitespace-pre-wrap text-s fg-secondary ${REPLAY_BLOCK_CLASS}`}
@@ -209,6 +224,13 @@ function RoutinePreview({
   );
 }
 
+/** What the routine preview shows, as one comparable string. */
+function routineShown(routine: BotStartRoutine): string {
+  return routine.kind === 'loading' || routine.kind === 'unreadable'
+    ? routine.kind
+    : JSON.stringify([routine.kind, routine.name, routine.prompt]);
+}
+
 export function BotStartOptions({
   value,
   onChange,
@@ -216,6 +238,7 @@ export function BotStartOptions({
   sources = BOT_START_SOURCES,
   timeOptions,
   timeZoneNote,
+  cronProblem,
   setupFor,
   noteFor,
   routine,
@@ -243,6 +266,61 @@ export function BotStartOptions({
     onChange(withTicked(value, shown, next));
   };
   const expression = value.schedule ?? BOT_START_DEFAULT_SCHEDULE;
+  // docs/design/forms.md: the cron's problem shows once Turn on is pressed,
+  // and clears when the person edits the cron. The check is the host's
+  // scheduler's (a cron that reads but never runs is refused), and Turn on
+  // waits for it: a refused create can't be retried with a fixed cron, since
+  // the setup never creates a second routine while one may have landed.
+  const [cronError, setCronError] = useState<{
+    readonly expression: string;
+    readonly message: string;
+  } | null>(null);
+  const [checking, setChecking] = useState(false);
+  const shownCronError =
+    cronError?.expression === expression ? cronError.message : null;
+  // A check's answer goes on only for the press that asked, with what it
+  // showed: a change to any choice or to the routine shown while it runs, a
+  // newer press, or leaving the step drops it. The press sends its own
+  // `onTurnOn`, so a routine read since then (its revision) is never sent as
+  // the one reviewed.
+  const shownRoutine = routineShown(routine);
+  const latest = useRef({ value, shownRoutine });
+  latest.current = { value, shownRoutine };
+  const pending = useRef<symbol | null>(null);
+  useEffect(
+    () => (): void => {
+      pending.current = null;
+    },
+    [],
+  );
+  const turnOn = (): void => {
+    if (!value.scheduleOn) {
+      onTurnOn();
+      return;
+    }
+    const press = Symbol('turn-on');
+    pending.current = press;
+    const pressed = value;
+    const pressedRoutine = shownRoutine;
+    const send = onTurnOn;
+    const checked = expression;
+    setChecking(true);
+    void cronProblem(checked)
+      .then((problem): void => {
+        if (
+          pending.current !== press ||
+          latest.current.value !== pressed ||
+          latest.current.shownRoutine !== pressedRoutine
+        )
+          return;
+        if (problem === null) send();
+        else setCronError({ expression: checked, message: problem });
+      })
+      .finally((): void => {
+        if (pending.current === press) pending.current = null;
+        setChecking(false);
+      });
+  };
   const routineReady =
     !value.scheduleOn ||
     (routine.kind !== 'loading' && routine.kind !== 'unreadable');
@@ -286,7 +364,35 @@ export function BotStartOptions({
                 }
                 timeOptions={timeOptions}
                 timeZoneNote={timeZoneNote}
-                custom={null}
+                custom={
+                  <FormField
+                    label={PICKER_COPY.cron}
+                    description={PICKER_COPY.cronHint}
+                    error={
+                      shownCronError === null ? null : (
+                        // The parser's words can quote the typed cron.
+                        <span className={REPLAY_BLOCK_CLASS}>
+                          {shownCronError}
+                        </span>
+                      )
+                    }
+                    announce
+                  >
+                    {(control) => (
+                      <TextInput
+                        {...control}
+                        type="text"
+                        mono
+                        value={expression}
+                        spellCheck={false}
+                        onChange={(event): void =>
+                          onChange({ ...value, schedule: event.target.value })
+                        }
+                        data-testid="bot-start-schedule-cron"
+                      />
+                    )}
+                  </FormField>
+                }
                 testIdPrefix="bot-start-schedule-preset"
               />
               <RoutinePreview routine={routine} expression={expression} />
@@ -438,8 +544,8 @@ export function BotStartOptions({
           variant="primary"
           loading={busy}
           loadingLabel={COPY.turningOn}
-          disabled={busy || !routineReady || blockedBy !== null}
-          onClick={onTurnOn}
+          disabled={busy || checking || !routineReady || blockedBy !== null}
+          onClick={turnOn}
           data-testid="bot-start-turn-on"
         >
           {COPY.turnOn}

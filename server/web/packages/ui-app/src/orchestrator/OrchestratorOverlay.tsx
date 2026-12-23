@@ -30,6 +30,7 @@ export function OrchestratorOverlay({
         as="section"
         variant="tinted-panel"
         // The host's inset-material rule must reach the painted region.
+        data-worktree-grid={extent === 'workspace' ? '' : undefined}
         data-testid={testId}
         className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       >

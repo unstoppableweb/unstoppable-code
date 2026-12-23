@@ -359,6 +359,7 @@ const organizationIdField = { organizationId: settingsRouteIdSchema };
 const organizationInputSchema = z.strictObject(organizationIdField);
 const cloudGatewayKeyStatusSchema = z.looseObject({
   status: z.enum(['none', 'saved', 'rejected', 'stale_url']),
+  gatewayId: z.uuid().nullable().optional(),
 });
 const cursorSchema = z.string().min(1).max(2048);
 const transcriptSessionFilterInput = OrgTranscriptSessionsListParamsSchema.omit(
@@ -847,7 +848,7 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
   }),
   // The member's own key for cloud chats (CAN-5809). Personal uses these too,
   // with the Personal organization's id, so a key is never saved into a
-  // Personal promoted since the page loaded. Responses carry status only.
+  // Personal promoted since the page loaded. Responses never carry the key.
   'organization.settings.ai-gateway.cloud-key.read': defineSettingsRead({
     transport: 'backend',
     input: organizationInputSchema,

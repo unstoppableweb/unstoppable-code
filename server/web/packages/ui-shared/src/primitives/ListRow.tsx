@@ -22,6 +22,9 @@ import {
 /** 28px for compact activity rows, 32px by default, 40px for logos and pickers. */
 export type ListRowSize = 'sm' | 'md' | 'lg';
 
+/** What surrounds the row decides this (docs/design/layout.md, Hover shape). */
+export type ListRowShape = 'rounded' | 'square';
+
 /** The slots every row form shares. */
 interface ListRowContentProps {
   /** The row's label. */
@@ -42,6 +45,12 @@ interface ListRowContentProps {
   readonly selected?: boolean;
   /** The row's height. A description grows the row at every size. */
   readonly size?: ListRowSize;
+  /**
+   * `rounded` stands alone. `square` runs from edge to edge, for a row between
+   * divider lines or one that heads its own card; its focus ring sits inside,
+   * since those containers clip.
+   */
+  readonly shape?: ListRowShape;
   /**
    * Controls beside the row's main press, rendered as its siblings because a
    * control inside a `<button>` is invalid HTML. `trailing` stays quiet text.
@@ -133,22 +142,40 @@ export interface ListRowStaticProps
 // target (a click is swallowed, not handed to what is behind it) and drops the
 // hover fill instead: `data-disabled:` sorts after `hover:`, so it wins.
 const ROW_CLASS_NAME =
-  'flex gap-2 overflow-hidden rounded-row px-2 text-left font-normal pointer-coarse:min-h-11 data-disabled:cursor-not-allowed data-disabled:fg-disabled';
+  'flex gap-2 overflow-hidden text-left font-normal pointer-coarse:min-h-11 data-disabled:cursor-not-allowed data-disabled:fg-disabled';
 
 // With `actions` the row is a wrapper holding the press and its siblings. The
 // press's `::before` covers the wrapper, so the whole row presses with no
 // click forwarding and modifier keys stay native; the actions sit above it.
 const STRETCHED_PRESS_CLASS_NAME =
-  'focus-ring focus-ring-stretched before:absolute before:inset-0 before:rounded-row';
+  'focus-ring focus-ring-stretched before:absolute before:inset-0';
 
-const ROOT_CLASS_NAME = 'group group/list-row relative flex rounded-row';
+const ROOT_CLASS_NAME = 'group group/list-row relative flex';
+
+const SHAPE_CLASS_NAMES: Record<
+  ListRowShape,
+  {
+    readonly corner: string;
+    readonly pressCorner: string;
+    readonly inset: string;
+  }
+> = {
+  rounded: {
+    corner: 'rounded-row',
+    pressCorner: 'before:rounded-row',
+    inset: 'px-2',
+  },
+  square: { corner: 'rounded-none', pressCorner: '', inset: 'px-3' },
+};
 
 const ACTIONS_CLASS_NAME =
   'relative z-10 flex shrink-0 items-center gap-0.5 self-center pr-1 pointer-coarse:gap-4';
 
 const DISABLED_INK_CLASS_NAME = 'group-data-disabled/list-row:fg-disabled';
 
-const IDLE_FILL_CLASS_NAME = `${SIDEBAR_ITEM_IDLE_CLASSNAME} data-disabled:bg-transparent`;
+// A row that opens a menu keeps its fill while the menu is up. A row that folds
+// does not: `aria-expanded` alone says nothing about a menu.
+const IDLE_FILL_CLASS_NAME = `${SIDEBAR_ITEM_IDLE_CLASSNAME} aria-[haspopup]:aria-expanded:bg-subtle data-disabled:bg-transparent`;
 
 const SIZE_CLASS_NAMES: Record<
   ListRowSize,
@@ -187,9 +214,14 @@ function hasContent(node: ReactNode): boolean {
   return node !== undefined && node !== null && node !== false;
 }
 
-function shapeClassName(size: ListRowSize, description: ReactNode): string {
+function boxClassName(
+  size: ListRowSize,
+  shape: ListRowShape,
+  description: ReactNode,
+): string {
   const { text, oneLine, twoLine } = SIZE_CLASS_NAMES[size];
-  return `${text} ${hasContent(description) ? twoLine : oneLine}`;
+  const { corner, inset } = SHAPE_CLASS_NAMES[shape];
+  return `${ROW_CLASS_NAME} ${corner} ${inset} ${text} ${hasContent(description) ? twoLine : oneLine}`;
 }
 
 /** A row's fill. A static row has no press, so it never takes the hover. */
@@ -207,11 +239,13 @@ function pressClassName({
   wrapped,
   fill,
   size,
+  shape,
   description,
   className,
   focusInset = false,
 }: {
   readonly focusInset?: boolean;
+  readonly shape: ListRowShape;
   readonly wrapped: boolean;
   readonly fill: string;
   readonly size: ListRowSize;
@@ -220,11 +254,10 @@ function pressClassName({
 }): string {
   return joinClassNames(
     wrapped
-      ? `${STRETCHED_PRESS_CLASS_NAME} min-w-0 flex-1`
+      ? `${STRETCHED_PRESS_CLASS_NAME} ${SHAPE_CLASS_NAMES[shape].pressCorner} min-w-0 flex-1`
       : `focus-ring group/list-row w-full ${fill}`,
-    ROW_CLASS_NAME,
-    shapeClassName(size, description),
-    focusInset ? 'focus-ring-inset' : '',
+    boxClassName(size, shape, description),
+    focusInset || shape === 'square' ? 'focus-ring-inset' : '',
     wrapped ? '' : className,
   );
 }
@@ -298,12 +331,14 @@ function ListRowRoot({
   actions,
   reveal,
   fill,
+  shape,
   className,
   disabled,
   rootProps,
   rootRef,
   children,
 }: {
+  readonly shape: ListRowShape;
   readonly actions: ReactNode;
   readonly reveal: boolean;
   readonly fill: string;
@@ -318,7 +353,12 @@ function ListRowRoot({
       {...rootProps}
       ref={rootRef}
       data-disabled={disabled ? '' : undefined}
-      className={joinClassNames(ROOT_CLASS_NAME, fill, className)}
+      className={joinClassNames(
+        ROOT_CLASS_NAME,
+        SHAPE_CLASS_NAMES[shape].corner,
+        fill,
+        className,
+      )}
     >
       {children}
       {hasContent(actions) &&
@@ -346,6 +386,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
       trailing,
       selected = false,
       size = 'md',
+      shape = 'rounded',
       actions,
       actionsReveal = size !== 'lg',
       rowProps,
@@ -382,6 +423,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
             wrapped,
             fill,
             size,
+            shape,
             description,
             className,
             focusInset,
@@ -406,6 +448,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
         actions={actions}
         reveal={actionsReveal}
         fill={fill}
+        shape={shape}
         className={`w-full ${className}`.trim()}
         disabled={inactive}
         rootProps={rowProps}
@@ -432,6 +475,7 @@ export const ListRowLink = forwardRef<HTMLAnchorElement, ListRowLinkProps>(
       trailing,
       selected = false,
       size = 'md',
+      shape = 'rounded',
       actions,
       actionsReveal = size !== 'lg',
       rowProps,
@@ -463,6 +507,7 @@ export const ListRowLink = forwardRef<HTMLAnchorElement, ListRowLinkProps>(
       wrapped,
       fill,
       size,
+      shape,
       description,
       className,
     });
@@ -517,6 +562,7 @@ export const ListRowLink = forwardRef<HTMLAnchorElement, ListRowLinkProps>(
         actions={actions}
         reveal={actionsReveal}
         fill={fill}
+        shape={shape}
         className={`w-full ${className}`.trim()}
         disabled={disabled}
         rootProps={rowProps}
@@ -543,6 +589,7 @@ export const ListRowStatic = forwardRef<HTMLDivElement, ListRowStaticProps>(
       trailing,
       selected = false,
       size = 'md',
+      shape = 'rounded',
       actions,
       actionsReveal = size !== 'lg',
       disabled = false,
@@ -571,8 +618,7 @@ export const ListRowStatic = forwardRef<HTMLDivElement, ListRowStaticProps>(
           className={joinClassNames(
             'group/list-row w-full',
             fill,
-            ROW_CLASS_NAME,
-            shapeClassName(size, description),
+            boxClassName(size, shape, description),
             className,
           )}
         >
@@ -585,6 +631,7 @@ export const ListRowStatic = forwardRef<HTMLDivElement, ListRowStaticProps>(
         actions={actions}
         reveal={actionsReveal}
         fill={fill}
+        shape={shape}
         className={`w-full ${className}`.trim()}
         disabled={disabled}
         rootProps={divProps}
@@ -594,8 +641,7 @@ export const ListRowStatic = forwardRef<HTMLDivElement, ListRowStaticProps>(
           data-disabled={disabled ? '' : undefined}
           className={joinClassNames(
             'min-w-0 flex-1',
-            ROW_CLASS_NAME,
-            shapeClassName(size, description),
+            boxClassName(size, shape, description),
           )}
         >
           {content}
@@ -608,10 +654,6 @@ export const ListRowStatic = forwardRef<HTMLDivElement, ListRowStaticProps>(
 ListRowStatic.displayName = 'ListRowStatic';
 
 const LIST_ROW_FRAME_LAYOUT = {
-  'archive-menu':
-    'flex w-full items-center gap-2 rounded-md pr-2 transition-colors hover:bg-subtle has-[>button:first-child:focus-visible]:bg-subtle',
-  'archive-overview':
-    'group relative flex w-full items-center rounded-md transition-colors hover:bg-subtle pointer-coarse:min-h-11',
   'customize-installed':
     'group/skill-row relative -ml-4 flex min-w-0 items-center gap-2 rounded-xl pr-4 transition-colors hover:bg-subtle',
   'question-choice':
@@ -641,12 +683,9 @@ const LIST_ROW_FRAME_LAYOUT = {
     'relative flex h-9 min-w-0 items-center gap-3 pr-1 text-s',
   'tray-header-compact':
     'relative flex h-9 min-w-0 items-center gap-2.5 pr-1 text-s',
-  'linked-memory': 'group flex items-start gap-1 rounded-lg pr-1.5',
   'project-columns': 'col-span-full grid grid-cols-subgrid items-center py-2',
   'project-inline':
     'flex min-w-0 snap-start select-none items-center gap-3 p-3 text-s fg-primary focus-within:bg-subtle',
-  'sidebar-account':
-    'min-w-0 flex-1 focus-ring flex w-full items-center gap-2 overflow-hidden whitespace-nowrap rounded-row px-2 py-0 text-s font-normal fg-primary pointer-coarse:min-h-11',
   'changed-file': 'group flex items-center gap-2 px-3 py-1',
   // Focusable (the worktree row's frame takes the keyboard): the shared ring
   // on the row's own corners. Inset, because the rail clips its rows at the
@@ -678,9 +717,7 @@ const LIST_ROW_FRAME_STATE = {
   'harness-dragging': 'focus-within:bg-subtle hover:bg-subtle opacity-40',
   'tray-open': 'bg-subtle',
   'tray-header-closed': 'rounded-lg hover:bg-subtle',
-  'project-activatable': 'relative cursor-pointer rounded-sm hover:bg-subtle',
-  'account-tall': 'h-10 hover:bg-subtle',
-  'account-default': 'h-8 hover:bg-subtle',
+  'project-activatable': 'relative cursor-pointer rounded-row hover:bg-subtle',
   'file-selectable':
     'cursor-pointer rounded-md transition-colors hover:bg-subtle',
   'sidebar-interactive': 'focus-ring cursor-pointer hover:bg-subtle',

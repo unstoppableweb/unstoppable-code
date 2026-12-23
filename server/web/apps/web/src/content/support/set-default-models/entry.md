@@ -2,7 +2,7 @@
 title: 'Set default models'
 description: 'Choose the model and thinking level new chats start with, and pick models for small tasks, code review, git writing, memory, and Orchestrator.'
 date: 2026-11-03
-updated: 2026-12-21
+updated: 2026-12-23
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -42,7 +42,7 @@ Under **Per-task models**, choose a model for each of these jobs:
 - **Code review** writes review annotations and diagrams.
 - **Git writing** writes branch names, commit messages, and pull request text.
 - **Memory** consolidates and rebuilds your local memories.
-- **Orchestrator** runs new Orchestrator chats. When Bots are available on your account, this row moves to **Default Bot model** in a **Bots** section.
+- **Orchestrator** runs new Orchestrator chats. When Bots are available on your account, this row moves to **Default Bot model** in a **Bots** section, which sets the model new Bot chats start with. See [Create and run a Bot](/support/agents-and-models/create-and-run-a-bot).
 - **Workflow monitor** reports on workflow runs: their health, time left, and recommendations.
 
 For each row except **Workflow monitor**, choose **Automatic** for the job's built-in model, **Same as default** to follow your **Default model**, or a specific model. **Workflow monitor** always uses the model you pick. To limit automatic monitoring to failed runs, or to stop it, open **Settings**, select **Advanced**, and set **Monitor workflow runs** to **Failed runs only** or **Off**. You can still start monitoring from a run's details.

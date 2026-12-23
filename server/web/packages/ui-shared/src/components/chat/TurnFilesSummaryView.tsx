@@ -263,7 +263,7 @@ export function TurnFilesSummaryView({
       }}
       onPointerLeave={(): void => setHeaderHovered(false)}
       onPointerCancel={(): void => setHeaderHovered(false)}
-      className={`@container/turn-files cursor-default select-none ${TRANSCRIPT_CARD_CLASS} ${singleOutput ? `group/turn-file relative isolate grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 pl-3 pr-1 py-3 before:pointer-events-none before:absolute before:inset-1 before:-z-10 before:rounded-lg before:content-[''] ${headerHovered ? 'before:bg-subtle' : ''}` : ''}`}
+      className={`@container/turn-files focus-rings-inset cursor-default select-none ${TRANSCRIPT_CARD_CLASS} ${singleOutput ? `group/turn-file relative isolate grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 pl-3 pr-1 py-3 before:pointer-events-none before:absolute before:inset-1 before:-z-10 before:rounded-lg before:content-[''] ${headerHovered ? 'before:bg-subtle' : ''}` : ''}`}
     >
       <div className={singleOutput ? 'contents' : 'p-1'}>
         <div

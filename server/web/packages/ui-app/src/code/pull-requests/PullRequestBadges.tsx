@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  ActivityCardItem,
   Badge,
   Button,
   PullRequestHeaderLink,
@@ -153,6 +154,7 @@ export function CiStatusIndicator({ status }: CiStatusBadgeProps): JSX.Element {
 // ---------------------------------------------------------------------------
 
 interface CiStatusBadgeWithPopoverProps {
+  readonly activityRow?: boolean;
   readonly status: PullRequestSectionCheckStatus;
   readonly checkDetails: readonly PullRequestSectionCheckDetail[];
   readonly badgeTestId?: string;
@@ -160,12 +162,25 @@ interface CiStatusBadgeWithPopoverProps {
 }
 
 export function CiStatusBadgeWithPopover({
+  activityRow = false,
   status,
   checkDetails,
   badgeTestId = 'pr-status-bar-ci-badge',
   popoverTestId = 'pr-status-bar-ci-popover',
 }: CiStatusBadgeWithPopoverProps): JSX.Element {
-  const badge = (
+  const badge = activityRow ? (
+    <div className="w-full">
+      <ActivityCardItem
+        testId={badgeTestId}
+        icon={
+          <span className="inline-flex size-4 items-center justify-center">
+            <Dot tone={CI_STATUS_DOT[status]} pulse={status === 'pending'} />
+          </span>
+        }
+        label={getCheckStatusLabel(status)}
+      />
+    </div>
+  ) : (
     <span className="electron-no-drag inline-flex" data-testid={badgeTestId}>
       <CiStatusIndicator status={status} />
     </span>
@@ -176,11 +191,13 @@ export function CiStatusBadgeWithPopover({
   // least self-explanatory (neutral, not run, a status with no detail
   // payload).
   if (checkDetails.length === 0) {
+    if (activityRow) return badge;
     return <Tooltip label={getCheckStatusLabel(status)}>{badge}</Tooltip>;
   }
   return (
     <HoverCard
       interactive
+      triggerWrapperClassName={activityRow ? 'w-full' : undefined}
       placement="below-start"
       elevation="menu"
       surfacePadding="card"

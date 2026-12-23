@@ -821,7 +821,6 @@ export function SecretRequestPrompt({
               if (assignFirst) firstInputAssigned = true;
               const toggle = (
                 <ComposerIconButton
-                  capsule
                   aria-labelledby={`${helperId}-${item.name}-visibility`}
                   aria-pressed={shown}
                   disabled={locked}

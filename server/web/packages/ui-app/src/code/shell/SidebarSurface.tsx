@@ -36,6 +36,7 @@ import { DEFAULT_SIDEBAR_WIDTH_PX } from '@canopy/protocol';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
 import type { ArchiveScheduleImpact } from '@canopy/protocol/automations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   recordSurfacedError,
   useSidebarHeaderRest,
@@ -386,7 +387,7 @@ export interface SidebarSurfaceTestIds {
   readonly worktreeActionToggleHidden?: WorktreeTestId;
   readonly worktreeActionTogglePin?: WorktreeTestId;
   readonly worktreeActionMoveToOrganization?: WorktreeTestId;
-  /** "Share…", live share (CAN-10120). */
+  /** "Collaborate live…", live share (CAN-10120, CAN-10741). */
   readonly worktreeActionShare?: WorktreeTestId;
   /** The branch-grouping item (group/ungroup with base or children). */
   readonly worktreeActionGrouping?: WorktreeTestId;
@@ -1980,9 +1981,8 @@ function SidebarNavItemRow({
         aria-current={action.active ? 'page' : undefined}
         aria-label={ariaLabel}
         data-selected={action.active || undefined}
-        presentation={
-          action.active ? 'sidebar-icon-selected' : 'sidebar-icon-idle'
-        }
+        presentation="sidebar-icon"
+        appearance={{ selected: action.active }}
       >
         {content}
       </ControlButton>
@@ -4380,6 +4380,38 @@ function SidebarSurfaceContent(
         .standaloneChatArchive === true
     );
   };
+  // Live collaboration on a Work Entry (CAN-10742), judged by its owning
+  // project as Archive is: a local Cowork project of this computer, with the
+  // host's live share owner capability (CAN-10120). Bots aren't shared live
+  // yet.
+  const collaborateLiveProps = (
+    readOnly: boolean,
+  ): {
+    readonly collaborateLiveFor?: (
+      workspaceLocalId: string,
+    ) => ((workEntryId: string) => void) | undefined;
+  } => {
+    const share = props.onShareWorktreeRequested;
+    if (readOnly || share === undefined) return {};
+    return {
+      collaborateLiveFor: (workspaceLocalId) => {
+        const owner = scopedSnapshot.workspaces.find(
+          (workspace) => workspace.localId === workspaceLocalId,
+        );
+        return owner !== undefined &&
+          owner.type === 'cowork' &&
+          owner.backend !== 'cloud' &&
+          owner.sharedFrom !== true &&
+          !isBotProjectId(workspaceLocalId) &&
+          !props.sharedWorkspaceIds?.has(workspaceLocalId) &&
+          !props.isWorkspaceCommandDisabled?.(workspaceLocalId) &&
+          (props.capabilitiesFor?.(workspaceLocalId) ?? capabilities)
+            .liveShareOwner === true
+          ? (workEntryId): void => share(workspaceLocalId, workEntryId)
+          : undefined;
+      },
+    };
+  };
   const standaloneChatArchiveProps = (
     readOnly: boolean,
   ): {
@@ -4725,6 +4757,7 @@ function SidebarSurfaceContent(
                 )}
                 workEntryMultiSelect={workEntryMultiSelect}
                 {...standaloneChatArchiveProps(readOnly)}
+                {...collaborateLiveProps(readOnly)}
                 itemGroupCommands={
                   !readOnly &&
                   !props.isWorkspaceCommandDisabled?.(workspace.localId) &&
@@ -5126,6 +5159,7 @@ function SidebarSurfaceContent(
           }
           headerPresentation="section"
           {...standaloneChatArchiveProps(cloudChatsWorkspace !== undefined)}
+          {...collaborateLiveProps(cloudChatsWorkspace !== undefined)}
           workEntryNotifications={workEntryNotifications}
           selectionActions={selectionActionsFor('chats')}
           onEnterSelection={
@@ -5512,19 +5546,15 @@ function SidebarSurfaceContent(
         aria-controls={chatSearchRevealed ? chatSearchInputId : undefined}
         aria-label={searchPresentation.ariaLabel}
         data-testid="remote-control-sidebar-chat-search-toggle"
-        presentation={
-          navStrip
-            ? chatSearchRevealed
-              ? 'sidebar-icon-selected'
-              : 'sidebar-icon-idle'
-            : chatSearchRevealed
-              ? touch
-                ? 'sidebar-nav-touch-selected'
-                : 'sidebar-nav-selected'
-              : touch
-                ? 'sidebar-nav-touch-idle'
-                : 'sidebar-nav-idle'
-        }
+        {...(navStrip
+          ? {
+              presentation: 'sidebar-icon',
+              appearance: { selected: chatSearchRevealed },
+            }
+          : {
+              presentation: 'sidebar-nav',
+              appearance: { selected: chatSearchRevealed, touchTarget: touch },
+            })}
       >
         {searchPresentation.content}
       </ControlButton>
@@ -5745,6 +5775,7 @@ function SidebarSurfaceContent(
               <StandaloneChatsSidebarSection
                 snapshot={scopedSnapshot}
                 {...standaloneChatArchiveProps(false)}
+                {...collaborateLiveProps(false)}
                 selectedStandaloneChatId={
                   selection?.kind === 'standalone-chat'
                     ? selection.standaloneChatId

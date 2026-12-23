@@ -193,12 +193,14 @@ export function PanelSection({
           <Heading
             level={3}
             variant="title"
-            truncate
-            className="col-start-1 row-start-1 min-w-0"
+            // The title span truncates; clipping here would cut the toggle's
+            // hover fill, which reaches past the heading.
+            className="col-start-1 row-start-1 flex min-w-0"
           >
             <ControlButton
               type="button"
-              presentation="panel-section-disclosure"
+              presentation="section-heading-toggle"
+              appearance={{ placement: 'heading' }}
               data-panel-section-title-row
               aria-expanded={!collapsed}
               onClick={(event): void => {
@@ -261,7 +263,7 @@ export function PanelSection({
         </div>
         {!subtitleInline && subtitle != null && (
           <div
-            className="col-span-2 row-start-2 min-w-0 pl-7 text-2xs font-normal fg-secondary"
+            className={`col-span-2 row-start-2 min-w-0 text-2xs font-normal fg-secondary ${collapsible ? 'pl-6' : 'pl-7'}`}
             data-panel-section-subtitle
           >
             {subtitle}

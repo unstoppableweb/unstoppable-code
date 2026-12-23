@@ -294,24 +294,22 @@ export function DrawerRow({
         {leading}
       </span>
       <span
+        id={nameId}
         className={`min-w-0 truncate ${
-          modal || detail === undefined ? 'flex-1' : 'max-w-1/2 shrink-0'
+          detail === undefined ? 'flex-1' : 'max-w-1/2 shrink-0'
         } ${
-          modal
-            ? 'fg-primary'
-            : open
-              ? 'fg-secondary group-hover/header:fg-primary'
-              : shimmering
-                ? 'canopy-text-shimmer-strong'
-                : 'fg-primary'
+          open
+            ? 'fg-secondary group-hover/row:fg-primary'
+            : shimmering
+              ? 'canopy-text-shimmer-strong'
+              : 'fg-primary'
         }`}
         style={shimmerStyle}
       >
         {name}
-        {!modal && !open && shimmering && <ShimmerCopies>{name}</ShimmerCopies>}
+        {!open && shimmering && <ShimmerCopies>{name}</ShimmerCopies>}
       </span>
-      {!modal &&
-        detail !== undefined &&
+      {detail !== undefined &&
         // The open inspector shows it in full.
         (open ? (
           <span className="min-w-0 flex-1" />
@@ -401,18 +399,13 @@ export function DrawerRow({
       >
         {inspector || linkRow ? (
           <>
-            {/* With nothing to unfold, the whole row is its way out (a pull
-                request opens on GitHub): the button lies under the row's
-                content, and controls in the row sit above it. */}
+            {/* The button lies under the row's content, and controls in the
+                row sit above it. With nothing to unfold, the whole row is its
+                way out (a pull request opens on GitHub). */}
             <ControlButton
-              presentation={
-                inspector && !redesigned
-                  ? modal
-                    ? 'work-row-modal-header'
-                    : 'work-row-drawer-header'
-                  : 'work-row-open-overlay'
-              }
-              aria-labelledby={redesigned ? nameId : undefined}
+              presentation="card-open"
+              appearance={{}}
+              aria-labelledby={nameId}
               aria-expanded={inspector ? open : undefined}
               aria-controls={inspector && open ? inspectorId : undefined}
               onClick={(event): void => {
@@ -428,20 +421,10 @@ export function DrawerRow({
                   ? 'background-tray-row-toggle'
                   : 'background-tray-row-open'
               }
-            >
-              {inspector && !redesigned ? (
-                content
-              ) : !redesigned ? (
-                <span className="sr-only">
-                  {name}, {navigation?.label}
-                </span>
-              ) : null}
-            </ControlButton>
-            {(!inspector || redesigned) && (
-              <div className="pointer-events-none flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75">
-                {content}
-              </div>
-            )}
+            />
+            <div className="pointer-events-none flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75">
+              {content}
+            </div>
           </>
         ) : (
           <div className="flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75">

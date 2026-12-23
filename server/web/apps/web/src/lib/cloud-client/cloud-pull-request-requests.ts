@@ -333,6 +333,9 @@ function repoStatus(
     commentCount: summary.commentCount,
     updatedAt: summary.updatedAt,
     mergeReady: summary.mergeReady,
+    additions: summary.additions,
+    deletions: summary.deletions,
+    relatedPullRequests: summary.relatedPullRequests,
     ...(summary.unresolvedReviewThreadCount === null
       ? {}
       : { unresolvedReviewThreadCount: summary.unresolvedReviewThreadCount }),
@@ -423,6 +426,9 @@ function routeBody(
           updatedAt: rootStatus.updatedAt,
           labels: rootStatus.labels,
           mergeReady: rootStatus.mergeReady,
+          additions: rootStatus.additions,
+          deletions: rootStatus.deletions,
+          relatedPullRequests: rootStatus.relatedPullRequests,
         };
   return {
     status:

@@ -61,6 +61,18 @@ const CLOUD_ONLY_MODELS: readonly CloudCurationModel[] = [
     recommendedHarness: 'claude',
     contextWindow: 1_000_000,
   },
+  {
+    id: 'claude-opus-5.6',
+    gatewayId: 'anthropic/claude-opus-5.6',
+    recommendedHarness: 'claude',
+    contextWindow: 1_000_000,
+  },
+  {
+    id: 'claude-sonnet-5.6',
+    gatewayId: 'anthropic/claude-sonnet-5.6',
+    recommendedHarness: 'claude',
+    contextWindow: 1_000_000,
+  },
 ];
 
 export interface CloudModelOption {

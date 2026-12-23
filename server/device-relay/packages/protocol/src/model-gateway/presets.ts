@@ -64,8 +64,8 @@ export interface AiGatewayPreset {
   readonly suggestedModelIds: readonly string[];
 }
 
-// Suggested IDs were verified live on 2026-11-10: three tiers each from
-// Claude and OpenAI. Luna has no 6.1 release yet. Refresh them when model
+// Opus and Sonnet IDs were verified live on 2026-12-21, the others on
+// 2026-11-10. Luna has no 6.1 release yet. Refresh them when model
 // generations change; a retired ID silently drops out of the intersection.
 export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
   {
@@ -77,8 +77,8 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
     path: '/api',
     discoveryFormat: 'openai',
     suggestedModelIds: [
-      'anthropic/claude-opus-5.5',
-      'anthropic/claude-sonnet-5.5',
+      'anthropic/claude-opus-5.6',
+      'anthropic/claude-sonnet-5.6',
       'anthropic/claude-haiku-5.5',
       'openai/gpt-6.1-sol',
       'openai/gpt-6.1-terra',
@@ -95,8 +95,8 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
     path: '',
     discoveryFormat: 'any',
     suggestedModelIds: [
-      'anthropic/claude-opus-5.5',
-      'anthropic/claude-sonnet-5.5',
+      'anthropic/claude-opus-5.6',
+      'anthropic/claude-sonnet-5.6',
       'anthropic/claude-haiku-5.5',
       'openai/gpt-6.1-sol',
       'openai/gpt-6.1-terra',
@@ -117,8 +117,8 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
     path: '',
     discoveryFormat: 'any',
     suggestedModelIds: [
-      'anthropic/claude-opus-5-5',
-      'anthropic/claude-sonnet-5-5',
+      'anthropic/claude-opus-5-6',
+      'anthropic/claude-sonnet-5-6',
       'anthropic/claude-haiku-5-5',
       'openai/gpt-6.1-sol',
       'openai/gpt-6.1-terra',
@@ -159,20 +159,30 @@ export const AI_GATEWAY_PRESETS: readonly AiGatewayPreset[] = [
   },
 ];
 
+const previousDottedSuggestions = [
+  'anthropic/claude-opus-5.5',
+  'anthropic/claude-sonnet-5.5',
+];
+const previousSuggestions: Partial<
+  Record<AiGatewayPresetId, readonly string[]>
+> = {
+  openrouter: previousDottedSuggestions,
+  vercel: previousDottedSuggestions,
+  requesty: ['anthropic/claude-opus-5-5', 'anthropic/claude-sonnet-5-5'],
+};
+
 /**
  * Order a saved gateway's models for picking a default, models the user
  * chose first.
  *
  * Nothing records whether a saved model was one of the preset's suggestions or
  * one the user turned on themselves, so this infers it: a model outside the
- * matching preset's `suggestedModelIds` must have been chosen deliberately, and
+ * matching preset's current and former suggestions was chosen deliberately, and
  * leads. Both groups keep their saved order. A gateway with no preset keeps its
  * saved order. Models the user turned off are absent from the saved list, so
  * they never appear here.
  *
- * Because the split is inferred, editing a preset's `suggestedModelIds` also
- * changes which saved model existing users of that preset default to: a model
- * dropped from the suggestions moves ahead, one added moves behind.
+ * Keep retired suggestions in `previousSuggestions` for saved gateways only.
  *
  * Shared by the desktop resolver and the web cloud catalog so both hosts pick
  * the same default for the same gateway.
@@ -184,9 +194,12 @@ export function orderGatewayModelsForDefault<
   kind: AiGatewayKind | null | undefined,
   models: readonly T[],
 ): T[] {
-  const suggested = new Set(
-    resolveAiGatewayPreset(baseUrl, kind)?.suggestedModelIds ?? [],
-  );
+  const preset = resolveAiGatewayPreset(baseUrl, kind);
+  if (!preset) return [...models];
+  const suggested = new Set([
+    ...preset.suggestedModelIds,
+    ...(previousSuggestions[preset.id] ?? []),
+  ]);
   return [
     ...models.filter((model) => !suggested.has(model.gatewayId)),
     ...models.filter((model) => suggested.has(model.gatewayId)),

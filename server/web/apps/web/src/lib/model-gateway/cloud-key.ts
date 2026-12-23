@@ -195,8 +195,9 @@ function keyStatus(
 export async function readCloudGatewayKeyStatus(
   user: { id: number },
   organizationId: string,
-): Promise<CloudGatewayKeyStatus> {
-  return keyStatus(await requireMember(user.id, organizationId));
+): Promise<{ status: CloudGatewayKeyStatus; gatewayId: string | null }> {
+  const membership = await requireMember(user.id, organizationId);
+  return { status: keyStatus(membership), gatewayId: membership.gatewayId };
 }
 
 /** Validates the key against the organization's current gateway before storing it. */

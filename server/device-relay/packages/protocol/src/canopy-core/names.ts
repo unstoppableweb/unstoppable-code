@@ -24,7 +24,9 @@ export type ValidPlaneQualifiedName<
 
 const PLANE_QUALIFIED_NAME_PATTERN = /^(core|worker)(\.[a-z][A-Za-z0-9]*){2,}$/;
 
-function isSinglyPlaneQualified(value: unknown): value is PlaneQualifiedName {
+export function isSinglyPlaneQualified(
+  value: unknown,
+): value is PlaneQualifiedName {
   if (typeof value !== 'string') return false;
   if (!PLANE_QUALIFIED_NAME_PATTERN.test(value)) return false;
   const [, secondSegment] = value.split('.');

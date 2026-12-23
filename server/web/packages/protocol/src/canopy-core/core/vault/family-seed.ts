@@ -42,10 +42,44 @@ export const VaultFamilySeedParamsSchema = z.strictObject({
   ifAbsent: z.literal(true),
 });
 
+/**
+ * The most keys one `newest-wins` seed may carry: a 900,000-byte document
+ * can't hold more entries than this.
+ */
+export const VAULT_FAMILY_SEED_KEYS_MAX = 50_000;
+
+export const VAULT_FAMILY_SEED_KEY_MAX_LENGTH = 1024;
+
+/** A record key of a `newest-wins` family's document; an identifier, never material. */
+export const VaultFamilySeedKeySchema = z
+  .string()
+  .min(1)
+  .max(VAULT_FAMILY_SEED_KEY_MAX_LENGTH);
+
+export const VAULT_FAMILY_SEED_SKIP_REASONS = ['cleared', 'notNewer'] as const;
+
 export const VaultFamilySeedResultSchema = z.strictObject({
   family: VaultFamilyNameSchema,
   /** `unchanged`: the row's seed mode kept the copy the vault already held. */
   outcome: z.enum(['committed', 'unchanged']),
+  /**
+   * CAN-10239: only a `newest-wins` family's result carries these (no
+   * earlier client seeds one). The seed's keys whose entry the vault took.
+   */
+  imported: z
+    .array(VaultFamilySeedKeySchema)
+    .max(VAULT_FAMILY_SEED_KEYS_MAX)
+    .optional(),
+  /** The seed's keys whose entry the vault kept its own for, and why. */
+  skipped: z
+    .array(
+      z.strictObject({
+        key: VaultFamilySeedKeySchema,
+        reason: z.enum(VAULT_FAMILY_SEED_SKIP_REASONS),
+      }),
+    )
+    .max(VAULT_FAMILY_SEED_KEYS_MAX)
+    .optional(),
 });
 
 export type VaultFamilySeedParams = z.output<

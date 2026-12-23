@@ -304,8 +304,12 @@ const CODE_PROBE_MESSAGES = [
   CANOPY_OVERLOAD_MESSAGE,
 ] as const;
 
-function unwrapCodeSchema(schema: z.ZodType): z.ZodType {
+function unwrapCodeSchema(schema: z.ZodType): {
+  readonly schema: z.ZodType;
+  readonly hasWrapperChecks: boolean;
+} {
   let current: z.ZodType = schema;
+  let hasWrapperChecks = false;
   for (;;) {
     if (
       current instanceof z.ZodOptional ||
@@ -315,13 +319,29 @@ function unwrapCodeSchema(schema: z.ZodType): z.ZodType {
     ) {
       const inner: unknown = current.unwrap();
       if (inner instanceof z.ZodType) {
+        hasWrapperChecks ||= Boolean(current.def.checks?.length);
         current = inner;
         continue;
       }
     }
-    return current;
+    return { schema: current, hasWrapperChecks };
   }
 }
+
+function codeSchemaAccepts(schema: z.ZodType, code: string): boolean {
+  if (!schema.def.checks?.length) {
+    if (schema instanceof z.ZodLiteral) return schema.values.has(code);
+    // Numeric enum options can contain reverse entries that parsing rejects.
+    if (
+      schema instanceof z.ZodEnum &&
+      schema.options.every((option) => typeof option === 'string')
+    )
+      return schema.options.includes(code);
+  }
+  return schema.safeParse(code).success;
+}
+
+const errorCodeDeclarations = new WeakMap<z.ZodType, Map<string, boolean>>();
 
 /**
  * Whether an operation's error schema names `code` itself, rather than
@@ -331,6 +351,19 @@ export function canopyErrorSchemaDeclaresCode(
   schema: z.ZodType,
   code: string,
 ): boolean {
+  let byCode = errorCodeDeclarations.get(schema);
+  if (!byCode) {
+    byCode = new Map();
+    errorCodeDeclarations.set(schema, byCode);
+  }
+  const cached = byCode.get(code);
+  if (cached !== undefined) return cached;
+  const declared = declaresErrorCode(schema, code);
+  if (byCode.size < 16) byCode.set(code, declared);
+  return declared;
+}
+
+function declaresErrorCode(schema: z.ZodType, code: string): boolean {
   if (
     schema instanceof z.ZodUnion ||
     schema instanceof z.ZodDiscriminatedUnion
@@ -342,24 +375,39 @@ export function canopyErrorSchemaDeclaresCode(
         canopyErrorSchemaDeclaresCode(option, code),
     );
   }
-  if (schema instanceof z.ZodReadonly || schema instanceof z.ZodDefault) {
+  if (
+    (schema instanceof z.ZodReadonly || schema instanceof z.ZodDefault) &&
+    !schema.def.checks?.length
+  ) {
     const inner: unknown = schema.unwrap();
     if (inner instanceof z.ZodType)
       return canopyErrorSchemaDeclaresCode(inner, code);
   }
   if (schema instanceof z.ZodObject) {
     const shape: Record<string, unknown> = schema.shape;
-    if (Object.prototype.hasOwnProperty.call(shape, 'code')) {
-      const rawCodeSchema = shape.code;
-      if (rawCodeSchema instanceof z.ZodType) {
-        const codeSchema = unwrapCodeSchema(rawCodeSchema);
-        if (
-          codeSchema.safeParse(code).success &&
-          !codeSchema.safeParse(UNDECLARED_CODE_PROBE).success
-        )
-          return true;
-      }
-    }
+    const hasCode = Object.prototype.hasOwnProperty.call(shape, 'code');
+    const rawCodeSchema = hasCode ? shape.code : undefined;
+    const codeSchema =
+      rawCodeSchema instanceof z.ZodType
+        ? unwrapCodeSchema(rawCodeSchema)
+        : undefined;
+    if (
+      codeSchema &&
+      codeSchemaAccepts(codeSchema.schema, code) &&
+      !codeSchemaAccepts(codeSchema.schema, UNDECLARED_CODE_PROBE)
+    )
+      return true;
+    const catchall = schema.def.catchall?._zod.def;
+    // A wrapper check can distinguish codes even if its inner schema cannot.
+    if (
+      !schema.def.checks?.length &&
+      !codeSchema?.hasWrapperChecks &&
+      (!catchall ||
+        ((catchall.type === 'never' || catchall.type === 'unknown') &&
+          !catchall.checks?.length)) &&
+      (!hasCode || codeSchema !== undefined)
+    )
+      return false;
   }
   const probe = (candidate: string): boolean =>
     CODE_PROBE_MESSAGES.some(

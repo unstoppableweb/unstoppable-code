@@ -1,9 +1,10 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
 import { useContext, type JSX, type ReactNode, type RefObject } from 'react';
 import type { PipelineRunArtifactReceiptV1 } from '@canopy/protocol/agent-artifacts';
 import {
+  ListRowStatic,
+  ListRow,
   Button,
   Tooltip,
   DagProgressDots,
@@ -439,7 +440,7 @@ export function RunJobRows({
     // 12px gap. One list per tier, in run order, read as one list: each job
     // named with its state ("Build: running"), as the job bar named its dots.
     <div
-      className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-2 ${modal ? '' : presentation === 'legacy' ? 'pr-17' : 'pr-9.5'}`}
+      className={`${REPLAY_BLOCK_CLASS} flex flex-col ${modal ? '' : presentation === 'legacy' ? 'pr-17' : 'pr-9.5'}`}
       data-testid="background-tray-run-jobs"
     >
       {dag.tiers.map((tier, index) => (
@@ -447,7 +448,9 @@ export function RunJobRows({
           // A tier is its place in the run: a job that joins it must not
           // remount the jobs already there (and drop the focus on one).
           key={index}
-          className="flex flex-col gap-2"
+          // The rows' own inset sits outside, so names and times keep the
+          // inspector's edges.
+          className="-mx-2 flex flex-col"
           data-testid="dag-progress-tier"
         >
           {tier.map((jobId) => {
@@ -462,60 +465,55 @@ export function RunJobRows({
             const accessibleName = `${job.name}: ${job.outcomeLabel?.toLowerCase() ?? job.status ?? 'pending'}`;
             const opens =
               onJobClick !== undefined && (canOpenJob?.(jobId) ?? true);
-            const name = (
-              <span
-                className="min-w-0 flex-1 truncate text-left fg-primary"
-                // A long name is cut; pointing at it shows the whole of it.
-                title={job.name}
-              >
-                {job.name}
+            // A long name is cut; pointing at it shows the whole of it.
+            const name = <span title={job.name}>{job.name}</span>;
+            const glyph =
+              presentation !== 'legacy' &&
+              state === 'paused' &&
+              run.status === 'needs-input' ? (
+                <CirclePauseIcon
+                  size={14}
+                  drawnStrokeWidth={1.5}
+                  className="fg-warning-strong"
+                  aria-hidden="true"
+                />
+              ) : (
+                <StatusGlyph state={state} size={14} />
+              );
+            const facts = (
+              <span className="flex items-center gap-2.5 text-s fg-tertiary">
+                {(job.outcomeLabel !== undefined ||
+                  job.status === 'skipped') && (
+                  // A skipped job shares the cancelled glyph, so it is named,
+                  // in the source's own word when it has one.
+                  <span>{job.outcomeLabel ?? 'Skipped'}</span>
+                )}
+                {time !== null && <span>{time}</span>}
               </span>
             );
             return (
               <li
                 key={jobId}
-                className="flex min-w-0 items-center gap-2.5"
                 data-job-state={state}
                 {...(opens
                   ? {}
                   : { 'data-job-id': jobId, 'aria-label': accessibleName })}
               >
-                <span className="flex w-3.5 shrink-0 justify-center">
-                  {presentation !== 'legacy' &&
-                  state === 'paused' &&
-                  run.status === 'needs-input' ? (
-                    <CirclePauseIcon
-                      size={14}
-                      drawnStrokeWidth={1.5}
-                      className="fg-warning-strong"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <StatusGlyph state={state} size={14} />
-                  )}
-                </span>
                 {opens ? (
-                  <ControlButton
-                    presentation="workflow-step-open"
+                  <ListRow
+                    focusInset
+                    icon={glyph}
+                    trailing={facts}
                     onClick={(): void => onJobClick?.(run.id, jobId)}
                     data-job-id={jobId}
                     aria-label={accessibleName}
                   >
                     {name}
-                  </ControlButton>
+                  </ListRow>
                 ) : (
-                  name
-                )}
-                {(job.outcomeLabel !== undefined ||
-                  job.status === 'skipped') && (
-                  // A skipped job shares the cancelled glyph, so it is named,
-                  // in the source's own word when it has one.
-                  <span className="shrink-0 text-s fg-tertiary">
-                    {job.outcomeLabel ?? 'Skipped'}
-                  </span>
-                )}
-                {time !== null && (
-                  <span className="shrink-0 text-s tabular-nums">{time}</span>
+                  <ListRowStatic icon={glyph} trailing={facts}>
+                    {name}
+                  </ListRowStatic>
                 )}
               </li>
             );

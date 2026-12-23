@@ -1086,6 +1086,22 @@ it.each<[string, Overrides]>([
     { daemon: { executable: 'c', args: ['--w5-host=v1'] } },
   ],
   [
+    'service lifetime switch',
+    { daemon: { executable: 'c', args: ['--lifetime', 'service'] } },
+  ],
+  [
+    'inline service lifetime switch',
+    { daemon: { executable: 'c', args: ['--lifetime=service'] } },
+  ],
+  [
+    'agent custody switch',
+    { daemon: { executable: 'c', args: ['--agent-custody', 'daemon'] } },
+  ],
+  [
+    'inline agent custody switch',
+    { daemon: { executable: 'c', args: ['--agent-custody=daemon'] } },
+  ],
+  [
     'inline switch',
     { daemon: { executable: 'c', args: ['--runtime-mode=x'] } },
   ],

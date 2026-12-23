@@ -184,7 +184,7 @@ export async function loadCloudGatewayScope(
         ? await personalGateway(userId)
         : await organizationGateway(userId, owner.externalId);
     if (gateway === null) return null;
-    const keyStatus = await readCloudGatewayKeyStatus(
+    const { status: keyStatus } = await readCloudGatewayKeyStatus(
       { id: userId },
       gateway.organizationId,
     );

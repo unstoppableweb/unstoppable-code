@@ -47,7 +47,11 @@ export interface ChatAgentSentCloudChatSender {
   chatId: string;
 }
 
-/** Display-only attribution for a user message accepted from another agent. */
+/**
+ * Attribution for a user message accepted from another agent. It grants no
+ * authority; core reads its sender kind only to let the turn it starts end
+ * without a reply (CAN-10314).
+ */
 export interface ChatAgentSentInfo {
   sender:
     | {

@@ -87,7 +87,10 @@ import { webWorktreeReadStateChats } from '../use-web-sidebar-activity-host';
 import { summaryHasUnansweredQuestion } from '../remote-control-question-landing';
 import { RemoteControlPanelAddTabMenu } from './remote-control-panel-add-menu';
 import { useRemoteControlPanelShortcuts } from './use-remote-control-panel-shortcuts';
-import { useRemoteControlChatPanels } from './use-remote-control-chat-panels';
+import {
+  useRemoteControlChatPanels,
+  type UseRemoteControlChatPanelsResult,
+} from './use-remote-control-chat-panels';
 import { ModelProviderIcon } from '@canopy/ui-shared/components';
 import {
   buildRemoteControlChatCloseTabCommand,
@@ -102,6 +105,7 @@ import {
   CLOUD_ID_PREFIX,
   isCloudLocalId,
 } from '../../../lib/canopy-client/workspaces-canopy-client';
+import { openWorkspacePanel } from './file-panel-open';
 import { createCloudTerminalPanel } from './terminal-panel-creation';
 import {
   useArchiveScheduleCheck,
@@ -109,10 +113,22 @@ import {
 } from '../use-archive-schedule-check';
 import { useTerminalRename } from '@canopy/ui-app/terminal-core';
 import { requestSelectedTerminalPanelFocus } from './terminal-panel-activation';
-import { remoteControlChatIdFromInstance } from './chat-panel-binding';
+import {
+  remoteControlChatIdFromInstance,
+  remoteControlChatPanelId,
+} from './chat-panel-binding';
 import { closeRemoteControlTabKeepingChat } from './file-panel-open';
 import { automationsPanelTabTitle } from '@canopy/ui-app/workflows';
-import { MOD_PANE_PANEL_NAME } from '@canopy/ui-app';
+import {
+  WorkspacePanelToggles,
+  WorkspaceChrome,
+  type WorkspacePanelOptions,
+} from '@canopy/ui-shared/components';
+import {
+  MOD_PANE_PANEL_NAME,
+  useWorkspaceDrawers,
+  useWorktreeActivity,
+} from '@canopy/ui-app';
 
 const EXCLUDED_KINDS: readonly PanelKind[] = ['browser', 'usage'];
 
@@ -455,7 +471,7 @@ function parseCloseState(key: string): {
 
 function makeCloseServices(
   readContext: () => RemoteControlPanelRegistryContext,
-  noteChatClosing: (chatId: string) => () => void,
+  noteChatClosing: UseRemoteControlChatPanelsResult['noteChatClosing'],
   checkArchive: (chatIds: string[], archive: () => void) => void,
   /**
    * Closability as of the last render: `canCloseTab` and the `⌄` list's
@@ -497,6 +513,7 @@ function makeCloseServices(
     groupId: string,
     panelId: string,
     confirmed = false,
+    closingGroupId?: string,
   ): void => {
     const chatId = boundChatId(layoutKey, panelId);
     if (chatId === undefined) {
@@ -511,12 +528,14 @@ function makeCloseServices(
     const context = readContext();
     if (context.commandsDisabled || closeRefused(chatId)) return;
     if (!confirmed) {
-      checkArchive([chatId], () => closeOne(layoutKey, groupId, panelId, true));
+      checkArchive([chatId], () =>
+        closeOne(layoutKey, groupId, panelId, true, closingGroupId),
+      );
       return;
     }
     // Told apart from a chat list that merely empties: only this close may
     // swap a worktree's last tab for its unbound pane (`useRemoteControlChatPanels`).
-    const cancelClosing = noteChatClosing(chatId);
+    const cancelClosing = noteChatClosing(chatId, closingGroupId);
     void context
       .onSendCommand(
         buildRemoteControlChatCloseTabCommand({
@@ -540,6 +559,7 @@ function makeCloseServices(
     layoutKey: string,
     groupId: string,
     panelIds: readonly string[],
+    scope: 'tabs' | 'group' = 'tabs',
   ): void => {
     const unbound = panelIds.filter(
       (panelId) => boundChatId(layoutKey, panelId) === undefined,
@@ -560,11 +580,14 @@ function makeCloseServices(
           groupId,
           panelId,
           chatId !== undefined && checked.get(panelId) === chatId,
+          scope === 'group' ? groupId : undefined,
         );
       }
       if (unbound.length > 0) {
         usePanelLayoutStore.getState().closeTabs(layoutKey, groupId, unbound);
       }
+      if (scope === 'group' && panelIds.length === 0)
+        usePanelLayoutStore.getState().closeGroup(layoutKey, groupId);
     });
   };
 
@@ -599,7 +622,8 @@ function makeCloseServices(
       closeChecked(
         layoutKey,
         groupId,
-        tabs.map((tab) => tab.panelId),
+        tabs.map((t) => t.panelId),
+        'group',
       );
     },
     closeTab: closeOne,
@@ -617,7 +641,7 @@ function makeRenderAddTabMenuService(
   taskSummary: boolean | undefined,
   workspaceLocalId: string,
   providerQuotasEnabled: boolean,
-  onCreateChat: (() => void) | undefined,
+  onCreateChat: (groupId: string) => void,
   onCreateTerminal:
     | ((worktreeKey: string, groupId: string) => void)
     | undefined,
@@ -638,10 +662,112 @@ function makeRenderAddTabMenuService(
             ? () => onCreateTerminal(props.worktreeKey, props.groupId)
             : undefined
         }
-        {...(onCreateChat ? { onCreateChat } : {})}
+        onCreateChat={() => onCreateChat(props.groupId)}
       />
     );
   };
+}
+
+/** Use the existing grid groups, including saved custom positions. */
+function WorktreePanelControls({
+  persistence,
+  worktreeKey,
+  worktreeId,
+  terminalEnabled,
+  children,
+}: {
+  readonly persistence: ReturnType<
+    typeof createRemoteControlPanelLayoutPersistence
+  >;
+  readonly worktreeKey: string;
+  readonly worktreeId: string;
+  readonly terminalEnabled: boolean;
+  readonly children: ReactNode;
+}): JSX.Element {
+  const workspace = useWorktreeActivity(worktreeId);
+  const layout = usePanelLayoutStore((state) =>
+    workspace ? state.layouts[worktreeKey] : undefined,
+  );
+  const groups = layout?.groups ?? {};
+  const find = (kind: PanelKind): string | undefined =>
+    Object.keys(groups).find((id) =>
+      groups[id]?.tabs.some((tab) => tab.kind === kind),
+    );
+  const chatGroup = find('chat');
+  const chat = chatGroup ?? layout?.activeGroupId ?? 'group-chat';
+  const side = find('file-explorer');
+  const terminal = terminalEnabled ? find('terminal') : undefined;
+  const activity = find('activity-section');
+  useWorkspaceDrawers(
+    worktreeKey,
+    chatGroup && !layout?.maximizedGroupId ? layout?.revision : undefined,
+    side !== chat ? side : undefined,
+    terminal !== chat ? terminal : undefined,
+    activity !== chat ? activity : undefined,
+  );
+  if (!workspace || !layout)
+    return (
+      <WorkspaceChrome.Provider value={null}>
+        {children}
+      </WorkspaceChrome.Provider>
+    );
+  const anchor =
+    layout.maximizedGroupId ??
+    (groups[chat]?.collapsed ? layout.activeGroupId : chat) ??
+    chat;
+  const option = (kind: 'activity-section' | 'terminal' | 'file-explorer') => {
+    const id = find(kind);
+    const group = id ? groups[id] : undefined;
+    const target = group?.tabs.find((tab) => tab.kind === kind);
+    const shown =
+      !!target && group?.activePanelId === target.panelId && !group?.collapsed;
+    const toggle = (): void => {
+      if (!shown || !id) {
+        openWorkspacePanel(worktreeKey, kind);
+        return;
+      }
+      const store = usePanelLayoutStore.getState();
+      if (layout.maximizedGroupId)
+        store.maximizeGroup(worktreeKey, layout.maximizedGroupId, false);
+      if (id !== chat) store.collapseGroup(worktreeKey, id);
+      else {
+        const chatTab = group?.tabs.find((tab) => tab.kind === 'chat');
+        if (chatTab) store.selectTab(worktreeKey, id, chatTab.panelId);
+      }
+    };
+    return { shown, toggle };
+  };
+  const options: WorkspacePanelOptions = {
+    activity: option('activity-section'),
+    side: option('file-explorer'),
+    ...(terminalEnabled ? { terminal: option('terminal') } : {}),
+  };
+  return (
+    <WorkspaceChrome.Provider
+      value={{
+        groupId: anchor,
+        toggles: <WorkspacePanelToggles {...options} />,
+        layouts: {
+          scope: worktreeKey,
+          saveHint: 'Save for this worktree in this browser',
+          applyWarning:
+            'Panels outside this layout will close. File previews will need to be reopened.',
+          previous: {
+            label: 'Previous layout',
+            read: async () => (persistence.hasSavedLayout() ? 'saved' : null),
+          },
+          selection: persistence.named.selection,
+          list: persistence.named.list,
+          save: (name) => persistence.saveCurrentLayout(worktreeKey, name),
+          rename: persistence.named.rename,
+          remove: persistence.named.remove,
+          apply: async (target) => persistence.applyLayout(worktreeKey, target),
+        },
+      }}
+    >
+      {children}
+    </WorkspaceChrome.Provider>
+  );
 }
 
 export function RemoteControlPanelGrid({
@@ -915,92 +1041,114 @@ export function RemoteControlPanelGrid({
     [],
   );
 
-  const handleCreateChat = useCallback((): void => {
-    const live = contextRef.current;
-    if (live.commandsDisabled) return;
-    // The command carries the BARE uuid, but a cloud workspace projects its
-    // chat summaries under `cloud:<uuid>`. Selecting the bare id there meant
-    // reconciliation could never match the chat just created.
-    const chatId = crypto.randomUUID();
-    const selectionId = isCloudLocalId(live.target.workspaceLocalId)
-      ? `${CLOUD_ID_PREFIX}${chatId}`
-      : chatId;
-    const originatingTarget = live.target;
-    const previousSelection = live.effectiveWorktreeChatId;
+  const handleCreateChat = useCallback(
+    (groupId: string): void => {
+      const live = contextRef.current;
+      if (live.commandsDisabled) return;
+      // The command carries the BARE uuid, but a cloud workspace projects its
+      // chat summaries under `cloud:<uuid>`. Selecting the bare id there meant
+      // reconciliation could never match the chat just created.
+      const chatId = crypto.randomUUID();
+      const selectionId = isCloudLocalId(live.target.workspaceLocalId)
+        ? `${CLOUD_ID_PREFIX}${chatId}`
+        : chatId;
+      const originatingTarget = live.target;
+      const previousSelection = live.effectiveWorktreeChatId;
 
-    // Select immediately. Creation alone leaves an explicitly-selected existing
-    // chat winning the derivation, so the new chat opened in the BACKGROUND —
-    // the `+` appeared to do nothing until the user clicked the new tab.
-    setPendingCreatedChat({
-      chatId: selectionId,
-      title: 'New chat',
-      worktreeKey,
-    });
-    live.onSelectedChatIdChange(selectionId);
+      // Select immediately. Creation alone leaves an explicitly-selected existing
+      // chat winning the derivation, so the new chat opened in the BACKGROUND —
+      // the `+` appeared to do nothing until the user clicked the new tab.
+      setPendingCreatedChat({
+        chatId: selectionId,
+        title: 'New chat',
+        worktreeKey,
+      });
+      // Bind before the inventory sweep so a split or mixed group keeps the
+      // requested chat, even if a different group contains the default chat.
+      const panelId = remoteControlChatPanelId(selectionId);
+      usePanelLayoutStore.getState().addTab(worktreeKey, groupId, 'chat', {
+        panelId,
+        instance: { chatTabId: selectionId },
+        title: 'New chat',
+        openFirstChatPanel: true,
+      });
+      live.onSelectedChatIdChange(selectionId);
 
-    const rollback = (commandId?: string): void => {
-      setPendingCreatedChat(undefined);
-      const after = contextRef.current;
-      if (
-        after.target.workspaceLocalId !== originatingTarget.workspaceLocalId ||
-        after.target.worktreeLocalId !== originatingTarget.worktreeLocalId
-      ) {
-        return;
-      }
-      const liveChats = selectWorktreeChatSummaries(
-        after.state,
-        after.target.worktreeLocalId,
-      );
-      const rollbackChatId = liveChats.some(
-        (summary) => summary.chatId === previousSelection,
-      )
-        ? previousSelection
-        : liveChats[0]?.chatId;
-      if (commandId !== undefined && rollbackChatId !== undefined) {
-        after.onRetargetCreditRecovery?.(commandId, rollbackChatId);
-      }
-      // Only roll back OUR optimistic pick; the user may have moved on.
-      if (after.effectiveWorktreeChatId !== selectionId) return;
-      after.onSelectedChatIdChange(rollbackChatId, { automatic: true });
-    };
-
-    const creation = live.onSendCommand(
-      buildRemoteControlChatCreateTabCommand({
-        workspaceLocalId: live.target.workspaceLocalId,
-        worktreeLocalId: live.target.worktreeLocalId,
-        chatId,
-        ...(previousSelection === undefined
-          ? {}
-          : { creditRecoveryChatId: previousSelection }),
-      }),
-    );
-    if (!isCloudLocalId(live.target.workspaceLocalId))
-      noteWorktreeChatCreated(
-        {
-          chatId,
-          workspaceLocalId: live.target.workspaceLocalId,
-          worktreeLocalId: live.target.worktreeLocalId,
-        },
-        creation.then(
-          (result) => result?.error === undefined,
-          () => false,
-        ),
-      );
-    void creation
-      .then((result) => {
-        // A RESOLVED envelope can still carry an error; that is a failed create
-        // too, and it used to strand the view on a chat that never existed.
-        if (result?.error !== undefined) {
-          rollback(result.commandId);
+      const rollback = (commandId?: string): void => {
+        setPendingCreatedChat((pending) =>
+          pending?.chatId === selectionId ? undefined : pending,
+        );
+        // An empty server inventory is also a possible cold load, so its
+        // reconciliation cannot dispose a failed optimistic first panel.
+        const store = usePanelLayoutStore.getState();
+        const group = store.layouts[worktreeKey]?.viewModel.groups.find((g) =>
+          g.tabs.some((t) => t.panelId === panelId),
+        );
+        if (group) store.closeTab(worktreeKey, group.groupId, panelId);
+        const after = contextRef.current;
+        if (
+          after.target.workspaceLocalId !==
+            originatingTarget.workspaceLocalId ||
+          after.target.worktreeLocalId !== originatingTarget.worktreeLocalId
+        ) {
           return;
         }
-      })
-      // Consume the rejection. Rethrowing from a floated promise produced an
-      // unhandled rejection instead of surfacing anything.
-      .catch(() => {
-        rollback();
-      });
-  }, [worktreeKey, noteWorktreeChatCreated]);
+        const liveChats = selectWorktreeChatSummaries(
+          after.state,
+          after.target.worktreeLocalId,
+        );
+        const rollbackChatId = liveChats.some(
+          (summary) => summary.chatId === previousSelection,
+        )
+          ? previousSelection
+          : liveChats[0]?.chatId;
+        if (commandId !== undefined && rollbackChatId !== undefined) {
+          after.onRetargetCreditRecovery?.(commandId, rollbackChatId);
+        }
+        // Only roll back OUR optimistic pick; the user may have moved on.
+        if (after.effectiveWorktreeChatId !== selectionId) return;
+        after.onSelectedChatIdChange(rollbackChatId, { automatic: true });
+      };
+
+      const creation = live.onSendCommand(
+        buildRemoteControlChatCreateTabCommand({
+          workspaceLocalId: live.target.workspaceLocalId,
+          worktreeLocalId: live.target.worktreeLocalId,
+          chatId,
+          ...(previousSelection === undefined
+            ? {}
+            : { creditRecoveryChatId: previousSelection }),
+        }),
+      );
+      if (!isCloudLocalId(live.target.workspaceLocalId))
+        noteWorktreeChatCreated(
+          {
+            chatId,
+            workspaceLocalId: live.target.workspaceLocalId,
+            worktreeLocalId: live.target.worktreeLocalId,
+          },
+          creation.then(
+            (result) => result?.error === undefined,
+            () => false,
+          ),
+        );
+      void creation
+        .then((result) => {
+          // A RESOLVED envelope can still carry an error; that is a failed create
+          // too, and it used to strand the view on a chat that never existed.
+          if (result?.error !== undefined) {
+            rollback(result.commandId);
+            return;
+          }
+        })
+        // Consume the rejection. Rethrowing from a floated promise produced an
+        // unhandled rejection instead of surfacing anything.
+        .catch(() => {
+          rollback();
+        });
+    },
+    [worktreeKey, noteWorktreeChatCreated],
+  );
 
   // `handleCreateChat` reads the live context through a ref, and the compiler
   // treats handing any ref-reading function to a memo factory as a render-time
@@ -1213,6 +1361,7 @@ export function RemoteControlPanelGrid({
         : undefined,
       ...(chatReadStateEnabled ? chatReadStateServices : {}),
       renderAddTabMenu,
+      onAddTabClick: handleCreateChat,
       onQuickAddPanel: context.terminalEnabled
         ? (kind, groupId) => {
             if (kind === 'terminal')
@@ -1244,6 +1393,7 @@ export function RemoteControlPanelGrid({
       panelErrorHost,
       persistence.ensureLayout,
       renderAddTabMenu,
+      handleCreateChat,
       renderTabIcon,
       renderTabTrailing,
       renderTabAccessibleStatus,
@@ -1266,19 +1416,26 @@ export function RemoteControlPanelGrid({
       className="flex min-h-0 min-w-0 flex-1"
       data-testid="remote-control-panel-grid"
     >
-      <PanelGridSurface
-        projectId={remoteControlPanelProjectId({
-          sessionId: context.sessionId,
-          workspaceLocalId: context.target.workspaceLocalId,
-          worktreeLocalId: context.target.worktreeLocalId,
-        })}
+      <WorktreePanelControls
+        persistence={persistence}
+        worktreeKey={worktreeKey}
         worktreeId={context.target.worktreeLocalId}
-        hostState={{ viewModeReady: true, visible: hostVisible }}
-        includeAuxWindowContent={false}
-        addMenuExcludeKinds={addMenuExcludeKinds}
-        auxLayoutKeys={[]}
-        services={services}
-      />
+        terminalEnabled={context.terminalEnabled === true}
+      >
+        <PanelGridSurface
+          projectId={remoteControlPanelProjectId({
+            sessionId: context.sessionId,
+            workspaceLocalId: context.target.workspaceLocalId,
+            worktreeLocalId: context.target.worktreeLocalId,
+          })}
+          worktreeId={context.target.worktreeLocalId}
+          hostState={{ viewModeReady: true, visible: hostVisible }}
+          includeAuxWindowContent={false}
+          addMenuExcludeKinds={addMenuExcludeKinds}
+          auxLayoutKeys={[]}
+          services={services}
+        />
+      </WorktreePanelControls>
       {terminalRename.dialog}
       {archiveCheck.dialog}
     </div>
@@ -1292,7 +1449,7 @@ export function RemoteControlPanelGrid({
  * waiting question outranks them all, in both, so every chat state shows in
  * this one slot.
  */
-function RemoteControlChatTabLeadingContent({
+export function RemoteControlChatTabLeadingContent({
   chatId,
   provider,
   streaming,

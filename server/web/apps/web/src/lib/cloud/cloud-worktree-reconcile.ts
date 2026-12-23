@@ -65,6 +65,7 @@
 // bytes (`COLLATE "C"`).
 // ---------------------------------------------------------------------------
 
+import { randomUUID } from 'node:crypto';
 import { prisma } from '@/lib/prisma';
 import { loggerFor } from '@/lib/logger';
 import { Prisma } from '../../../generated/client';
@@ -97,6 +98,7 @@ export type CloudWorktreeJobKind =
 /** One due row as the selection answers it. */
 export interface CloudWorktreeReconcileCandidate {
   readonly id: number;
+  readonly retryToken?: string | null;
   readonly externalId: string;
   readonly accountId: number;
   /** The step's own rotation stamp (ISO), '' when never stamped. */
@@ -138,6 +140,7 @@ export interface CloudWorktreeJobBackoff {
 
 export interface CloudWorktreeReconcileStamp {
   readonly step: CloudWorktreeReconcileStep;
+  readonly retryToken?: string | null;
   readonly worktreeId: number;
   readonly at: Date;
   /**
@@ -150,6 +153,9 @@ export interface CloudWorktreeReconcileStamp {
 /** What one attempt came to, as it is logged (and backed off). */
 export interface CloudWorktreeReconcileOutcome {
   readonly kind: string;
+  readonly retryToken?: string | null;
+  readonly resetsAt?: Date;
+  readonly job?: CloudWorktreeJobKind;
   /** A typed code or reason, when the entry point gave one. */
   readonly code?: string;
   /** A retry cannot change it: back the job off. */
@@ -161,7 +167,13 @@ export type CloudWorktreeSweptCreateOutcome =
   | { readonly kind: 'completed' }
   | { readonly kind: 'pending' }
   | { readonly kind: 'failed'; readonly code: string }
-  | { readonly kind: 'blocked'; readonly reason: string }
+  | {
+      readonly kind: 'blocked';
+      readonly reason: string;
+      readonly job: 'provisioning' | 'first-chat';
+      readonly retryToken?: string | null;
+      readonly resetsAt?: Date;
+    }
   | { readonly kind: 'skipped'; readonly reason: string };
 
 /** The entry points a pass reaches; the worktree service implements them. */
@@ -292,13 +304,20 @@ export function jobBackoffAfter(
   failures: number,
   now: Date,
   code: string,
+  resetsAt?: Date,
 ): CloudWorktreeJobBackoff {
   const exponent = Math.min(Math.max(failures - 1, 0), 16);
   const wait = Math.min(
     JOB_BACKOFF_BASE_MS * 2 ** exponent,
     JOB_BACKOFF_MAX_MS,
   );
-  return { job, failures, until: new Date(now.getTime() + wait), code };
+  const until = new Date(now.getTime() + wait);
+  return {
+    job,
+    failures,
+    until: resetsAt && resetsAt < until ? resetsAt : until,
+    code,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -400,22 +419,24 @@ function settleOutcome(
   candidate: CloudWorktreeReconcileCandidate,
   outcome: CloudWorktreeReconcileOutcome,
 ): CloudWorktreeJobBackoff | null | undefined {
+  const job = outcome.job ?? candidate.job;
   const context = {
     step: run.step,
-    job: candidate.job,
+    job,
     worktreeId: candidate.id,
     outcome,
   };
-  if (run.step !== 'jobs' || candidate.job === null) {
+  if (run.step !== 'jobs' || job === null) {
     log.info('cloud worktree sweep advanced a worktree', context);
     return undefined;
   }
   if (outcome.retryable === false) {
     const backoff = jobBackoffAfter(
-      candidate.job,
-      candidate.backoffFailures + 1,
+      job,
+      job === candidate.job ? candidate.backoffFailures + 1 : 1,
       run.ports.now(),
       outcome.code ?? outcome.kind,
+      outcome.resetsAt,
     );
     log.warn('cloud worktree sweep backs off a job it cannot advance', {
       ...context,
@@ -445,12 +466,20 @@ async function attemptOne(
     Math.min(run.deadlineMs, run.ports.now().getTime() + JOB_ITEM_BUDGET_MS),
   );
   let backoff: CloudWorktreeJobBackoff | null | undefined;
+  let attempted = candidate;
   try {
-    backoff = settleOutcome(
-      run,
-      candidate,
-      await run.attempt(candidate, deadline),
-    );
+    const outcome = await run.attempt(candidate, deadline);
+    if (
+      outcome.retryToken !== undefined &&
+      outcome.retryToken !== candidate.retryToken
+    ) {
+      attempted = {
+        ...candidate,
+        retryToken: outcome.retryToken,
+        backoffFailures: 0,
+      };
+    }
+    backoff = settleOutcome(run, attempted, outcome);
   } catch (error) {
     state.failed += 1;
     log.error('cloud worktree sweep could not advance a worktree', {
@@ -460,7 +489,7 @@ async function attemptOne(
       error: errorMessage(error),
     });
   }
-  await stamp(run, candidate.id, state.passStart, backoff);
+  await stamp(run, attempted, state.passStart, backoff);
 }
 
 /**
@@ -470,14 +499,16 @@ async function attemptOne(
  */
 async function stamp(
   run: StepRun,
-  worktreeId: number,
+  candidate: CloudWorktreeReconcileCandidate,
   passStart: Date,
   backoff: CloudWorktreeJobBackoff | null | undefined,
 ): Promise<void> {
+  const { id: worktreeId, retryToken } = candidate;
   try {
     await run.ports.touch({
       step: run.step,
       worktreeId,
+      ...(run.step === 'jobs' && { retryToken }),
       at: new Date(
         Math.max(run.ports.now().getTime(), passStart.getTime() + 1),
       ),
@@ -554,7 +585,14 @@ function createOutcome(
     case 'failed':
       return { kind: outcome.kind, code: outcome.code, retryable: false };
     case 'blocked':
-      return { kind: outcome.kind, code: outcome.reason, retryable: false };
+      return {
+        kind: outcome.kind,
+        job: outcome.job,
+        retryToken: outcome.retryToken,
+        code: outcome.reason,
+        resetsAt: outcome.resetsAt,
+        retryable: false,
+      };
     case 'skipped':
       return { kind: outcome.kind, code: outcome.reason };
     case 'completed':
@@ -985,6 +1023,7 @@ function stepQuery(
 
 interface SelectedRow {
   readonly id: number;
+  readonly retryToken: string | null;
   readonly externalId: string;
   readonly accountId: number;
   readonly stamp: string;
@@ -1020,6 +1059,7 @@ async function selectPage(
           OR (${stamp} = ${query.after.stamp} AND w.id > ${query.after.id}))`;
   const rows = await prisma.$queryRaw<SelectedRow[]>`
     SELECT w.id, w.external_id::text AS "externalId", p.account_id AS "accountId",
+      w.provisioning_progress #>> '{sweep,retryToken}' AS "retryToken",
       ${stamp} AS stamp, ${job} AS job, ${backoffFailures} AS "backoffFailures"
     FROM cloud_worktrees w JOIN cloud_workspaces p ON p.id = w.cloud_workspace_id
     WHERE ${predicate} AND ${stamp} <= ${query.passStart.toISOString()} ${after}
@@ -1031,6 +1071,7 @@ async function selectPage(
     accountId: row.accountId,
     stamp: row.stamp,
     job: jobKind(row.job),
+    retryToken: row.retryToken,
     backoffFailures: row.backoffFailures,
   }));
 }
@@ -1048,22 +1089,29 @@ function backoffChange(
       'code', ${backoff.code}::text))`;
 }
 
+function updateSweep(change: Prisma.Sql): Prisma.Sql {
+  return Prisma.sql`jsonb_set(
+    CASE WHEN jsonb_typeof(provisioning_progress) = 'object'
+      THEN provisioning_progress ELSE '{}'::jsonb END,
+    '{sweep}',
+    (CASE WHEN jsonb_typeof(provisioning_progress -> 'sweep') = 'object'
+      THEN provisioning_progress -> 'sweep' ELSE '{}'::jsonb END) ${change})`;
+}
+
 /**
  * Stamps an attempted row in its step's rotation, merged into the row's
  * provisioning progress (every other field is kept). A raw write: it moves
  * no revision and no `updated_at`, and nothing but the stamped step's order.
  */
 async function touch(input: CloudWorktreeReconcileStamp): Promise<void> {
+  const jobs = input.step === 'jobs';
+  const change = Prisma.sql`${jobs ? backoffChange(input.backoff) : Prisma.empty}
+    || jsonb_build_object(${input.step}::text, ${input.at.toISOString()}::text)`;
   await prisma.$executeRaw`
-    UPDATE cloud_worktrees SET provisioning_progress = jsonb_set(
-      CASE WHEN jsonb_typeof(provisioning_progress) = 'object'
-        THEN provisioning_progress ELSE '{}'::jsonb END,
-      '{sweep}',
-      ((CASE WHEN jsonb_typeof(provisioning_progress -> 'sweep') = 'object'
-          THEN provisioning_progress -> 'sweep' ELSE '{}'::jsonb END)
-        || jsonb_build_object(${input.step}::text, ${input.at.toISOString()}::text))
-        ${input.step === 'jobs' ? backoffChange(input.backoff) : Prisma.empty})
-    WHERE id = ${input.worktreeId}`;
+    UPDATE cloud_worktrees AS w SET provisioning_progress = ${updateSweep(change)}
+    WHERE id = ${input.worktreeId}
+    ${jobs && input.backoff ? Prisma.sql`AND ${leaseFree(new Date())}` : Prisma.empty}
+    ${jobs ? Prisma.sql`AND (provisioning_progress #>> '{sweep,retryToken}') IS NOT DISTINCT FROM ${input.retryToken ?? null}::text` : Prisma.empty}`;
 }
 
 /**
@@ -1071,15 +1119,15 @@ async function touch(input: CloudWorktreeReconcileStamp): Promise<void> {
  * the sweep may resume it at once). A raw write, like the stamp.
  */
 export async function clearCloudWorktreeJobBackoff(
+  tx: Prisma.TransactionClient,
   worktreeId: number,
-): Promise<void> {
-  await prisma.$executeRaw`
-    UPDATE cloud_worktrees SET provisioning_progress = jsonb_set(
-      provisioning_progress, '{sweep}',
-      (provisioning_progress -> 'sweep') - 'jobsBackoff')
-    WHERE id = ${worktreeId}
-      AND jsonb_typeof(provisioning_progress -> 'sweep') = 'object'
-      AND (provisioning_progress -> 'sweep' -> 'jobsBackoff') IS NOT NULL`;
+): Promise<string> {
+  const retryToken = randomUUID();
+  const change = Prisma.sql`- 'jobsBackoff' || jsonb_build_object('retryToken', ${retryToken}::text)`;
+  await tx.$executeRaw`
+    UPDATE cloud_worktrees SET provisioning_progress = ${updateSweep(change)}
+    WHERE id = ${worktreeId}`;
+  return retryToken;
 }
 
 /** The selection and the rotation stamp, against the database. */

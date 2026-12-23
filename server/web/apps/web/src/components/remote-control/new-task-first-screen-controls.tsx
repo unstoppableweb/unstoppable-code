@@ -37,6 +37,9 @@ export interface ServedShellState {
 
 /** What the chat surface tells New Task's first-screen data region. */
 export interface FirstScreenShellState {
+  readonly setNewTaskModelOwner?: (
+    owner: CloudModelCatalogOwner | null,
+  ) => void;
   /** The shell state the reads make, or `null` when they do not carry it. */
   readonly served: (
     peek: (path: string) => FirstScreenRead | undefined,

@@ -82,7 +82,9 @@ The agent's turn ended without any reply, tool result, or file change. This noti
 - **Try again** sends your message again. It's off when the turn already ran tools, because it could repeat work that's done.
 - **Report this** sends us a report about the empty reply.
 
-It can also appear when the agent had nothing to say, for example after a message that needed no answer. Then close the notice. Nothing is lost. If the notice goes away on its own, the reply arrived late and nothing needs doing.
+A turn that another chat, a Bot, or a watcher started can end without a reply, and it doesn't show this notice: the agent had nothing to add, for example after a message that said no reply was needed. A message from a workflow or an automation still shows it, and so does a hook's prompt.
+
+If you get the notice after your own message that needed no answer, close it. Nothing is lost. If the notice goes away on its own, the reply arrived late and nothing needs doing.
 
 If messages still wait in the queue after a turn ends, select **Try again** on the waiting message. See [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
 
@@ -132,7 +134,19 @@ If the refusal says a chat's tool approvals "could not be read in full", and end
 
 ### Couldn't open file
 
-In the desktop app, a file link in a chat that runs on your computer didn't open. The file may have moved or been deleted, it may be outside the folders the chat works in, or the path may match more than one file. Check that the file still exists at the path in the link, or open it from your file browser. In the desktop app, links that start with `file://` or another app's link format show as plain text, not as links.
+In the desktop app, a file link in a chat that runs on your computer didn't open. The file may have moved or been deleted, or the path may match more than one file. Check that the file still exists at the path in the link, or open it from your file browser.
+
+### Outside this chat's folder
+
+In the desktop app, a link in a chat that runs on your computer points to a document outside the folders the chat works in, such as a note in an Obsidian vault or a file in a synced Google Drive folder. The app doesn't show those files itself. Select **Open in default app** beside the message to open the document in the app your computer uses for that kind of file. Nothing opens until you select it. Links written as `file://` addresses work the same way.
+
+### Couldn't open this kind of file from a chat
+
+In the desktop app, a link in a chat points outside the chat's folder to something a chat can't open, such as a script, an app, a folder, a web page, or an archive. Opening those could run a program, so the app leaves them where they are and doesn't offer **Open in default app**. To look at it, find it in your file browser.
+
+### Couldn't find an app for this link
+
+In the desktop app, you selected a link to another app, such as an `obsidian://` link, and no app on your computer opens that kind of link. Install the app, then select the link again. The desktop app opens only some kinds of app links, such as Obsidian's links that open or search for a note. Other app links show as plain text, not as links.
 
 ### This file isn't in the task's folder
 

@@ -578,8 +578,6 @@ export function BotsSidebarSection({
                   aria-label={BOTS_COPY.openList}
                   title={BOTS_COPY.openList}
                   data-testid="sidebar-bots-list"
-                  tone="section"
-                  hoverSurface
                   revealOnItemHover={!touch}
                   coarsePointerTarget
                   onClick={onOpenBotsList}
@@ -591,8 +589,6 @@ export function BotsSidebarSection({
                   aria-label={NEW_BOT_COPY.newBot}
                   title={NEW_BOT_COPY.newBot}
                   data-testid="sidebar-bots-new"
-                  tone="section"
-                  hoverSurface
                   coarsePointerTarget
                   onClick={onNewBot}
                 />

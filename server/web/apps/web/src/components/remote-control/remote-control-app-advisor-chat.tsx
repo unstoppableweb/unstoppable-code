@@ -5,7 +5,7 @@ import type { OrchestratorWorkEntrySummary as RemoteControlAppAdvisorWorkEntrySu
 export type { OrchestratorWorkEntrySummary as RemoteControlAppAdvisorWorkEntrySummary } from '@canopy/ui-app/orchestrator/OrchestratorNav';
 
 import { RemoteControlCommandFailure } from '@/lib/remote-control/command-completion';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { ORCHESTRATOR_LABEL, chatTabLabel } from '@canopy/protocol';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
@@ -39,7 +39,12 @@ import {
   type RemoteControlConnectionStatus,
 } from '@canopy/protocol/remote-control/shell';
 import type { AgentSentReceivingContext } from '@canopy/ui-shared';
-import { Button } from '@canopy/ui-shared/components';
+import { Button, Count } from '@canopy/ui-shared/components';
+import { BOT_CONVERSATIONS_COPY } from '@canopy/ui-app/bots';
+import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
+import { AppAdvisorIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { PanelTabBar } from '@canopy/ui-shared/components/panels';
+import { RemoteControlChatTabLeadingContent } from './panels/remote-control-panel-grid';
 import { isSameModelSelection } from '@canopy/protocol/agents';
 import {
   clearAskUserQuestionDraft,
@@ -89,6 +94,8 @@ const APP_ADVISOR_RECEIVING_CONTEXT: AgentSentReceivingContext = {
  *   `portal.state.request` scope `chat` path is worktree/standalone-only).
  */
 export interface RemoteControlAppAdvisorChatProps {
+  mobile: boolean;
+  tabControls?: ReactNode;
   sessionId: string;
   state: RemoteControlSessionShellState;
   visibleStatus: RemoteControlConnectionStatus;
@@ -259,7 +266,126 @@ export function selectAppAdvisorWorkEntries(
   });
 }
 
+/** Portal projects the desktop's open chats. A drag changes their order
+ * in this view only, and the Bot's primary chat stays first. */
+function OrchestratorTabs({
+  summaries,
+  selected,
+  onSelect,
+  onCreate,
+  streaming,
+  controls,
+}: {
+  summaries: readonly RemoteControlAppAdvisorChatSummary[];
+  selected: string | null;
+  onSelect: (id: string) => void;
+  onCreate?: () => void;
+  streaming: ReadonlySet<string>;
+  controls?: ReactNode;
+}): ReactNode {
+  const [order, setOrder] = useState<string[]>([]);
+  const { tabs, byId, primary } = useMemo(() => {
+    const byId = new Map(summaries.map((summary) => [summary.chatId, summary]));
+    const primary = summaries.find(
+      (summary) => summary.role === 'primary',
+    )?.chatId;
+    const ids = new Set([
+      ...(primary ? [primary] : []),
+      ...order,
+      ...byId.keys(),
+    ]);
+    const tabs = Array.from(ids).flatMap((panelId) => {
+      const summary = byId.get(panelId);
+      return summary
+        ? [
+            {
+              panelId,
+              kind: 'chat',
+              title:
+                panelId === primary
+                  ? BOT_CONVERSATIONS_COPY.primaryChat
+                  : chatTabLabel(summary),
+            },
+          ]
+        : [];
+    });
+    return { tabs, byId, primary };
+  }, [order, summaries]);
+  return (
+    <div className="canopy-panel-group-title" data-fill-tabs="">
+      <PanelTabBar
+        groupId="orchestrator"
+        tabStyle="fill"
+        tabs={tabs}
+        activePanelId={selected}
+        onSelectTab={(_, id) => onSelect(id)}
+        isTabTitlePrivate={() => true}
+        canDragTab={(tab) => tab.panelId !== primary}
+        onReorderTab={(_, id, index) => {
+          if (id === primary || !byId.has(id)) return;
+          const ids = tabs
+            .map((tab) => tab.panelId)
+            .filter((tabId) => tabId !== id);
+          ids.splice(Math.max(primary ? 1 : 0, index), 0, id);
+          setOrder(ids);
+        }}
+        // The paired desktop has no portal.app_advisor.close_tab command.
+        canCloseTab={() => false}
+        onCloseTab={() => {}}
+        addTab={
+          onCreate ? { label: 'New chat', onAddTab: onCreate } : undefined
+        }
+        renderTabIcon={({ panelId }) => {
+          const chat = byId.get(panelId);
+          if (
+            chat &&
+            panelId === primary &&
+            !streaming.has(panelId) &&
+            !hasUnansweredQuestion(chat) &&
+            (!chat.hasUnread || selected === panelId)
+          ) {
+            return (
+              <OrchestratorGlyph
+                size="xs"
+                fallback={<AppAdvisorIcon size="sm" />}
+              />
+            );
+          }
+          return (
+            chat && (
+              <RemoteControlChatTabLeadingContent
+                chatId={panelId}
+                provider={chat.providerType ?? ''}
+                streaming={streaming.has(panelId)}
+                question={hasUnansweredQuestion(chat)}
+                planReview={false}
+                unread={chat.hasUnread === true && selected !== panelId}
+                backgroundTasks={0}
+              />
+            )
+          );
+        }}
+        renderTabTrailing={({ panelId }) => {
+          const count = byId.get(panelId)?.armedWatcherCount ?? 0;
+          return count > 0 ? (
+            <span
+              className="inline-flex shrink-0 text-2xs"
+              title={`${count} armed watcher${count === 1 ? '' : 's'}`}
+              data-testid="remote-control-chat-tab-watcher-badge"
+            >
+              <Count value={count} />
+            </span>
+          ) : null;
+        }}
+      />
+      {controls}
+    </div>
+  );
+}
+
 export function RemoteControlAppAdvisorChat({
+  mobile,
+  tabControls,
   sessionId,
   state,
   visibleStatus,
@@ -1207,9 +1333,16 @@ export function RemoteControlAppAdvisorChat({
       },
     })
       .then((result) => {
-        if (result.error !== undefined) {
-          throw new Error(result.error);
+        if (result.error !== undefined || result.result?.ok === false) {
+          throw new Error(result.error ?? 'Could not create chat');
         }
+        // A new, empty tab has no message event to refresh the list.
+        // Re-read after the host accepts it, even if the user has already
+        // switched away from the optimistic tab.
+        void onSendCommand({
+          type: 'portal.state.request',
+          payload: { scope: 'app_advisor' },
+        }).catch(() => undefined);
       })
       .catch(() => {
         // Roll the optimistic tab back so a declined create cannot strand a
@@ -1404,24 +1537,43 @@ export function RemoteControlAppAdvisorChat({
       data-testid="remote-control-app-advisor-chat"
     >
       <div className="shrink-0">
-        <ChatTabBar
-          summaries={barSummaries}
-          selectedChatId={effectiveChatId ?? null}
-          onSelect={handleSelectChatTab}
-          onCreateNew={handleCreateNewChat}
-          createDisabled={summariesLoading || summariesError !== undefined}
-          fallbackTitle={
-            summariesLoading
-              ? 'Loading chats…'
-              : summariesError !== undefined
-                ? 'Chats unavailable'
-                : 'New chat'
-          }
-          // Intentionally no `onCloseChat`: the desktop does not register
-          // `portal.app_advisor.close_tab` (it responds unsupported_command).
-          streamingChatIds={streamingChatIds}
-          watcherCountsByChatId={watcherCountsByChatId}
-        />
+        {!mobile && tabSummaries.length > 0 ? (
+          <OrchestratorTabs
+            key={effectiveWorkEntryId}
+            summaries={tabSummaries}
+            selected={effectiveChatId ?? null}
+            onSelect={handleSelectChatTab}
+            onCreate={
+              commandsDisabled ||
+              summariesLoading ||
+              summariesError !== undefined
+                ? undefined
+                : handleCreateNewChat
+            }
+            streaming={streamingChatIds}
+            controls={tabControls}
+          />
+        ) : (
+          <ChatTabBar
+            trailing={tabControls}
+            summaries={barSummaries}
+            selectedChatId={effectiveChatId ?? null}
+            onSelect={handleSelectChatTab}
+            onCreateNew={handleCreateNewChat}
+            createDisabled={summariesLoading || summariesError !== undefined}
+            fallbackTitle={
+              summariesLoading
+                ? 'Loading chats…'
+                : summariesError !== undefined
+                  ? 'Chats unavailable'
+                  : 'New chat'
+            }
+            // Intentionally no `onCloseChat`: the desktop does not register
+            // `portal.app_advisor.close_tab` (it responds unsupported_command).
+            streamingChatIds={streamingChatIds}
+            watcherCountsByChatId={watcherCountsByChatId}
+          />
+        )}
       </div>
       {/* Height-constrained slot for the shared ChatPanel, mirroring
           RemoteControlChatView (CAN-1221): the panel renders `h-full`, so it must sit

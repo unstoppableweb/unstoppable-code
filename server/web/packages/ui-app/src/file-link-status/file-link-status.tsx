@@ -1,4 +1,5 @@
 import type { JSX, ReactNode } from 'react';
+import { Button } from '@canopy/ui-shared/primitives/Button';
 import {
   cloudSandboxNotAwakeFromDetails,
   sandboxStatusOf,
@@ -15,12 +16,23 @@ import { cloudSandboxStatusCopy } from '../cloud-sandbox-status/cloud-sandbox-st
  * - `missing`: inside the folder, but no such file.
  * - `not-awake`: the task's sandbox is asleep (or expired, or failed to
  *   start), with the project state Files shows.
+ * - `outside`: a local document outside the chat's folder, which the in-app
+ *   viewer never opens; its host may offer to open it in its default app
+ *   (CAN-10318).
+ * - `not-allowed`: not something a chat opens in its default app (a script,
+ *   an app, a folder or a web page).
+ * - `no-handler`: no app on this computer opens the link.
+ * - `link-failed`: an app link the OS didn't open; it can be tried again.
  * - `failed`: anything else; the link stays retryable.
  */
 export type FileLinkFailure =
   | { readonly kind: 'refused' }
   | { readonly kind: 'missing' }
   | { readonly kind: 'not-awake'; readonly message: string }
+  | { readonly kind: 'outside' }
+  | { readonly kind: 'not-allowed' }
+  | { readonly kind: 'no-handler' }
+  | { readonly kind: 'link-failed' }
   | { readonly kind: 'failed' };
 
 /** The web core's link refusals that name nothing inside the task's folder. */
@@ -77,6 +89,16 @@ export function fileLinkFailureText(failure: FileLinkFailure): string {
       return 'File not found';
     case 'refused':
       return "This file isn't in the task's folder";
+    // Says why it didn't open here; the Open in default app action beside it
+    // is the way out.
+    case 'outside':
+      return "Outside this chat's folder";
+    case 'not-allowed':
+      return "Couldn't open this kind of file from a chat";
+    case 'no-handler':
+      return "Couldn't find an app for this link";
+    case 'link-failed':
+      return "Couldn't open this link";
     case 'failed':
       return "Couldn't open file";
   }
@@ -105,6 +127,10 @@ export function fileLinkFailureOf(error: unknown): FileLinkFailure | null {
   switch (failure.kind) {
     case 'refused':
     case 'missing':
+    case 'outside':
+    case 'not-allowed':
+    case 'no-handler':
+    case 'link-failed':
     case 'failed':
       return { kind: failure.kind };
     case 'not-awake':
@@ -132,21 +158,35 @@ export async function fileLinkTargetOrNull<T>(
   }
 }
 
+/** Opening a link in this computer's default app, offered by its host. */
+export interface FileLinkDefaultAppAction {
+  readonly onOpen: () => void;
+  readonly opening: boolean;
+}
+
 /**
  * A link, and why it didn't open beside it. The two form one inline group
  * with an 8px gap that may wrap as a unit in its paragraph; a link with no
- * failure renders alone, unchanged.
+ * failure renders alone, unchanged. A host that can open an `outside`
+ * document in its default app passes `defaultApp`, which shows Open in
+ * default app after the reason: a second, deliberate click, never the
+ * link's own (CAN-10318).
  */
 export function FileLinkStatus({
   failure,
+  defaultApp,
   children,
 }: {
   readonly failure: FileLinkFailure | null;
+  readonly defaultApp?: FileLinkDefaultAppAction;
   readonly children: ReactNode;
 }): JSX.Element {
   if (failure === null) return <>{children}</>;
   return (
-    <span className="inline-flex max-w-full flex-wrap items-baseline gap-2">
+    <span
+      className="inline-flex max-w-full flex-wrap items-baseline gap-2"
+      data-testid="file-link-group"
+    >
       {children}
       <span
         role="status"
@@ -156,6 +196,19 @@ export function FileLinkStatus({
       >
         {fileLinkFailureText(failure)}
       </span>
+      {failure.kind === 'outside' && defaultApp !== undefined ? (
+        <span className="text-xs">
+          <Button
+            variant="link"
+            data-testid="file-link-open-default-app"
+            disabled={defaultApp.opening}
+            aria-busy={defaultApp.opening || undefined}
+            onClick={defaultApp.onOpen}
+          >
+            Open in default app
+          </Button>
+        </span>
+      ) : null}
     </span>
   );
 }

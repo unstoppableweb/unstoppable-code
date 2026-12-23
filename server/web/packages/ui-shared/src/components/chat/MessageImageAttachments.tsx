@@ -178,7 +178,8 @@ export function ComposerImageTile({
     'aria-label': kind === 'video' ? 'Open video' : 'Open image',
     'aria-describedby': nameId,
     'data-testid': 'composer-image-attachment',
-    presentation: 'attachment-preview',
+    presentation: 'message-attachment-tile',
+    appearance: { kind: 'card' },
   } as const;
   // The tile is the morph's source: ramka reads its box and its picture
   // (`TilePicture`), and the host's `onOpen` opens the set. The render

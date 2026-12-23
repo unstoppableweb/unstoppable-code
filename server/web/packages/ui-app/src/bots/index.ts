@@ -287,16 +287,14 @@ export {
 } from './bots-copy';
 export {
   BOT_PRIMARY_CONVERSATION_KEY,
-  BotConversationsButton,
-  BotConversationsPanel,
-  BotNewChatButton,
+  BotConversationsList,
+  BotConversationsMenuButton,
   botConversationsCount,
   type BotConversation,
   type BotConversationSource,
-  type BotConversationsButtonProps,
-  type BotConversationsPanelProps,
-  type BotNewChatButtonProps,
-} from './BotConversationsPanel';
+  type BotConversationsListProps,
+  type BotConversationsMenuButtonProps,
+} from './BotConversationsList';
 export {
   BOT_EMPTY_STATE_COPY,
   BotEmptyState,

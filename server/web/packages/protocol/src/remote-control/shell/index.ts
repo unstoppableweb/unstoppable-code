@@ -1,3 +1,4 @@
+import type { PullRequestActivity } from '../../pull-requests/activity';
 import type {
   InspectMcpRemovalRequest,
   ForceMcpRemovalRequest,
@@ -6872,7 +6873,7 @@ export interface RemoteControlMergePrProgress {
  * twin of the flat top-level PR fields, which stay populated from the primary
  * repo for back-compat readers. (CAN-1528 L2.)
  */
-export interface RemoteControlPullRequestRepoStatus {
+export interface RemoteControlPullRequestRepoStatus extends PullRequestActivity {
   number?: number | null;
   url?: string | null;
   state?: string;
@@ -6927,7 +6928,7 @@ export interface RemoteControlPrMutationResult {
 }
 
 /** Pull-request state surfaced by the PR service (transport Phase T17). */
-export interface RemoteControlPullRequestState {
+export interface RemoteControlPullRequestState extends PullRequestActivity {
   /** Per-repository outcomes when a remote mutation only partly succeeds. */
   mutationResult?: RemoteControlPrMutationResult;
   workspaceLocalId: string;
@@ -9329,7 +9330,7 @@ export interface RemoteControlDiffSnapshot {
   workspaceLocalId?: string;
   worktreeLocalId?: string;
 }
-export interface RemoteControlPrStatus {
+export interface RemoteControlPrStatus extends PullRequestActivity {
   localId?: string;
   workspaceLocalId?: string;
   worktreeLocalId: string;

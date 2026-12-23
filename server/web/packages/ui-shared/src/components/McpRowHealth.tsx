@@ -91,7 +91,8 @@ export function McpRowAttention({
     >
       {/* A press shows the tooltip, so it is a button, not an image. */}
       <ControlButton
-        presentation="mcp-row-attention"
+        presentation="agent-block-output"
+        appearance={{ tone: 'warning', layout: 'icon', touch: 'clipped' }}
         aria-label={message}
         data-testid={testId}
       >

@@ -2,6 +2,7 @@ import type { BotsSnapshot } from '@canopy/app-core';
 import type { BotPin, BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   botPinsInScope,
+  keepsUnsurePins,
   resolveBotScope,
   type BotProjectOwner,
   type BotScopeResolution,
@@ -36,7 +37,10 @@ export interface BotScopeView {
    * Personal, marked Unavailable, so it can still be found and deleted.
    */
   readonly unavailable: boolean;
-  /** Its pins in its scope (a pin whose owner can't be told stays). */
+  /**
+   * Its pins in its scope. A pin whose owner can't be told stays, and so does
+   * every pin while that owner could change an inferred scope.
+   */
   readonly pins: readonly BotPin[];
   /**
    * Its pins outside its scope. A pin save from this view leaves them out,
@@ -109,7 +113,12 @@ function viewWith(
     scope.kind === 'organization' &&
     !memberships.includes(scope.organizationId);
   // S1 compares exactly: the lower-cased scope against lower-cased owners.
-  const kept = botPinsInScope(bot.pins, { ...resolution, scope }, projectOwner);
+  // A project whose settings can't be read isn't in the list, so its owner is
+  // unknown here. Keep every pin then, as the registry does at a save: one
+  // left out of what this view sends is gone.
+  const kept = keepsUnsurePins(bot, bot.pins, projectOwner)
+    ? bot.pins
+    : botPinsInScope(bot.pins, { ...resolution, scope }, projectOwner);
   const pins = kept.length === bot.pins.length ? bot.pins : kept;
   const droppedPins =
     pins === bot.pins ? NO_PINS : bot.pins.filter((pin) => !kept.includes(pin));

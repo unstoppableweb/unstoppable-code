@@ -277,14 +277,15 @@ export function ChatComposerToolbar({
   );
 
   // Capsule chips beside + (Plan, a scheduled send, watchers) sit the row's
-  // 8px apart.
+  // 8px apart. A rail that clips reaches 4px past its box (`-m-1 p-1`), room for
+  // the keyboard focus ring around its buttons, and nothing else moves.
   const innerRailClassName = inline
     ? 'scrollbar-hide order-2 flex shrink-0 items-center gap-2 empty:hidden'
     : capsuleLayout
       ? // In the two-row box the chips wrap rather than clip when a narrow
         // box cannot hold them all on one line.
-        'scrollbar-hide flex min-w-0 flex-1 flex-wrap items-center overflow-hidden gap-2'
-      : `scrollbar-hide flex min-w-0 flex-1 items-center overflow-x-auto ${
+        'scrollbar-hide -m-1 flex min-w-0 flex-1 flex-wrap items-center overflow-hidden p-1 gap-2'
+      : `scrollbar-hide -m-1 flex min-w-0 flex-1 items-center overflow-x-auto p-1 ${
           compact ? 'basis-full gap-1 sm:basis-0' : 'gap-3'
         }`;
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type JSX } from 'react';
+import { useEffect, type JSX } from 'react';
 import { useCanopyClient, useWorkspaceCapabilities } from '@canopy/app-state';
 import type {
   RemoteControlProviderUsageAccount,
@@ -22,6 +22,7 @@ import {
   useMinuteClock,
   type UsageLimitCard,
 } from '@canopy/ui-shared';
+import { useProviderUsageRefresh } from './use-provider-usage-refresh';
 
 interface ProviderQuotaPanelProps {
   workspaceLocalId: string;
@@ -210,27 +211,6 @@ function projectionUpdatedAt(
   ]);
 }
 
-/**
- * Which accounts the panel shows. A refresh started for one set of accounts
- * neither blocks nor reports a failure for the next.
- */
-function accountsSignature(
-  projection: RemoteControlProviderUsageProjection | undefined,
-): string {
-  return (projection?.providers ?? [])
-    .map(
-      (entry) =>
-        `${entry.provider}:${entry.authState}:${entry.accountLabel ?? entry.accountEmail ?? ''}`,
-    )
-    .join('|');
-}
-
-interface RefreshState {
-  readonly signature: string;
-  readonly refreshing: boolean;
-  readonly failed: boolean;
-}
-
 function QuotaCards({
   projection,
   workspaceLocalId,
@@ -247,11 +227,19 @@ function QuotaCards({
     onVisible?.();
   }, [onVisible]);
   const client = useCanopyClient();
-  const signature = accountsSignature(projection);
-  const [refreshState, setRefreshState] = useState<RefreshState | null>(null);
-  const current = refreshState?.signature === signature ? refreshState : null;
-  const refreshing = current?.refreshing === true;
-  const refreshFailed = current?.failed === true;
+  const {
+    refresh,
+    refreshing,
+    failed: refreshFailed,
+  } = useProviderUsageRefresh({
+    client,
+    projection,
+    workspaceLocalId,
+    disabled,
+    onRefreshStart,
+    onProjection,
+    onRefreshFailed,
+  });
   if (!projection) {
     const message = (
       <p className="p-4 text-s fg-secondary">
@@ -283,45 +271,6 @@ function QuotaCards({
     !projection.antigravityAccount
   )
     return <p className="p-4 text-s fg-secondary">Usage unavailable</p>;
-  // One refresh reads every group again: each provider, then OpenCode.
-  const refresh = async (): Promise<void> => {
-    if (disabled === true || refreshing) return;
-    const refreshToken = onRefreshStart?.();
-    setRefreshState({ signature, refreshing: true, failed: false });
-    const providers: Array<
-      RemoteControlProviderUsageEntry['provider'] | 'opencode'
-    > = projection.providers.map((entry) => entry.provider);
-    if (projection.openCodeAccounts) providers.push('opencode');
-    const results = await Promise.allSettled(
-      providers.map((provider) =>
-        client.command('providerUsage.refresh', {
-          workspaceLocalId,
-          provider,
-        }),
-      ),
-    );
-    const rejected = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    const failed = rejected !== undefined;
-    // Only apply fulfilled projections when the whole refresh batch succeeded;
-    // if any sibling rejected (for example after a host cutover), skip partial
-    // projection updates so `onRefreshFailed` clears stale state cleanly.
-    if (rejected !== undefined) {
-      onRefreshFailed?.(rejected.reason, refreshToken);
-    } else {
-      for (const result of results) {
-        if (result.status === 'fulfilled') {
-          onProjection?.(result.value);
-        }
-      }
-    }
-    setRefreshState((state) =>
-      state?.signature === signature
-        ? { signature, refreshing: false, failed }
-        : state,
-    );
-  };
   return (
     <div
       className="flex min-h-0 flex-1 flex-col gap-6 overflow-auto p-4"
@@ -333,9 +282,7 @@ function QuotaCards({
           nowMs={nowMs}
           refreshing={refreshing}
           disabled={disabled}
-          onRefresh={() => {
-            void refresh();
-          }}
+          onRefresh={refresh}
         />
         {refreshFailed && (
           <p role="status" className="text-xs fg-secondary">

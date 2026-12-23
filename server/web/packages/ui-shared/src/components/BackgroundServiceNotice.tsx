@@ -20,6 +20,14 @@ import {
   OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL,
   OPERATION_TRACKING_LOST_NOTICE_MESSAGE,
   OPERATION_TRACKING_LOST_NOTICE_TITLE,
+  OWN_LOGIN_NOTICE_DISMISS_LABEL,
+  OWN_LOGIN_NOTICE_ELSEWHERE_MESSAGE,
+  OWN_LOGIN_NOTICE_ELSEWHERE_TITLE,
+  OWN_LOGIN_NOTICE_MESSAGE,
+  OWN_LOGIN_NOTICE_TITLE,
+  SERVICE_CHATS_UNAVAILABLE_TITLE,
+  SERVICE_CHATS_UNAVAILABLE_MESSAGE,
+  SERVICE_CHATS_UNAVAILABLE_ELSEWHERE_MESSAGE,
   backgroundServiceCopyAction,
   backgroundServiceDiagnostics,
   backgroundServiceRetryHelps,
@@ -75,7 +83,8 @@ export interface BackgroundServiceNoticeProps {
  * diagnostics. A closed notice stays closed until the service is reached
  * and lost again. Settings changes kept for the service (CAN-8237) add a
  * line to an outage, or show on their own while the service is reached.
- * Operation tracking recovery (CAN-9518) does the same.
+ * Operation tracking recovery (CAN-9518) does the same. A service that
+ * answers with its computer's own Claude login says so (CAN-10760).
  */
 export function BackgroundServiceNotice(
   props: BackgroundServiceNoticeProps,
@@ -86,6 +95,7 @@ export function BackgroundServiceNotice(
       <StartupBackupNotice {...props} />
       <SettingsHeldNotice {...props} />
       <OperationTrackingLostNotice {...props} />
+      <OwnLoginNotice {...props} />
     </>
   );
 }
@@ -225,6 +235,54 @@ function OperationTrackingLostNotice({
       }
     >
       <p>{OPERATION_TRACKING_LOST_NOTICE_MESSAGE}</p>
+    </ToastCardNotice>
+  );
+}
+
+/**
+ * A service hosting chats independently of the app (CAN-10760).
+ * Its ability to serve Claude turns depends on the host platform.
+ */
+function OwnLoginNotice({
+  status,
+  onRetry,
+}: BackgroundServiceNoticeProps): JSX.Element | null {
+  // The same daemon keeps its ID across an outage. Older hosts without
+  // an ID can keep a dismissal only while the notice is continuous.
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const unavailable = status?.serviceChatsUnavailable === true;
+  const own = status?.ownLogin === true || unavailable;
+  const noticeId = status?.chatNoticeId ?? '';
+  if (!own && dismissed === '') setDismissed(null);
+  if (!own || status?.state !== 'ok' || dismissed === noticeId) return null;
+  const elsewhere = onRetry === undefined;
+  return (
+    <ToastCardNotice
+      intent="neutral"
+      title={
+        unavailable
+          ? SERVICE_CHATS_UNAVAILABLE_TITLE
+          : elsewhere
+            ? OWN_LOGIN_NOTICE_ELSEWHERE_TITLE
+            : OWN_LOGIN_NOTICE_TITLE
+      }
+      onDismiss={() => setDismissed(noticeId)}
+      dismissLabel={
+        unavailable
+          ? 'Dismiss Claude chat notice'
+          : OWN_LOGIN_NOTICE_DISMISS_LABEL
+      }
+      data-testid="own-login-notice"
+    >
+      <p>
+        {unavailable
+          ? elsewhere
+            ? SERVICE_CHATS_UNAVAILABLE_ELSEWHERE_MESSAGE
+            : SERVICE_CHATS_UNAVAILABLE_MESSAGE
+          : elsewhere
+            ? OWN_LOGIN_NOTICE_ELSEWHERE_MESSAGE
+            : OWN_LOGIN_NOTICE_MESSAGE}
+      </p>
     </ToastCardNotice>
   );
 }

@@ -281,8 +281,6 @@ export function BotsSectionMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         data-testid="sidebar-bots-menu"
-        tone="section"
-        hoverSurface
         revealOnItemHover={!touch}
         coarsePointerTarget
         onClick={(): void => setOpen(!open)}

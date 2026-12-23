@@ -1,4 +1,5 @@
 import {
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -33,6 +34,8 @@ import type {
   PanelTabStyle,
 } from './PanelTabBar';
 import { PanelGroup } from './PanelGroup';
+import { WorkspaceChrome } from './WorkspaceChrome';
+import { WorkspaceTabDrop } from './WorkspaceTabDrop';
 import { PanelBranchCollapsedBar } from './PanelBranchCollapsedBar';
 
 /** The four root-edge drop zones, in render order. */
@@ -133,6 +136,14 @@ export interface PanelGridHostProps {
    */
   tabStripAccessoryForGroup?: (group: PanelGroupModel) => ReactNode;
   /**
+   * Optional per-group tab bar factory: a group it gives a renderer draws
+   * its tab bar through it (see `PanelGroupProps.renderTabBar`). Returning
+   * `undefined` keeps the group's own bar.
+   */
+  renderTabBarForGroup?: (
+    group: PanelGroupModel,
+  ) => ((props: PanelTabBarProps) => ReactNode) | undefined;
+  /**
    * Optional per-group content shown while a group has no tabs, in place of
    * the generic empty message. Returning `undefined` keeps the default.
    */
@@ -211,6 +222,7 @@ export function PanelGridHost({
   onLayoutGrid,
   addTabForGroup,
   tabStripAccessoryForGroup,
+  renderTabBarForGroup,
   emptyContentForGroup,
   onTabContextMenu,
 }: PanelGridHostProps): JSX.Element {
@@ -338,6 +350,11 @@ export function PanelGridHost({
     };
   }, []);
 
+  // WorkspaceTabDrop handles both scopes without overlaying the tab bars.
+  const workspace = useContext(WorkspaceChrome) !== null;
+  const supportsRootEdgeDrops =
+    !workspace && callbacks.onMovePanelToRootEdge !== undefined;
+
   // Arming observer for the root-edge zones: a counter-based
   // DragAndDropObserver on the host root (every group body, tab strip, and
   // strip is inside it, so their drag events bubble here). The strips only
@@ -346,7 +363,7 @@ export function PanelGridHost({
   useEffect(() => {
     const host = hostRef.current;
 
-    if (!host) {
+    if (!host || !supportsRootEdgeDrops) {
       return undefined;
     }
 
@@ -403,11 +420,7 @@ export function PanelGridHost({
     return (): void => {
       observer.dispose();
     };
-  }, []);
-
-  // Root-edge drops are only offered when the layout owner implements the
-  // intent (e.g. auxiliary-window layouts omit it and render no strips).
-  const supportsRootEdgeDrops = callbacks.onMovePanelToRootEdge !== undefined;
+  }, [supportsRootEdgeDrops]);
 
   // Backstop for the HOST observer's drop handling (which normally runs
   // first, as the native event bubbles, and consumes the transfer): if the
@@ -509,6 +522,7 @@ export function PanelGridHost({
             fixedTopologyChrome: fixedTopologyChromeForGroup?.(group),
             addTab: addTabForGroup?.(group),
             tabStripAccessory: tabStripAccessoryForGroup?.(group),
+            renderTabBar: renderTabBarForGroup?.(group),
             emptyContent:
               group.tabs.length === 0
                 ? emptyContentForGroup?.(group)
@@ -522,11 +536,23 @@ export function PanelGridHost({
       fixedTopologyChromeForGroup,
       addTabForGroup,
       tabStripAccessoryForGroup,
+      renderTabBarForGroup,
       emptyContentForGroup,
     ],
   );
 
   const hasMultipleGroups = layout.groups.length > 1;
+  // Collapsed drawers still exist in the layout but cannot receive a drop.
+  const hasMoveTarget =
+    layout.groups.filter((group) => !group.collapsed).length > 1;
+  // Count panels, including mixed panels with a background Chat tab.
+  // Saved layouts can have no Chat at all.
+  const onlyChatGroup = useMemo(() => {
+    const chatGroups = layout.groups.filter((group) =>
+      group.tabs.some((tab) => tab.kind === 'chat'),
+    );
+    return chatGroups.length === 1 ? chatGroups[0] : undefined;
+  }, [layout.groups]);
   const groupById = new Map(
     layout.groups.map((group) => [group.groupId, group]),
   );
@@ -576,6 +602,9 @@ export function PanelGridHost({
               isMaximized={isMaximized}
               isGroupVisible={isGroupVisible}
               hasMultipleGroups={hasMultipleGroups}
+              hasMoveTarget={hasMoveTarget}
+              projectEdgeDrop={gridController.projectEdgeDrop}
+              isOnlyChatGroup={group === onlyChatGroup}
               callbacks={callbacks}
               renderPanelContent={renderPanelContent}
               getPanelContentElement={getPanelContentElement}
@@ -598,6 +627,7 @@ export function PanelGridHost({
               tabStyle={tabStyle}
               addTab={parts?.addTab}
               tabStripAccessory={parts?.tabStripAccessory}
+              renderTabBar={parts?.renderTabBar}
               emptyContent={parts?.emptyContent}
               onTabContextMenu={onTabContextMenu}
             />,
@@ -615,10 +645,19 @@ export function PanelGridHost({
           : 'canopy-panel-grid-host'
       }
       data-testid="panel-grid-root"
+      data-workspace-grid={workspace ? '' : undefined}
       data-window={windowLabel ?? 'main'}
     >
       {groupRemoteControls}
       {branchRemoteControls}
+      {workspace && !fixedTopology && layout.maximizedGroupId === null && (
+        <WorkspaceTabDrop
+          hostRef={hostRef}
+          controller={gridController}
+          layout={layout}
+          callbacks={callbacks}
+        />
+      )}
       {rootDropOverlay}
       {rootDropZones}
     </div>

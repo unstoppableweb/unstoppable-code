@@ -90,7 +90,8 @@ export function SidebarMoreControl({
             aria-label={
               attentionLabel === undefined ? 'More' : `More, ${attentionLabel}`
             }
-            presentation="sidebar-more-compact"
+            presentation="sidebar-icon"
+            appearance={{}}
           >
             <span
               className={`relative ${SIDEBAR_LIST_ICON_CLASSNAME} fg-secondary`}

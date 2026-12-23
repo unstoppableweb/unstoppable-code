@@ -4,6 +4,7 @@ import type { JSX, ReactElement } from 'react';
 import {
   ProgressChecklist,
   HoverCard,
+  useInActivityCard,
   type ProgressChecklistBadge,
   type ProgressChecklistStep,
   type HoverCardTriggerProps,
@@ -54,8 +55,10 @@ export function PullRequestProgressTooltip({
   dataTestId,
   children,
 }: PullRequestProgressTooltipProps): JSX.Element {
+  const inCard = useInActivityCard();
   return (
     <HoverCard
+      triggerWrapperClassName={inCard ? 'w-full' : undefined}
       disabled={suppressed || model === null}
       dataTestId={dataTestId}
       content={

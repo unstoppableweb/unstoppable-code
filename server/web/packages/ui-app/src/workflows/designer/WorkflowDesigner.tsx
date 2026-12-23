@@ -539,8 +539,8 @@ function StackCard({
 }): JSX.Element {
   return (
     <ControlButton
-      presentation="workflow-stack-card"
-      appearance={{ selected }}
+      presentation="capability-trigger"
+      appearance={{ layout: 'inline', selected }}
       aria-current={selected ? 'true' : undefined}
       // The card's number, never its key: keys hold authored job IDs, which
       // session replay would record from an attribute.
@@ -600,8 +600,8 @@ function TriggerCard({
 }): JSX.Element {
   return (
     <ControlButton
-      presentation="workflow-stack-card"
-      appearance={{ selected: trigger.selected }}
+      presentation="capability-trigger"
+      appearance={{ layout: 'inline', selected: trigger.selected }}
       aria-current={trigger.selected ? 'true' : undefined}
       // Reached by the arrow keys with the numbered cards.
       data-workflow-card={TRIGGER_CARD}
@@ -730,8 +730,8 @@ function GroupJobColumn({
       <span className="flex w-full flex-col gap-0.5 px-1 pb-1">
         {onSelectJob ? (
           <ControlButton
-            presentation="workflow-stack-card"
-            appearance={{ selected }}
+            presentation="capability-trigger"
+            appearance={{ layout: 'inline', selected }}
             aria-current={selected ? 'true' : undefined}
             data-workflow-card={context.jobMarks.get(`job:${job.jobId}`)}
             data-testid="workflow-designer-group-job-settings"
@@ -960,7 +960,7 @@ function Columns({
         {icon}
         {heading}
       </span>
-      <div className="max-w-full overflow-x-auto">
+      <div className="max-w-full overflow-x-auto focus-rings-inset">
         {columns.length > COLLAPSE_GROUP_AFTER ? (
           <Disclosure
             dataTestId="workflow-designer-group"
@@ -1360,7 +1360,7 @@ function PathsGroup({
           {PATHS_MISSING_INPUT}
         </span>
       ) : null}
-      <div className="flex max-w-full items-start gap-4 overflow-x-auto">
+      <div className="flex max-w-full items-start gap-4 overflow-x-auto focus-rings-inset">
         {node.paths.map((path, index) => (
           <div
             key={path.key}

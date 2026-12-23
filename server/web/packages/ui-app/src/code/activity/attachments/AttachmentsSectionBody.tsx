@@ -11,6 +11,7 @@ import {
   type RefObject,
 } from 'react';
 import {
+  ListRowStatic,
   ActivityCardIconAction,
   ActivityCardItem,
   ActivityCardLinkAction,
@@ -24,10 +25,8 @@ import {
   InlineDeleteConfirm,
   LoadingSpinner,
   RowActionButton,
-  RowActionTray,
   Skeleton,
   StatusGlyph,
-  Surface,
   useInActivityCard,
   type TabContextMenuItem,
 } from '@canopy/ui-shared/components';
@@ -762,8 +761,8 @@ export function AttachmentsSectionBody({
               ? 'relative min-h-28'
               : 'relative'
             : fill
-              ? 'relative min-h-28 flex-1 overflow-y-auto contain-layout contain-paint'
-              : 'relative min-h-28 max-h-75 overflow-y-auto contain-layout contain-paint'
+              ? 'relative min-h-28 flex-1 overflow-y-auto contain-layout contain-paint focus-rings-inset'
+              : 'relative min-h-28 max-h-75 overflow-y-auto contain-layout contain-paint focus-rings-inset'
         }
         ref={dropTargetRef}
         data-testid={testIds.dropzone}
@@ -887,6 +886,7 @@ export function AttachmentsSectionBody({
                             onMouseLeave: source.hover?.onLeave,
                           }
                         : {})}
+                      actionsPinned={confirmingId === row.id}
                       actions={
                         rowHasActions(source)
                           ? (nameId): ReactNode => (
@@ -1212,8 +1212,8 @@ function AttachmentsCardRows({
 }
 
 /**
- * A row's actions, in the tray its end reveals on hover or focus. The
- * delete confirm takes the tray's place while it asks.
+ * A row's actions, which the row reveals on hover or focus. The delete
+ * confirm takes their place while it asks, and stays up.
  */
 function AttachmentRowActions({
   row,
@@ -1248,11 +1248,9 @@ function AttachmentRowActions({
   // Session replay records attributes, so labels stay generic and each
   // control names its file through the row's blocked name.
   return (
-    <RowActionTray
-      inRowOnTouch
-      testId={testIds.rowActions}
-      revealOnFocus
-      forceVisible={confirming}
+    <span
+      data-testid={testIds.rowActions}
+      className="flex items-center gap-0.5 pointer-coarse:gap-4"
     >
       {confirming ? (
         <InlineDeleteConfirm
@@ -1310,7 +1308,7 @@ function AttachmentRowActions({
           ) : null}
         </>
       )}
-    </RowActionTray>
+    </span>
   );
 }
 
@@ -1327,66 +1325,72 @@ function PendingUploadRow({
 }): JSX.Element {
   const nameId = `${upload.localId}-name`;
   return (
-    <Surface
+    <li
       data-testid={testIds.uploadRow}
       data-state={upload.state}
       data-upload-id={upload.localId}
-      as="li"
-      variant="subtle"
-      corner="8"
     >
-      <div className="flex items-center gap-2 px-2 py-1.5">
-        {upload.state === 'uploading' ? (
-          <span
-            className="inline-flex h-3 w-3 shrink-0 items-center justify-center fg-secondary"
-            aria-label="Uploading"
-            role="status"
-          >
-            <LoadingSpinner
-              className="scale-75"
-              dataTestId={testIds.uploadSpinner}
-              decorative
-            />
-          </span>
-        ) : (
-          <AttachmentIcon size={14} className="shrink-0" />
-        )}
+      <ListRowStatic
+        icon={
+          upload.state === 'uploading' ? (
+            <span
+              className="inline-flex h-3 w-3 items-center justify-center"
+              aria-label="Uploading"
+              role="status"
+            >
+              <LoadingSpinner
+                className="scale-75"
+                dataTestId={testIds.uploadSpinner}
+                decorative
+              />
+            </span>
+          ) : (
+            <AttachmentIcon size={14} />
+          )
+        }
+        trailing={
+          upload.state === 'error' ? undefined : (
+            <span className="text-2xs fg-secondary">
+              {formatAttachmentSize(upload.file.size)}
+            </span>
+          )
+        }
+        actionsReveal={false}
+        actions={
+          upload.state === 'error' ? (
+            <>
+              <span className="text-xs">
+                <Button
+                  type="button"
+                  variant="link"
+                  aria-describedby={nameId}
+                  data-testid={testIds.uploadRetry}
+                  onClick={onRetry}
+                >
+                  Try again
+                </Button>
+              </span>
+              <RowActionButton
+                label="Dismiss upload"
+                describedBy={nameId}
+                testId={testIds.uploadDismiss}
+                onClick={onDismiss}
+              >
+                <CloseIcon size={12} />
+              </RowActionButton>
+            </>
+          ) : undefined
+        }
+      >
         <span
           id={nameId}
-          className={`${REPLAY_BLOCK_CLASS} min-w-0 flex-1 truncate text-xs fg-primary`}
+          className={`${REPLAY_BLOCK_CLASS} text-xs`}
           // Safe in replay: the block class drops the element's attributes.
           title={upload.file.name}
         >
           {upload.file.name}
         </span>
-        {upload.state === 'error' ? (
-          <>
-            <span className="shrink-0 text-xs">
-              <Button
-                type="button"
-                variant="link"
-                aria-describedby={nameId}
-                data-testid={testIds.uploadRetry}
-                onClick={onRetry}
-              >
-                Try again
-              </Button>
-            </span>
-            <RowActionButton
-              label="Dismiss upload"
-              describedBy={nameId}
-              testId={testIds.uploadDismiss}
-              onClick={onDismiss}
-            >
-              <CloseIcon size={12} />
-            </RowActionButton>
-          </>
-        ) : (
-          <span className="shrink-0 text-2xs tabular-nums fg-secondary">
-            {formatAttachmentSize(upload.file.size)}
-          </span>
-        )}
-      </div>
-    </Surface>
+      </ListRowStatic>
+    </li>
   );
 }

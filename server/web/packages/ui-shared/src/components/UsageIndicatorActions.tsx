@@ -1,4 +1,5 @@
 import { ControlButton } from '../primitives/Button';
+import { ListRow } from '../primitives/ListRow';
 import type { JSX, ReactNode } from 'react';
 import { ChevronRightMediumIcon } from '../icons/AppIcons';
 import { DisclosureChevron, DisclosureToggle } from '../primitives/Disclosure';
@@ -55,48 +56,36 @@ export function UsageExpandableRow({
 }
 
 /**
- * The popover's quiet actions ("See detailed breakdown", Manage): one style,
- * so they always read alike.
- */
-
-/**
  * The popover's action rows ("See detailed breakdown", a host's Manage row):
- * a quiet label with a chevron at the right edge; the whole row is the
- * target, and hovering it lights both. `band` is the popover's footer: a
- * full-bleed quaternary band whose clipped corners would cut a focus ring,
- * so keyboard focus tints the band instead.
+ * a quiet label with a chevron at the right edge. It is the popover's footer,
+ * so it runs from edge to edge and the whole row is the target.
  */
 export function UsageActionRow({
   label,
   onClick,
   testId,
-  band = false,
 }: {
   label: string;
   onClick: () => void;
   testId?: string;
-  band?: boolean;
 }): JSX.Element {
   return (
-    <ControlButton
-      type="button"
+    <ListRow
+      size="lg"
+      shape="square"
       onClick={onClick}
       data-testid={testId}
-      presentation="usage-indicator-action"
-      appearance={{ band: !!band }}
+      trailing={<ChevronRightMediumIcon size="sm" aria-hidden="true" />}
     >
-      {label}
-      <ChevronRightMediumIcon
-        size="sm"
-        aria-hidden="true"
-        className="shrink-0"
-      />
-    </ControlButton>
+      <span className="text-xs fg-secondary group-hover/list-row:fg-primary">
+        {label}
+      </span>
+    </ListRow>
   );
 }
 
 /**
- * The popover's quiet text action ("Manage"): secondary ink that brightens
+ * The popover's quiet text action ("Manage"): tertiary ink that darkens
  * on hover, the touch floor on coarse pointers.
  */
 export function UsageTextAction({
@@ -116,7 +105,8 @@ export function UsageTextAction({
       onClick={onClick}
       aria-label={ariaLabel}
       data-testid={testId}
-      presentation="usage-indicator-text-action"
+      presentation="agent-block-output"
+      appearance={{}}
     >
       {label}
     </ControlButton>
