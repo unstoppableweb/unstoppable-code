@@ -161,30 +161,12 @@ export interface CoreBotsModuleResult {
   readonly home: BotHomeService;
   readonly settings: BotSettingsStore;
   readonly emitEvent: (event: BotEventsItem) => void;
-  /**
-   * Hears each saved check-in setting (check-ins, active hours or
-   * suggestions per day), so the check-in timer re-arms. Returns an
-   * unsubscribe.
-   */
-  readonly onCheckInSettingsSaved: (
-    listener: (botId: BotId) => void,
-  ) => () => void;
 }
 
 export function createCoreBotsModule(
   options: CoreBotsModuleOptions,
 ): CoreBotsModuleResult {
   let stopped = false;
-  const checkInSettingsListeners = new Set<(botId: BotId) => void>();
-  const notifyCheckInSettingsSaved = (botId: BotId): void => {
-    for (const listener of checkInSettingsListeners) {
-      try {
-        listener(botId);
-      } catch {
-        // A listener never changes a save's outcome.
-      }
-    }
-  };
   const log =
     options.log ??
     ((message: string, error?: unknown): void => {
@@ -340,9 +322,6 @@ export function createCoreBotsModule(
               triggers: stored.triggers,
               answersTelegram: stored.answersTelegram,
               createdFromTemplate: stored.createdFromTemplate,
-              checkIns: stored.checkIns,
-              activeHours: stored.activeHours,
-              suggestionsPerDay: stored.suggestionsPerDay,
             };
           }),
         'core.bots.triggers.get': async (
@@ -655,50 +634,6 @@ export function createCoreBotsModule(
                   throw error;
                 }
               }
-              // Check-in settings. Nothing a Bot session reads changes, so
-              // no settings_changed; the check-in timer re-arms.
-              case 'checkIns':
-              case 'activeHours':
-              case 'suggestionsPerDay': {
-                try {
-                  const saved = await settings.update(
-                    params.botId,
-                    params.kind === 'checkIns'
-                      ? {
-                          checkInsChange: {
-                            ...(params.enabled === undefined
-                              ? {}
-                              : { enabled: params.enabled }),
-                            ...(params.dismissOffer === true
-                              ? { dismissOffer: true }
-                              : {}),
-                          },
-                        }
-                      : params.kind === 'activeHours'
-                        ? { activeHours: params.activeHours }
-                        : { suggestionsPerDay: params.suggestionsPerDay },
-                    { durable: true },
-                  );
-                  notifyCheckInSettingsSaved(params.botId);
-                  return params.kind === 'checkIns'
-                    ? { kind: 'checkIns', checkIns: saved.checkIns }
-                    : params.kind === 'activeHours'
-                      ? { kind: 'activeHours', activeHours: saved.activeHours }
-                      : {
-                          kind: 'suggestionsPerDay',
-                          suggestionsPerDay: saved.suggestionsPerDay,
-                        };
-                } catch (error) {
-                  if (error instanceof BotSettingsUnreadableError)
-                    return { kind: 'refused', reason: 'settings_unreadable' };
-                  if (error instanceof BotDefinitionVersionError)
-                    return {
-                      kind: 'refused',
-                      reason: 'unsupported_definition_version',
-                    };
-                  throw error;
-                }
-              }
               // CAN-10495: Answer Telegram messages. Nothing reads it yet.
               case 'answersTelegram': {
                 try {
@@ -797,18 +732,5 @@ export function createCoreBotsModule(
     },
   });
 
-  return {
-    module,
-    store,
-    visibility,
-    home,
-    settings,
-    emitEvent,
-    onCheckInSettingsSaved: (listener) => {
-      checkInSettingsListeners.add(listener);
-      return () => {
-        checkInSettingsListeners.delete(listener);
-      };
-    },
-  };
+  return { module, store, visibility, home, settings, emitEvent };
 }

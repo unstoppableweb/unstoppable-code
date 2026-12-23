@@ -2,7 +2,7 @@ import { canopyModelName } from '@canopy/execution-engine/lib/cursor-models';
 import { parseCursorModelVariant } from '@canopy/execution-engine/lib/cursor-thinking';
 import { getMockApiKey, getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
 import { isRecord } from '../lib/type-guards';
-import { readCursorAccessToken } from '@canopy/core-platform/cursor-credentials';
+import { readCursorAccessToken } from './account-credentials';
 import { cursorBackendHeaders, readCursorBackendJson } from './backend-request';
 
 const AVAILABLE_MODELS =

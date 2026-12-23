@@ -794,17 +794,6 @@ export const Menu = forwardRef<HTMLDivElement, MenuProps>(
       };
       const handleDocumentKeyDown = (event: globalThis.KeyboardEvent): void => {
         if (event.defaultPrevented) return;
-        // A key inside a modal raised over this surface (a confirmation one
-        // of its actions opened) is that modal's: its Escape and Tab must not
-        // dismiss the surface first. A surface anchored inside the modal is
-        // part of it and keeps its keys.
-        const ElementConstructor = doc.defaultView?.Element;
-        if (ElementConstructor && event.target instanceof ElementConstructor) {
-          const modal = event.target.closest(
-            '[data-canopy-overlay-root="modal"]',
-          );
-          if (modal && !(trigger && modal.contains(trigger))) return;
-        }
         if (
           NodeConstructor &&
           event.target instanceof NodeConstructor &&

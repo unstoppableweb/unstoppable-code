@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { EventEmitter } from 'node:events';
 import {
   lstatSync,
   mkdirSync,
@@ -386,7 +385,6 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readLaunchArtifact } from './compare.mjs';
 import { fakeRunnerPath } from './fake-runner.mjs';
-import { resetOwnedMockServer } from './mock-server.mjs';
 import { pathToFileURL } from 'node:url';
 
 const compareScript = fileURLToPath(new URL('./compare.mjs', import.meta.url));
@@ -496,53 +494,6 @@ test(
     );
   },
 );
-
-test('the runner exits promptly when the mock server stops on SIGTERM', () => {
-  // A leftover timer keeps Node alive even after the shutdown promise settles.
-  const runner = `
-    import assert from 'node:assert/strict';
-    import { EventEmitter } from 'node:events';
-    import { resetOwnedMockServer } from './mock-server.mjs';
-
-    const child = new EventEmitter();
-    child.exitCode = child.signalCode = null;
-    child.kill = (signal) => {
-      assert.equal(signal, 'SIGTERM');
-      setImmediate(() => {
-        child.exitCode = 0;
-        child.emit('exit', 0);
-      });
-    };
-    await assert.rejects(resetOwnedMockServer(child, () => {
-      throw new Error('reset failed');
-    }), /reset failed/);
-    assert.equal(child.exitCode, 0);
-  `;
-  execFileSync(process.execPath, ['--input-type=module', '-e', runner], {
-    cwd: import.meta.dirname,
-    timeout: 4_000,
-  });
-});
-
-test('a hung mock server gets six seconds before SIGKILL', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const signals = [];
-  const child = new EventEmitter();
-  child.exitCode = child.signalCode = null;
-  child.kill = (signal) => signals.push(signal);
-  const stopped = assert.rejects(
-    resetOwnedMockServer(child, () => {
-      throw new Error('reset failed');
-    }),
-    /reset failed/,
-  );
-  t.mock.timers.tick(5_999);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(signals, ['SIGTERM']);
-  t.mock.timers.tick(1);
-  await stopped;
-  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
-});
 
 test(
   'the runner exit watchdog ends a child that ignores SIGTERM and exits nonzero',

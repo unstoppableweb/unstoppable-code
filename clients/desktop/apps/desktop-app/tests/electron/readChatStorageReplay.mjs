@@ -57,19 +57,9 @@ async function readScope({ directory, scopeId, chats, streams = [] }) {
     for (const chatId of chatIds)
       messages[chatId] = await readMessages(view, chatId);
     const streamRows = [];
-    const streamDescriptors = [];
-    for (const target of streams) {
+    for (const target of streams)
       streamRows.push(await readStream(view, target));
-      streamDescriptors.push(
-        (await view.descriptor({ kind: 'delegation', ...target })) ?? null,
-      );
-    }
-    return {
-      indexes: view.indexes,
-      messages,
-      streams: streamRows,
-      descriptors: streamDescriptors,
-    };
+    return { indexes: view.indexes, messages, streams: streamRows };
   } finally {
     await view.dispose();
   }

@@ -9,8 +9,6 @@ import {
   CORE_CATALOG_PLUGIN_MUTATION_INSTRUCTION_DEFINITIONS,
   PLUGIN_MUTATION_HOLD_MS,
   PLUGIN_MUTATION_TICKET_LOST,
-  type CodexPluginCommand,
-  type CodexPluginOutcome,
   PLUGIN_MUTATION_WAIT_MS,
   type PluginMutationRequest,
 } from '@canopy/protocol/canopy-core';
@@ -43,25 +41,6 @@ export class PluginMutationQueue {
     if (this.codex || this.owner)
       throw new Error('Plugin writer already active.');
     this.codex = host;
-  }
-
-  /**
-   * Runs one Codex command on the checked writer for the ticket that holds
-   * the queue now (CAN-9911 L5: the daemon's installed-item uninstall). The
-   * writer rechecks the unique installed id and drains a sent write before
-   * the queue can hand off.
-   */
-  async runCodex(
-    leaseId: string,
-    ticket: string,
-    command: CodexPluginCommand,
-    signal: AbortSignal,
-  ): Promise<CodexPluginOutcome> {
-    const writer = this.codex;
-    const owner = this.current(leaseId, ticket);
-    if (!writer || !owner || signal.aborted)
-      throw new CanopyOperationError(PLUGIN_MUTATION_TICKET_LOST);
-    return writer.run(owner, command, signal);
   }
 
   current(leaseId: string, ticket: string): Ticket | undefined {

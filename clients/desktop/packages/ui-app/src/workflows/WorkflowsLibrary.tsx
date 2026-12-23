@@ -34,7 +34,6 @@ import {
   SearchEmptyState,
   Skeleton,
   SortDropdown,
-  StatusLabel,
   TableActionButton,
   TableActionsCell,
   ToggleSwitch,
@@ -908,8 +907,7 @@ function WorkflowsLibraryTableRow({
     row.nextRunAt !== undefined && !off
       ? formatNextRun(row.nextRunAt, now, locale)
       : undefined;
-  // CAN-9815: a routine held by a usage limit shows the wait instead;
-  // CAN-5727: one held for credits says so in the attention ink.
+  // CAN-9815: a routine held by a usage limit shows the wait instead.
   const waiting = off ? undefined : row.waitingLabel;
   const canRun = row.actions.includes('run');
   const showRun = canRun || row.runUnavailableLabel !== undefined;
@@ -958,21 +956,12 @@ function WorkflowsLibraryTableRow({
             {row.triggerText}
           </span>
           {compact && waiting ? (
-            row.waitingTone === 'attention' ? (
-              <span
-                className="truncate text-xs"
-                data-testid="workflows-library-waiting"
-              >
-                <StatusLabel tone="attention">{waiting}</StatusLabel>
-              </span>
-            ) : (
-              <span
-                className="truncate text-xs fg-tertiary"
-                data-testid="workflows-library-waiting"
-              >
-                {waiting}
-              </span>
-            )
+            <span
+              className="truncate text-xs fg-tertiary"
+              data-testid="workflows-library-waiting"
+            >
+              {waiting}
+            </span>
           ) : compact && nextRun ? (
             <span className="truncate text-xs tabular-nums fg-tertiary">
               Next: {nextRun}
@@ -988,14 +977,7 @@ function WorkflowsLibraryTableRow({
           overflow="truncate"
           data-testid="workflows-library-next-run"
         >
-          {waiting && row.waitingTone === 'attention' ? (
-            <StatusLabel
-              tone="attention"
-              data-testid="workflows-library-waiting"
-            >
-              {waiting}
-            </StatusLabel>
-          ) : waiting ? (
+          {waiting ? (
             <span data-testid="workflows-library-waiting">{waiting}</span>
           ) : (
             <span className="tabular-nums">

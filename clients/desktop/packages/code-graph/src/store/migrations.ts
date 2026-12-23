@@ -188,17 +188,6 @@ const V5_STATEMENTS: readonly string[] = [
     ON resolution_dependencies(repository_id, source_file_id, resolver)`,
 ];
 
-// Schema v6: indexes only. Single-repo lookups omit the repository, so the
-// `UNIQUE(repository_id, ...)` autoindexes, which lead with repository_id,
-// cannot serve them: resolving a symbol by qualified name or a file by
-// relative path scanned the table, and so did every child lookup by
-// parent_symbol_id (getChildren and each impact-radius seed).
-const V6_STATEMENTS: readonly string[] = [
-  `CREATE INDEX IF NOT EXISTS idx_symbols_qualified_name ON symbols(qualified_name)`,
-  `CREATE INDEX IF NOT EXISTS idx_symbols_parent_symbol_id ON symbols(parent_symbol_id)`,
-  `CREATE INDEX IF NOT EXISTS idx_files_relative_path ON files(relative_path)`,
-];
-
 // Exported (not just internal) so tests can build a v1-only fixture
 // database by hand (e.g. `CODE_GRAPH_MIGRATIONS.find(m => m.version ===
 // 1).up(db)`) to exercise the real in-place v1 -> v2 upgrade path, rather
@@ -245,14 +234,6 @@ export const CODE_GRAPH_MIGRATIONS: readonly CodeGraphMigration[] = [
       // Schema and row-writer changed. The first normal engine build performs
       // the full atomic FTS/mapping repair and writes the completion marker.
       deleteMetadataValue(db, 'symbol_fts_mapping_version');
-    },
-  },
-  {
-    version: 6,
-    up(db: CodeGraphDatabase): void {
-      for (const statement of V6_STATEMENTS) {
-        db.exec(statement);
-      }
     },
   },
 ];

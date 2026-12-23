@@ -22,7 +22,6 @@ import type { OperationServicePort } from '@canopy/core-runtime/node/operations'
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
   WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX,
-  isBotHelperKind,
   isLeasedHelperKind,
   WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS,
   WorkerAgentHelperConnectorReadResultSchema,
@@ -55,7 +54,7 @@ import type { createExecutionProcessServices } from '@canopy/core-platform';
  * Electron main sends `worker.agent.helper.request` on its owner connection
  * for every kind in `HELPER_DAEMON_KINDS`, except on an account proxy, model
  * gateway or AI Credits route without lease support (QR-4). Generators,
- * Split PR and all three Bot helpers use an owner ticket on these routes. The request is
+ * Split PR and New Bot jobs use an owner ticket on these routes. The request is
  * plain data. The daemon runs it through its structured helper
  * host: the stored-policy check and route resolution go back to the owner
  * over `worker.agent.hostRequests` (QR-4: proxy, gateway and AI Credits
@@ -133,7 +132,6 @@ export async function runDaemonHelperRequest(
   signal: AbortSignal,
   revalidateConnectorReadBeforeDispatch?: ConnectorReadDispatchGuard,
 ): Promise<WorkerAgentHelperRequestResult> {
-  const bot = isBotHelperKind(params.kind);
   const job = params.kind === 'bot_job_suggestion';
   if (
     params.routing.proxyTicket &&
@@ -170,11 +168,9 @@ export async function runDaemonHelperRequest(
         systemPrompt: params.systemPrompt,
         userMessage: params.userMessage,
         schema: params.schema,
-        maxTurns: bot ? Math.min(params.maxTurns, 2) : params.maxTurns,
-        timeoutMs: bot
-          ? Math.min(params.timeoutMs, job ? 30_000 : 60_000)
-          : params.timeoutMs,
-        ...(bot && { ephemeralSession: true }),
+        maxTurns: job ? Math.min(params.maxTurns, 2) : params.maxTurns,
+        timeoutMs: job ? Math.min(params.timeoutMs, 30_000) : params.timeoutMs,
+        ...(job && { ephemeralSession: true }),
         localMemoryEnabled: params.localMemoryEnabled,
         routing: params.routing,
         policyRefusalMessage: POLICY_REFUSED,

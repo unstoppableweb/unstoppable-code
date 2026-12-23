@@ -80,9 +80,9 @@ export async function deleteDetectedPlansForWorktree(
     if (!(error instanceof CanopyOperationError) || !retryableClear(error))
       throw error;
     try {
-      // Loaded on use: the queue's sweep loads this module. The sweep proves a
-      // code workspace's last worktree gone only from a verified-empty
-      // worktrees.json (D3-7 retires the queue).
+      // Loaded on use: the queue's sweep loads this module. The sweep reads an
+      // empty worktree list as unproven, so a code workspace's last worktree
+      // stays queued until another is listed (D3-7 retires the queue).
       const { queueWorktreeDataPurge } =
         await import('./worktree-data-purge-queue');
       await queueWorktreeDataPurge({ projectId, worktreeId });

@@ -78,10 +78,7 @@ function makeHarness(): {
     command: jest.fn(),
     subscribe,
   };
-  const runtime = createDesktopRuntime({
-    getChatStatePort: () => port,
-    chatEventsRoute: { route: () => 'in_process' },
-  });
+  const runtime = createDesktopRuntime({ getChatStatePort: () => port });
   const emit = (revision: number): ChatStateChangedEvent => {
     const event: ChatStateChangedEvent = {
       schemaVersion: 1,

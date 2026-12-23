@@ -19,18 +19,10 @@ import {
   canopyJsonValueSchemaWithin,
 } from '../errors';
 import { utf8ByteLength } from '../core/ledger/text';
-import { CoreApprovalPendingPresentationSchema } from '../core/approval/pending-operations';
-import {
-  CORE_TERMINAL_CLAUDE_HOOK_PAYLOAD_MAX_BYTES,
-  CoreTerminalClaudePromptOriginSchema,
-} from '../core/terminal/claude-hooks';
-import { CLAUDE_HOOK_EVENT_NAMES } from './agent-claude-worker';
 import {
   WORKER_AGENT_GRANTS,
   WORKER_AGENT_HELPER_FAILED_CODE,
   WORKER_AGENT_HELPER_MODEL_MAX,
-  isBotHelperKind,
-  type BotHelperKind,
   WorkerAgentHelperUsageSchema,
   type WorkerAgentHelperKind,
 } from './agent-helpers';
@@ -67,24 +59,8 @@ import { WORKER_AGENT_APPROVAL_MODES } from './agent-turns';
  *   owner keeps one unattended approval session per open worker session
  *   (no window, so a check that would prompt is denied) and answers allow or
  *   deny. Fail closed: an unknown or closed session, an owner that did not
- *   opt in, no answer, or a timeout is a denial. The daemon's Claude worker
- *   runner raises them; once a session's owner is gone, the daemon denies
- *   its calls itself (CAN-10779).
- * - `owner.turnCredential.attest` / `owner.turnCredential.release`
- *   (CAN-6995 native_auth option A): the daemon asks the owner to vouch for
- *   one chat turn launch attempt's credential, bound to its attempt,
- *   admission generation, chat scope, provider and route. The owner stays
- *   the credential custodian: the answer carries a single-use attestation
- *   id and, for a route only the owner can reach, a turn-scoped loopback
- *   lease in the helper broker shape (never a key or token). The daemon
- *   releases it when the streaming turn ends; the owner drops every
- *   attestation and lease when the daemon's subscription ends.
- * - `owner.model.default` (CAN-6995 G2-b): the model a chat turn that names
- *   none runs on. The owner resolves its lane-aware default for the chat's
- *   workspace and provider, as its own model-less send does (AI Credits,
- *   gateway and account routing stay with the owner), and answers the model
- *   and the provider it runs on, or none. The daemon never falls back to a
- *   static default: no answer launches nothing.
+ *   opt in, no answer, or a timeout is a denial. Inert until the daemon
+ *   worker runner (B4) raises them.
  * Only the owner holds `worker.agent.host`; interface callers never reach
  * these operations.
  */
@@ -102,15 +78,6 @@ export const WORKER_AGENT_HOST_REQUEST_KINDS = [
   'claudeWorker.approval.open',
   'claudeWorker.approval.check',
   'claudeWorker.approval.close',
-  'owner.turnCredential.attest',
-  'owner.turnCredential.release',
-  'owner.model.default',
-  'claudeTerminal.launch.credentials',
-  'claudeTerminal.approval.card',
-  'claudeTerminal.codeGraph.context',
-  'claudeTerminal.prompt.facts',
-  'claudeTerminal.botMode.check',
-  'claudeTerminal.hook.observed',
 ] as const;
 export type WorkerAgentHostRequestKind =
   (typeof WORKER_AGENT_HOST_REQUEST_KINDS)[number];
@@ -151,12 +118,12 @@ export function isLeasedHelperKind(
   | 'cron_generation'
   | 'automation_if_command_generation'
   | 'pr_split_planning'
-  | BotHelperKind {
+  | 'bot_job_suggestion' {
   return (
     kind === 'cron_generation' ||
     kind === 'automation_if_command_generation' ||
     kind === 'pr_split_planning' ||
-    isBotHelperKind(kind)
+    kind === 'bot_job_suggestion'
   );
 }
 
@@ -261,195 +228,6 @@ export const WorkerAgentClaudeWorkerApprovalCheckRequestSchema = z.strictObject(
   },
 );
 
-/*
- * Turn credential attestations (CAN-6995 native_auth option A). The binding
- * is what the daemon read for the attempt; the owner refuses one that does
- * not match its own view, and echoes it on the attestation, which the
- * daemon accepts once and only on an exact match.
- */
-
-/** The billing routes a chat turn runs on, as the daemon and owner read them. */
-export const WORKER_AGENT_TURN_CREDENTIAL_ROUTES = [
-  'native',
-  'apiKey',
-  'accountProxy',
-  'modelGateway',
-  'aiCredits',
-] as const;
-export type WorkerAgentTurnCredentialRoute =
-  (typeof WORKER_AGENT_TURN_CREDENTIAL_ROUTES)[number];
-
-/** At most this many turn credential attestations are live on an owner. */
-export const WORKER_AGENT_TURN_CREDENTIALS_MAX = 64;
-
-export const WorkerAgentTurnCredentialBindingSchema = z.strictObject({
-  attemptRef: id,
-  admissionGeneration: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-  scope: z.strictObject({
-    workspaceId: id,
-    worktreeId: id,
-    chatId: id,
-  }),
-  provider: ownerModelHarness,
-  route: z.enum(WORKER_AGENT_TURN_CREDENTIAL_ROUTES),
-});
-export type WorkerAgentTurnCredentialBinding = z.output<
-  typeof WorkerAgentTurnCredentialBindingSchema
->;
-
-export const WorkerAgentTurnCredentialAttestRequestSchema = z.strictObject({
-  kind: z.literal('owner.turnCredential.attest'),
-  binding: WorkerAgentTurnCredentialBindingSchema,
-  /** The model the turn asked for; a routing input, not part of the binding. */
-  model: model.optional(),
-});
-
-/**
- * The model default a chat turn that names no model runs on (CAN-6995 G2-b).
- * The owner reads the chat's lane (chat or worktree) from the workspace,
- * as its own send does.
- */
-export const WorkerAgentModelDefaultRequestSchema = z.strictObject({
-  kind: z.literal('owner.model.default'),
-  workspaceId: id,
-  provider: ownerModelHarness,
-});
-
-/*
- * CAN-9905: a daemon-owned Claude terminal session's requests to the desktop
- * owner (revision 6, `claudeTerminalHooks`). The daemon raises them only to
- * an owner that opted in, and fails closed for any other owner.
- * - `claudeTerminal.launch.credentials`: the per-launch route token, once per
- *   launch. The owner answers only for a launch it started and has not yet
- *   answered (it vouches for that launch); the daemon holds the token in
- *   memory, puts it only into that CLI's environment, and never writes or
- *   logs it. No answer: no launch.
- * - `claudeTerminal.approval.card`: a tool call the daemon's own rules left
- *   to the person. The owner only shows the card and returns the click; it
- *   evaluates no policy. No answer: deny.
- * - `claudeTerminal.codeGraph.context` and the Ledger hint in
- *   `claudeTerminal.prompt.facts`: read-only advisory text. The daemon
- *   decides; no answer: no hint.
- * - `claudeTerminal.prompt.facts` also says whether Bot modes govern the
- *   turn (the Bot modes shell switch, which main keeps). No answer: they do.
- * - `claudeTerminal.botMode.check`: Bot modes stay main's (CAN-10155), so a
- *   governed turn's tool call asks main's Bot mode gate; its refusal text,
- *   or null to proceed. Raised only for a governed turn. No answer: deny.
- * - `claudeTerminal.hook.observed`: a hook the daemon answered, for the
- *   owner's presentation (the window's terminal state, transcript import,
- *   turn diffs, plan file sync, watchers and audit).
- */
-const claudeTerminalScope = {
-  sessionKey: id,
-  projectId: id,
-  worktreeId: id,
-  chatId: id,
-};
-
-export const WorkerAgentClaudeTerminalCredentialsRequestSchema = z.strictObject(
-  {
-    kind: z.literal('claudeTerminal.launch.credentials'),
-    ...claudeTerminalScope,
-    launchId: id,
-  },
-);
-
-/**
- * A rule target as the desktop host keeps it (`ApprovalRuleTarget`): the
- * card's Always options. Local to the desktop peer, so a file rule names its
- * host path.
- */
-export const WorkerAgentClaudeTerminalRuleTargetSchema = z.discriminatedUnion(
-  'kind',
-  [
-    z.strictObject({
-      kind: z.literal('command'),
-      pattern: z.string().min(1).max(4_096),
-    }),
-    z.strictObject({
-      kind: z.literal('file-write'),
-      path: z.string().min(1).max(4_096),
-    }),
-    z.strictObject({
-      kind: z.literal('mcp'),
-      server: z.string().min(1).max(256),
-      tool: z.string().min(1).max(256).optional(),
-    }),
-    z.strictObject({
-      kind: z.literal('network'),
-      host: z.string().min(1).max(253),
-    }),
-    z.strictObject({
-      kind: z.literal('tool'),
-      toolName: z.string().min(1).max(256),
-    }),
-  ],
-);
-
-/** The person's click on a card: `ApprovalPromptDecision`'s card fields. */
-export const WorkerAgentClaudeTerminalCardDecisionSchema = z.strictObject({
-  behavior: z.enum(['allow', 'deny']),
-  scope: z.enum(['once', 'session', 'project', 'global']),
-  target: WorkerAgentClaudeTerminalRuleTargetSchema.optional(),
-  message: z.string().max(4_096).optional(),
-  stopTurn: z.literal(true).optional(),
-});
-
-export const WorkerAgentClaudeTerminalApprovalCardRequestSchema =
-  z.strictObject({
-    kind: z.literal('claudeTerminal.approval.card'),
-    sessionKey: id,
-    /** The card (its suggested target is `suggestedTarget` below). */
-    presentation: CoreApprovalPendingPresentationSchema.omit({
-      suggestedTarget: true,
-    }),
-    suggestedTarget: WorkerAgentClaudeTerminalRuleTargetSchema.optional(),
-  });
-
-/** Most characters of advisory hook context the owner returns. */
-export const WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX = 65_536;
-
-export const WorkerAgentClaudeTerminalCodeGraphRequestSchema = z.strictObject({
-  kind: z.literal('claudeTerminal.codeGraph.context'),
-  ...claudeTerminalScope,
-  hookEventName: z.enum(['PreToolUse', 'SubagentStart']),
-  toolName: z.string().min(1).max(256).optional(),
-  toolInput: canopyJsonValueSchemaWithin(
-    WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX,
-  ).optional(),
-});
-
-export const WorkerAgentClaudeTerminalPromptFactsRequestSchema = z.strictObject(
-  {
-    kind: z.literal('claudeTerminal.prompt.facts'),
-    ...claudeTerminalScope,
-  },
-);
-
-export const WorkerAgentClaudeTerminalBotModeCheckRequestSchema =
-  z.strictObject({
-    kind: z.literal('claudeTerminal.botMode.check'),
-    ...claudeTerminalScope,
-    toolName: z.string().min(1).max(256),
-    toolInput: canopyJsonValueSchemaWithin(
-      WORKER_AGENT_CLAUDE_WORKER_TOOL_INPUT_MAX,
-    ),
-    toolUseId: optId,
-  });
-
-export const WorkerAgentClaudeTerminalHookObservedRequestSchema =
-  z.strictObject({
-    kind: z.literal('claudeTerminal.hook.observed'),
-    ...claudeTerminalScope,
-    hookEventName: z.enum(CLAUDE_HOOK_EVENT_NAMES),
-    hookPayload: canopyJsonValueSchemaWithin(
-      CORE_TERMINAL_CLAUDE_HOOK_PAYLOAD_MAX_BYTES,
-    ),
-    origin: CoreTerminalClaudePromptOriginSchema.optional(),
-    /** When the daemon received the hook (epoch ms). */
-    receivedAt: z.number().int().min(0),
-  });
-
 export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
   WorkerAgentHelperPolicyCheckRequestSchema,
   WorkerAgentHelperRouteResolveRequestSchema,
@@ -481,18 +259,6 @@ export const WorkerAgentHostActionRequestSchema = z.discriminatedUnion('kind', [
     kind: z.literal('claudeWorker.approval.close'),
     workerSessionId,
   }),
-  WorkerAgentTurnCredentialAttestRequestSchema,
-  z.strictObject({
-    kind: z.literal('owner.turnCredential.release'),
-    attestationId: z.uuid(),
-  }),
-  WorkerAgentModelDefaultRequestSchema,
-  WorkerAgentClaudeTerminalCredentialsRequestSchema,
-  WorkerAgentClaudeTerminalApprovalCardRequestSchema,
-  WorkerAgentClaudeTerminalCodeGraphRequestSchema,
-  WorkerAgentClaudeTerminalPromptFactsRequestSchema,
-  WorkerAgentClaudeTerminalBotModeCheckRequestSchema,
-  WorkerAgentClaudeTerminalHookObservedRequestSchema,
 ]);
 export type WorkerAgentHostActionRequest = z.output<
   typeof WorkerAgentHostActionRequestSchema
@@ -718,33 +484,6 @@ export type WorkerAgentOwnerModelInvocation = z.output<
   typeof ownerModelInvocation
 >;
 
-/**
- * A turn-scoped loopback lease: the helper broker's env or Codex block (a
- * loopback URL and fixed sentinel, never an upstream credential), or the
- * E2E mock transport of a test-only profile.
- */
-export const WorkerAgentTurnCredentialLeaseSchema = z.strictObject({
-  leaseId: z.uuid(),
-  envOverride: WorkerAgentHelperRouteLeaseSchema.shape.envOverride,
-  codexConfig: WorkerAgentHelperRouteLeaseSchema.shape.codexConfig,
-});
-export type WorkerAgentTurnCredentialLease = z.output<
-  typeof WorkerAgentTurnCredentialLeaseSchema
->;
-
-export const WorkerAgentTurnCredentialAttestationSchema = z.strictObject({
-  /** Single use: the daemon accepts each id once. */
-  attestationId: z.uuid(),
-  binding: WorkerAgentTurnCredentialBindingSchema,
-  /** `test`: a test-only profile (E2E builds only), never a user's account. */
-  profile: z.enum(['default', 'test']),
-  /** Required for every route but `native`; optional for a test profile. */
-  lease: WorkerAgentTurnCredentialLeaseSchema.optional(),
-});
-export type WorkerAgentTurnCredentialAttestation = z.output<
-  typeof WorkerAgentTurnCredentialAttestationSchema
->;
-
 export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('policy'),
@@ -786,61 +525,6 @@ export const WorkerAgentHostResultSchema = z.discriminatedUnion('status', [
   }),
   z.strictObject({ status: z.literal('claudeWorker.approval.closed') }),
   z.strictObject({
-    status: z.literal('turnCredential.attested'),
-    attestation: WorkerAgentTurnCredentialAttestationSchema,
-  }),
-  z.strictObject({ status: z.literal('turnCredential.released') }),
-  z.strictObject({
-    status: z.literal('model.default'),
-    /**
-     * `null`: the owner has no dispatchable default for this lane and
-     * provider (its `NoDispatchableModelError`), so the turn does not run.
-     */
-    selection: z
-      .strictObject({
-        model,
-        /** The provider the model runs on; a lane may substitute another. */
-        provider: ownerModelHarness,
-      })
-      .nullable(),
-  }),
-  z.strictObject({
-    status: z.literal('claudeTerminal.launch.credentials'),
-    /** The per-launch route token. Never logged, persisted or echoed. */
-    token: z.string().min(32).max(256),
-  }),
-  z.strictObject({
-    status: z.literal('claudeTerminal.approval.answer'),
-    /** The person's click; null when the card ended unanswered (a deny). */
-    decision: WorkerAgentClaudeTerminalCardDecisionSchema.nullable(),
-  }),
-  z.strictObject({
-    status: z.literal('claudeTerminal.codeGraph.facts'),
-    /** Steering text for this call, or null when Code Graph has none. */
-    context: z
-      .string()
-      .max(WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX)
-      .nullable(),
-    /** The turn's orientation is current, so steering is not needed. */
-    orientationCurrent: flag,
-  }),
-  z.strictObject({
-    status: z.literal('claudeTerminal.prompt.facts'),
-    /** The Ledger's assignment hint for the prompt, or null. */
-    ledgerHint: z
-      .string()
-      .max(WORKER_AGENT_CLAUDE_TERMINAL_ADVISORY_MAX)
-      .nullable(),
-    /** Bot modes check this turn's tool calls (main's Bot modes switch). */
-    botModesGovern: flag,
-  }),
-  z.strictObject({
-    status: z.literal('claudeTerminal.botMode.verdict'),
-    /** Main's Bot mode refusal text, or null to proceed. */
-    refusal: z.string().min(1).max(4_096).nullable(),
-  }),
-  z.strictObject({ status: z.literal('claudeTerminal.hook.projected') }),
-  z.strictObject({
     status: z.literal('failure'),
     /** The owner's refusal, such as a model no billing source pays for. */
     message,
@@ -854,13 +538,10 @@ export type WorkerAgentHostResult = z.output<
  * Minor schema revisions the agent worker advertises. Revision 2 of
  * `worker.agent.hostRequests` admits `proxyFreeHelperRoutes`, so an owner
  * sends it only to a worker that advertises 2 (CAN-9909 QR-4). Revision 3
- * admits `claudeWorkerToolApprovals` (CAN-9909 B2), likewise. Revision 4
- * admits `turnCredentialAttestations` (CAN-6995 native_auth option A).
- * Revision 5 admits `modelDefaults` (CAN-6995 G2-b). Revision 6 admits
- * `claudeTerminalHooks` (CAN-9905).
+ * admits `claudeWorkerToolApprovals` (CAN-9909 B2), likewise.
  */
 export const WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS = {
-  'worker.agent.hostRequests': 6,
+  'worker.agent.hostRequests': 3,
 } as const;
 
 export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
@@ -879,26 +560,6 @@ export const WorkerAgentHostRequestsParamsSchema = z.strictObject({
    * other owner (CAN-9909 B2).
    */
   claudeWorkerToolApprovals: z.literal(true).optional(),
-  /**
-   * Revision 4: this owner vouches for chat turn credentials per launch
-   * attempt and leases turn-scoped loopback routes. The worker raises
-   * `owner.turnCredential.*` only to an owner that says so; for any other
-   * owner the attestation fails, so the launch refuses `native_auth`.
-   */
-  turnCredentialAttestations: z.literal(true).optional(),
-  /**
-   * Revision 5: this owner answers `owner.model.default`, the model a chat
-   * turn that names none runs on. For any other owner the worker fails the
-   * request itself, so a model-less launch is refused.
-   */
-  modelDefaults: z.literal(true).optional(),
-  /**
-   * Revision 6: this owner answers daemon-owned Claude terminal sessions'
-   * `claudeTerminal.*` requests (CAN-9905). The daemon opens such a session
-   * only while an owner that says so is subscribed, and fails closed
-   * otherwise.
-   */
-  claudeTerminalHooks: z.literal(true).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -952,16 +613,7 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
     'worker.agent.hostRequests': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',
-      // 5 (CAN-6995): the `owner.turnCredential.*` request kinds (native_auth
-      // option A) and `owner.model.default` (G2-b: main's default model for
-      // a daemon turn that names none), whole new item options a version 4
-      // reader rejects (an option, unlike an enum value, can't be
-      // served-revision-gated). Both ship in version 5, unreleased; they
-      // reach only an owner that opened with revision 4 and 5 respectively.
-      // 6 (CAN-9905, daemon-owned Claude terminal sessions): the
-      // `claudeTerminal.*` request kinds, new item options a version 5 reader
-      // rejects. They reach only an owner that opened with revision 6.
-      version: 6,
+      version: 4,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.host],
@@ -984,7 +636,7 @@ export const WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS =
  * crosses: the daemon runs the helper report-only in its own data root.
  *
  * Only kinds in {@link HELPER_DAEMON_KINDS} are admitted. The generators,
- * Split PR and the three window-scoped Bot helpers can lease the owner's loopback proxy
+ * Split PR and New Bot job suggestions can lease the owner's loopback proxy
  * on this connection. Other kinds keep their existing route restrictions.
  */
 
@@ -1325,8 +977,7 @@ export const WORKER_AGENT_HELPER_REQUEST_INSTRUCTION_DEFINITIONS =
       // 6: one-use owner proxy tickets for generators and Split PR.
       // 7 (CAN-9910): New Bot job suggestions redeem the same tickets, which
       // a version 6 reader refuses.
-      // 8 (CAN-9909): Bot avatar generation and share fixes can redeem tickets.
-      version: 8,
+      version: 7,
       placement: 'target-selectable',
       // A model call is never replayed: a lost reply is a failed helper.
       idempotency: 'none',

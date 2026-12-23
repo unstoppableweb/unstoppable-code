@@ -322,19 +322,11 @@ async function retainedDelegationRecords(scope: {
     'delegation',
     'runs',
   );
-  const { records, missing } = await new FileDelegationStorage(
-    directory,
-  ).loadReadOnly({ skipInvalid: true });
-  if (missing) return [];
-  return [...records]
-    .sort((left, right) =>
-      left.state.delegationId < right.state.delegationId
-        ? -1
-        : left.state.delegationId > right.state.delegationId
-          ? 1
-          : 0,
-    )
-    .filter((record) => !hasLiveDelegations(record.parent.sessionKey));
+  await stat(directory);
+  const records = await new FileDelegationStorage(directory).load();
+  return records.filter(
+    (record) => !hasLiveDelegations(record.parent.sessionKey),
+  );
 }
 
 function warnUnrecoverable(error: unknown): void {

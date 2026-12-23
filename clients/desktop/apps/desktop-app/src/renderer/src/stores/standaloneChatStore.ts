@@ -285,29 +285,23 @@ function sortChatProjects(projects: ChatProjectData[]): ChatProjectData[] {
 
 function syncCoworkWorkEntryCount(
   workspaceId: string,
-  entries: readonly { readonly pinned?: boolean }[],
+  workEntryCount: number,
 ): void {
   // Scoped/popout test harnesses replace the projects store with a minimal
   // facade because those surfaces do not own the main sidebar.
   if (typeof useProjectsStore.setState !== 'function') return;
-  const workEntryCount = entries.length;
-  const pinnedWorkEntryCount = entries.reduce(
-    (total, entry) => total + (entry.pinned === true ? 1 : 0),
-    0,
-  );
   useProjectsStore.setState((state) => {
     let changed = false;
     const projects = state.projects.map((project) => {
       if (
         project.id !== workspaceId ||
         project.type !== 'cowork' ||
-        (project.workEntryCount === workEntryCount &&
-          project.pinnedWorkEntryCount === pinnedWorkEntryCount)
+        project.workEntryCount === workEntryCount
       ) {
         return project;
       }
       changed = true;
-      return { ...project, workEntryCount, pinnedWorkEntryCount };
+      return { ...project, workEntryCount };
     });
     return changed ? { projects } : state;
   });
@@ -1212,7 +1206,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             entryId = created.entry.id;
           }
 
-          syncCoworkWorkEntryCount(activeProjectId, entries);
+          syncCoworkWorkEntryCount(activeProjectId, entries.length);
 
           if (get().activeChatProjectId !== activeProjectId) {
             set({ activeChatProjectId: activeProjectId });
@@ -1332,7 +1326,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         projectId,
         (workEntrySnapshotRevisions.get(projectId) ?? 0) + 1,
       );
-      syncCoworkWorkEntryCount(projectId, entries);
+      syncCoworkWorkEntryCount(projectId, entries.length);
       set((state) => {
         if (state.activeChatProjectId === projectId) {
           return workEntryMetaListEqual(state.workEntries, entries)
@@ -1372,7 +1366,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           revision !== (workEntrySnapshotRevisions.get(resolvedProjectId) ?? 0)
         )
           return false;
-        syncCoworkWorkEntryCount(resolvedProjectId, response.entries);
+        syncCoworkWorkEntryCount(resolvedProjectId, response.entries.length);
 
         if (generationCommitIf !== undefined && !generationCommitIf()) {
           return true;
@@ -1655,7 +1649,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         entries = [created.entry];
         entryId = created.entry.id;
       }
-      syncCoworkWorkEntryCount(projectId, entries);
+      syncCoworkWorkEntryCount(projectId, entries.length);
 
       const chatStore = useChatStore.getState();
       chatStore.setWorktreeDefaultPlugins(
@@ -3190,7 +3184,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       // flight: if this project became active, drop the result and let the
       // derived path own it.
       if (get().activeChatProjectId === projectId) {
-        syncCoworkWorkEntryCount(projectId, response.entries);
+        syncCoworkWorkEntryCount(projectId, response.entries.length);
         return;
       }
       get().applyWorkEntriesSnapshot(projectId, response.entries);

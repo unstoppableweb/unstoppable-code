@@ -3,7 +3,6 @@ import {
   findSidebarItemGroupByName,
   pickSidebarItemGroupColor,
   anchorKeptSidebarItemGroups,
-  isSidebarItemGroupWithoutInFlowMembers,
   SIDEBAR_ITEM_GROUP_LIMIT,
   normalizeSidebarItemGroups,
   normalizeGroupedOrder,
@@ -15,7 +14,6 @@ import {
 import {
   emptySlotIndex,
   sidebarGroupItemId,
-  sidebarGroupPinnedIds,
   sidebarGroupRegistryItems,
   type SidebarGroupItemRow,
   type SidebarGroupWorktreeRow,
@@ -123,27 +121,19 @@ export function requireItem(
     state.inventory.ineligibleItemIds?.includes(itemId)
   )
     throw itemNotGroupable();
-  const pinned = sidebarGroupPinnedIds(state.items);
-  const unit = state.units.find((candidate) => candidate[0] === itemId);
-  return unit
-    ? pinned.has(itemId)
-      ? [itemId]
-      : unit.filter((id) => !pinned.has(id))
-    : [itemId];
+  return state.units.find((unit) => unit[0] === itemId) ?? [itemId];
 }
 
-/** Empty and all-pinned headers participate in a move without becoming registry rows. */
+/** Empty headers participate in a move without becoming registry rows. */
 function orderWithEmptySlots(state: State): string[] {
-  const pinned = sidebarGroupPinnedIds(state.items);
   const slots = new Map<number, string[]>();
   for (const group of state.groups) {
-    if (!isSidebarItemGroupWithoutInFlowMembers(group, pinned)) continue;
+    if (group.memberIds.length || !group.keepWhenEmpty) continue;
     const index = emptySlotIndex(
       state.order,
       state.groups,
       state.units,
       group.emptyAnchorId,
-      pinned,
     );
     slots.set(index, [...(slots.get(index) ?? []), group.id]);
   }
@@ -154,32 +144,28 @@ function orderWithEmptySlots(state: State): string[] {
 }
 
 function applySlotOrder(state: State, order: string[]): void {
-  const pinned = sidebarGroupPinnedIds(state.items);
-  const empty = state.groups.filter((group) =>
-    isSidebarItemGroupWithoutInFlowMembers(group, pinned),
+  const empty = state.groups.filter(
+    (group) => group.keepWhenEmpty && group.memberIds.length === 0,
   );
   if (empty.length === 0) {
     state.order = order;
     return;
   }
   const live = new Set(state.inventory.liveItemIds);
-  const nonFlow = new Set([
-    ...(state.inventory.ineligibleItemIds ?? []),
-    ...pinned,
-  ]);
+  const ineligible = new Set(state.inventory.ineligibleItemIds);
   for (const group of empty) {
     const index = order.indexOf(group.id);
     if (index < 0) continue;
     const anchor = order
       .slice(index + 1)
-      .find((id) => live.has(id) && !nonFlow.has(id));
+      .find((id) => live.has(id) && !ineligible.has(id));
     delete group.emptyAnchorId;
     if (anchor !== undefined) group.emptyAnchorId = anchor;
   }
   empty.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
   let emptyIndex = 0;
   state.groups = state.groups.map((group) =>
-    isSidebarItemGroupWithoutInFlowMembers(group, pinned)
+    group.keepWhenEmpty && group.memberIds.length === 0
       ? (empty[emptyIndex++] ?? group)
       : group,
   );
@@ -193,28 +179,14 @@ export function moveBlock(
   after?: string,
 ): void {
   if (!before && !after) return;
-  const pinned = sidebarGroupPinnedIds(state.items);
   const anchor = before ?? after;
   const group = state.groups.find((candidate) => candidate.id === anchor);
   const anchorIds = group
     ? state.units
-        .filter(
-          (unit) =>
-            !pinned.has(unit[0] ?? '') &&
-            group.memberIds.includes(unit[0] ?? ''),
-        )
-        .flatMap((unit) => unit.filter((id) => !pinned.has(id)))
-    : anchor !== undefined && pinned.has(anchor)
-      ? [anchor]
-      : state.units
-          .find((unit) => unit[0] === anchor)
-          ?.filter((id) => !pinned.has(id));
-  const targetIds =
-    group &&
-    anchorIds?.length === 0 &&
-    isSidebarItemGroupWithoutInFlowMembers(group, pinned)
-      ? [group.id]
-      : anchorIds;
+        .filter((unit) => group.memberIds.includes(unit[0] ?? ''))
+        .flat()
+    : state.units.find((unit) => unit[0] === anchor);
+  const targetIds = group && anchorIds?.length === 0 ? [group.id] : anchorIds;
   if (!targetIds?.length || targetIds.some((item) => moving.includes(item)))
     throw new Error(INVALID_SIDEBAR_GROUP_MOVE_ANCHOR);
   if (state.sortMode !== 'manual') return;
@@ -222,8 +194,6 @@ export function moveBlock(
     (item) => !moving.includes(item),
   );
   const positions = targetIds.map((item) => rest.indexOf(item));
-  if (positions.some((position) => position < 0))
-    throw new Error(INVALID_SIDEBAR_GROUP_MOVE_ANCHOR);
   const slot = before ? Math.min(...positions) : Math.max(...positions) + 1;
   rest.splice(slot, 0, ...moving);
   applySlotOrder(state, rest);
@@ -249,14 +219,12 @@ export const SIDEBAR_GROUP_DECISIONS = {
   ): { group: SidebarItemGroup; created: boolean } {
     const { name } = request;
     const moving = requireItem(state, request.itemId, true);
-    const pinned = sidebarGroupPinnedIds(state.items);
     // Duplicate names resolve to the group the nav and pickers show first.
     let target = findSidebarItemGroupByName(state.groups, name);
     const created = !target;
     if (target) {
       const appendToTarget =
         state.sortMode === 'manual' &&
-        !pinned.has(request.itemId) &&
         !target.memberIds.includes(request.itemId);
       moveBlock(
         state,
@@ -304,7 +272,6 @@ export const SIDEBAR_GROUP_DECISIONS = {
     if (state.sortMode === 'manual')
       state.order = normalizeGroupedOrder(state.order, state.groups, {
         stackUnits: state.units,
-        pinnedItemIds: pinned,
       });
     const assigned = state.groups.find((group) => group.id === target?.id);
     if (!assigned) throw new Error('Sidebar group assignment did not complete');
@@ -395,7 +362,6 @@ export const SIDEBAR_GROUP_DECISIONS = {
     },
   ): void {
     const moving = requireItem(state, request.itemId, request.groupId !== null);
-    const pinned = sidebarGroupPinnedIds(state.items);
     const target =
       request.groupId === null
         ? undefined
@@ -404,7 +370,6 @@ export const SIDEBAR_GROUP_DECISIONS = {
     // an earlier incoming row the destination's new manual-order anchor.
     const appendToTarget =
       state.sortMode === 'manual' &&
-      !pinned.has(request.itemId) &&
       request.before === undefined &&
       request.after === undefined &&
       target !== undefined &&
@@ -428,7 +393,6 @@ export const SIDEBAR_GROUP_DECISIONS = {
     if (state.sortMode === 'manual')
       state.order = normalizeGroupedOrder(state.order, state.groups, {
         stackUnits: state.units,
-        pinnedItemIds: pinned,
       });
   },
   moveGroup(
@@ -436,23 +400,17 @@ export const SIDEBAR_GROUP_DECISIONS = {
     request: { groupId: string; before?: string; after?: string },
   ): void {
     const group = requireGroup(state, request.groupId);
-    const pinned = sidebarGroupPinnedIds(state.items);
     const moving = state.units
-      .filter(
-        (unit) =>
-          !pinned.has(unit[0] ?? '') && group.memberIds.includes(unit[0] ?? ''),
-      )
-      .flatMap((unit) => unit.filter((id) => !pinned.has(id)));
+      .filter((unit) => group.memberIds.includes(unit[0] ?? ''))
+      .flat();
     if (moving.length === 0) {
-      if (isSidebarItemGroupWithoutInFlowMembers(group, pinned))
-        moveEmptyGroup(state, group, request.before, request.after);
+      moveEmptyGroup(state, group, request.before, request.after);
       return;
     }
     moveBlock(state, moving, request.before, request.after);
     if (state.sortMode === 'manual')
       state.order = normalizeGroupedOrder(state.order, state.groups, {
         stackUnits: state.units,
-        pinnedItemIds: pinned,
       });
   },
 };
@@ -466,9 +424,7 @@ export interface SidebarGroupTransactionScope {
 export interface SidebarGroupTransactionPorts {
   /** The same group objects, sorted into left-nav order. */
   orderGroups: (
-    state: Pick<SidebarGroupRegistryState, 'groups' | 'order'> & {
-      pinnedIds?: ReadonlySet<string>;
-    },
+    state: Pick<SidebarGroupRegistryState, 'groups' | 'order'>,
   ) => SidebarItemGroup[];
   /** A paired remote edit's pairing check (CAN-8093); a no-op otherwise. */
   assertPaired: () => void;
@@ -518,7 +474,6 @@ export function createSidebarGroupTransaction<
       units.flatMap((unit) => unit.slice(1)),
       resolved.workEntries ? undefined : resolved.workspaceId,
     );
-    const pinned = sidebarGroupPinnedIds(items);
     // A remote edit sets an unreadable group file aside only while its
     // session still holds the pairing: a refused edit changes no file
     // (CAN-8380).
@@ -541,7 +496,7 @@ export function createSidebarGroupTransaction<
       ...(unstack ? { unstack } : {}),
     };
     // A newly empty header keeps its position among existing empty headers.
-    state.groups = orderGroups({ ...state, pinnedIds: pinned });
+    state.groups = orderGroups(state);
     const previousCounts = new Map(
       state.groups.map((group) => [group.id, group.memberIds.length]),
     );
@@ -566,7 +521,6 @@ export function createSidebarGroupTransaction<
       state.sortMode === 'manual'
         ? normalizeGroupedOrder(state.order, written, {
             stackUnits: state.units,
-            pinnedItemIds: pinned,
           })
         : state.order;
     pending = {
@@ -574,7 +528,6 @@ export function createSidebarGroupTransaction<
         anchorKeptSidebarItemGroups(written, order, {
           stackUnits: state.units,
           ineligibleItemIds: state.inventory.ineligibleItemIds,
-          pinnedItemIds: pinned,
         }),
         state.savedGroups,
         state.inventory,

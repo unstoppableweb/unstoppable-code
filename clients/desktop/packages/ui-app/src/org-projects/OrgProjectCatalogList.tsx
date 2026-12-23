@@ -634,9 +634,7 @@ export function OrgProjectCatalogList({
                   <span className={REPLAY_MASK_CLASS}>{project.name}</span>
                 </PickerOptionLabel>
               </PickerOptionContent>
-              {/* Keep the absolute screen-reader label inside its scrolling
-                  row so offscreen results don't inflate the popover height. */}
-              <PickerOptionTrailing tone="tertiary" className="relative">
+              <PickerOptionTrailing tone="tertiary">
                 {action === 'desktop-only' ? (
                   'Desktop only'
                 ) : alreadyAdded ? (

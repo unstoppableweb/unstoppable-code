@@ -553,6 +553,12 @@ export interface Fixture {
   runtime: Runtime;
   person: CanopyCallerDescriptor;
   list: () => Promise<BotRecord[]>;
+  /** A Bot already in the registry, with no scope unless one is given. */
+  seedBot: (bot: {
+    name: string;
+    pins: readonly string[];
+    ownerScope?: BotRecord['ownerScope'];
+  }) => Promise<BotRecord['botId']>;
   personUpdate: (
     botId: string,
     expectedRevision: number,
@@ -754,6 +760,8 @@ export function fixture(
     pinScope?: BotPinScopeSource;
     /** CAN-10694: the projects the proposing chat sees; default `PROJECT`. */
     proposerProjects?: readonly string[];
+    /** Saved projects besides `PROJECT` and `OTHER`. */
+    savedProjects?: readonly string[];
   } = {},
 ): Fixture {
   const state = {
@@ -777,7 +785,10 @@ export function fixture(
     state.uncheckedProjects.has(id)
       ? Promise.reject(new Error('Saved project inventory could not be read.'))
       : Promise.resolve(
-          (id === PROJECT || id === OTHER) && !state.goneProjects.has(id),
+          (id === PROJECT ||
+            id === OTHER ||
+            opts.savedProjects?.includes(id) === true) &&
+            !state.goneProjects.has(id),
         );
   // A restart opens the registry again over the same file.
   const openRegistry = (): ReturnType<typeof createBotRegistryStore> =>
@@ -995,6 +1006,10 @@ export function fixture(
     runtime,
     person,
     list,
+    seedBot: async ({ pins, ...bot }) => {
+      await registry.load();
+      return (await registry.create({ ...bot, pins: [...pins] })).botId;
+    },
     personUpdate,
     personArchive: (bot) => archive.archive(bot.botId).then(() => undefined),
     personDelete,

@@ -41,21 +41,11 @@ import {
   type FilePreviewResponse,
 } from '@canopy/desktop-shared/types';
 import type * as ResolveWorktree from '../../lib/resolve-worktree';
-import type * as TerminalTranscriptRoute from '../../canopy-runtime/daemon-chat-terminal-transcript-route';
 import type * as AtomicFile from '../../lib/atomic-file';
 import type * as SessionManager from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 type Handler = (event: unknown, request: unknown) => unknown;
 const handlers = new Map<string, Handler>();
-// CAN-6995: the terminal transcript sync case runs on a host that keeps
-// chats in process (its IN_PROCESS_CHAT_ROWS fixture), so the sync stays on
-// main's own path rather than the daemon route the compiled rows select.
-jest.mock('../../canopy-runtime/daemon-chat-terminal-transcript-route', () => ({
-  ...jest.requireActual<typeof TerminalTranscriptRoute>(
-    '../../canopy-runtime/daemon-chat-terminal-transcript-route',
-  ),
-  routesTerminalTranscriptToDaemon: (): boolean => false,
-}));
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
     handlers.set(channel, handler);
@@ -202,9 +192,6 @@ import {
 import { ChatSecretStorageBackstop } from '../storage-redaction';
 import { quoteDotenvValue, secretsFileText } from '../secrets-file-format';
 import { writePrivateFileAtomically } from '../private-file';
-import type { WorkerFilesystemDocumentBytesReadResult } from '@canopy/protocol/canopy-core';
-import { readFilesystemDocumentBytesChunk } from '@canopy/core-runtime/node';
-import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { registerFilePreviewHandlers } from '../../ipc/file-preview';
@@ -237,19 +224,6 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 import { isCanopyAuthFailureEventData } from '@canopy/protocol/auth-recovery';
 import { RemoteControlFileReadRangeReplySchema } from '@canopy/protocol/remote-control/file-read-range';
-import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
-import { resetChatStateServiceForTests } from '../../services/chat-state-service';
-import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
-import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
-
-/**
- * The compiled rows less the two chat writer rows, as a host that keeps chats
- * in process reads them: Electron main writes its own chats.
- */
-const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
-  ({ id }) =>
-    !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
-);
 import {
   isAiCreditsNoBillingSourceEventData,
   isAiCreditsRoutingStatusEventData,
@@ -4992,36 +4966,14 @@ describe('file downloads for phones (file:read-range)', () => {
       rootMap: new Map([['repo', fileRoot]]),
     });
     registerFilePreviewHandlers(
-      createDesktopRuntime({
-        shutdownTimeoutMs: 1_000,
-        // Exercise the real byte reader with this secret store's fixture.
-        // The route suite separately exercises lease and catalog admission.
-        daemonDocumentBytesRoute: () => ({
-          readDocumentBytesChunk: async (
-            params,
-            { caller },
-            { sender },
-          ): Promise<WorkerFilesystemDocumentBytesReadResult> => {
-            expect(caller.clientInstanceId).toBe(`remote-bridge:${sender.id}`);
-            expect(params.maxFileBytes).toBe(100 * MiB);
-            return (
-              await readFilesystemDocumentBytesChunk({
-                ...params,
-                roots: [
-                  { id: fileRoot.repoId, absolutePath: fileRoot.absolutePath },
-                ],
-              })
-            ).result;
-          },
-          readDocumentBytes: (): Promise<never> =>
-            Promise.reject(new Error('Unexpected whole-file read')),
-          dispose: (): void => undefined,
-        }),
+      createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
+      () => ({
+        principalId: 'local',
+        clientInstanceId: 'remote-bridge:7',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['worker.filesystem.read'],
       }),
-      () =>
-        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 7 }, [
-          'worker.filesystem.read',
-        ]),
     );
   });
 
@@ -5059,19 +5011,6 @@ describe('file downloads for phones (file:read-range)', () => {
     await expect(range(path, payload.length, version)).resolves.toMatchObject({
       kind: 'bytes',
       returnedBytes: 0,
-    });
-  });
-
-  it('returns changed when the pinned version no longer matches', async () => {
-    const path = join(realpathSync(root), 'download.bin');
-    writeFileSync(path, 'before');
-    const first = RemoteControlFileReadRangeReplySchema.parse(
-      await range(path, 0),
-    );
-    if (first.kind !== 'bytes') throw new Error('Expected the first range');
-    writeFileSync(path, 'after');
-    await expect(range(path, 1, first.version)).resolves.toEqual({
-      kind: 'changed',
     });
   });
 
@@ -5849,13 +5788,6 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     };
     const dataDir = process.env.CANOPY_DATA_DIR;
     process.env.CANOPY_DATA_DIR = join(dir, 'data');
-    // CAN-6995: main's terminal transcript sync reads and writes the chat
-    // through main's chat state, which exists only on a host that keeps
-    // chats in process; the compiled rows refuse its construction.
-    const chats = createChatStateServiceFixture({
-      ownershipRows: IN_PROCESS_CHAT_ROWS,
-    });
-    resetChatStateServiceForTests(chats.service);
     try {
       // The CLI's own log, read as hooks fire: the failed Edit's call comes
       // in one sync and its result in the next, after a line caught half
@@ -6023,8 +5955,6 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         .sort((a, b) => b - a);
       expect([helper, step]).toEqual([sdk.length * 2, loop.length]);
     } finally {
-      resetChatStateServiceForTests();
-      await chats.dispose();
       if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = dataDir;
     }

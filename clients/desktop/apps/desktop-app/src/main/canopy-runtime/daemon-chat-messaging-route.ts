@@ -17,12 +17,9 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import {
   agentSendFromCaller,
-  hostSendFromCaller,
   capturedLegacyChatMessageCommand,
 } from './core-chat-message-command-adapter';
 import type { ChatScopeGuard } from './daemon-chat-route';
-import { trustedHostSendFeature } from './daemon-host-send-trust';
-import { isMainFeatureChatCaller } from './daemon-routable-caller';
 import {
   assertDaemonChatWriter,
   openDaemonChatSession,
@@ -139,14 +136,6 @@ export function routeChatMessagingInstructions(
     'core.chat.message.send': async (params, context) => {
       // CAN-9909 SO-1: never relayed on main's peer, whatever the route.
       if (params.agentSend !== undefined) throw agentSendFromCaller();
-      // CAN-9908: main's own facts only from its own trusted host send for
-      // that feature, by that feature's caller; never a caller's.
-      if (
-        params.hostSend !== undefined &&
-        (trustedHostSendFeature() !== params.hostSend.feature ||
-          !isMainFeatureChatCaller(context.caller, params.hostSend.feature))
-      )
-        throw hostSendFromCaller();
       if (route() !== 'daemon' || !isRoutableSend(params)) {
         return inProcess['core.chat.message.send'](params, context);
       }

@@ -4,7 +4,6 @@ import {
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime';
 import { CORE_WORKSPACE_PERSONAL_UPGRADE_CONVERSION_GRANTS } from '@canopy/protocol/canopy-core';
-import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import {
   STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
@@ -26,7 +25,6 @@ import {
 } from '../daemon-personal-upgrade-conversion-route';
 import { createPersonalUpgradeHostResponder } from '../../services/personal-upgrade-host-responder';
 import * as paths from '../paths';
-import * as windowSend from '../window-send';
 
 const OP_ID = '11111111-1111-4111-8111-111111111111';
 const ORG_ID = '33333333-3333-4333-8333-333333333333';
@@ -411,37 +409,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       ).rejects.toMatchObject({
         payload: { kind: 'internal' },
       });
-    });
-
-    // Census surface: dynamic:CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT
-    test('a daemon context switch sends the account notice to every window', async () => {
-      const send = jest
-        .spyOn(windowSend, 'sendToAllWindows')
-        .mockImplementation(() => undefined);
-      const replies: unknown[] = [];
-
-      await createPersonalUpgradeHostResponder().handle(
-        {
-          requestId: 'req-window-notice',
-          deadlineAtMs: Date.now() + 30_000,
-          method: 'notifyContextSwitched',
-          organizationId: ORG_ID,
-        },
-        (reply) => {
-          replies.push(reply);
-          return Promise.resolve({ ok: true });
-        },
-      );
-
-      expect(send.mock.calls).toEqual([
-        [
-          CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT,
-          { requestId: expect.any(String) as unknown },
-        ],
-      ]);
-      expect(replies).toEqual([
-        { requestId: 'req-window-notice', kind: 'notified' },
-      ]);
     });
 
     test('peer host responder enforces account/policy authorization fences and forwards member-created checkpoints', async () => {

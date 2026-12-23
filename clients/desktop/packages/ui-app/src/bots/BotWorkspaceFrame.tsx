@@ -17,10 +17,6 @@ export interface BotWorkspaceFrameProps {
   readonly onOpenSettings?: () => void;
   readonly testIdPrefix: string;
   readonly children: ReactNode;
-  /** Wraps the glyph and name, as the button that opens the Work panel. */
-  readonly wrapIdentity?: (identity: ReactNode) => ReactNode;
-  /** Beside the page body: the Bot's Work panel while it is open. */
-  readonly aside?: ReactNode;
 }
 
 /**
@@ -35,8 +31,6 @@ export function BotWorkspaceFrame({
   onOpenSettings,
   testIdPrefix,
   children,
-  wrapIdentity,
-  aside,
 }: BotWorkspaceFrameProps): JSX.Element {
   return (
     <OrchestratorOverlay
@@ -72,21 +66,10 @@ export function BotWorkspaceFrame({
             name: bot.name,
             glyph: <BotGlyph value={bot.glyph} size="xs" />,
           }}
-          {...(wrapIdentity === undefined ? {} : { wrapIdentity })}
         />
       }
     >
-      {aside === undefined || aside === null ? (
-        children
-      ) : (
-        // The container query reads the wrapper's width; the row is its child.
-        <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col @3xl:flex-row">
-            {children}
-            {aside}
-          </div>
-        </div>
-      )}
+      {children}
     </OrchestratorOverlay>
   );
 }

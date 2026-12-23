@@ -265,12 +265,6 @@ function validateUpdateRequest(request: unknown): string | null {
   ) {
     return 'Automation reviewed revision must be a string.';
   }
-  if (
-    request.reviewedWorkflowText !== undefined &&
-    typeof request.reviewedWorkflowText !== 'string'
-  ) {
-    return 'Automation reviewed workflow text must be a string.';
-  }
   if (request.schedule !== undefined) {
     const scheduleError = validateAutomationTrigger(request.schedule);
     if (scheduleError) return scheduleError;

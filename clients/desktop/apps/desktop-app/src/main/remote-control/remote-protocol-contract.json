@@ -166,7 +166,6 @@
     "bots:schedules:read",
     "bots:triggers:read",
     "bots:unarchive",
-    "bots:work:read",
     "canopy-cloud:mobile-activation-load",
     "chat-project:blueprints-list",
     "chat-project:blueprints-refresh",

@@ -266,12 +266,6 @@ export interface WorkflowLibraryRow {
    * host sets it only while the wait is current; web rows never carry it.
    */
   readonly waitingLabel?: string;
-  /**
-   * `attention` when the wait asks the person to act, such as a schedule
-   * held until its AI Credits return (CAN-5727): the label takes the
-   * attention ink. A wait that ends on its own (a usage reset) stays quiet.
-   */
-  readonly waitingTone?: 'attention';
   /** Epoch milliseconds of the last edit, when the host knows it. */
   readonly changedAt?: number;
   /** `undefined` when the item has no on/off state (no switch is drawn). */

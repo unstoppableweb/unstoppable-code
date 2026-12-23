@@ -206,35 +206,6 @@ export function readDelegationStreamRows(workspaceRoot, scopeId, target) {
   return [];
 }
 
-/**
- * The durable descriptor of one format 4 delegation stream, or null when
- * absent. Replays the delta journal when active; otherwise reads descriptor.json.
- */
-export function readDelegationStreamDescriptor(workspaceRoot, scopeId, target) {
-  if (usesDeltaJournal(workspaceRoot, scopeId))
-    return replayDeltaJournalScope(workspaceRoot, scopeId, [], [target])
-      .descriptors[0];
-  const directory = path.join(
-    scopeDirectory(workspaceRoot, scopeId),
-    'transcripts',
-    'delegations',
-    target.chatId,
-    'v2',
-  );
-  if (!existsSync(directory)) return null;
-  for (const name of readdirSync(directory)) {
-    const descriptorPath = path.join(directory, name, 'descriptor.json');
-    if (!existsSync(descriptorPath)) continue;
-    const descriptor = readJson(descriptorPath);
-    if (
-      descriptor.target.delegationId === target.delegationId &&
-      descriptor.target.runGeneration === target.runGeneration
-    )
-      return descriptor;
-  }
-  return null;
-}
-
 export function readChatStorageMessages(workspaceRoot, scopeId, chatId) {
   if (usesDeltaJournal(workspaceRoot, scopeId))
     return replayDeltaJournalScope(workspaceRoot, scopeId, [chatId]).messages[

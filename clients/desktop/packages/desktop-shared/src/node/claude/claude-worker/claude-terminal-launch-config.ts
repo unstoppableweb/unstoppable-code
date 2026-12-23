@@ -45,12 +45,7 @@ export interface ClaudeTerminalLaunchConfigInput {
    */
   writeRuntimeFiles?: (
     files: readonly ClaudeTerminalRuntimeFile[],
-  ) => Promise<void>; /**
-   * CAN-9905: the route token stays out of the staged files and the returned
-   * env; the MCP entry reads it from the token env var, which core-daemon adds
-   * to the CLI's environment when it starts the terminal.
-   */
-  authTokenByReference?: true;
+  ) => Promise<void>;
 }
 
 /** One launch file, named relative to the runtime folder with `/`. */

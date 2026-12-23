@@ -1,5 +1,5 @@
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
-import { readSessionChatScope } from './session-chat-scope-reads';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   listStandaloneChats,
   projectStandaloneChatSnapshot,
@@ -58,11 +58,10 @@ async function predictStandaloneChatPersistentRoute(
   };
   // This is a metadata read, not a transcript page. If the tab disappeared
   // or changed models after discovery, don't lend its route to the old row.
-  const file = (
-    await readSessionChatScope(target.projectId, target.worktreeId).catch(
-      () => undefined,
-    )
-  )?.tabsFile;
+  const file = await readChatTabsFile(
+    target.projectId,
+    target.worktreeId,
+  ).catch(() => undefined);
   const tab = file?.tabs.find((candidate) => candidate.id === target.chatId);
   if (
     !tab?.model ||

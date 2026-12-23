@@ -1,5 +1,9 @@
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { open, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
+import {
+  STEP_LOG_OMITTED_LINE,
+  STEP_LOG_READ_MAX_BYTES,
+} from '../../../pipelines/step-log-tail';
 import type {
   StepLogReadOptions,
   StepLogReadResult,
@@ -182,19 +186,68 @@ function toLines(content: string): string[] {
 }
 
 /**
+ * Where the first whole line of `tail`, cut from anywhere in a log, starts.
+ * One line longer than the whole tail is cut between two characters instead.
+ */
+function wholeLineStart(tail: Uint8Array): number {
+  const next = tail.indexOf(0x0a) + 1;
+  if (next > 0 && next < tail.length) return next;
+  let index = 0;
+  while (index < 3 && (tail[index] & 0xc0) === 0x80) index += 1;
+  return index;
+}
+
+/** The log's bytes from `start` to its end: all of them, or the last whole
+ * lines within `maxBytes`, without reading anything before those. */
+async function readLogEnd(
+  logFile: string,
+  maxBytes: number,
+): Promise<{ bytes: Buffer; start: number }> {
+  const file = await open(logFile, 'r');
+  try {
+    const { size } = await file.stat();
+    if (size <= maxBytes) return { bytes: await file.readFile(), start: 0 };
+    const tailStart = size - maxBytes;
+    const buffer = Buffer.allocUnsafe(maxBytes);
+    let length = 0;
+    while (length < maxBytes) {
+      const { bytesRead } = await file.read(
+        buffer,
+        length,
+        maxBytes - length,
+        tailStart + length,
+      );
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    const tail = buffer.subarray(0, length);
+    const lineStart = wholeLineStart(tail);
+    return { bytes: tail.subarray(lineStart), start: tailStart + lineStart };
+  } finally {
+    await file.close();
+  }
+}
+
+/**
  * Reads one step log for `readStepLog`. The generation is sampled before and
  * after the read; it is reported only when it was committed and unchanged
  * throughout, which proves no truncation or replacement overlapped the read.
  * A missing file reads as empty, as before.
+ *
+ * A log over `maxBytes` returns {@link STEP_LOG_OMITTED_LINE} and then its
+ * last whole lines. `byteLength` still counts from the start of the file, so
+ * later output joins at the same place as after a whole read.
  */
 export async function readStepLogFile(
   logFile: string,
   options: StepLogReadOptions = {},
+  maxBytes = STEP_LOG_READ_MAX_BYTES,
 ): Promise<StepLogReadResult> {
   const generationBefore = getStepLogGeneration(logFile);
   let bytes: Buffer;
+  let start: number;
   try {
-    bytes = await readFile(logFile);
+    ({ bytes, start } = await readLogEnd(logFile, maxBytes));
   } catch (error) {
     if (!isMissingFileError(error)) throw error;
     return options.format === 'text'
@@ -208,17 +261,19 @@ export async function readStepLogFile(
       : {};
 
   if (options.format === 'text') {
-    const byteLength = completeUtf8PrefixLength(bytes);
+    const end = completeUtf8PrefixLength(bytes);
+    const text = bytes.toString('utf8', 0, end);
     return {
       lines: [],
-      text: bytes.toString('utf8', 0, byteLength),
-      byteLength,
+      text: start > 0 ? `${STEP_LOG_OMITTED_LINE}\n${text}` : text,
+      byteLength: start + end,
       ...generation,
     };
   }
+  const lines = toLines(bytes.toString('utf8'));
   return {
-    lines: toLines(bytes.toString('utf8')),
-    byteLength: bytes.length,
+    lines: start > 0 ? [STEP_LOG_OMITTED_LINE, ...lines] : lines,
+    byteLength: start + bytes.length,
     ...generation,
   };
 }

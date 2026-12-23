@@ -60,10 +60,18 @@ export const STEP_LOG_HEURISTIC_LIVE_MAX_BYTES = 4 * 1024 * 1024;
  */
 export const STEP_LOG_DESCENDANT_MAX_BYTES = 4 * 1024 * 1024;
 
+/** No read of this log has succeeded, so output it holds is missing. */
+export interface StepLogReadFailure {
+  retrying: boolean;
+  retry: () => void;
+}
+
 export interface StepLogView {
   /** `loading` until the first snapshot read settles. */
   status: 'loading' | 'ready';
+  /** With `failure`, only live output that arrived since. */
   lines: string[];
+  failure?: StepLogReadFailure;
 }
 
 export interface StepLogInterestRequest {
@@ -119,6 +127,8 @@ interface StepLogEntry {
   upgradeAttempted: boolean;
   /** The last read failed; wait for a terminal change before retrying. */
   readFailed: boolean;
+  /** Some read of this run's log succeeded. */
+  loaded: boolean;
   publishedLog: ReconciledStepLog | null;
   view: StepLogView;
   released: boolean;
@@ -277,13 +287,32 @@ function retainDescendant(
 }
 
 function publish(entry: StepLogEntry): void {
-  if (entry.released) return;
-  if (entry.log === null || entry.log === entry.publishedLog) return;
-  entry.publishedLog = entry.log;
+  if (entry.released || entry.log === null) return;
+  const retrying = entry.loaded ? undefined : entry.readInFlight;
+  if (
+    entry.log === entry.publishedLog &&
+    retrying === entry.view.failure?.retrying
+  )
+    return;
   entry.view = {
     status: 'ready',
-    lines: getReconciledStepLogLines(entry.log),
+    lines:
+      entry.log === entry.publishedLog
+        ? entry.view.lines
+        : getReconciledStepLogLines(entry.log),
+    ...(retrying === undefined
+      ? {}
+      : {
+          failure: {
+            retrying,
+            retry: (): void => {
+              requestRead(entry);
+              publish(entry);
+            },
+          },
+        }),
   };
+  entry.publishedLog = entry.log;
   const listeners = listenersByKey.get(entry.key);
   if (!listeners) return;
   for (const listener of Array.from(listeners)) {
@@ -351,6 +380,7 @@ function finishRead(
     // terminal change instead of on every later output event.
     entry.readFailed = true;
     if (entry.rereadRequested) startRead(entry);
+    publish(entry);
     return;
   }
 
@@ -361,6 +391,7 @@ function finishRead(
     entry.log ?? undefined,
   );
   entry.readFailed = snapshot === null;
+  if (snapshot !== null) entry.loaded = true;
   entry.heuristicLiveBytes =
     next.mode === 'heuristic' ? ownPendingBytes(entry) : 0;
   if (!isStale(next)) {
@@ -530,6 +561,7 @@ export function acquireStepLogInterest(
       readToken: 0,
       upgradeAttempted: false,
       readFailed: false,
+      loaded: false,
       publishedLog: null,
       view: LOADING_VIEW,
       released: false,
@@ -601,6 +633,7 @@ export function resetStepLogsForExecution(executionId: string): void {
   entries.forEach((entry) => {
     entry.readToken += 1;
     entry.readInFlight = false;
+    entry.loaded = false;
     entry.log = null;
     entry.pending = [];
     entry.pendingBytes = 0;

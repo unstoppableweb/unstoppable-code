@@ -205,8 +205,7 @@ export const CORE_AUTOMATION_STORE_QUERY_DEFINITIONS =
       // 2: `host_unavailable` skip reason (CAN-9910 A1).
       // 3: `service_unavailable` failure reason (CAN-10252).
       // 4: `artifact_not_published` failure reason (CAN-10634).
-      // 5: `no_credits` failure reason (CAN-5727).
-      version: 5,
+      version: 4,
       placement: 'core-only',
       requiredGrants: [AUTOMATION_STORE_GRANT],
       params: AutomationRunFindSchema,
@@ -274,8 +273,7 @@ export const CORE_AUTOMATION_STORE_INSTRUCTION_DEFINITIONS =
       domain: 'automation',
       // 2: `service_unavailable` failure reason (CAN-10252).
       // 3: `artifact_not_published` failure reason (CAN-10634).
-      // 4: `no_credits` failure reason (CAN-5727).
-      version: 4,
+      version: 3,
       placement: 'core-only',
       requiredGrants: [AUTOMATION_STORE_GRANT],
       params: AutomationRunSettleSchema,

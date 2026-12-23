@@ -33,11 +33,7 @@ import type {
   SidebarSortMode,
   StandaloneChatMeta,
 } from '@canopy/desktop-shared/types';
-import {
-  canDragSidebarRow,
-  orderWorkEntryRows,
-  resolveSidebarSortMode,
-} from '@/lib/sidebar-ordering';
+import { canDragSidebarRow } from '@/lib/sidebar-ordering';
 import { SidebarSortMenuItems } from './SidebarSortMenuItems';
 import { coworkProjectMenuItems } from './cowork-project-menu-items';
 import { CHAT_UNIT_LABEL, CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
@@ -67,7 +63,6 @@ import {
   type WorkEntryRowMenuItemsProps,
   type WorkEntryRowMenuRenderProps,
   WorktreeActionMenuItems,
-  SidebarItemGroupEditor,
   SidebarItemGroupHeader,
   sidebarItemGroupColor,
   type WorktreeMenuItem,
@@ -77,11 +72,9 @@ import {
 } from '@canopy/ui-shared/components';
 import { useBackgroundTaskCounts } from '@/hooks/useBackgroundTaskCounts';
 import {
-  sidebarItemGroupScopeKey,
   useSidebarItemGroupsStore,
   observeCoworkSidebarEntries,
 } from '@/stores/sidebarItemGroupsStore';
-import { desktopSidebarSectionsStore } from '@/stores/sidebarSectionsStore';
 import {
   spaceNotificationMenuStateFor,
   useSpaceNotificationStore,
@@ -91,10 +84,6 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { ProjectIcon } from '../shared/ProjectIcon';
 import { useCoworkChatListSettingsStore } from '@/stores/coworkEarlierChatsStore';
 import { useCoworkChatList } from './useCoworkChatList';
-import {
-  EMPTY_HOISTED_PINNED_CHATS,
-  type HoistedDesktopPinnedChat,
-} from './useHoistedPinnedChats';
 import {
   getChatTabAgentResponsePreview,
   useChatStore,
@@ -132,10 +121,6 @@ import {
 import { WorkEntryRemovalConfirmDialog } from '../standalone-chat/WorkEntryRemovalConfirmDialog';
 import { useWorkEntryRemovalConfirmation } from './useWorkEntryRemovalConfirmation';
 import {
-  buildSidebarItemGroupBlocks,
-  codeSidebarItemGroupRowMenu,
-  hoistedPinnedChatKey,
-  HoistedPinnedChatsList,
   scheduleStickyCollapseScrollAdjust,
   SidebarNoneFoundRow,
   CodeSidebarItemGroups,
@@ -161,7 +146,6 @@ import {
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { DesktopBotsProjectUnpinMenuItems } from '@/components/bots/DesktopBotsProjectUnpinMenuItems';
 import { DesktopBotCreatorMark } from '@/components/bots/DesktopBotCreatorMark';
@@ -297,8 +281,6 @@ export function buildWorkEntryUnreadRows(
 interface SidebarWorkEntryRowProps {
   groupMenu?: readonly WorktreeMenuItem[];
   membershipDragEnabled?: boolean;
-  originFolderName?: string;
-  selectionListId?: string;
   /** Owning cowork workspace id — keys the entry's chats in the chat store. */
   workspaceId: string;
   entry: CoworkWorkEntryMeta;
@@ -515,8 +497,6 @@ function SidebarWorkEntryRowContent({
   groupMenu,
   sortMode,
   membershipDragEnabled,
-  originFolderName,
-  selectionListId,
   workEntryMultiSelect,
 }: SidebarWorkEntryRowProps): JSX.Element {
   const autoDelete = useSidebarAutoDelete({
@@ -538,11 +518,11 @@ function SidebarWorkEntryRowContent({
         ? undefined
         : workEntryRowMultiSelectProps(
             selectionBinding,
-            selectionListId ?? workspaceId,
+            workspaceId,
             selectionKey,
             selectionBinding.isSelectable(workspaceId) && !deleting,
           ),
-    [selectionBinding, selectionListId, workspaceId, selectionKey, deleting],
+    [selectionBinding, workspaceId, selectionKey, deleting],
   );
   // Early access moves the row's status to a leading dot and shows its
   // last-activity age on the right: the watermark the Last updated sort uses.
@@ -795,8 +775,8 @@ function SidebarWorkEntryRowContent({
   const messagingChannel = entry.messagingChannel;
   // CAN-10389: a Bot's task waiting for a free slot draws the hourglass.
   const held = useBotHeldRow(workspaceId, entry.id);
-  const creatorSlot = useMemo(() => {
-    const creatorMark =
+  const creatorSlot = useMemo(
+    () =>
       messagingChannel !== undefined ? (
         <span
           className="inline-flex"
@@ -813,38 +793,9 @@ function SidebarWorkEntryRowContent({
             ? {}
             : { testIdSuffix: pinnedSurface })}
         />
-      );
-    const originLabel =
-      originFolderName !== undefined && originFolderName.trim().length > 0 ? (
-        <span
-          className={`${POSTHOG_REPLAY_MASK_CLASS} max-w-24 truncate text-2xs fg-quaternary`}
-          data-testid={workEntryRowTestId(
-            rowTestId,
-            '-origin-folder',
-            pinnedSurface,
-          )}
-        >
-          {originFolderName}
-        </span>
-      ) : undefined;
-    if (creatorMark !== undefined && originLabel !== undefined) {
-      return (
-        <span className="inline-flex items-center gap-1">
-          {creatorMark}
-          {originLabel}
-        </span>
-      );
-    }
-    return creatorMark ?? originLabel;
-  }, [
-    messagingChannel,
-    creatorBotId,
-    workspaceId,
-    entry.id,
-    pinnedSurface,
-    originFolderName,
-    rowTestId,
-  ]);
+      ),
+    [messagingChannel, creatorBotId, workspaceId, entry.id, pinnedSurface],
+  );
 
   const commitRename = useCallback(
     (value: string): void => {
@@ -1010,10 +961,6 @@ export interface SidebarCoworkWorkspaceRowProps {
    * (CAN-3975); absent where the host wired no Work Entry removal.
    */
   workEntryMultiSelect?: WorkEntryMultiSelectBinding;
-  excludePinnedChats?: boolean;
-  hoistedPinnedChats?: readonly HoistedDesktopPinnedChat[];
-  selectedHoistedChat?: HoistedDesktopPinnedChat;
-  pinnedChatsContextKey?: string;
 }
 
 /**
@@ -1041,10 +988,6 @@ function SidebarCoworkWorkspaceRowImpl({
   emptyLabel,
   onMoveToOrganizationRequested,
   workEntryMultiSelect,
-  excludePinnedChats = false,
-  hoistedPinnedChats,
-  selectedHoistedChat,
-  pinnedChatsContextKey,
 }: SidebarCoworkWorkspaceRowProps): JSX.Element {
   const navigate = useNavigationStore((s) => s.navigate);
   const openWorkspaceSettingsModal = useNavigationStore(
@@ -1117,9 +1060,7 @@ function SidebarCoworkWorkspaceRowImpl({
     entrySortMode,
     scope,
     itemGroups,
-    allVisibleWorkEntries,
     visibleWorkEntries,
-    allItemBlocks,
     itemBlocks,
     cappedBlocks,
     earlierChats,
@@ -1127,7 +1068,6 @@ function SidebarCoworkWorkspaceRowImpl({
     workspaceId: item.id,
     itemSortMode: item.itemSortMode,
     maxEntries,
-    excludePinned: excludePinnedChats,
   });
   useEffect(() => {
     observeCoworkSidebarEntries(item.id, storedWorkEntries);
@@ -1166,17 +1106,8 @@ function SidebarCoworkWorkspaceRowImpl({
     (s) => s.legacyArchivedByProject[item.id] ?? EMPTY_LEGACY_ARCHIVED,
   );
   const archivedChats = storedArchivedChats;
-  const hoistedChats =
-    hideWorkspaceHeader === true
-      ? (hoistedPinnedChats ?? EMPTY_HOISTED_PINNED_CHATS)
-      : EMPTY_HOISTED_PINNED_CHATS;
-  const activeSelectedHoisted =
-    hideWorkspaceHeader === true ? selectedHoistedChat : undefined;
   const showsExpandedContent =
-    expanded &&
-    (hoistedChats.length > 0 ||
-      visibleWorkEntries.length > 0 ||
-      archivedChats.length > 0);
+    expanded && (visibleWorkEntries.length > 0 || archivedChats.length > 0);
   useEffect(() => {
     if (expanded && !storedLegacyArchivedLoaded) {
       void loadLegacyArchivedChats(item.id).catch(() => {
@@ -1209,7 +1140,6 @@ function SidebarCoworkWorkspaceRowImpl({
   }, [expanded, archivedContainersLoaded, item.id]);
 
   const listsContent =
-    hoistedChats.length > 0 ||
     visibleWorkEntries.length > 0 ||
     itemBlocks.length > 0 ||
     archivedChats.length > 0 ||
@@ -1253,40 +1183,6 @@ function SidebarCoworkWorkspaceRowImpl({
   const [removingEntryIds, setRemovingEntryIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const [removingHoistedKeys, setRemovingHoistedKeys] = useState<
-    ReadonlySet<string>
-  >(() => new Set());
-  const [hoistedGroupEditor, setHoistedGroupEditor] = useState<{
-    readonly workspaceId: string;
-    readonly groupId: string;
-    readonly itemId: string;
-  } | null>(null);
-  const hoistedEditorAnchorRef = useRef<HTMLElement | null>(null);
-  const hoistedEditorReturnFocusRef = useRef<HTMLElement | null>(null);
-  const hoistedRowElementsRef = useRef<Map<string, HTMLElement>>(new Map());
-  const collapsedHoistedElementRef = useRef<{
-    key: string;
-    element: HTMLElement;
-  } | null>(null);
-  const registerHoistedElement = useCallback(
-    (
-      key: string,
-      element: HTMLElement | null,
-      previous: HTMLElement | null,
-    ): void => {
-      if (element !== null) {
-        hoistedRowElementsRef.current.set(key, element);
-      } else if (
-        previous !== null &&
-        hoistedRowElementsRef.current.get(key) === previous
-      ) {
-        hoistedRowElementsRef.current.delete(key);
-      }
-    },
-    [],
-  );
-  const allGroupsByScope = useSidebarItemGroupsStore((s) => s.byScope);
-  const allOrdersByScope = useSidebarItemGroupsStore((s) => s.orderByScope);
   const contextMenuAnchorRef = useRef<HTMLSpanElement | null>(null);
   const contextMenuReturnFocusRef = useRef<HTMLElement | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -1426,9 +1322,7 @@ function SidebarCoworkWorkspaceRowImpl({
   // A collapsed cowork workspace keeps exactly its active entry row
   // rendered, stuck directly under the header — the selection never
   // disappears behind a collapse, in flow or in the pinned bands.
-  const showsCollapsedSelectedEntry =
-    !expanded &&
-    (activeSelectedHoisted !== undefined || selectedEntry !== undefined);
+  const showsCollapsedSelectedEntry = !expanded && selectedEntry !== undefined;
   const selectedBlock = itemBlocks.find((block) =>
     block.units.some((unit) => unit.rootId === selectedEntry?.id),
   );
@@ -1438,8 +1332,7 @@ function SidebarCoworkWorkspaceRowImpl({
         plural: CHAT_UNIT_LABEL_PLURAL.toLowerCase(),
       }
     : { singular: 'task', plural: 'tasks' };
-  const selectedEntryRendered =
-    activeSelectedHoisted !== undefined || selectedEntry !== undefined;
+  const selectedEntryRendered = selectedEntry !== undefined;
   const [selectedPinHosts, setSelectedPinHosts] =
     useState<SelectedPinHosts | null>(null);
   const [chatsPinHosts, setChatsPinHosts] =
@@ -1474,48 +1367,6 @@ function SidebarCoworkWorkspaceRowImpl({
   const renderPinnedSelectedEntryRow = (
     surface: 'pin-top' | 'pin-bottom',
   ): JSX.Element | null => {
-    if (activeSelectedHoisted) {
-      const ownerId = activeSelectedHoisted.workspace.id;
-      const ownerGroups =
-        allGroupsByScope[
-          sidebarItemGroupScopeKey({ workspaceLocalId: ownerId })
-        ] ?? [];
-      const memberGroup = ownerGroups.find((group) =>
-        group.memberIds.includes(activeSelectedHoisted.entry.id),
-      );
-      return (
-        <div className="relative">
-          {memberGroup && (
-            <SidebarGroupStrip
-              color={sidebarItemGroupColor(memberGroup.color)}
-            />
-          )}
-          <SidebarWorkEntryRow
-            workspaceId={ownerId}
-            originFolderName={activeSelectedHoisted.originFolderName}
-            entry={activeSelectedHoisted.entry}
-            onSelect={(entryId): void => openHoistedEntry(ownerId, entryId)}
-            onRename={(entryId, title): void =>
-              renameHoistedEntry(ownerId, entryId, title)
-            }
-            onDelete={(entryId, options): Promise<void> =>
-              deleteHoistedEntry(ownerId, entryId, options)
-            }
-            onSetStatus={(entryId, status): void =>
-              setHoistedEntryStatus(ownerId, entryId, status)
-            }
-            onSetPinned={(entryId, pinned): void =>
-              setHoistedEntryPinned(ownerId, entryId, pinned)
-            }
-            deleting={removingHoistedKeys.has(activeSelectedHoisted.hoistedKey)}
-            effectiveRetentionDays={
-              activeSelectedHoisted.effectiveRetentionDays
-            }
-            pinnedSurface={surface}
-          />
-        </div>
-      );
-    }
     if (!selectedEntry) return null;
     return (
       <div className="relative">
@@ -1659,10 +1510,10 @@ function SidebarCoworkWorkspaceRowImpl({
     [setWorkEntryStatus, item.id],
   );
 
-  const setHoistedEntryPinned = useCallback(
-    (workspaceId: string, entryId: string, pinned: boolean): void => {
-      void setWorkEntryPinned(entryId, pinned, workspaceId).catch(
-        (error: unknown): void => {
+  const handleSetEntryPinned = useCallback(
+    (entryId: string, pinned: boolean): void => {
+      void setWorkEntryPinned(entryId, pinned, item.id).catch(
+        (error: unknown) => {
           useGitHubStore
             .getState()
             .addToast(
@@ -1674,14 +1525,7 @@ function SidebarCoworkWorkspaceRowImpl({
         },
       );
     },
-    [setWorkEntryPinned],
-  );
-
-  const handleSetEntryPinned = useCallback(
-    (entryId: string, pinned: boolean): void => {
-      setHoistedEntryPinned(item.id, entryId, pinned);
-    },
-    [setHoistedEntryPinned, item.id],
+    [setWorkEntryPinned, item.id],
   );
 
   const handleDeleteEntry = useCallback(
@@ -1707,60 +1551,6 @@ function SidebarCoworkWorkspaceRowImpl({
     [deleteWorkEntry, item.id],
   );
 
-  const openHoistedEntry = useCallback(
-    (workspaceId: string, entryId: string): void => {
-      openCoworkWorkEntryOnClick(workspaceId, entryId);
-      if (useNavigationStore.getState().activePage !== 'chat') {
-        navigate('chat');
-      }
-    },
-    [navigate],
-  );
-  const renameHoistedEntry = useCallback(
-    (workspaceId: string, entryId: string, title: string | null): void => {
-      void renameWorkEntry(entryId, title, workspaceId).catch(
-        (error: unknown): void => {
-          reportClientAppError(error);
-        },
-      );
-    },
-    [renameWorkEntry],
-  );
-  const setHoistedEntryStatus = useCallback(
-    (workspaceId: string, entryId: string, status: 'active' | 'done'): void => {
-      void setWorkEntryStatus(entryId, status, workspaceId).catch(
-        (error: unknown): void => {
-          reportClientAppError(error);
-        },
-      );
-    },
-    [setWorkEntryStatus],
-  );
-  const deleteHoistedEntry = useCallback(
-    (
-      workspaceId: string,
-      entryId: string,
-      options: { mode: WorkEntryRemovalMode },
-    ): Promise<void> => {
-      const key = hoistedPinnedChatKey(workspaceId, entryId);
-      setRemovingHoistedKeys((current) => new Set(current).add(key));
-      return deleteWorkEntry(entryId, workspaceId, {
-        lockAfterArchive: options.mode === 'archive',
-      })
-        .catch((error: unknown): void => {
-          reportClientAppError(error);
-        })
-        .finally((): void => {
-          setRemovingHoistedKeys((current) => {
-            const next = new Set(current);
-            next.delete(key);
-            return next;
-          });
-        });
-    },
-    [deleteWorkEntry],
-  );
-
   const reportGroupError = (error: unknown): false => {
     useGitHubStore
       .getState()
@@ -1784,7 +1574,7 @@ function SidebarCoworkWorkspaceRowImpl({
     },
     moveItem: (itemId, drop): void => {
       const pins = visibleWorkEntries.filter((entry) => entry.pinned);
-      if (!drop.membershipOnly && pins.some((entry) => entry.id === itemId)) {
+      if (pins.some((entry) => entry.id === itemId)) {
         const remaining = pins.filter((entry) => entry.id !== itemId);
         const index = drop.before
           ? remaining.findIndex((entry) => entry.id === drop.before)
@@ -1830,261 +1620,6 @@ function SidebarCoworkWorkspaceRowImpl({
   };
   const createInGroup = (groupId: string): void =>
     openNewCoworkTaskFromSidebar(item.id, { sidebarItemGroupId: groupId });
-  const groupCommandsForWorkspace = (
-    workspaceId: string,
-  ): CodeSidebarItemGroupCommands => {
-    if (workspaceId === item.id) return groupCommands;
-    const wsScope = { workspaceLocalId: workspaceId };
-    return {
-      create: (itemId) => groupStore.create({ scope: wsScope, itemId }),
-      update: (groupId, patch): Promise<void | false> =>
-        groupStore
-          .update({ scope: wsScope, groupId, ...patch })
-          .catch(reportGroupError),
-      ungroup: (groupId): void => {
-        void groupStore
-          .ungroup({ scope: wsScope, groupId })
-          .catch(reportGroupError);
-      },
-      moveItem: (itemId, drop): void => {
-        void groupStore
-          .moveItem(
-            {
-              scope: wsScope,
-              itemId,
-              groupId: drop.groupId,
-              ...(drop.before
-                ? { before: drop.before }
-                : drop.after
-                  ? { after: drop.after }
-                  : {}),
-            },
-            drop.membershipOnly,
-          )
-          .catch(reportGroupError);
-      },
-      moveGroup: (groupId, drop): void => {
-        void groupStore
-          .moveGroup({
-            scope: wsScope,
-            groupId,
-            ...(drop.before
-              ? { before: drop.before }
-              : drop.after
-                ? { after: drop.after }
-                : {}),
-          })
-          .catch(reportGroupError);
-      },
-    };
-  };
-  const hoistedOwnerMenuCache = new Map<
-    string,
-    {
-      readonly ownerGroups: typeof itemGroups;
-      readonly ownerMode: SidebarSortMode;
-      readonly ownerVisibleById: ReadonlyMap<string, CoworkWorkEntryMeta>;
-      readonly ownerBlocks: readonly SidebarItemGroupBlock[];
-      readonly itemBlockById: ReadonlyMap<string, SidebarItemGroupBlock>;
-      readonly commands: CodeSidebarItemGroupCommands;
-    }
-  >();
-  const hoistedGroupMenuFor = (
-    hoisted: HoistedDesktopPinnedChat,
-  ): WorktreeMenuItem[] => {
-    const ownerId = hoisted.workspace.id;
-    let ownerData = hoistedOwnerMenuCache.get(ownerId);
-    if (!ownerData) {
-      if (ownerId === item.id) {
-        const ownerVisibleById = new Map(
-          visibleWorkEntries.map((entry) => [entry.id, entry]),
-        );
-        const itemBlockById = new Map<string, SidebarItemGroupBlock>();
-        for (const candidate of allItemBlocks) {
-          if (candidate.kind === 'item')
-            itemBlockById.set(candidate.id, candidate);
-        }
-        ownerData = {
-          ownerGroups: itemGroups,
-          ownerMode: entrySortMode,
-          ownerVisibleById,
-          ownerBlocks: allItemBlocks,
-          itemBlockById,
-          commands: groupCommands,
-        };
-      } else {
-        const ownerScopeKey = sidebarItemGroupScopeKey({
-          workspaceLocalId: ownerId,
-        });
-        const ownerGroups = allGroupsByScope[ownerScopeKey] ?? [];
-        const ownerMode = resolveSidebarSortMode(
-          hoisted.workspace.itemSortMode,
-        );
-        const chatState = useStandaloneChatStore.getState();
-        const ownerRawEntries =
-          ownerId === chatState.activeChatProjectId
-            ? chatState.workEntries
-            : (chatState.sidebarEntriesByProject[ownerId] ?? [hoisted.entry]);
-        const ownerPlacementOrder = allOrdersByScope[ownerScopeKey];
-        const ownerPlacedEntries =
-          ownerPlacementOrder && ownerMode === 'manual'
-            ? ((): CoworkWorkEntryMeta[] => {
-                const byId = new Map(
-                  ownerRawEntries.map((entry) => [entry.id, entry]),
-                );
-                return [
-                  ...ownerPlacementOrder.flatMap((id) => {
-                    const entry = byId.get(id);
-                    byId.delete(id);
-                    return entry ? [entry] : [];
-                  }),
-                  ...Array.from(byId.values()),
-                ];
-              })()
-            : ownerRawEntries;
-        const listedEmptyId =
-          isActiveOnChatPage && ownerId === chatState.activeChatProjectId
-            ? chatState.activeWorkEntryId
-            : null;
-        const ownerVisibleEntries = orderWorkEntryRows(
-          ownerPlacedEntries.filter(
-            (entry) =>
-              entry.hasUserChanges === true ||
-              entry.pinned === true ||
-              entry.lastMessageAt !== undefined ||
-              entry.id === listedEmptyId,
-          ),
-          ownerMode,
-        );
-        const ownerVisibleById = new Map(
-          ownerVisibleEntries.map((entry) => [entry.id, entry]),
-        );
-        const ownerBlocks = buildSidebarItemGroupBlocks(
-          ownerVisibleEntries.map((entry) => ({
-            rootId: entry.id,
-            itemIds: [entry.id],
-            pinned: entry.pinned,
-            recencyMs: workEntryRecencyMs(entry),
-          })),
-          ownerGroups,
-          ownerMode,
-        );
-        const itemBlockById = new Map<string, SidebarItemGroupBlock>();
-        for (const candidate of ownerBlocks) {
-          if (candidate.kind === 'item')
-            itemBlockById.set(candidate.id, candidate);
-        }
-        ownerData = {
-          ownerGroups,
-          ownerMode,
-          ownerVisibleById,
-          ownerBlocks,
-          itemBlockById,
-          commands: groupCommandsForWorkspace(ownerId),
-        };
-      }
-      hoistedOwnerMenuCache.set(ownerId, ownerData);
-    }
-    const {
-      ownerGroups,
-      ownerMode,
-      ownerVisibleById,
-      ownerBlocks,
-      itemBlockById,
-      commands,
-    } = ownerData;
-    const block: SidebarItemGroupBlock = itemBlockById.get(
-      hoisted.entry.id,
-    ) ?? {
-      kind: 'item',
-      id: hoisted.entry.id,
-      memberGroupId: ownerGroups.find((group) =>
-        group.memberIds.includes(hoisted.entry.id),
-      )?.id,
-      units: [
-        {
-          rootId: hoisted.entry.id,
-          itemIds: [hoisted.entry.id],
-          pinned: true,
-          recencyMs: workEntryRecencyMs(hoisted.entry),
-        },
-      ],
-      visibleItemIds: [hoisted.entry.id],
-    };
-    return codeSidebarItemGroupRowMenu(
-      {
-        blocks: ownerBlocks,
-        groups: ownerGroups,
-        mode: ownerMode,
-        commands,
-        unitLabel,
-        canDragRow: (id): boolean => {
-          const target = ownerVisibleById.get(id);
-          if (!target) return false;
-          return (
-            ownerGroups.length > 0 ||
-            canDragSidebarRow(ownerMode, target.pinned === true)
-          );
-        },
-        selectionCount: workEntryMultiSelect?.selection.count,
-        isItemSelected:
-          workEntryMultiSelect?.selection.active === true
-            ? (id): boolean =>
-                workEntryMultiSelect.selection.isSelected(
-                  workEntryRowKey(ownerId, id),
-                )
-            : undefined,
-        onError: reportGroupError,
-        onEdit: (groupId, itemId): void => {
-          const targetKey = hoistedPinnedChatKey(ownerId, itemId);
-          const element = hoistedRowElementsRef.current.get(targetKey) ?? null;
-          hoistedEditorAnchorRef.current = element;
-          hoistedEditorReturnFocusRef.current =
-            element?.querySelector<HTMLElement>(
-              'button[aria-haspopup="menu"]',
-            ) ?? element;
-          setHoistedGroupEditor({ workspaceId: ownerId, groupId, itemId });
-        },
-      },
-      block,
-      hoisted.entry.id,
-    );
-  };
-  const hoistedByKey = new Map(
-    hoistedChats.map((hoisted) => [hoisted.hoistedKey, hoisted]),
-  );
-  const renderHoistedEntry = (hoisted: HoistedDesktopPinnedChat): ReactNode => {
-    const ownerId = hoisted.workspace.id;
-    return (
-      <SidebarWorkEntryRow
-        key={hoisted.hoistedKey}
-        workspaceId={ownerId}
-        selectionListId={item.id}
-        originFolderName={hoisted.originFolderName}
-        entry={hoisted.entry}
-        onSelect={(entryId): void => openHoistedEntry(ownerId, entryId)}
-        onRename={(entryId, title): void =>
-          renameHoistedEntry(ownerId, entryId, title)
-        }
-        onDelete={(entryId, options): Promise<void> =>
-          deleteHoistedEntry(ownerId, entryId, options)
-        }
-        onSetStatus={(entryId, status): void =>
-          setHoistedEntryStatus(ownerId, entryId, status)
-        }
-        onSetPinned={(entryId, pinned): void =>
-          setHoistedEntryPinned(ownerId, entryId, pinned)
-        }
-        deleting={removingHoistedKeys.has(hoisted.hoistedKey)}
-        effectiveRetentionDays={hoisted.effectiveRetentionDays}
-        disableSelectedPin={disableSelectedPin}
-        workEntryMultiSelect={workEntryMultiSelect}
-        selectedPinSeat={selectedPinSeat}
-        groupMenu={hoistedGroupMenuFor(hoisted)}
-        sortMode={entrySortMode}
-      />
-    );
-  };
   const renderEntry = (
     id: string,
     menu?: readonly WorktreeMenuItem[],
@@ -2116,7 +1651,6 @@ function SidebarCoworkWorkspaceRowImpl({
   ): ReactNode => (
     <CodeSidebarItemGroups
       blocks={blocks}
-      menuBlocks={allItemBlocks}
       dragEnabled={dragEnabled}
       groups={itemGroups}
       mode={entrySortMode}
@@ -2151,8 +1685,7 @@ function SidebarCoworkWorkspaceRowImpl({
         itemGroups.length > 0 ||
         canDragSidebarRow(
           entrySortMode,
-          allVisibleWorkEntries.find((entry) => entry.id === id)?.pinned ===
-            true,
+          visibleWorkEntries.find((entry) => entry.id === id)?.pinned === true,
         )
       }
       renderStatus={(block): ReactNode => (
@@ -2382,38 +1915,15 @@ function SidebarCoworkWorkspaceRowImpl({
   // The rows on screen, in order, for the bulk selection: rows past the cap
   // or inside a collapsed group are not rendered, so ranges and select-all
   // never reach them.
-  const renderedHoistedForSelection: readonly HoistedDesktopPinnedChat[] =
-    workEntryMultiSelect === undefined
-      ? []
-      : expanded && listsContent
-        ? hoistedChats
-        : !expanded && activeSelectedHoisted !== undefined
-          ? [activeSelectedHoisted]
-          : [];
   const renderedEntryIds: readonly string[] =
     workEntryMultiSelect === undefined
       ? []
       : expanded && listsContent
         ? cappedBlocks.visible.flatMap((block) => block.visibleItemIds)
-        : !expanded &&
-            activeSelectedHoisted === undefined &&
-            selectedEntry !== undefined
+        : showsCollapsedSelectedEntry
           ? [selectedEntry.id]
           : [];
-  const hoistedSelectionRows: SidebarSelectionRow[] =
-    workEntryMultiSelect === undefined
-      ? []
-      : renderedHoistedForSelection.map((hoisted) => ({
-          key: workEntryRowKey(hoisted.workspace.id, hoisted.entry.id),
-          kind: 'work-entry',
-          selectable:
-            workEntryMultiSelect.isSelectable(hoisted.workspace.id) &&
-            !removingHoistedKeys.has(hoisted.hoistedKey),
-          label: hoisted.entry.title,
-          projectName: hoisted.workspace.name,
-          open: activeSelectedHoisted?.hoistedKey === hoisted.hoistedKey,
-        }));
-  const unpinnedSelectionRows: SidebarSelectionRow[] = renderedEntryIds.flatMap(
+  const selectionRows: SidebarSelectionRow[] = renderedEntryIds.flatMap(
     (id): SidebarSelectionRow[] => {
       const entry = visibleWorkEntries.find((candidate) => candidate.id === id);
       return entry === undefined || workEntryMultiSelect === undefined
@@ -2432,10 +1942,6 @@ function SidebarCoworkWorkspaceRowImpl({
           ];
     },
   );
-  const selectionRows: SidebarSelectionRow[] = [
-    ...hoistedSelectionRows,
-    ...unpinnedSelectionRows,
-  ];
 
   return (
     <SidebarWorkspaceFrame
@@ -2497,47 +2003,18 @@ function SidebarCoworkWorkspaceRowImpl({
           directly under the collapsed header. The wrapper carries
           `data-sidebar-folder-content` so AppSidebar's rail-layout cache
           still resolves it as this header's rows surface. */}
-      {showsCollapsedSelectedEntry && (
+      {showsCollapsedSelectedEntry && selectedEntry !== undefined && (
         <div
           className="mt-px"
           data-sidebar-folder-content="cowork-workspace-collapsed-selected"
           data-testid={`sidebar-cowork-project-${item.id}-collapsed-selected`}
         >
-          {activeSelectedHoisted !== undefined ? (
-            <div
-              className="relative min-w-0"
-              ref={(element): void => {
-                const previous = collapsedHoistedElementRef.current;
-                if (previous) {
-                  registerHoistedElement(previous.key, null, previous.element);
-                }
-                if (element) {
-                  collapsedHoistedElementRef.current = {
-                    key: activeSelectedHoisted.hoistedKey,
-                    element,
-                  };
-                  registerHoistedElement(
-                    activeSelectedHoisted.hoistedKey,
-                    element,
-                    null,
-                  );
-                } else {
-                  collapsedHoistedElementRef.current = null;
-                }
-              }}
-            >
-              {renderHoistedEntry(activeSelectedHoisted)}
-            </div>
-          ) : selectedEntry !== undefined ? (
-            selectedBlock?.group ? (
-              renderBlocks(
+          {selectedBlock?.group
+            ? renderBlocks(
                 [{ ...selectedBlock, visibleItemIds: [selectedEntry.id] }],
                 false,
               )
-            ) : (
-              renderEntry(selectedEntry.id)
-            )
-          ) : null}
+            : renderEntry(selectedEntry.id)}
         </div>
       )}
 
@@ -2558,37 +2035,7 @@ function SidebarCoworkWorkspaceRowImpl({
           data-sidebar-folder-content="cowork-workspace"
         >
           <div className="flex flex-col gap-px">
-            {hoistedChats.length > 0 && (
-              <HoistedPinnedChatsList
-                itemIds={hoistedChats.map((hoisted) => hoisted.hoistedKey)}
-                sortable={
-                  entrySortMode === 'manual' &&
-                  pinnedChatsContextKey !== undefined &&
-                  workEntryMultiSelect?.selectMode !== true &&
-                  workEntryMultiSelect?.selection.active !== true
-                }
-                onReorder={
-                  pinnedChatsContextKey !== undefined
-                    ? (nextIds): void => {
-                        void desktopSidebarSectionsStore.setPinnedChatOrder(
-                          pinnedChatsContextKey,
-                          nextIds,
-                        );
-                      }
-                    : undefined
-                }
-                onItemElement={registerHoistedElement}
-                renderItem={(id): ReactNode => {
-                  const hoisted = hoistedByKey.get(id);
-                  return hoisted ? renderHoistedEntry(hoisted) : null;
-                }}
-              />
-            )}
-            {cappedBlocks.visible.length > 0 &&
-              renderBlocks(
-                cappedBlocks.visible,
-                workEntryMultiSelect?.selectMode !== true,
-              )}
+            {renderBlocks(cappedBlocks.visible)}
           </div>
           {/* One More row: the chats past the cap and the archived and
               deleted ones, all on the More page. */}
@@ -2735,34 +2182,6 @@ function SidebarCoworkWorkspaceRowImpl({
           )}
         </>
       )}
-      {hoistedGroupEditor !== null &&
-        ((): ReactNode => {
-          const editorGroups =
-            allGroupsByScope[
-              sidebarItemGroupScopeKey({
-                workspaceLocalId: hoistedGroupEditor.workspaceId,
-              })
-            ] ?? [];
-          const editorGroup = editorGroups.find(
-            (group) => group.id === hoistedGroupEditor.groupId,
-          );
-          if (!editorGroup) return null;
-          const commands = groupCommandsForWorkspace(
-            hoistedGroupEditor.workspaceId,
-          );
-          if (!commands.update) return null;
-          return (
-            <SidebarItemGroupEditor
-              key={editorGroup.id}
-              group={editorGroup}
-              groups={editorGroups}
-              anchorRef={hoistedEditorAnchorRef}
-              returnFocusRef={hoistedEditorReturnFocusRef}
-              onClose={(): void => setHoistedGroupEditor(null)}
-              onSave={(patch) => commands.update?.(editorGroup.id, patch)}
-            />
-          );
-        })()}
     </SidebarWorkspaceFrame>
   );
 }

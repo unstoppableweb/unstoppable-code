@@ -8,6 +8,8 @@ import {
 import type { ExecutionSecretSourceRef } from '@canopy/protocol/canopy-core';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
+import { resolveLinearToken } from '../lib/linear-auth';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import { storedSecretRef } from '../lib/stored-secrets';
 import { getMcpServerFilePath } from '../lib/paths';
 import { getChatSecretStore } from '../agent-secrets/chat-secret-store';
@@ -82,15 +84,20 @@ async function readIntegrationToken(
   provider: 'linear' | 'github-pat',
   signal: AbortSignal,
 ): Promise<ExecutionSecretRead> {
-  // CAN-10593: only the daemon holds the Linear key; a refusal or an
-  // unreachable daemon throws, which the grants report.
-  if (provider === 'linear') {
+  // CAN-10593: under owned custody only the daemon holds the Linear key; a
+  // refusal or an unreachable daemon throws, which the grants report.
+  if (provider === 'linear' && LINEAR_TOKEN_OWNED_CUSTODY) {
     const { readLinearTokenForExecutionOnDaemon } =
       await import('../canopy-runtime/daemon-linear-token-route');
     return readLinearTokenForExecutionOnDaemon(signal);
   }
-  const value = readGitHubPatForExecution();
-  return value === null ? { status: 'missing' } : { status: 'ok', value };
+  const value =
+    provider === 'linear'
+      ? await resolveLinearToken()
+      : readGitHubPatForExecution();
+  return value === null || (provider === 'linear' && value === '')
+    ? { status: 'missing' }
+    : { status: 'ok', value };
 }
 
 export const desktopExecutionSecretReader: ExecutionSecretReader = {

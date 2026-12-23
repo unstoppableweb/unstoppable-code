@@ -8,7 +8,6 @@ import {
   HoverCard,
   ScheduleLaneLegendSwatch,
   ScheduleLaneMark,
-  StatusLabel,
   Surface,
   type ScheduleLaneMarkTone,
 } from '@canopy/ui-shared/components';
@@ -314,13 +313,7 @@ function ScheduleLaneRow({
         ))}
       </div>
       <div className="hidden w-44 shrink-0 items-center px-3 text-xs tabular-nums fg-secondary @4xl/lanes:flex">
-        {lane.nextRunLabel === undefined ? (
-          <span className="fg-quaternary">—</span>
-        ) : lane.nextRunTone === 'attention' ? (
-          <StatusLabel tone="attention">{lane.nextRunLabel}</StatusLabel>
-        ) : (
-          lane.nextRunLabel
-        )}
+        {lane.nextRunLabel ?? <span className="fg-quaternary">—</span>}
       </div>
     </div>
   );

@@ -155,9 +155,8 @@ function importPathError(cause: unknown): unknown {
 }
 
 /**
- * Refuse a plan whose explore chat cannot be removed (see
- * `assertPlanExploreChatDeletable`), else delete the plan row, then reclaim
- * its plan-explore state on behalf of the owning worktree: the scoped plan file, and, only when the takeover registry
+ * Delete the plan row, then reclaim its plan-explore state on behalf of the
+ * owning worktree: the scoped plan file, and, only when the takeover registry
  * row is absent or owned by this worktree, the sentinel chat scope. The
  * explore cleanup never blocks the deletion: on failure the registry row stays
  * behind so the owning worktree's cleanup sweep reclaims it later.
@@ -165,25 +164,19 @@ function importPathError(cause: unknown): unknown {
 async function deleteTrackedPlanWithExploreChat(
   request: DeleteTrackedPlanRequest,
 ): Promise<boolean> {
-  // Deferred on purpose: the explore cleanup pulls in the chat-state, search,
-  // and live session teardown services, which importing this module alone
-  // must not initialize.
-  const { assertPlanExploreChatDeletable, removePlanExploreChat } =
-    await import('../lib/plan-explore-cleanup');
-  const owner = {
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-  };
-  // CAN-9908 fix round 1 (S-I3): an explore chat no writer can remove
-  // refuses the deletion before the plan row goes, so the plan keeps the
-  // transcript and attachments that refer to it.
-  await assertPlanExploreChatDeletable(request.planId, owner);
   const deleted = await deleteTrackedPlan(
     request.projectId,
     request.worktreeId,
     request.planId,
   );
-  await removePlanExploreChat(request.planId, owner).catch(() => undefined);
+  // Deferred on purpose: the explore cleanup pulls in the chat-state, search,
+  // and live session teardown services, which importing this module alone
+  // must not initialize.
+  const { removePlanExploreChat } = await import('../lib/plan-explore-cleanup');
+  await removePlanExploreChat(request.planId, {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  }).catch(() => undefined);
   return deleted;
 }
 

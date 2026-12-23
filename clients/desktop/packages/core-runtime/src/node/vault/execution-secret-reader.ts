@@ -35,11 +35,7 @@ export interface VaultFamilyExecutionSource {
   readonly authority: VaultFamilyAuthority;
 }
 
-/**
- * The daemon's MCP server files; only the strict read is used. The wire read
- * (CAN-10581 M-1b) passes `readServerWithSecrets` here, the files merged
- * with the `mcp-server` vault document.
- */
+/** The daemon's MCP server files; only the strict read is used. */
 export type McpServerExecutionSecretFiles = Pick<
   McpServerDiskRepository,
   'readServerForMutation'
@@ -101,8 +97,7 @@ async function readMcpServer(
  *   {@link VAULT_FAMILY_EXECUTION_PURPOSE}.
  * - `stored-secret` `mcp.server` (CAN-10294): the server's file, read
  *   strictly under the repository's disk lock, with references computed as
- *   main computes them. Over the wire (CAN-10581) the read merges the
- *   `mcp-server` family's document in; an empty value is served empty.
+ *   main computes them. No vault family holds these.
  * - `stored-secret` `environment` (CAN-10295): the `user-environment-secrets`
  *   family's copy, admitted as `families` are. A record other than
  *   `config` is `missing` with no read, as in main; with no file every

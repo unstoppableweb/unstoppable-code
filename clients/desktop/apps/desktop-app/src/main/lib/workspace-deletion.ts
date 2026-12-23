@@ -69,7 +69,6 @@ import {
 import {
   withW5Commit,
   desktopW5FileStore,
-  isDesktopW5TestStoreInstalled,
   isDefiniteW5Refusal,
   W5RevisionConflictError,
   type W5CommitOptions,
@@ -705,70 +704,32 @@ async function deleteWorkspaceSerialized(
           ? attempt.validationError(error)
           : error;
       });
-    const facts = {
-      projectKind:
-        kind === 'single-repo' || kind === 'multi-repo' ? kind : 'other',
-      userDeletion: USER_DELETION_SOURCES.has(request.source),
-    } as const;
-    const effects = {
-      async fence(): Promise<void> {
-        // Set before cancellation, which can fail after raising the fence.
-        watchersFenced = true;
-        await getAppAdvisorWatcherService().cancelLocalWorkspace(workspaceId);
-        setArchiveFailurePhase('project-cleanup');
-      },
-      async archive(): Promise<void> {
-        if (!archivedKind) throw new Error('Unexpected project archive step.');
-        // Every client gets the cleanup of an archive from the app (CAN-3799
-        // B2): teardown scripts, live sessions and Git worktree registrations.
-        // The archives run before the archive lock: each drains the worktree's
-        // activity, and an activity touch waits for that lock. A failed archive
-        // refuses the deletion step-free (CAN-4993), earlier archives stay
-        // restorable, and a retry resumes a failed archive it can redo.
-        await runStepFreeChildLifecycles(async () => {
-          await archiveWorkspaceWorktrees(workspaceId, archivedKind);
-          await assertFailedChildArchivesResumed(
-            workspaceId,
-            'workspace-delete',
-          );
-        });
-      },
-      async remove(): Promise<WorkspaceDeletionOutcome> {
-        const outcome = await withArchivedWorkspaceOperationLock(
-          workspaceId,
-          () => deleteWorkspaceWithLease(request, options, attempt),
-        );
-        workspaceRemoved = true;
-        await getAppAdvisorWatcherService().commitLocalWorkspaceCancellation(
-          workspaceId,
-        );
-        return outcome;
-      },
-    };
-    // A test W5 store owns its own isolated root. Run the same coordinator
-    // against it without opening a second daemon on that root.
-    if (isDesktopW5TestStoreInstalled()) {
-      const { runWorkspaceRemovalSteps } =
-        await import('@canopy/core-runtime/node/worktree/discard-module');
-      let outcome: WorkspaceDeletionOutcome | undefined;
-      await runWorkspaceRemovalSteps(facts, async (step) => {
-        if (step === 'remove') outcome = await effects.remove();
-        else await effects[step]();
+    // Set before the call: the fence goes up before cancellation can fail.
+    watchersFenced = true;
+    await getAppAdvisorWatcherService().cancelLocalWorkspace(workspaceId);
+    setArchiveFailurePhase('project-cleanup');
+    if (archivedKind) {
+      // Every client gets the cleanup of an archive from the app (CAN-3799
+      // B2): teardown scripts, live sessions and Git worktree registrations.
+      // The app's own deletion archives first, so this finds what is left,
+      // such as a deletion from the Portal. Admission runs first, and the
+      // archives run before the archive lock: each drains the worktree's
+      // activity, and an activity touch waits for that lock. A failed archive
+      // refuses the deletion step-free (CAN-4993), earlier archives stay
+      // restorable, and a retry resumes a failed archive it can redo.
+      await runStepFreeChildLifecycles(async () => {
+        await archiveWorkspaceWorktrees(workspaceId, archivedKind);
+        await assertFailedChildArchivesResumed(workspaceId, 'workspace-delete');
       });
-      if (!outcome) throw new Error('Missing workspace deletion outcome.');
-      return outcome;
     }
-    const { deleteWorkspaceThroughDaemon } =
-      await import('./daemon-worktree-discard-route');
-    try {
-      return await deleteWorkspaceThroughDaemon(request, facts, effects);
-    } catch (error) {
-      // Only the leased host can perform a step. An admission or transport
-      // failure before the first step leaves a keyed request safe to retry.
-      if (!watchersFenced && attempt && error instanceof Error)
-        throw attempt.validationError(error);
-      throw error;
-    }
+    const outcome = await withArchivedWorkspaceOperationLock(workspaceId, () =>
+      deleteWorkspaceWithLease(request, options, attempt),
+    );
+    workspaceRemoved = true;
+    await getAppAdvisorWatcherService().commitLocalWorkspaceCancellation(
+      workspaceId,
+    );
+    return outcome;
   } catch (error) {
     // A refusal before cancellation must not release a concurrent holder's fence.
     if (watchersFenced && !workspaceRemoved) {

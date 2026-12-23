@@ -104,6 +104,7 @@ import {
   readMcpServerIndexStrict,
   readMcpServerToolsFromDaemon,
   readMcpServerViewFromDaemon,
+  type McpServerCallOptions,
 } from '../lib/daemon-mcp-server-route';
 import {
   lookupMcpAccountIndexEntry,
@@ -2112,7 +2113,7 @@ async function withCatalogAccountMcpServers(
 // docs/planning/2026-08-27-portal-plugins-section/design.md, phase B).
 //
 // Unlike everything above, these entry points DO mutate local state — but
-// only through the SAME `plugin-service` / device MCP functions the
+// only through the SAME `plugin-service` / `saveMcpServer` functions the
 // renderer IPC handlers call, wrapped in the shared `refreshAfterSuccess`
 // helper so the invocable inventory refreshes identically. Results are
 // projected through the same reduced row builders as the read commands, so
@@ -2439,13 +2440,15 @@ export async function addRemoteControlMarketplace(
  * `setInstalledMcpConfigEnabled`, which saves through the renderer's
  * validation/save path (including the trailing portal MCP projection
  * refresh), because the browser's copy of the server is redacted and must
- * never round-trip back. The toggle runs only on the background service.
+ * never round-trip back. `options` carries the IPC caller kind to the
+ * background service's route.
  */
 export async function setRemoteControlMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
+  options?: McpServerCallOptions,
 ): Promise<void> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
@@ -2471,6 +2474,7 @@ export async function setRemoteControlMcpConfigEnabled(
       configId,
       enabled,
       validateCurrent,
+      options,
     );
   } catch (error) {
     if (error instanceof McpConfigNotFoundError) {

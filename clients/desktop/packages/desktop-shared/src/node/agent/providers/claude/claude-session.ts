@@ -1,8 +1,3 @@
-import {
-  AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
-  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
-  refusedBillingOwner,
-} from '@canopy/protocol';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import {
   bindInMemoryAttachments,
@@ -221,7 +216,6 @@ import {
   type ThinkingLevel,
   type PlanExitRequestEvent,
 } from '@canopy/desktop-shared/types';
-import { ClaudeSessionMcpServers } from '@canopy/desktop-shared/node/claude/claude-session-mcp-servers';
 import {
   approvalCheckForClaudeTool,
   claudePermissionModeFor,
@@ -884,22 +878,8 @@ async function resolveClaudeAiCreditsRouting(
     // balance must surface a clear message and abort rather than spawn a
     // session that can't be billed (which would 401/402 natively).
     if (gatewayOnly) {
-      // The steady-state out-of-credits refusal, as in `codex-session.ts`:
-      // stamped so the reducer marks the refused turn and the recovery
-      // surface shows, and a reply wait reads it as out of credits
-      // (CAN-5727).
-      await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
-        // Marks the refused turn only when the balance read settled empty;
-        // a failed or inconclusive read keeps the error unmarked.
-        ...(context?.creditsEligibilityKnown === true
-          ? {
-              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              ...refusedBillingOwner(attribution.workOwner),
-            }
-          : {}),
-        error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildAiCreditsRequiredError(BRAND.displayName),
       });
       return AI_CREDITS_BACKSTOP_ABORT;
@@ -939,21 +919,8 @@ async function resolveClaudeAiCreditsRouting(
           'ai-credits-routing',
         )));
     if (refuse) {
-      // CAN-5727: a settled empty balance marks the refused turn, so a reply
-      // wait reads it as out of credits; a failed or inconclusive read, a
-      // sign-in-only refusal, doesn't.
-      const balanceEmpty = context !== null && context.creditsEligibilityKnown;
-      if (balanceEmpty) await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
-        ...(balanceEmpty
-          ? {
-              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              // Signing in to Claude runs this model too (CAN-5727).
-              [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: true,
-              ...refusedBillingOwner(attribution.workOwner),
-            }
-          : {}),
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildNoBillingSourceError('Claude'),
       });
@@ -3927,13 +3894,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             ? Boolean(opts.pipelineEditorRuntime)
             : true;
       const canopyMcpServers: Record<string, McpServerConfig> = {};
-      // Every server this session can call, which a flattened MCP tool name
-      // is resolved against before it is approved (CAN-10319).
-      const sessionMcpServers = new ClaudeSessionMcpServers(() => [
-        ...Object.keys(resolvedMcpServers),
-        ...Object.keys(canopyMcpServers),
-      ]);
-      let mcpStatusQuery: Query | undefined;
       if (opts.assistantMode === 'app-advisor' && opts.appAdvisorRuntime) {
         // The Work Entry this session started in: the Ledger stays bound to
         // it, whatever entry the App Advisor window selects later. The gate
@@ -3990,9 +3950,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             : {}),
           ...(opts.appAdvisorDecisionTool === true
             ? { appAdvisorDecisionTool: true }
-            : {}),
-          ...(opts.appAdvisorWorkTools === true
-            ? { appAdvisorWorkTools: true }
             : {}),
         });
         const mainUrl = proxyService.getCanopyWorktreeMcpUrl(key);
@@ -4457,13 +4414,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           // both less specific and would prompt a second time.
           return { behavior: 'allow' };
         }
-        const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd, {
-          mcpServers: await sessionMcpServers.forTool(
-            toolName,
-            mcpStatusQuery,
-            authorizationOptions.signal,
-          ),
-        });
+        const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd);
         if (approval.failClosedReason) {
           return {
             behavior: 'deny',
@@ -5440,7 +5391,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             })
           : createSdkQuery(prompt);
         setQueryRef(attempt);
-        mcpStatusQuery = attempt;
         // A new process attaches its Mod surface again at its first init.
         claudeModSurface.restart();
         // Every attempt starts a fresh CLI process, which owns no background
@@ -5590,7 +5540,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                     }
                   }
                   claudeProviderSessionId = data.session_id;
-                  sessionMcpServers.observeInit(data);
                   claudeModSurface.init(data);
                   // The commands Mods register as the session starts reach
                   // the chat's menu only from here.

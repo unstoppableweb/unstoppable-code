@@ -17,6 +17,7 @@ import {
   CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   CatalogMcpServerSaveParamsSchema,
   CoreWorkspaceContextInstanceSnapshotSchema,
+  McpServerDataViewSchema,
   McpServerDetectedSelectionsSchema,
   SAFE_MCP_SERVER_ID_PATTERN,
   type McpOAuthLogin,
@@ -26,7 +27,6 @@ import {
   type CatalogMcpServerAccountToolsDiscoverResult,
   type CatalogMcpServerConfigSetEnabledResult,
   type CatalogMcpServerDeletePlanResult,
-  type CatalogMcpServerRefsRewriteParams,
   type CatalogMcpServerDeletePrecondition,
   type CatalogMcpServerDeleteScopeFence,
   type CatalogMcpServerDetectedListResult,
@@ -97,37 +97,33 @@ import { getSecureStorageFailure } from './secure-storage-policy';
  * Electron main's MCP server lifecycle operations on the daemon (CAN-3166
  * S11a). Device-local registry reads, status list, tools cache reads, and
  * standalone detected-server listing route to the daemon on macOS, Linux, and
- * Windows.
- *
- * Device MCP config writes (`save`, `delete` with its `delete.plan`,
- * `config.setEnabled`) run only on the daemon, for every caller: this
- * computer's windows, Remote Control bridge windows and main with no sender
- * (CAN-10242 W2b, q-69, q-73). They require `core.catalog.write`
+ * Windows. CAN-10242 adds the config toggle, which carries main's toggle
+ * writes, sends the window's delete as revision 2 to a daemon that offers
+ * it, and adds the removal plan, which with delete revision 2 carries main's
+ * uninstall and reconcile deletes. Writes (`save`, `delete`, `config.setEnabled`) require
+ * `core.catalog.write`
  * (`DAEMON_MCP_SERVER_WRITE_CALLER_GRANTS`, granted only to the launching
- * desktop's proven peer). Nothing runs in process: a write the daemon can't
- * serve refuses through `writeRefusal`. A latched or unreachable daemon,
- * another data folder or a lease refused at admission is the outage; an
- * older daemon without the operation or revision, a desktop that is not the
- * proven peer, or a decline is not offered. A write whose reply is lost after
- * the send, or that was admitted and got no answer (the lease fence,
- * `internal`, a cancel), refuses refresh-first as unconfirmed, unless a fresh
- * save's read-only confirm finds it applied. While W5 recovery holds, every
- * unserved write is the outage. A data root spelled differently (a symlink,
- * a trailing separator) is the same folder and routes to the daemon.
- *
- * Probes (`health.check`, `connection.test`) also route on all three: the
- * daemon reads the user's PATH (on Windows the Machine then User registry
- * PATH, CAN-5920 q-27) and spawns servers with the allowlisted child env and
- * a pinned PATHEXT (CAN-9911). For this computer's own windows (`windowCall`,
+ * desktop's proven peer) and also route on all three; an attached desktop that
+ * is not the proven peer is not offered them and stays in process before the
+ * send. Probes (`health.check`, `connection.test`) also route on all three:
+ * the daemon reads the user's PATH (on Windows the Machine then User registry
+ * PATH, CAN-5920 q-27) and spawns servers with the allowlisted child env and a
+ * pinned PATHEXT (CAN-9911). For this computer's own windows (`windowCall`,
  * CAN-9913 7.11ap) a latched or unreachable daemon (a session that closed
- * before the send included), or a read's reply lost after the send, refuses
- * as the background service's outage with nothing run in process; an
- * unconfirmed probe refuses refresh-first. Remote Control and other unflagged
- * callers of the read and probe helpers keep the in-process fallback for
- * those (CAN-10733). A call the transport did not forward (its session closed
- * first, or the session proxy refused it) sent nothing: it is answered as at
- * acquire, never as a lost reply. A probe whose reply is lost after the send,
- * or whose lease expires while it runs, is never replayed in process.
+ * before the send included), or a read's reply lost
+ * after the send, refuses as the background service's outage with nothing run
+ * in process; an unconfirmed save, delete or probe refuses refresh-first. Remote Control and other unflagged callers of the IPC-facing helpers keep
+ * the in-process fallback for those. A call the transport did not forward
+ * (its session closed first, or the session proxy refused it) sent nothing:
+ * it is answered as at acquire, never as a lost reply. While W5 recovery
+ * holds, a write never runs in process: wherever it would have, or the
+ * service refused it unsent, it refuses as the outage for every caller. A
+ * save, delete or probe whose reply is lost after the send, or whose lease
+ * expires while it runs, is never replayed in process. Otherwise, for those
+ * helpers, another data folder, a lease refused at admission, an older daemon
+ * without the operation or a declined call runs in process; a data root
+ * spelled differently (a symlink, a trailing separator) is the same folder
+ * and routes to the daemon.
  *
  * Main's own MCP readers (CAN-10371) use the `read…FromDaemon` seam below,
  * which never reads the files in process: an outage, another data folder or
@@ -216,13 +212,11 @@ function noteFallback(
   code: McpServerFallbackCode,
   reason: string,
 ): void {
-  // A config write never runs in process (CAN-10242 W2b); reads and probes may.
-  logMainProcessWarn(
-    UNANSWERED_AS_UNCONFIRMED.has(operation)
-      ? 'MCP server write not served by the daemon'
-      : 'MCP server operation ran in process',
-    { operation, code, reason },
-  );
+  logMainProcessWarn('MCP server operation ran in process', {
+    operation,
+    code,
+    reason,
+  });
 }
 
 /**
@@ -410,9 +404,9 @@ class McpLocalStepError extends Error {
 }
 
 /**
- * The session closed while the call waited its turn (the caller's server
- * lease or scope check), so the client would refuse it unsent: a pre-send
- * outage, never a lost reply.
+ * The session closed while the call waited its turn (the caller's disk queue
+ * or scope check), so the client would refuse it unsent: a pre-send outage,
+ * never a lost reply.
  */
 class McpSessionClosedBeforeSend extends Error {
   constructor() {
@@ -531,13 +525,11 @@ function unansweredWrite(error: unknown): boolean {
 }
 
 /**
- * CAN-10242's writers. The probes keep CAN-9911's answer, the fence's own
- * error thrown as is.
+ * CAN-10242's writers. Save and the probes keep CAN-9911's answer, the
+ * fence's own error thrown as is, until W2b.
  */
 const UNANSWERED_AS_UNCONFIRMED = new Set<string>([
-  'core.catalog.mcpServer.save',
   'core.catalog.mcpServer.delete',
-  'core.catalog.mcpServer.refs.rewriteScope',
   'core.catalog.mcpServer.config.setEnabled',
 ]);
 
@@ -749,8 +741,9 @@ export const MCP_ACCOUNT_PROBE_MARKER_OPERATION =
 
 interface RunOnDaemonOptions<T> {
   /**
-   * Wraps only the daemon call, never the caller's own steps: a save holds
-   * its assigned id's server lease around it.
+   * Wraps ONLY the daemon RPC call (never `inProcess`) so daemon disk
+   * mutations serialize with Electron's retained `configRepository` queues
+   * without reentrancy deadlocks on fallback.
    */
   readonly serializeDaemonCall?: (fn: () => Promise<T>) => Promise<T>;
   /**
@@ -765,8 +758,8 @@ interface RunOnDaemonOptions<T> {
   readonly beforeTurn?: (session: ElectronDaemonClient) => Promise<void>;
   /**
    * Invoked when the daemon connection drops AFTER a mutation was sent.
-   * Returning a defined value answers with the already-persisted mutation
-   * instead of an unconfirmed write.
+   * Returning a defined value reconciles an already-persisted mutation without
+   * replaying `inProcess`.
    */
   readonly reconcileAfterSendFailure?: () => Promise<T | undefined>;
   /**
@@ -867,7 +860,7 @@ async function routeOnDaemon<T>(
     const reason =
       error instanceof McpReadReplyLost ? error.reason : unreachable;
     // Nothing was sent, or only a read whose reply was lost: as at acquire,
-    // never a lost reply.
+    // in process outside the disk turn, never a lost reply.
     if (notForwarded(error) || error instanceof McpReadReplyLost) {
       if (fallsBackBeforeSend(operation, grants, options, error, reason))
         return { served: false, reason: 'unreachable' };
@@ -884,11 +877,13 @@ async function routeOnDaemon<T>(
       if (options?.windowCall) {
         throw grants === WRITE_GRANTS ? unconfirmedWrite() : outage();
       }
-      // A probe outside a window (it starts servers and writes
-      // tools-cache.json) may still be running in the daemon after a
-      // post-send `daemon_unreachable` / `connection_lost` failure, so it is
-      // never replayed in process and never runs twice (CAN-9911). Writes
-      // always pass `windowCall`.
+      // An operation that needs the write grant (save, delete, and the
+      // probes, which start servers and write tools-cache.json) may still be
+      // running in the daemon after a post-send `daemon_unreachable` /
+      // `connection_lost` failure, so it is never replayed in process: unless
+      // `reconcileAfterSendFailure` confirms it, throw a retryable error so a
+      // late daemon write cannot clobber a replayed save and a probe never
+      // runs twice (CAN-9911).
       if (grants === WRITE_GRANTS) throw droppedBeforeConfirming(operation);
       return { served: false, reason: 'unreachable' };
     }
@@ -898,8 +893,10 @@ async function routeOnDaemon<T>(
       return { served: false, reason: DECLINED_REASONS[declined] };
     }
     // The daemon is reachable, so health is not noted; the write may have run.
-    if (UNANSWERED_AS_UNCONFIRMED.has(operation) && unansweredWrite(wrapped))
-      throw unconfirmedWrite();
+    if (UNANSWERED_AS_UNCONFIRMED.has(operation) && unansweredWrite(wrapped)) {
+      if (options?.windowCall) throw unconfirmedWrite();
+      throw droppedBeforeConfirming(operation);
+    }
     throw translateDomainError(operation, wrapped);
   }
 }
@@ -926,37 +923,16 @@ async function runOnDaemon<T>(
   return { value: await inProcess(), servedByDaemon: false };
 }
 
-/** Refuses an in-process run as the outage while W5 recovery holds. */
+/** Refuses an in-process write as the outage while W5 recovery holds. */
 function admitInProcess(grants: readonly McpServerRouteGrant[]): void {
   if (heldForRecovery(grants)) throw outage();
 }
 
 /**
- * Why a device MCP write was not sent, as the refusal it answers (CAN-10242
- * W2b): nothing runs in process. Another data folder, a lease refused at
- * admission or an unreachable daemon is the outage, as is anything while W5
- * recovery holds. An older daemon, a desktop that isn't the proven peer, a
- * decline or an unknown host is not offered, classified as `readRefusal`
- * classifies it so IPC presents the service as unavailable, not a defect.
+ * An in-process write's admission, checked again in its disk turn just
+ * before its first publication. Writers pass it explicitly (CAN-10242).
  */
-function writeRefusal(
-  operation: string,
-  reason: McpServerInProcessReason,
-): CanopyOperationError {
-  logMainProcessWarn('MCP server write refused', { operation, reason });
-  return isOutageReason(reason) || heldForRecovery(WRITE_GRANTS)
-    ? daemonOutageError()
-    : classifyError(
-        daemonNotOfferedError(),
-        'external.background_service_unavailable',
-      );
-}
-
-/** A device MCP write's value from the daemon, or its refusal. */
-function servedWrite<T>(operation: string, route: DaemonRoute<T>): T {
-  if (!route.served) throw writeRefusal(operation, route.reason);
-  return route.value;
-}
+const admitInProcessWrite = (): void => admitInProcess(WRITE_GRANTS);
 
 const READ_GRANTS = [CATALOG_GRANTS.read] as const;
 const WRITE_GRANTS = [CATALOG_GRANTS.read, CATALOG_GRANTS.write] as const;
@@ -1151,13 +1127,16 @@ export function loadMcpServerInDaemon(
 }
 
 /**
- * Saves a device server on the daemon (CAN-10242 W2b); see `writeRefusal`.
- * Params that fail the daemon's schema refuse as `invalid_argument`,
- * nothing sent.
+ * An in-process run receives `admitted`, to call in its disk turn right
+ * before its first publication: under W5 recovery it refuses as the outage.
  */
-export async function saveMcpServerInDaemon(
+export function saveMcpServerInDaemon(
   params: unknown,
-  options?: {
+  inProcess: (
+    assignedId?: string,
+    admitted?: () => void,
+  ) => Promise<McpServerFileView>,
+  options?: McpServerCallOptions & {
     readonly serializeDaemonCall?: (
       assignedId: string,
       fn: () => Promise<McpServerFileView>,
@@ -1166,15 +1145,34 @@ export async function saveMcpServerInDaemon(
       assignedId: string,
     ) => Promise<McpServerFileView | undefined>;
   },
-): Promise<McpServerFileView> {
-  const operation = 'core.catalog.mcpServer.save';
+): Promise<{
+  readonly value: McpServerFileView;
+  readonly servedByDaemon: boolean;
+}> {
   const parsed = CatalogMcpServerSaveParamsSchema.safeParse(params);
   if (!parsed.success) {
-    throw new CanopyOperationError({
-      kind: 'invalid_argument',
-      message: `MCP server save rejected: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`,
-      retry: { kind: 'never' },
+    // Before falling back, validate definition and configs against the daemon
+    // read schema. A successful in-process save with fields that exceed the
+    // daemon read schema (e.g. description > 16 384 chars) persists a record
+    // the daemon cannot serve via get or index without a fallback for that error.
+    const readCheck = McpServerDataViewSchema.safeParse({
+      definition:
+        typeof params === 'object' && params !== null && 'definition' in params
+          ? params.definition
+          : undefined,
+      configs:
+        typeof params === 'object' && params !== null && 'configs' in params
+          ? params.configs
+          : undefined,
     });
+    if (!readCheck.success) {
+      return Promise.reject(
+        new Error(
+          `MCP server save rejected: would create a record the daemon cannot serve (${readCheck.error.issues.map((i) => i.message).join('; ')})`,
+        ),
+      );
+    }
+    return inProcess().then((value) => ({ value, servedByDaemon: false }));
   }
   const assignedId = parsed.data.definition.id || randomUUID();
   const request: CatalogMcpServerSaveParams = parsed.data.definition.id
@@ -1185,8 +1183,8 @@ export async function saveMcpServerInDaemon(
       };
   const serializeDaemonCall = options?.serializeDaemonCall;
   const reconcileAfterSendFailure = options?.reconcileAfterSendFailure;
-  const route = await routeOnDaemon<McpServerFileView>(
-    operation,
+  return runOnDaemon<McpServerFileView>(
+    'core.catalog.mcpServer.save',
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
@@ -1196,8 +1194,9 @@ export async function saveMcpServerInDaemon(
       );
       return saved;
     },
+    () => inProcess(assignedId, admitInProcessWrite),
     {
-      windowCall: true,
+      windowCall: options?.windowCall === true,
       ...(serializeDaemonCall
         ? {
             serializeDaemonCall: (
@@ -1215,28 +1214,6 @@ export async function saveMcpServerInDaemon(
         : {}),
     },
   );
-  return servedWrite(operation, route);
-}
-
-/** Never replay a chat write in Electron, including after a lost reply. */
-export async function rewriteMcpRefsInDaemon(
-  params: CatalogMcpServerRefsRewriteParams,
-): Promise<number> {
-  const route = await routeOnDaemon(
-    'core.catalog.mcpServer.refs.rewriteScope',
-    WRITE_GRANTS,
-    DAEMON_MCP_SERVER_WRITE_PLATFORMS,
-    async (session) => {
-      const result = await session.instruction(
-        'core.catalog.mcpServer.refs.rewriteScope',
-        params,
-      );
-      return result.chats;
-    },
-    { windowCall: true },
-  );
-  if (!route.served) throw daemonNotOfferedError();
-  return route.value;
 }
 
 /** What a delete would remove now (`core.catalog.mcpServer.delete.plan`). */
@@ -1274,28 +1251,34 @@ function ownerFenceNotOffered(): McpLocalStepError {
  * One device MCP removal on the daemon (CAN-10242): `delete.plan` and delete
  * revision 2 on one session, with main's steps (a scope check, a recovery
  * record, the sign-in clear) between them through `local`. A daemon that
- * offers neither, or a first step it declines, refuses through
- * `writeRefusal` before anything is written; nothing runs in process (W2b).
- * A delete whose scope names an agent's project owner, on a daemon that
- * offers revision 2 but not 3, refuses as the outage before the flow,
- * nothing sent or run. A later step that never reached the daemon (its
- * session closed first, or the session proxy refused it unforwarded) refuses
- * unsent (`daemon_unreachable`). A read whose reply is lost (the plan, or the
- * context the scope fence names) wrote nothing, so it answers as a session
- * closed before its send: the first step's outage, never an unconfirmed
- * write. A delete that may have run (a lost reply, the lease fence, a
- * code-free failure) after another step of its flow is the flow's
- * effects-unknown removal failure; alone it is the unconfirmed write any
- * write here answers.
+ * offers neither runs `inProcess` before anything is sent, as the other
+ * operations here do until W2b retires that fallback. A delete whose scope
+ * names an agent's project owner, on a daemon that offers revision 2 but not
+ * 3, refuses as the outage before the flow, nothing sent or run. A refusal
+ * after the flow's first daemon step never runs in process; a later step that
+ * never reached the daemon (its session closed first, or the session proxy
+ * refused it unforwarded) refuses unsent (`daemon_unreachable`). A read whose
+ * reply is lost (the plan, or the context the scope fence names) wrote nothing,
+ * so it answers as a session closed before its send: the first step's
+ * outage or in-process path, never an unconfirmed write. A delete that may
+ * have run (a lost reply, the lease fence, a code-free failure) after
+ * another step of its flow is the flow's effects-unknown removal failure;
+ * alone it is the unconfirmed write any write here answers. An in-process
+ * run calls `admitted` in its disk turn right before its first publication
+ * (the unlink, or the index write when the definition is already gone):
+ * under W5 recovery it refuses as the outage.
  */
-export async function removeMcpServerInDaemon<T>(
+export function removeMcpServerInDaemon<T>(
   serverId: string,
   flow: (
     daemon: McpServerRemovalDaemon,
     local: McpServerRemovalLocalStep,
   ) => Promise<T>,
-  options?: {
-    /** Runs right before each daemon step's send. */
+  inProcess: (admitted: () => void) => Promise<T>,
+  options?: McpServerCallOptions & {
+    /** Wraps each daemon step only, never the flow's own steps. */
+    readonly serializeDaemonCall?: <R>(fn: () => Promise<R>) => Promise<R>;
+    /** Runs inside `serializeDaemonCall` before each daemon step's send. */
     readonly beforeSend?: () => Promise<void>;
     /**
      * The scope `beforeSend` just checked. Right after it, the delete reads
@@ -1309,10 +1292,11 @@ export async function removeMcpServerInDaemon<T>(
      */
     readonly deleteScope?: () => McpDeleteScope;
   },
-): Promise<T> {
+): Promise<{ readonly value: T; readonly servedByDaemon: boolean }> {
+  const serializeDaemonCall = options?.serializeDaemonCall;
   const beforeSend = options?.beforeSend;
   const deleteScope = options?.deleteScope;
-  const route = await routeOnDaemon<T>(
+  return runOnDaemon<T>(
     'core.catalog.mcpServer.delete',
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
@@ -1373,7 +1357,8 @@ export async function removeMcpServerInDaemon<T>(
         if (context.data.revision !== scope.revision)
           throw new McpLocalStepError(scopeChangedError());
         // An agent's calling project owner, checked by the core against the
-        // project's manifest in its disk turn right before its first write.
+        // project's manifest in its disk turn right before its first write,
+        // as main's in-process removal checked it in its own.
         return {
           accountId: scope.accountId,
           instanceId: context.data.instanceId,
@@ -1453,8 +1438,8 @@ export async function removeMcpServerInDaemon<T>(
           if (isDelete && isScopeChangedRefusal(error))
             throw new McpLocalStepError(scopeChangedError());
           if (declinedFallbackReason(error) !== null) {
-            // Nothing ran. Before the first step that is `writeRefusal`'s
-            // not offered; after it, the flow's earlier steps stand.
+            // Nothing ran. Before the first step that is the in-process
+            // fallback; after it, the flow's earlier steps stand.
             if (first) throw error;
             throw new McpOrdinaryRemovalError(
               'preflight',
@@ -1503,7 +1488,9 @@ export async function removeMcpServerInDaemon<T>(
           });
         };
         try {
-          return await send();
+          return serializeDaemonCall
+            ? await serializeDaemonCall(send)
+            : await send();
         } catch (error) {
           // Never sent, or declined before it ran: changed nothing, whatever
           // the step answers (CAN-10242).
@@ -1559,7 +1546,7 @@ export async function removeMcpServerInDaemon<T>(
                   });
                 },
                 deleteScope
-                  ? async (first): Promise<void> => {
+                  ? async (first) => {
                       scopeFence = await readScopeFence(deleteScope(), first);
                     }
                   : undefined,
@@ -1575,8 +1562,9 @@ export async function removeMcpServerInDaemon<T>(
         throw error;
       }
     },
+    () => inProcess(admitInProcessWrite),
     {
-      windowCall: true,
+      windowCall: options?.windowCall === true,
       requires: {
         'core.catalog.mcpServer.delete':
           CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
@@ -1587,13 +1575,16 @@ export async function removeMcpServerInDaemon<T>(
       },
     },
   );
-  return servedWrite('core.catalog.mcpServer.delete', route);
 }
 
 function deleteRevisionOf(session: ElectronDaemonClient): number {
   return (
     session.manifest.schemaRevisions?.get('core.catalog.mcpServer.delete') ?? 1
   );
+}
+
+function offersDeleteRevisionTwo(session: ElectronDaemonClient): boolean {
+  return deleteRevisionOf(session) >= CORE_CATALOG_MCP_SERVER_DELETE_REVISION;
 }
 
 function offersDeleteOwnerFence(session: ElectronDaemonClient): boolean {
@@ -1605,43 +1596,76 @@ function offersDeleteOwnerFence(session: ElectronDaemonClient): boolean {
 
 /**
  * The window's delete, which removes whatever is stored (no precondition).
- * Main clears the server's sign-ins after a confirmed delete (CAN-10242). It
- * needs delete revision 2, which answers `unlinkFailed` while the definition
- * is still stored: an older daemon is not offered (W2b).
+ * Main clears the server's sign-ins after a confirmed delete (CAN-10242).
+ * An in-process run calls `admitted` in its disk turn right before its first
+ * publication (the unlink, or the index write when the definition is already
+ * gone): under W5 recovery it refuses as the outage.
  */
-export async function deleteMcpServerInDaemon(serverId: string): Promise<void> {
-  const operation = 'core.catalog.mcpServer.delete';
-  const route = await routeOnDaemon<void>(
-    operation,
+export function deleteMcpServerInDaemon(
+  serverId: string,
+  inProcess: (admitted: () => void) => Promise<void>,
+  options?: McpServerCallOptions & {
+    readonly serializeDaemonCall?: (fn: () => Promise<void>) => Promise<void>;
+    /**
+     * Main's strict removal checks, run before the send (outside
+     * `serializeDaemonCall`) when the daemon advertises only revision 1:
+     * that older daemon's delete does not apply them.
+     */
+    readonly revisionOnePreflight?: () => Promise<void>;
+  },
+): Promise<{ readonly value: void; readonly servedByDaemon: boolean }> {
+  const serializeDaemonCall = options?.serializeDaemonCall;
+  const revisionOnePreflight = options?.revisionOnePreflight;
+  return runOnDaemon<void>(
+    'core.catalog.mcpServer.delete',
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
-      await session.instruction('core.catalog.mcpServer.delete', {
-        serverId,
-        revision: CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
-      });
+      // Revision 2 without a precondition deletes as revision 1 does, but
+      // only it answers `unlinkFailed`: the definition is still stored.
+      await session.instruction(
+        'core.catalog.mcpServer.delete',
+        offersDeleteRevisionTwo(session)
+          ? { serverId, revision: CORE_CATALOG_MCP_SERVER_DELETE_REVISION }
+          : { serverId },
+      );
     },
+    () => inProcess(admitInProcessWrite),
     {
-      windowCall: true,
-      requires: { [operation]: CORE_CATALOG_MCP_SERVER_DELETE_REVISION },
+      windowCall: options?.windowCall === true,
+      ...(serializeDaemonCall ? { serializeDaemonCall } : {}),
+      ...(revisionOnePreflight
+        ? {
+            beforeTurn: async (session: ElectronDaemonClient) => {
+              if (!offersDeleteRevisionTwo(session))
+                await revisionOnePreflight();
+            },
+          }
+        : {}),
     },
   );
-  servedWrite(operation, route);
 }
 
 /**
  * Turns one device config on or off in one locked daemon turn (CAN-10242).
- * The value is whether the config's state changed.
+ * The value is whether the config's state changed. An in-process run calls
+ * `admitted` in its disk turn right before its first publication: under W5
+ * recovery it refuses as the outage.
  */
-export async function setMcpConfigEnabledInDaemon(
+export function setMcpConfigEnabledInDaemon(
   serverId: string,
   configId: string,
   enabled: boolean,
-  options?: { readonly beforeSend?: () => Promise<void> },
-): Promise<boolean> {
-  const operation = 'core.catalog.mcpServer.config.setEnabled';
-  const route = await routeOnDaemon<boolean>(
-    operation,
+  inProcess: (admitted: () => void) => Promise<boolean>,
+  options?: McpServerCallOptions & {
+    readonly serializeDaemonCall?: (
+      fn: () => Promise<boolean>,
+    ) => Promise<boolean>;
+    readonly beforeSend?: () => Promise<void>;
+  },
+): Promise<{ readonly value: boolean; readonly servedByDaemon: boolean }> {
+  return runOnDaemon<boolean>(
+    'core.catalog.mcpServer.config.setEnabled',
     WRITE_GRANTS,
     DAEMON_MCP_SERVER_WRITE_PLATFORMS,
     async (session) => {
@@ -1653,9 +1677,9 @@ export async function setMcpConfigEnabledInDaemon(
         });
       return result.changed;
     },
-    { ...options, windowCall: true },
+    () => inProcess(admitInProcessWrite),
+    options,
   );
-  return servedWrite(operation, route);
 }
 
 /** An account-handler probe (CAN-10372): it never runs in process. */

@@ -7,8 +7,6 @@
  * against a real repository. A crash case stops it at one delta journal
  * boundary of one step, images the scope, and reopens the image.
  */
-import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
-import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
 import fs, {
   cp,
   mkdtemp,
@@ -25,10 +23,7 @@ import type { DelegationTranscriptReceiptEntry } from '@canopy/core-runtime/node
 import { fitDelegationStopReceipt } from '@canopy/core-runtime/node/chat/delegation/receipt-reply';
 import type { ChatCoreMutation } from '@canopy/desktop-shared/types';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
-import {
-  getChatQueueService,
-  isMainChatQueueAdmitted,
-} from '../../services/chat-queue-service';
+import { getChatQueueService } from '../../services/chat-queue-service';
 import type { ChatMutationOptions } from '../../services/chat-state-contracts';
 import type { DeltaJournalBoundary } from '../../lib/chat-delta-journal/writer';
 import type {
@@ -46,15 +41,6 @@ import {
 } from './chat-delta-journal-scope';
 
 export const scope = { projectId: 'project', worktreeId: 'scope' };
-
-/**
- * The compiled rows less the two chat writer rows, as a host that keeps chats
- * in process reads them: Electron main writes its own chats.
- */
-const CHAT_WRITER_ROW_IDS = new Set<string>(CHAT_STORAGE_WRITER_NAMESPACES);
-export const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
-  ({ id }) => !CHAT_WRITER_ROW_IDS.has(id),
-);
 
 export type Format = 'format 3' | 'format 4';
 export const FORMATS: Record<Format, ChatStateV2RepositoryOptions> = {
@@ -336,8 +322,7 @@ export function useR0Root(): () => string {
   });
   afterEach(async () => {
     jest.restoreAllMocks();
-    // Main builds its chat queue only while chats stay in process (CAN-6995).
-    if (isMainChatQueueAdmitted()) getChatQueueService().resetForTests();
+    getChatQueueService().resetForTests();
     await drainOpenRepositories();
     if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = previousDataDir;
@@ -353,10 +338,6 @@ export function openAt(
   onBoundary?: (point: DeltaJournalBoundary) => Promise<void>,
 ): ChatStateV2Repository {
   return repositoryAt(at, {
-    // CAN-6995: R0 qualifies the in-app writer, which writes chats only on a
-    // host that keeps them in process; the compiled rows hand them to
-    // core-daemon, whose R0 golden is core-daemon's own.
-    ownershipRows: IN_PROCESS_CHAT_ROWS,
     ...FORMATS[format],
     deltaJournalIdleCheckpointMs: 60_000,
     ...(onBoundary ? { deltaJournalOnBoundary: onBoundary } : {}),

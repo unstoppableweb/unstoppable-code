@@ -188,10 +188,7 @@ import {
   createDesktopDaemonGitRoute,
   getDesktopDaemonGitRoute,
 } from '../canopy-runtime/electron-daemon-git-access';
-import {
-  DaemonGitEnvironmentError,
-  daemonGitRequestExecution,
-} from '../canopy-runtime/daemon-git-environment';
+import { daemonGitRequestExecution } from '../canopy-runtime/daemon-git-environment';
 import {
   electronDaemonRefusal,
   markUnreachable,
@@ -1850,52 +1847,6 @@ describe('daemon branch-list route equivalence', () => {
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
     expect(query).not.toHaveBeenCalled();
     expect(neverDirect).not.toHaveBeenCalled();
-  });
-
-  it("presents main's own Git environment refusal as its app error, with nothing sent (CAN-10730)", async () => {
-    const { toIpcRejection } = await import('../ipc/app-error-rejection');
-    const { decodeIpcAppError, formatIpcLegacyError } =
-      await import('@canopy/protocol/app-errors/ipc-rejection');
-    let thrown: unknown;
-    try {
-      await list(
-        routeFor({
-          execution: () => {
-            throw new DaemonGitEnvironmentError();
-          },
-        }),
-      );
-    } catch (error) {
-      thrown = error;
-    }
-    expect(thrown).toMatchObject({ payload: { kind: 'internal' } });
-    expect(query).not.toHaveBeenCalled();
-    expect(neverDirect).not.toHaveBeenCalled();
-    // What the renderer decodes from the channel's real IPC rejection, under
-    // stable policy. Its legacy text is what a paired controller's bridge
-    // relays for a code outside the remote display set.
-    const appErrorPolicy = await import('../ipc/app-error-policy');
-    const stable = jest
-      .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
-      .mockReturnValue(false);
-    const channel = IPC_CHANNELS.worktreeListBranches;
-    let rejection: Error;
-    try {
-      rejection = toIpcRejection(channel, thrown);
-    } finally {
-      stable.mockRestore();
-    }
-    const decoded = decodeIpcAppError(
-      formatIpcLegacyError(channel, `${rejection.name}: ${rejection.message}`),
-    );
-    const title = "Couldn't run this Git action.";
-    const description =
-      "The app's environment variables are too many or too large to pass to Git, so nothing ran. Remove unused ones or shorten long values, then restart the app.";
-    expect(decoded?.appError).toMatchObject({
-      code: 'external.git_environment_too_large',
-      copy: { title, description },
-    });
-    expect(decoded?.legacy).toBe(`Error: ${title} ${description}`);
   });
 
   it('accepts an empty listing without writing freshness or origin/HEAD', async () => {

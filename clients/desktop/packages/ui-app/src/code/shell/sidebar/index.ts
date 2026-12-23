@@ -54,10 +54,7 @@ export {
   type SidebarSectionRootReset,
   type SidebarSectionRootReturn,
 } from './sidebar-section-root';
-export {
-  SHARED_WITH_YOU_HIDDEN_NEWS_LABEL,
-  SHARED_WITH_YOU_SECTION_LABEL,
-} from './shared-with-you-label';
+export { SHARED_WITH_YOU_SECTION_LABEL } from './shared-with-you-label';
 export {
   SidebarPageNav,
   SidebarPageNavGroup,
@@ -71,7 +68,6 @@ export {
   CHATS_CONTENT_SELECTOR,
   CHATS_HEADER_SELECTOR,
   CHATS_HEADER_STUCK_ATTR,
-  CHATS_HEADER_SEAT_BOTTOM_ATTR,
   CHATS_ROW_ATTR,
   CHATS_ROW_SELECTOR,
   chatsOcclusionBottom,
@@ -109,7 +105,6 @@ export {
 
 export {
   CodeSidebarItemGroups,
-  codeSidebarItemGroupRowMenu,
   type CodeSidebarItemGroupCommands,
 } from './CodeSidebarItemGroups';
 export * from './sidebar-item-groups-model';
@@ -131,12 +126,3 @@ export {
   type CustomizeSidebarLayout,
   type CustomizeSidebarModalProps,
 } from './CustomizeSidebarModal';
-
-export {
-  HoistedPinnedChatsList,
-  hoistedPinnedPositionLabel,
-  stepHoistedPinnedKeyboardDrag,
-  type HoistedPinnedChatElementCallback,
-  type HoistedPinnedChatsListProps,
-  type HoistedPinnedKeyboardDragState,
-} from './HoistedPinnedChatsList';

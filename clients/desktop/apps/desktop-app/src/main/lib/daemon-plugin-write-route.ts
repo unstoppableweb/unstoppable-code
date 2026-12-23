@@ -138,13 +138,7 @@ export type RoutedOutcome<TDaemon, TInProcess> =
 type ProgressSink = (progress: CatalogMarketplaceOperationProgress) => void;
 
 type OpMethod<K extends PluginWriteOp> = <TInProcess>(
-  input: StripMeta<OpParams<K>> &
-    (K extends 'core.catalog.recommendedPlugins.apply'
-      ? {
-          readonly pluginDefaultsPreimage: string;
-          readonly expectedCloudAccountId?: string;
-        }
-      : unknown),
+  input: StripMeta<OpParams<K>>,
   inProcess: (fallback?: InProcessFallback) => Promise<TInProcess>,
   /** Add and refresh only: the daemon's frames for this write's key. */
   onProgress?: ProgressSink,
@@ -226,7 +220,7 @@ function defaultNoteFallback(
 async function defaultAskSession(
   /**
    * Whether a daemon on another spelling of this data folder still serves
-   * the write: harness installs and recommendation saves both require the daemon.
+   * the write: the harness install writes, which have no in-process path.
    */
   sameRootServes = false,
 ): Promise<DaemonPluginWriteClient | InProcessSession> {
@@ -366,10 +360,7 @@ export function createDaemonPluginWriteRoute(
     }
     let client: DaemonPluginWriteClient | InProcessSession;
     try {
-      client = await getSession(
-        NO_CATALOG_EFFECT.has(operation) ||
-          operation === 'core.catalog.recommendedPlugins.apply',
-      );
+      client = await getSession(NO_CATALOG_EFFECT.has(operation));
     } catch (error) {
       const reason = getUnreachableReason(error);
       if (reason === null) throw error;
@@ -556,27 +547,8 @@ export function createDaemonPluginWriteRoute(
         fb,
         ipcFailure,
       ),
-    applyRecommendedPlugins: (
-      { pluginDefaultsPreimage, expectedCloudAccountId, ...req },
-      fb,
-    ) => {
-      const prepared = withMeta(req);
-      return send(
-        'core.catalog.recommendedPlugins.apply',
-        {
-          ...prepared,
-          params: {
-            ...prepared.params,
-            _meta: {
-              ...prepared.params._meta,
-              pluginDefaultsPreimage,
-              ...(expectedCloudAccountId && { expectedCloudAccountId }),
-            },
-          },
-        },
-        fb,
-      );
-    },
+    applyRecommendedPlugins: (req, fb) =>
+      send('core.catalog.recommendedPlugins.apply', withMeta(req), fb),
     catalogInstall: (req, fb) =>
       send('core.catalog.plugin.install', withMeta(req), fb),
   };

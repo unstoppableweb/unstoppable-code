@@ -1192,6 +1192,12 @@ export function registerPairedComputerIpc(
       }
     },
   );
+  ipcMain.removeAllListeners(IPC_CHANNELS.remoteControlComputerSend);
+  ipcMain.on(
+    IPC_CHANNELS.remoteControlComputerSend,
+    (event: IpcMainEvent, deviceId: unknown, channel: unknown, args: unknown) =>
+      api.send(event.sender, deviceId, channel, args),
+  );
 }
 
 function remoteDeviceForSender(
@@ -1384,6 +1390,9 @@ export function registerRemoteControlIpc(
   );
   registerIpcHandler(IPC_CHANNELS.remoteControlOpenPairingWindow, () =>
     service.openPairingWindow(),
+  );
+  registerIpcHandler(IPC_CHANNELS.remoteControlClosePairingWindow, () =>
+    service.closePairingWindow(),
   );
   // Tunneled: a controller reads it through its bridge after authorization.
   registerIpcHandler(

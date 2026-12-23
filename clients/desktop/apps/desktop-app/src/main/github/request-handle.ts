@@ -1,11 +1,11 @@
 import {
   GitHubRequestError,
+  sameGitHubRepository,
   type GitHubPullRequestRecord,
   type GitHubRepositoryRecord,
   type GitHubRequestHandle,
   type GitHubRepositoryRef,
-} from '@canopy/core-runtime/node/github/request-handle';
-import { sameGitHubRepository } from '@canopy/core-runtime/node/github/pull-request-ids';
+} from '@canopy/core-runtime/node/github';
 import { getGitHubMergeQueue } from '../lib/github-merge-queue-read-model';
 import {
   classifyPrMergeError,

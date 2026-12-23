@@ -196,7 +196,6 @@ export {
   type SharedBotPluginListProps,
 } from './share/SharedBotPluginList';
 export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';
-export { SUGGESTED_BOT_COPY } from './bots-copy';
 export {
   SharedBotWorkflowRoutineList,
   type SharedBotWorkflowRoutineListProps,

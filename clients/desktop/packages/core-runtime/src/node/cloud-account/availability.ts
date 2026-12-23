@@ -97,12 +97,6 @@ export function evaluateCloudModelPolicy(input: {
   /** The exact policy identity recorded at launch, not a display selection. */
   readonly governedModelId: string;
   readonly mode?: 'admission' | 'presentation';
-  /**
-   * CAN-10600: the organization whose own AI gateway serves the model. Its
-   * policy is skipped, as main's `isOutsideModelPolicyForKey` skips it: a
-   * hosted policy can't list an organization-authored model.
-   */
-  readonly exemptOrganizationId?: string;
 }): CloudModelPolicyAnswer {
   const { read } = input;
   const unknown =
@@ -134,12 +128,10 @@ export function evaluateCloudModelPolicy(input: {
     input.scope === 'owner' && input.owner?.kind === 'organization'
       ? input.owner.organizationId.trim().toLowerCase()
       : null;
-  const exempt = input.exemptOrganizationId?.trim().toLowerCase();
   for (const setting of record.enforcedSettings) {
     const organizationId = setting.organizationId.trim().toLowerCase();
     if (ownerOrganization !== null && organizationId !== ownerOrganization)
       continue;
-    if (exempt && organizationId === exempt) continue;
     for (const policy of setting.policies) {
       if (policy.kind !== 'model-policy') continue;
       if (

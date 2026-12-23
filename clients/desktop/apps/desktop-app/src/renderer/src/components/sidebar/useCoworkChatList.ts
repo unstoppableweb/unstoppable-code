@@ -30,11 +30,6 @@ export interface CoworkChatListInput {
   readonly itemSortMode: SidebarSortMode | undefined;
   /** The list's cap; without one nothing is left off. */
   readonly maxEntries: number | undefined;
-  /**
-   * Exclude pinned entries from this workspace's in-flow list when the top
-   * Chats section is visible and hoists them across folders. Default `false`.
-   */
-  readonly excludePinned?: boolean;
 }
 
 export interface CoworkChatList {
@@ -48,9 +43,7 @@ export interface CoworkChatList {
   readonly scope: { readonly workspaceLocalId: string };
   readonly scopeKey: string;
   readonly itemGroups: GroupData[];
-  readonly allVisibleWorkEntries: CoworkWorkEntryMeta[];
   readonly visibleWorkEntries: CoworkWorkEntryMeta[];
-  readonly allItemBlocks: SidebarItemGroupBlock[];
   readonly itemBlocks: SidebarItemGroupBlock[];
   readonly cappedBlocks: {
     readonly visible: SidebarItemGroupBlock[];
@@ -71,7 +64,6 @@ export function useCoworkChatList({
   workspaceId,
   itemSortMode,
   maxEntries,
-  excludePinned = false,
 }: CoworkChatListInput): CoworkChatList {
   const activeChatProjectId = useStandaloneChatStore(
     (s) => s.activeChatProjectId,
@@ -79,6 +71,12 @@ export function useCoworkChatList({
   const isActive = workspaceId === activeChatProjectId;
   const activeWorkEntryId = useStandaloneChatStore((s) => s.activeWorkEntryId);
 
+  // The active project's live Work Entry list when this row IS the active
+  // project, otherwise its lazily loaded sidebar snapshot. Returns a stable
+  // reference when unrelated projects change, so inactive rows don't
+  // re-render on every store update. Absent-key fallbacks MUST be the
+  // module-level EMPTY constants (a fresh [] per snapshot infinite-loops
+  // React's useSyncExternalStore).
   const storedWorkEntries = useStandaloneChatStore((s) =>
     isActive
       ? s.workEntries
@@ -87,12 +85,30 @@ export function useCoworkChatList({
   const storedSidebarEntriesLoaded = useStandaloneChatStore(
     (s) => s.sidebarEntriesByProject[workspaceId] !== undefined,
   );
+  // Empty tasks stay out of the list, except the one open on the chat page: a
+  // task made with "+" shows right away, like a new code task does. That also
+  // covers an empty task a project switch opened, and the row drops out again
+  // once the user leaves the chat page or opens a sibling task.
+  // Only whether this project shows on the chat page: a move between pages
+  // must not re-render every other project's chat rows.
   const isActiveOnChatPage = useNavigationStore(
     (s) => isActive && s.activePage === 'chat',
   );
+  // The chat open on the chat page is listed even while empty. A More page
+  // over the chat page keeps it listed, so the cap splits the list the same
+  // way the sidebar showed it before More opened.
   const listedEmptyEntryId = isActiveOnChatPage ? activeWorkEntryId : null;
+  // The chat the sidebar treats as open: kept as a row past the cap. A More
+  // page over the chat page clears the sidebar's selection (its More row is
+  // the selection), so the chat behind it stops being held: past the cap it
+  // is an Earlier card like the rest.
   const morePageOpen = useMorePageOpen();
   const openEmptyEntryId = morePageOpen ? null : listedEmptyEntryId;
+  // CAN-1074: pinned entries lead, then the tail follows the workspace's sort
+  // mode. Ordering happens before capping so a capped section (the Chats
+  // section's top rows) shows the head of the chosen order. New entries are
+  // prepended to the persisted manual order, so they stay visible under the
+  // cap in the default manual mode too.
   const entrySortMode = resolveSidebarSortMode(itemSortMode);
   const scope = useMemo(
     () => ({ workspaceLocalId: workspaceId }),
@@ -106,6 +122,7 @@ export function useCoworkChatList({
     void useSidebarItemGroupsStore
       .getState()
       .hydrate(scope)
+      // Best effort: the list renders ungrouped until it loads.
       .catch((error: unknown): void => {
         reportClientAppError(error);
       });
@@ -127,7 +144,7 @@ export function useCoworkChatList({
       ...Array.from(entries.values()),
     ];
   }, [storedWorkEntries, placementOrder, entrySortMode]);
-  const allVisibleWorkEntries = useMemo(
+  const visibleWorkEntries = useMemo(
     () =>
       orderWorkEntryRows(
         placedWorkEntries.filter(
@@ -141,19 +158,10 @@ export function useCoworkChatList({
       ),
     [placedWorkEntries, listedEmptyEntryId, entrySortMode],
   );
-  const visibleWorkEntries = useMemo(
-    () =>
-      excludePinned
-        ? allVisibleWorkEntries.filter((entry) => entry.pinned !== true)
-        : allVisibleWorkEntries,
-    [allVisibleWorkEntries, excludePinned],
-  );
-  // Build blocks from `allVisibleWorkEntries` first so groups whose members
-  // are all hoisted as pinned retain their compact collapsed header in-flow.
-  const allItemBlocks = useMemo(
+  const itemBlocks = useMemo(
     () =>
       buildSidebarItemGroupBlocks(
-        allVisibleWorkEntries.map((entry) => ({
+        visibleWorkEntries.map((entry) => ({
           rootId: entry.id,
           itemIds: [entry.id],
           pinned: entry.pinned,
@@ -163,17 +171,7 @@ export function useCoworkChatList({
         entrySortMode,
         openEmptyEntryId ?? undefined,
       ),
-    [allVisibleWorkEntries, itemGroups, entrySortMode, openEmptyEntryId],
-  );
-  const itemBlocks = useMemo(
-    () =>
-      excludePinned
-        ? allItemBlocks.filter(
-            (block) =>
-              !(block.kind === 'item' && block.units[0]?.pinned === true),
-          )
-        : allItemBlocks,
-    [allItemBlocks, excludePinned],
+    [visibleWorkEntries, itemGroups, entrySortMode, openEmptyEntryId],
   );
   const cappedBlocks = useMemo(
     () =>
@@ -186,8 +184,13 @@ export function useCoworkChatList({
           ),
     [itemBlocks, maxEntries, openEmptyEntryId],
   );
+  // The chats the cap leaves off wait on the More page, with the archived
+  // ones, behind the project's one More row. The open chat keeps a row of
+  // its own past the cap, so it is neither listed there nor counted.
   const earlierChats = useMemo((): CoworkEarlierChat[] => {
     const byId = new Map(visibleWorkEntries.map((entry) => [entry.id, entry]));
+    // A block past the cap that keeps a row in the sidebar (the selection, or
+    // its whole group while that group is expanded) is not listed again.
     const shownInSidebar = new Set(
       cappedBlocks.visible
         .filter((block) => block.retainedSelection === true)
@@ -228,9 +231,7 @@ export function useCoworkChatList({
     scope,
     scopeKey,
     itemGroups,
-    allVisibleWorkEntries,
     visibleWorkEntries,
-    allItemBlocks,
     itemBlocks,
     cappedBlocks,
     earlierChats,

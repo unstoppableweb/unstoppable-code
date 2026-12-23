@@ -10702,7 +10702,7 @@ export class ChatStateService implements ChatStateCommandPort {
     beforeMs: number,
   ): Promise<void> {
     const { expireAppAdvisorArchives } =
-      await import('@canopy/core-runtime/node/app-advisor/archive-retention');
+      await import('@canopy/core-runtime/node/app-advisor');
     await expireAppAdvisorArchives(this.repository, worktreeId, beforeMs);
   }
 
@@ -11194,6 +11194,19 @@ export class ChatStateService implements ChatStateCommandPort {
   /** Whether the daemon owns this scope's chat storage now (scope route). */
   public isDaemonScope(scope: ChatScopeKey): boolean {
     return this.scopeRoute.isDaemon(scope);
+  }
+
+  /**
+   * CAN-9909 8a-H SC-5a: the deletion lifecycle for a cleanup whose only chat
+   * storage write is `deleteScope`, which takes the daemon's fenced wipe
+   * under the daemon route. Unlike `runWithScopeDeletionLifecycle` it is not
+   * refused there: it holds main's admission and the daemon's service fence.
+   */
+  public async runWithRoutedScopeDeletionLifecycle<T>(
+    scope: ChatScopeKey,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return this.withScopeDeletionLifecycle(scope, operation);
   }
 
   /**
@@ -17899,10 +17912,7 @@ export class ChatStateService implements ChatStateCommandPort {
             tab: fork,
             transcriptSourceChatId: source.id,
           },
-          // CAN-10546: a background fork keeps the scope's active tab.
-          ...(command.activate === false
-            ? []
-            : [{ type: 'tab.active_changed' as const, activeTabId: fork.id }]),
+          { type: 'tab.active_changed' as const, activeTabId: fork.id },
         ];
       },
       {

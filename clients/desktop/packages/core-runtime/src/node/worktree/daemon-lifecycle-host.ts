@@ -1,8 +1,5 @@
 import { dirname } from 'node:path';
-import {
-  WORKER_GIT_GRANTS,
-  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
-} from '@canopy/protocol/canopy-core';
+import { WORKER_GIT_GRANTS } from '@canopy/protocol/canopy-core';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
@@ -106,11 +103,10 @@ export interface DaemonWorktreeLifecyclePorts {
   readonly git: WorktreeCreateGitPort;
   /**
    * The targets whose branch this call's adds created (CAN-10304): a
-   * target's `repoId`, or `WORKSPACE_ROOT_REPO_ID` for the root. Only an add
-   * the worker answered `created: true` counts (CAN-10536): an add of no mode
-   * checks out a local branch of that name if one exists, an `existingBranch`
-   * add usually reuses one, and a failed add made none. A cancelled create
-   * deletes branches from this set only.
+   * target's `repoId`, or `WORKSPACE_ROOT_REPO_ID` for the root. Only a
+   * new-branch add that Git completed counts: no mode or `startPoint`. An
+   * `existingBranch` add reuses a branch, and a failed add made none. A
+   * cancelled create deletes branches from this set only.
    */
   readonly createdTargets: ReadonlySet<string>;
   readonly branchFacts: Pick<WorktreeCreateBranchFacts, 'existsAfterFetch'>;
@@ -119,15 +115,6 @@ export interface DaemonWorktreeLifecyclePorts {
   readonly decisions: DaemonWorktreeRowDecisions;
   /** A target's checkout, as the daemon's scope resolver places it. */
   locate(target: WorktreeCreateTarget): Promise<DaemonWorktreeCheckoutLocation>;
-  /**
-   * Whether `target` still resolves to the repository at
-   * `expectedRepositoryPath`, as an add checks (heron B1). False without the
-   * host's port.
-   */
-  isRepository(
-    target: WorktreeCreateTarget,
-    expectedRepositoryPath: string,
-  ): Promise<boolean>;
 }
 
 /** The daemon composition's reach, given once at startup. */
@@ -203,17 +190,14 @@ export interface DaemonWorktreeLifecycleHostOptions {
 export interface DaemonWorktreeLifecycleHost {
   /**
    * The ports for one wire call of `context`'s caller. With
-   * `expectedRepository` (the repository a create's admission resolved, or
-   * per target for a multi-repository create), every add first checks its
-   * repository is that one; a target with none, or a mismatch, refuses
+   * `expectedRepositoryPath` (the repository a create's admission resolved),
+   * every add first checks its repository is that one. A mismatch refuses
    * before Git runs, but after the create's reservation, so the create
    * answers `core.worktree.recoveryRequired`. Repair passes none.
    */
   forCall(
     context: CanopyHandlerContext,
-    expectedRepository?:
-      | string
-      | ((target: WorktreeCreateTarget) => string | undefined),
+    expectedRepositoryPath?: string,
   ): DaemonWorktreeLifecyclePorts;
 }
 
@@ -227,11 +211,7 @@ function repositoryChangedError(): CanopyOperationError {
   });
 }
 
-/**
- * `worker.git.worktree.add`'s params at revision 4 (CAN-10536), which this
- * process's own worker serves: its answer says whether the add made the
- * branch. A mode is as the desktop sends it.
- */
+/** `worker.git.worktree.add`'s params; a mode is revision 2, as the desktop sends. */
 function worktreeAddParams(
   target: WorktreeCreateTarget,
   branch: string,
@@ -242,41 +222,33 @@ function worktreeAddParams(
     worktreeId: target.worktreeId,
     ...(target.repoId !== undefined && { repoId: target.repoId }),
   };
-  const revision = WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION;
-  if (mode === undefined) return { scope, branch, revision };
+  if (mode === undefined) return { scope, branch };
   if (mode.kind === 'startPoint')
     return {
       scope,
       branch,
-      revision,
+      revision: 2,
       startPoint: mode.startPoint,
       ...(mode.trackingRef !== undefined && { trackingRef: mode.trackingRef }),
     };
   return {
     scope,
     branch,
-    revision,
+    revision: 2,
     existingBranch:
       mode.namespace === undefined ? {} : { namespace: mode.namespace },
   };
 }
 
-/**
- * The branch an add answers and whether it made it, or a refusal of an
- * answer without a branch. Fail-safe (CAN-10536): only an explicit
- * `created: true` counts as made. An answer without `created` (a worker that
- * answered an earlier revision) or with any other value made nothing this
- * call knows of, so a cancel keeps the branch.
- */
-function addedBranch(result: unknown): { branch: string; created: boolean } {
+/** The branch an add answers, or a refusal of an answer without one. */
+function addedBranch(result: unknown): string {
   const branch: unknown =
     typeof result === 'object' && result !== null
       ? Reflect.get(result, 'branch')
       : undefined;
   if (typeof branch !== 'string')
     throw new Error('worker.git.worktree.add answered without a branch');
-  const created: unknown = Reflect.get(Object(result), 'created');
-  return { branch, created: created === true };
+  return branch;
 }
 
 type RepairDecision = Parameters<
@@ -302,7 +274,7 @@ export function createDaemonWorktreeLifecycleHost(
   options: DaemonWorktreeLifecycleHostOptions,
 ): DaemonWorktreeLifecycleHost {
   return {
-    forCall: (context, expectedRepository) => {
+    forCall: (context, expectedRepositoryPath) => {
       const locate = (
         target: WorktreeCreateTarget,
       ): Promise<DaemonWorktreeCheckoutLocation> =>
@@ -312,21 +284,15 @@ export function createDaemonWorktreeLifecycleHost(
         git: {
           add: async (target, branch, mode) => {
             // heron B1: the add runs only in the repository admission read.
-            if (expectedRepository !== undefined) {
-              const expectedRepositoryPath =
-                typeof expectedRepository === 'string'
-                  ? expectedRepository
-                  : expectedRepository(target);
-              if (
-                expectedRepositoryPath === undefined ||
-                !(await options.isAddRepository?.(
-                  target,
-                  expectedRepositoryPath,
-                  context,
-                ))
-              )
-                throw repositoryChangedError();
-            }
+            if (
+              expectedRepositoryPath !== undefined &&
+              !(await options.isAddRepository?.(
+                target,
+                expectedRepositoryPath,
+                context,
+              ))
+            )
+              throw repositoryChangedError();
             const added = addedBranch(
               await options.workerInstruction(
                 'worker.git.worktree.add',
@@ -335,9 +301,9 @@ export function createDaemonWorktreeLifecycleHost(
                 WORKER_GIT_GRANTS.worktreeWrite,
               ),
             );
-            if (added.created)
+            if (mode === undefined || mode.kind === 'startPoint')
               createdTargets.add(target.repoId ?? WORKSPACE_ROOT_REPO_ID);
-            return added.branch;
+            return added;
           },
         },
         createdTargets,
@@ -382,12 +348,6 @@ export function createDaemonWorktreeLifecycleHost(
           },
         },
         locate,
-        isRepository: async (target, expectedRepositoryPath) =>
-          (await options.isAddRepository?.(
-            target,
-            expectedRepositoryPath,
-            context,
-          )) === true,
       };
     },
   };

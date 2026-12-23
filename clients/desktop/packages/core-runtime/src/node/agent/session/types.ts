@@ -260,12 +260,6 @@ export interface AgentSessionOptions<
    * service only; absent means none.
    */
   appAdvisorDecisionTool?: boolean;
-  /**
-   * A Bot chat session that has the memory tools and started with the Bot
-   * work switch on, outside a restricted Slack turn, gets TrackWork, ListWork
-   * and Suggest. Set by the App Advisor chat service only; absent means none.
-   */
-  appAdvisorWorkTools?: boolean;
   pipelineEditorRuntime?: TPipelineEditorRuntime;
   /**
    * Per-session AI Credits fallback routing decision (CAN-838). When

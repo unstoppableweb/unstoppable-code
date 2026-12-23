@@ -1100,10 +1100,6 @@ export const REMOTE_MEMBER_CHANNELS = {
         when: "a host that announces Bot schedules: a custom Bot's schedules, read only (CAN-10512)",
         invoke: [C.botsSchedulesRead],
       },
-      {
-        when: "a host that announces Bot work: a Bot's work record, read only",
-        invoke: [C.botWorkRead],
-      },
     ],
   },
   sharedMultiRepo: {

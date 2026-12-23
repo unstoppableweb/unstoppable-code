@@ -386,57 +386,6 @@ export async function readRecordedWorktreeIds(
   }
 }
 
-/**
- * A Cowork workspace's recorded work entry ids (CAN-10738), from the trusted
- * records the Files reads use, so a caller can tell an entry missing from
- * the list apart from a list that can't be read. `null` when the workspace
- * isn't a readable Cowork workspace of this owner, or its list is absent,
- * unreadable or malformed.
- */
-export async function readRecordedWorkEntryIds(
-  workspaceId: string,
-  dependencies: FilesystemScopeDependencies,
-): Promise<readonly string[] | null> {
-  const fail: ScopeFailure = (reason = 'invalidState') => {
-    throw filesystemScopeError('roots', reason);
-  };
-  try {
-    const { type, base, config } = await readSelectedManifest(
-      { workspaceId },
-      dependencies,
-      fail,
-      'roots',
-    );
-    if (
-      type !== 'cowork' ||
-      persistedOrganizationId(config, fail) !== dependencies.organizationId
-    )
-      return null;
-    const entries = await scopeFileReader(
-      dependencies,
-      'roots',
-    )(dependencies.paths.join(base, 'work-entries.json'));
-    if (entries.state !== 'present') return null;
-    // The whole list, as the Files read parses it; a large list costs one
-    // parse per shared work entry per sweep.
-    const document: unknown = JSON.parse(entries.raw);
-    if (
-      !record(document) ||
-      document.version !== 1 ||
-      !Array.isArray(document.entries)
-    )
-      return null;
-    const ids: string[] = [];
-    for (const row of document.entries) {
-      if (!record(row) || typeof row.id !== 'string') return null;
-      ids.push(row.id);
-    }
-    return ids;
-  } catch {
-    return null;
-  }
-}
-
 /** Reads canonical tracking records only; never registers paths or changes W5 state. */
 export async function readFilesystemScope(
   scope: CanopyWorkspaceScope,

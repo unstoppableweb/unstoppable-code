@@ -56,7 +56,6 @@ export interface DaemonDelegationControlOverrides {
   readonly lifetimeCap?: number;
   readonly hostRequestTimeoutMs?: number;
   readonly scopeFence?: CoreDelegationControlModuleOptions['scopeFence'];
-  readonly ownership?: CoreDelegationControlModuleOptions['ownership'];
 }
 
 export interface DaemonDelegationControlOptions extends DaemonDelegationControlOverrides {
@@ -355,6 +354,5 @@ export function createDaemonDelegationControlModules(
     ...(options.hostRequestTimeoutMs !== undefined
       ? { hostRequestTimeoutMs: options.hostRequestTimeoutMs }
       : {}),
-    ...(options.ownership ? { ownership: options.ownership } : {}),
   });
 }

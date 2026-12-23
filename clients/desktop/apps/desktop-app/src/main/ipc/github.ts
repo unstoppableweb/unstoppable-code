@@ -154,7 +154,7 @@ import {
   type GitHubPullRequestIpcDispatcher,
 } from '../canopy-runtime/github-pull-request-dispatch';
 import { CORE_PULL_REQUEST_GRANTS } from '@canopy/protocol/canopy-core';
-import { parsePullRequestId } from '@canopy/core-runtime/node/github/pull-request-ids';
+import { parsePullRequestId } from '@canopy/core-runtime/node/github';
 import {
   dispatchedPullRequestClose,
   dispatchedPullRequestCreate,
@@ -429,8 +429,6 @@ interface WorktreeRepoOperationRequest {
   worktreeId: string;
   repoIds?: string[];
   operationId?: string;
-  /** CAN-10712: false = a chat this operation starts stays behind. */
-  activateChat?: false;
 }
 
 type CancellableGitActionRequest = GitActionOperationRequest & {
@@ -1343,8 +1341,6 @@ export function registerGitHubHandlers(
             errorMessage: pullErrorMessage,
           },
           getWindow,
-          // CAN-10712: a background Bot turn's pull leaves the person's tab.
-          ...(request.activateChat === false ? { activateTab: false } : {}),
         });
         return {
           repoId: entry.repoId,
@@ -3411,11 +3407,6 @@ export function registerGitHubHandlers(
                 getWindow,
                 // The person's own PR status bar action.
                 turnSource: 'person',
-                // CAN-10712: a background Bot turn's merge leaves the
-                // person's tab.
-                ...(request.activateChat === false
-                  ? { activateTab: false }
-                  : {}),
                 ...(workspaceRead?.caller
                   ? { caller: workspaceRead.caller }
                   : {}),

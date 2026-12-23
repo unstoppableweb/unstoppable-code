@@ -11,11 +11,9 @@ import type {
   ChatStateChangedEvent,
   ChatStateSnapshot,
   ChatTranscriptBlocksPage,
-  McpQuestion,
   PersistedChatBlock,
   PersistedChatMessage,
   PersistedChatTab,
-  PersistedPendingQuestion,
 } from '@canopy/desktop-shared/types';
 import {
   isModelHarness,
@@ -117,65 +115,11 @@ function unloadedTab(tab: Snapshot['tabs']['items'][number]): PersistedChatTab {
       durationApiMs: tab.usage.durationApiMs ?? 0,
     },
     aiCreditsNoBillingSource: tab.noBillingSource,
-    aiCreditsRefusedInputs: tab.refusedInputs,
   };
-}
-
-function isStringArray(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) &&
-    value.every((item: unknown) => typeof item === 'string')
-  );
-}
-
-/** One stored question, as the daemon's chat stores it (`McpQuestion`). */
-function isDaemonQuestionItem(value: unknown): value is McpQuestion {
-  return (
-    record(value) &&
-    typeof value.question === 'string' &&
-    isStringArray(value.options) &&
-    (value.id === undefined || typeof value.id === 'string')
-  );
-}
-
-/**
- * CAN-6995: the snapshot's unanswered questions as the tabs file stores them,
- * so a question settlement reads them through this port as it did through
- * main's chat state. A row that isn't one refuses the whole read: settling
- * as if the chat had no questions would skip its remote-answer refusal.
- */
-function daemonPendingQuestions(
-  rows: Snapshot['pendingQuestions'],
-): PersistedPendingQuestion[] | undefined {
-  if (rows === undefined) return undefined;
-  return rows.map((row): PersistedPendingQuestion => {
-    const { requestId, chatId, toolUseId, delivery, questionOwner } = row;
-    const questions = row.questions.flatMap((item): McpQuestion[] =>
-      isDaemonQuestionItem(item) ? [item] : [],
-    );
-    if (
-      questions.length !== row.questions.length ||
-      (delivery !== undefined && delivery !== 'async') ||
-      (questionOwner !== undefined && typeof questionOwner !== 'string')
-    )
-      unreadable();
-    return {
-      requestId,
-      chatId,
-      questions,
-      ...(toolUseId === undefined ? {} : { toolUseId }),
-      ...(delivery === undefined ? {} : { delivery }),
-      ...(questionOwner === undefined ? {} : { questionOwner }),
-    };
-  });
 }
 
 export function daemonChatSnapshot(snapshot: Snapshot): ChatStateSnapshot {
   const { workspaceId: projectId, worktreeId, revision, tabs } = snapshot;
-  // A chat whose questions the daemon couldn't read refuses the read too, as
-  // a malformed row does: main's state has no place to say "unread" (CAN-7865).
-  if ((snapshot.unreadQuestionChatIds ?? []).length > 0) unreadable();
-  const pendingQuestions = daemonPendingQuestions(snapshot.pendingQuestions);
   return {
     schemaVersion: 1,
     projectId,
@@ -186,7 +130,6 @@ export function daemonChatSnapshot(snapshot: Snapshot): ChatStateSnapshot {
       revision,
       activeTabId: tabs.activeTabId,
       tabs: tabs.items.map(unloadedTab),
-      ...(pendingQuestions ? { pendingQuestions } : {}),
     },
     archives: snapshot.archives.map(archivedChatSummaryFromSnapshot),
     runtimeByChatId: Object.fromEntries(

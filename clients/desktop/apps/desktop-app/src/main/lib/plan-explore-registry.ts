@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import {
   isSavedWorktreeReference,
   worktreeIdForSavedReference,
+  worktreeSavedReferences,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { getPlanExploreRegistryFilePath } from './paths';
 import { isRecord } from './type-guards';
@@ -111,31 +112,17 @@ async function writeRegistry(next: PlanExploreRegistryFile): Promise<void> {
   cachedRegistry = null;
 }
 
-/** The worktree ID a ref names, whether it names it by ID or saved key. */
-function canonicalWorktreeId(ref: PlanExploreTargetRef): string {
-  return worktreeIdForSavedReference(ref.projectId, ref.worktreeId);
-}
-
 /**
  * Two refs identify the same real worktree scope. `a` is the stored target;
  * `b` is the requested current scope. Used to validate mutations and reads.
- * CAN-9908 fix round 2 (B): either side may name the worktree by its current
- * ID or by its saved storage key, so both are normalized through the
- * canonical worktree identity before they are compared; a same-id plan of
- * another worktree never matches.
  */
 export function isSamePlanExploreScope(
   a: PlanExploreTargetRef,
   b: PlanExploreTargetRef,
 ): boolean {
-  if (a.projectId !== b.projectId) return false;
-  if (a.worktreeId === b.worktreeId) return true;
-  const aId = canonicalWorktreeId(a);
-  const bId = canonicalWorktreeId(b);
   return (
-    aId === bId ||
-    isSavedWorktreeReference(b.projectId, bId, a.worktreeId) ||
-    isSavedWorktreeReference(a.projectId, aId, b.worktreeId)
+    a.projectId === b.projectId &&
+    isSavedWorktreeReference(b.projectId, b.worktreeId, a.worktreeId)
   );
 }
 
@@ -318,10 +305,17 @@ export async function listPlanExploreTargetIdsForScope(
   owner: PlanExploreTargetRef,
 ): Promise<string[]> {
   const file = await readRegistry();
-  // CAN-9908 fix round 2 (B): the owner may be named by its saved key and a
-  // row by the current ID, or the other way round.
+  // Reuse this scope's possible saved owner IDs for the full registry scan.
+  const savedWorktreeIds = worktreeSavedReferences(
+    owner.projectId,
+    owner.worktreeId,
+  );
   return Object.entries(file.targets)
-    .filter(([, ref]) => isSamePlanExploreScope(ref, owner))
+    .filter(
+      ([, ref]) =>
+        ref.projectId === owner.projectId &&
+        savedWorktreeIds.includes(ref.worktreeId),
+    )
     .map(([planId]) => planId);
 }
 

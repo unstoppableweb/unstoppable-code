@@ -1,4 +1,3 @@
-import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import {
   reportClientAppError,
   resolveClientAppError,
@@ -3062,7 +3061,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       includeActiveTurn?: boolean;
       sourceSdkSessionId?: string;
       syncWarning?: string;
-      activate?: false;
     },
   ): void => {
     const sel = target ?? get().selectedWorktree;
@@ -3265,16 +3263,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       const updated: WorktreeChatState = {
         ...currentWc,
         tabs: nextTabs,
-        // CAN-10546: a background fork leaves what the person had active.
-        ...(options?.activate === false
-          ? {}
-          : {
-              activeTabId: forked.id,
-              lastActiveEditableChatId: forked.id,
-              ...(sourceProviderType
-                ? { lastActiveChatProvider: sourceProviderType }
-                : {}),
-            }),
+        activeTabId: forked.id,
+        lastActiveEditableChatId: forked.id,
+        ...(sourceProviderType
+          ? { lastActiveChatProvider: sourceProviderType }
+          : {}),
       };
       return {
         worktreeChats: { ...state.worktreeChats, [key]: updated },
@@ -3304,8 +3297,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             ...(options?.syncWarning
               ? { syncWarning: options.syncWarning }
               : {}),
-            // CAN-10546: main's commit activates the fork unless told not to.
-            ...(options?.activate === false ? { activate: false } : {}),
           },
           {
             failureNotice: { title: CHAT_FORK_FAILED_TITLE, scope: 'worktree' },
@@ -4077,8 +4068,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       forkAfterUserMessageId?: string;
       cancelled?: () => boolean;
       onCommitted?: () => void;
-      background?: true;
-      onNeedsPerson?: OnBackgroundTurnNeedsPerson;
     },
   ): Promise<BranchTabResult> => {
     const sel = target ?? get().selectedWorktree;
@@ -4158,19 +4147,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const preparation = await prepareBranchFromWorktree(
       sel.projectId,
       sel.worktreeId,
-      // CAN-10712: the dirty-source choice is the person's.
-      options?.onNeedsPerson ? { uncommittedChanges: 'needs-person' } : {},
     );
     if (preparation.status === 'cancelled') {
       return preparation;
-    }
-    if (preparation.status === 'needs_person') {
-      options?.onNeedsPerson?.('uncommitted_changes');
-      return {
-        status: 'failed',
-        message: 'The source worktree has uncommitted changes.',
-        retryable: false,
-      };
     }
     if (preparation.status === 'failed') {
       return {
@@ -4279,10 +4258,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       .createWorktree(sourceProjectId, {
         baseWorktreeId: sel.worktreeId,
         select: false,
-        ...(options?.background ? { background: true } : {}),
-        ...(options?.onNeedsPerson
-          ? { onNeedsPerson: options.onNeedsPerson }
-          : {}),
         suppressStartPage: true,
         // Worktree registration publishes the destination row before this
         // promise resolves. Mark that scope as a branch handoff immediately so
@@ -4550,8 +4525,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     });
 
     finishBranchHandoff();
-    if (!options?.background)
-      get().selectWorktree(sourceProjectId, newWorktreeId);
+    get().selectWorktree(sourceProjectId, newWorktreeId);
 
     const branchNamingText = buildBranchChatNamingText(branched);
     if (branchNamingText) {

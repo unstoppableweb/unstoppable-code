@@ -258,14 +258,6 @@ export async function materializeCodexCapabilityTransition(input: {
           projectId: input.projectId,
           chatId: input.chatId,
         }) === true,
-      // The work tools follow the same session tools and the Bot work
-      // switch, as a session start does.
-      includeAppAdvisorWork:
-        input.assistantMode === 'app-advisor' &&
-        host.workspaceAndChat.botChatSessionHasWorkTools?.({
-          projectId: input.projectId,
-          chatId: input.chatId,
-        }) === true,
       interfaceTools: input.interfaceTools ?? [],
       toolSchemaProfile,
       scope: { projectId: input.projectId, worktreeId: input.worktreeId },

@@ -3,6 +3,7 @@ import { registerArchivedWorkEntriesDaemonSuite } from './archived-work-entries-
 import { registerArchiveWritesDaemonRouteSuite } from './archive-writes-daemon-route-suite';
 import { registerWorkspaceCompositionRefusalDaemonSuite } from './workspace-composition-refusal-daemon-suite';
 import { registerActivityOutputPollingIpcSuite } from './activity-output-polling-ipc-suite';
+import { registerIpcReplyLimitSuite } from './ipc-reply-limit-suite';
 // CAN-9912: the conversion to single-repo has two deciders. Electron main
 // converts in process when the daemon is not selected, for keyed dispatcher
 // calls and on every fallback before the send; the daemon's W5 host converts
@@ -659,3 +660,4 @@ registerArchiveWritesDaemonRouteSuite();
 registerWorkspaceCompositionRefusalDaemonSuite();
 // CAN-9912: activity:start-output-polling and activity:stop-output-polling on core-daemon.
 registerActivityOutputPollingIpcSuite();
+registerIpcReplyLimitSuite();

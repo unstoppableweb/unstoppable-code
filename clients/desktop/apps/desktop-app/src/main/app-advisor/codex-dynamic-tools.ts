@@ -20,16 +20,7 @@ import {
   isAppAdvisorBotChatToolKey,
   isAppAdvisorDecisionToolKey,
   isAppAdvisorMemoryToolKey,
-  isAppAdvisorWorkToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
-import {
-  LIST_WORK_DESCRIPTION,
-  LIST_WORK_JSON_SCHEMA,
-  SUGGEST_DESCRIPTION,
-  SUGGEST_JSON_SCHEMA,
-  TRACK_WORK_DESCRIPTION,
-  TRACK_WORK_JSON_SCHEMA,
-} from '@canopy/agent-actions/tools/bot-work';
 import {
   RECORD_DECISION_DESCRIPTION,
   RECORD_DECISION_JSON_SCHEMA,
@@ -141,9 +132,6 @@ const descriptions = {
   run_approved_action: RUN_APPROVED_ACTION_DESCRIPTION,
   run_check: RUN_CHECK_DESCRIPTION,
   record_decision: RECORD_DECISION_DESCRIPTION,
-  track_work: TRACK_WORK_DESCRIPTION,
-  list_work: LIST_WORK_DESCRIPTION,
-  suggest: SUGGEST_DESCRIPTION,
 } as const;
 
 const schemas = {
@@ -180,9 +168,6 @@ const schemas = {
   run_approved_action: runApprovedActionJsonSchema,
   run_check: runCheckJsonSchema,
   record_decision: RECORD_DECISION_JSON_SCHEMA,
-  track_work: TRACK_WORK_JSON_SCHEMA,
-  list_work: LIST_WORK_JSON_SCHEMA,
-  suggest: SUGGEST_JSON_SCHEMA,
 } as const;
 
 export function buildAppAdvisorDynamicToolSpecs(
@@ -208,12 +193,6 @@ export function buildAppAdvisorDynamicToolSpecs(
      */
     includeDecision?: boolean;
     /**
-     * Adds TrackWork, ListWork and Suggest. Set only for a Bot chat session
-     * that started with the Bot work switch on; the tools re-read the switch
-     * on every call. Defaults to false.
-     */
-    includeWork?: boolean;
-    /**
      * GetCurrentUiState is advertised only while the main window's interface
      * lease serves it (CAN-4131). Defaults to true.
      */
@@ -237,8 +216,6 @@ export function buildAppAdvisorDynamicToolSpecs(
         !isAppAdvisorBotChatToolKey(entry.canonicalKey)) &&
       (options.includeDecision === true ||
         !isAppAdvisorDecisionToolKey(entry.canonicalKey)) &&
-      (options.includeWork === true ||
-        !isAppAdvisorWorkToolKey(entry.canonicalKey)) &&
       (options.includeUiState !== false ||
         entry.canonicalKey !== 'get_current_ui_state') &&
       (options.includeShowFiles !== false ||
@@ -271,7 +248,6 @@ export async function handleAppAdvisorDynamicToolCall(
     | 'interfaceTools'
     | 'memoryTools'
     | 'decisionTool'
-    | 'workTools'
   >,
 ): Promise<DynamicToolCallResponse> {
   const canonicalKey = getCanonicalAppAdvisorToolKey(params.tool);
@@ -305,14 +281,6 @@ export async function handleAppAdvisorDynamicToolCall(
         : {}),
       ...(isAppAdvisorDecisionToolKey(canonicalKey) && context?.decisionTool
         ? { decisionTool: true }
-        : {}),
-      // A work write's request key derives from the call, so a resent call
-      // applies once.
-      ...(isAppAdvisorWorkToolKey(canonicalKey) && context?.workTools
-        ? {
-            workTools: true,
-            invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
-          }
         : {}),
       // Codex resends the same thread, turn and call IDs for one call, so a
       // Ledger key derived from them dedupes its retries and replays.

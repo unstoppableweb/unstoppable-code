@@ -23,14 +23,6 @@ import {
   RECORD_DECISION_JSON_SCHEMA,
 } from '../bots/decision-tool';
 import {
-  LIST_WORK_DESCRIPTION,
-  LIST_WORK_JSON_SCHEMA,
-  SUGGEST_DESCRIPTION,
-  SUGGEST_JSON_SCHEMA,
-  TRACK_WORK_DESCRIPTION,
-  TRACK_WORK_JSON_SCHEMA,
-} from '@canopy/agent-actions/tools/bot-work';
-import {
   SHOW_CAPABILITIES_DESCRIPTION,
   showCapabilitiesJsonSchema,
 } from '../canopy-tools/show-capabilities';
@@ -60,7 +52,6 @@ import {
   isAppAdvisorLedgerToolKey,
   isAppAdvisorBotChatToolKey,
   isAppAdvisorDecisionToolKey,
-  isAppAdvisorWorkToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import {
@@ -654,20 +645,6 @@ export const APP_ADVISOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: RECORD_DECISION_DESCRIPTION,
     inputSchema: RECORD_DECISION_JSON_SCHEMA,
   },
-  // Listed only on a Bot chat route whose session started with the work
-  // tools, never a restricted Slack turn.
-  track_work: {
-    description: TRACK_WORK_DESCRIPTION,
-    inputSchema: TRACK_WORK_JSON_SCHEMA,
-  },
-  list_work: {
-    description: LIST_WORK_DESCRIPTION,
-    inputSchema: LIST_WORK_JSON_SCHEMA,
-  },
-  suggest: {
-    description: SUGGEST_DESCRIPTION,
-    inputSchema: SUGGEST_JSON_SCHEMA,
-  },
 };
 
 export const APP_ADVISOR_TERMINAL_MCP_TOOLS = APP_ADVISOR_TOOL_ENTRIES.map(
@@ -917,15 +894,6 @@ export function getCanopyRouteTools(
               key !== null &&
               isAppAdvisorDecisionToolKey(key) &&
               route.appAdvisorDecisionTool !== true
-            ) {
-              return false;
-            }
-            // The work tools only for a Bot chat session that started with
-            // them.
-            if (
-              key !== null &&
-              isAppAdvisorWorkToolKey(key) &&
-              route.appAdvisorWorkTools !== true
             ) {
               return false;
             }

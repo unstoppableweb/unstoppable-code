@@ -71,45 +71,6 @@ export function registerClaudeWorkerTranscriptReadSuite(): void {
   const { readConfinedTranscriptUtf8: rd } = trR;
   const [S, S1] = [['p', 's.jsonl'], ['s.jsonl']];
   describe('Claude worker confined transcript reader', () => {
-    it('walks Linux search-only ancestors and opens the root readable', async () => {
-      const seen: Array<[string, number]> = [];
-      const wFs: RFs = {
-        open: (t, f) => (seen.push([t, f]), ok(mkH(10, st(true)))),
-      };
-      const pin = mkP('linux', '/a/b', { birthtimeVerified: true });
-      await rd(pin, ['s.jsonl'], { platform: 'linux', fs: wFs });
-      const [anc, dirF] = [
-        tr.LINUX_ANCESTOR_DIR_OPEN_FLAGS,
-        trR.POSIX_RELATIVE_DIR_OPEN_FLAGS,
-      ];
-      eq(seen.slice(0, 3), [
-        ['/', anc],
-        ['/proc/self/fd/10/a', anc],
-        ['/proc/self/fd/10/b', dirF],
-      ]);
-      seen.length = 0;
-      const slash = mkP('linux', '/', { birthtimeVerified: true });
-      await rd(slash, ['s.jsonl'], { platform: 'linux', fs: wFs });
-      eq(seen[0], ['/', tr.posixDirOpenFlags('linux')]);
-      if (HOST !== 'linux') return;
-      const base = await fsP.mkdtemp(join(tmpdir(), 'tr-opath-'));
-      const anc0 = join(base, 'anc');
-      const root = join(anc0, 'root');
-      const file = join(root, 'p', 's.jsonl');
-      await fsP.mkdir(join(root, 'p'), { recursive: true });
-      await fsP.writeFile(file, 'ok');
-      await fsP.chmod(anc0, 0o111);
-      try {
-        const pR = await tr.pinTranscriptRoot(root, hO);
-        const tgt = await tr.resolveConfinedTranscriptTarget(file, [pR], hO);
-        if (!tgt) throw new Error('missing');
-        const o: Opt = { platform: 'linux', fs: { open: openL } };
-        eq(await rd(tgt.root, tgt.segments, o), 'ok');
-      } finally {
-        await fsP.chmod(anc0, 0o700);
-        await fsP.rm(base, { recursive: true, force: true });
-      }
-    });
     it('enforces handle-anchored reads on Linux/Darwin/Win32/abort', async () => {
       const [aD, nf] = [tr.O_NOFOLLOW_ANY_DARWIN, fsC.O_NOFOLLOW || 0];
       const [dF, lF] = [fsC.O_DIRECTORY || 0, trR.POSIX_LEAF_OPEN_FLAGS];

@@ -1,6 +1,5 @@
 import type { MemoryLinkHealth } from './link-health';
 import type { MemoryImportSourceTool } from './input-budget';
-import type { ConsolidationTokenBudget } from './model-budget';
 
 export interface ConsolidationUsageStats {
   usageCount: number;
@@ -49,12 +48,6 @@ export interface ConsolidationInput {
   // store is absent or unreadable. Pruning treats null as "usage unknown"
   // and never removes content on it.
   usageTrackingSince: string | null;
-  /**
-   * The token budget the host selected files under (CAN-10328). A run checks
-   * every prompt against it before calling the model and sends none that
-   * would not fit.
-   */
-  tokenBudget?: ConsolidationTokenBudget;
 }
 
 export interface ConsolidationOutput {

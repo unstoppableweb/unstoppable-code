@@ -469,7 +469,9 @@ export function ComposerWorkDrawer({
         ref={sectionRef}
         data-testid="composer-work-drawer"
         data-chat-cancel-shortcut-ignore={expanded ? 'true' : undefined}
-        className="canopy-composer-work-drawer flex min-w-0 flex-col pb-2"
+        // The stack's inset from the composer's edges lives here alone,
+        // so the pills and the floating card start on the chat text line.
+        className="canopy-composer-work-drawer flex min-w-0 flex-col px-3 pb-2"
       >
         <DrawerReveal
           expanded={expanded}

@@ -64,10 +64,7 @@ jest.mock('../../lib/user-environment-store', () => ({
 jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
-jest.mock('../../canopy-runtime/daemon-linear-token-route', () => ({
-  readLinearCredentialPresenceOnDaemon: jest.fn(),
-  readLinearTokenForExecutionOnDaemon: jest.fn(),
-}));
+jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
 // The daemon owns the definitions (CAN-7524): main's reads go out on its
 // route, here to a daemon over the golden world's data root.
 jest.mock('../../canopy-runtime/daemon-pipeline-definition-route', () =>
@@ -86,10 +83,7 @@ jest.mock('../../organization-capabilities/pipeline-gate', () => ({
 
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
-import {
-  readLinearCredentialPresenceOnDaemon,
-  readLinearTokenForExecutionOnDaemon,
-} from '../../canopy-runtime/daemon-linear-token-route';
+import { resolveLinearToken } from '../../lib/linear-auth';
 import { assertOrganizationPipelineAllowed } from '../../organization-capabilities/pipeline-gate';
 import * as daemonRoute from '../../pipelines/daemon-pipeline-route';
 import type * as PipelineHandlers from '../../pipelines/pipeline-handlers';
@@ -290,11 +284,7 @@ beforeAll(async () => {
       Promise.resolve({ data: config, encryptionAvailable: true }),
     );
   jest.mocked(readGitHubPatForExecution).mockReturnValue(canaries[1]);
-  jest.mocked(readLinearCredentialPresenceOnDaemon).mockResolvedValue('stored');
-  jest.mocked(readLinearTokenForExecutionOnDaemon).mockResolvedValue({
-    status: 'ok',
-    value: canaries[2],
-  });
+  jest.mocked(resolveLinearToken).mockResolvedValue(canaries[2]);
   compose();
   const { createElectronExecutionRuntime } =
     await import('../../pipelines/execution-runtime');

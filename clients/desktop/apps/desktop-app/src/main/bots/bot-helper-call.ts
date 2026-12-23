@@ -5,8 +5,9 @@
 // report-only, no tools, no MCP, no project settings. Nothing here writes.
 //
 // Each task keeps its own prompt, schema and reply check. Every kind is in
-// `HELPER_DAEMON_KINDS` (CAN-9909 H). Core-daemon runs all three even when
-// the owner must lease a loopback broker route for this invocation.
+// `HELPER_DAEMON_KINDS` (CAN-9909 H): core-daemon runs them, except on an
+// account proxy, model gateway or AI Credits route for avatar and share fix.
+// New Bot jobs use the same daemon path on every billing route.
 // Main reads the inputs only it holds (preferences, work owner, policy,
 // whether a route can pay) and sends the rest as plain data; the reply's
 // answers are checked here.
@@ -74,7 +75,7 @@ export async function checkBotHelperModel(
 }
 
 /**
- * The daemon model call returns the checked reply,
+ * The model call, on core-daemon or on main's own route: the checked reply,
  * `null` without one, or `policy_blocked`. Throws on no billing source,
  * abort, a daemon that cannot run it, or provider failure.
  */
@@ -82,7 +83,6 @@ export async function runBotHelper<T>(
   request: BotHelperRequest<T>,
   abortController: AbortController,
 ): Promise<T | null | 'policy_blocked'> {
-  abortController.signal.throwIfAborted();
   const preferences = await readPreferencesFile();
   const model = preferences.branchNamingModel;
   const admitted = await admitModel(model);

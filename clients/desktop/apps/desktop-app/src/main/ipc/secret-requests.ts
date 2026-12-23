@@ -1,6 +1,3 @@
-import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
-import { secretForm } from '../agent-secrets/daemon-broker';
-import type { SendableBrowserWindow } from '../lib/window-send';
 import { z } from 'zod';
 import {
   AGENT_SECRET_NAME_PATTERN,
@@ -79,29 +76,13 @@ function chatScope<T extends AgentSecretsChatScope>(
  * form sends them, so a person answered. A malformed request is refused
  * without echoing anything it carried.
  */
-export function registerSecretRequestHandlers(
-  getMainWindow: () => SendableBrowserWindow | null,
-): void {
+export function registerSecretRequestHandlers(): void {
   startChatSecretExpirySweep();
-  // The form's own window, or the current main window: a re-created window
-  // can still answer, and a form that already closed reports it ended.
-  const answeringWindows = (
-    requestId: string,
-  ): Array<SendableBrowserWindow | null> => [
-    secretForm(requestId)?.window ?? null,
-    getMainWindow(),
-  ];
   registerIpcHandler(
     IPC_CHANNELS.secretRequestSubmit,
-    (event, value: unknown): Promise<SecretRequestSettleResponse> => {
+    (_event, value: unknown): Promise<SecretRequestSettleResponse> => {
       const request = submitSchema.safeParse(value);
-      if (
-        !request.success ||
-        !isOwnAppWindowMainFrame(
-          event,
-          answeringWindows(request.data.requestId),
-        )
-      )
+      if (!request.success)
         return Promise.resolve({
           accepted: false,
           error: 'Check the secrets and try again.',
@@ -111,15 +92,9 @@ export function registerSecretRequestHandlers(
   );
   registerIpcHandler(
     IPC_CHANNELS.secretRequestDecline,
-    (event, value: unknown): Promise<SecretRequestSettleResponse> => {
+    (_event, value: unknown): Promise<SecretRequestSettleResponse> => {
       const request = declineSchema.safeParse(value);
-      if (
-        !request.success ||
-        !isOwnAppWindowMainFrame(
-          event,
-          answeringWindows(request.data.requestId),
-        )
-      )
+      if (!request.success)
         return Promise.resolve({ accepted: false, error: 'Unknown request.' });
       return declineSecretRequest(request.data.requestId);
     },
@@ -148,11 +123,10 @@ export function registerSecretRequestHandlers(
   );
   registerIpcHandler(
     IPC_CHANNELS.agentSecretsRestart,
-    (event, value: unknown): Promise<AgentSecretsActionResponse> => {
+    (_event, value: unknown): Promise<AgentSecretsActionResponse> => {
       const scope = chatScope(value, chatScopeSchema);
-      if (!scope || !isOwnAppWindowMainFrame(event, [getMainWindow()]))
-        return Promise.resolve({ ok: false, error: 'Unknown chat.' });
-      return restartChatForSecrets(scope);
+      if (!scope) return Promise.resolve({ ok: false, error: 'Unknown chat.' });
+      return Promise.resolve(restartChatForSecrets(scope));
     },
   );
   // The composer paste guard's "Send as secret" (U6b).

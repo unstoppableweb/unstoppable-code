@@ -135,7 +135,6 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   Record<
     | 'core.worktree.branchRename.daemonUnavailable'
     | 'core.worktree.create.daemonUnavailable'
-    | 'core.worktree.repair.daemonUnavailable'
     | 'core.workspace.metadata.daemonUnavailable'
     | 'core.panelLayout.daemonUnavailable'
     | 'core.scriptActions.unavailable'
@@ -160,9 +159,6 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   'core.worktree.create.daemonUnavailable': daemonOutage(
     'same_idempotency_key',
   ),
-  // A window's worktree repair that never reached the daemon (CAN-10428):
-  // nothing ran, so the same repair can simply be tried again.
-  'core.worktree.repair.daemonUnavailable': daemonOutage('same_request'),
   'core.workspace.metadata.daemonUnavailable': daemonOutage(
     'same_idempotency_key',
   ),
@@ -255,18 +251,6 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       status: 'unavailable',
       effects: 'unknown',
       retry: 'same_idempotency_key',
-      appErrorCode: 'external.project_change_maybe_saved',
-    },
-  ],
-  // A window's worktree repair main sent to the daemon without a definite
-  // answer (CAN-10428): it may have landed, and main keeps no key, so the
-  // person checks the worktree before repairing again.
-  [
-    'core.worktree.repair.outcomeUnknown',
-    {
-      status: 'unavailable',
-      effects: 'unknown',
-      retry: 'after_refresh',
       appErrorCode: 'external.project_change_maybe_saved',
     },
   ],

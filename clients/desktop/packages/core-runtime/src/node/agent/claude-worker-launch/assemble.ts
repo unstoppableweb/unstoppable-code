@@ -71,12 +71,6 @@ export interface ClaudeLaunchStagingInput {
   readonly sessionKey: string;
   /** The bearer token of the MCP and hook endpoints. */
   readonly authToken: string;
-  /**
-   * The token stays out of every staged file and the returned env (CAN-9905):
-   * the MCP entry reads it from the token env var, which the host that starts
-   * the CLI adds to its environment. `authToken` is then unused.
-   */
-  readonly authTokenByReference?: true;
   readonly sdkSessionId: string;
   /** `full-access` drops the native `ask: ['*']` fallback. */
   readonly approvalMode?: string;
@@ -305,11 +299,7 @@ function buildMcpServers(
     [reserved]: {
       type: 'http',
       url: input.endpoint.mcpUrl,
-      headers: {
-        Authorization: input.authTokenByReference
-          ? `Bearer \${${input.brand.integrationTokenEnvVar}}`
-          : `Bearer ${input.authToken}`,
-      },
+      headers: { Authorization: `Bearer ${input.authToken}` },
     },
   };
   for (const [name, server] of Object.entries(input.mcpServers ?? {})) {
@@ -417,9 +407,7 @@ function buildInteractiveEnv(
     [brand.envName('CLAUDE_SESSION_ID')]: input.sdkSessionId,
     [brand.envName('DESKTOP_INTEGRATION_BASE_URL')]: baseUrl,
     [brand.envName('DESKTOP_INTEGRATION_SESSION_KEY')]: input.sessionKey,
-    ...(!input.authTokenByReference && {
-      [brand.integrationTokenEnvVar]: input.authToken,
-    }),
+    [brand.integrationTokenEnvVar]: input.authToken,
     [brand.envName('RTK_BINARY_PATH')]: binaries.rtkBinaryPath,
     [brand.envName('PREF_RTK_ENABLED')]:
       input.rtkEnabled === false ? 'false' : 'true',

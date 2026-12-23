@@ -476,9 +476,6 @@ export function createCoreBotsAdapter(
               triggers: stored.triggers,
               answersTelegram: stored.answersTelegram,
               createdFromTemplate: stored.createdFromTemplate,
-              checkIns: stored.checkIns,
-              activeHours: stored.activeHours,
-              suggestionsPerDay: stored.suggestionsPerDay,
             };
           };
           return routeLocalWrite(context, inProcess, (r) =>
@@ -873,53 +870,6 @@ export function createCoreBotsAdapter(
                   return {
                     kind: 'resumeAfterUsageLimits',
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
-                  };
-                });
-              // Check-in settings; no settings_changed (no Bot session
-              // reads them). This in-process write doesn't poke the daemon's
-              // check-in timer: it reads the file at its next look (its
-              // re-arm ceiling, a work write, or the owner reconnecting),
-              // and with no Bot opted in it runs no timer until one of those.
-              case 'checkIns':
-                return handleSettingsWriteRefusal(async () => {
-                  const saved = await getBotSettingsStore().update(
-                    botId,
-                    {
-                      checkInsChange: {
-                        ...(params.enabled === undefined
-                          ? {}
-                          : { enabled: params.enabled }),
-                        ...(params.dismissOffer === true
-                          ? { dismissOffer: true }
-                          : {}),
-                      },
-                    },
-                    { durable: true },
-                  );
-                  return { kind: 'checkIns', checkIns: saved.checkIns };
-                });
-              case 'activeHours':
-                return handleSettingsWriteRefusal(async () => {
-                  const saved = await getBotSettingsStore().update(
-                    botId,
-                    { activeHours: params.activeHours },
-                    { durable: true },
-                  );
-                  return {
-                    kind: 'activeHours',
-                    activeHours: saved.activeHours,
-                  };
-                });
-              case 'suggestionsPerDay':
-                return handleSettingsWriteRefusal(async () => {
-                  const saved = await getBotSettingsStore().update(
-                    botId,
-                    { suggestionsPerDay: params.suggestionsPerDay },
-                    { durable: true },
-                  );
-                  return {
-                    kind: 'suggestionsPerDay',
-                    suggestionsPerDay: saved.suggestionsPerDay,
                   };
                 });
               // CAN-10495: Answer Telegram messages; no settings_changed.

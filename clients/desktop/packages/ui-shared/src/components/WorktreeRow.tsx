@@ -1378,91 +1378,6 @@ function classicPrStatusColor(status: WorktreeRowPrStatus): WorktreePrLinkTone {
   return 'fg-secondary';
 }
 
-/**
- * A worktree's pull request as its sidebar row shows it on the identity
- * line: the label tinted by CI (green passing, red failing, amber pending or
- * queued), the approval check or merge queue glyph, and the PR hover card.
- * With a URL the label opens the PR; without one it is read-only text. The
- * live share viewer's bar shows the owner's row with it (CAN-10739).
- */
-export function WorktreePrMetadata({
-  status,
-  textScale = 'default',
-  focused = false,
-  testIdSuffix,
-}: {
-  status: WorktreeRowPrStatus;
-  textScale?: 'default' | 'sidebar';
-  /** A focused row tints only what needs action and keeps glyphs plain. */
-  focused?: boolean;
-  testIdSuffix?: string;
-}): JSX.Element {
-  const label = status.label ?? 'PR';
-  const tone = focused
-    ? focusedPrStatusColor(status)
-    : classicPrStatusColor(status);
-  // A queued PR swaps the approval check for the merge queue glyph: it is
-  // past approval, and "not ready to merge" would misdescribe it.
-  const showMergeQueue =
-    status.hasConflicts !== true && isPrStatusInMergeQueue(status);
-  const showApproval =
-    status.reviewStatus === 'approved' &&
-    status.state === 'open' &&
-    !showMergeQueue;
-  const content = (
-    <>
-      <span
-        data-testid={withTestIdSuffix('worktree-row-pr-label', testIdSuffix)}
-      >
-        {label}
-      </span>
-      {showMergeQueue && (
-        <ClassicMergeQueueIndicator
-          status={status}
-          testIdSuffix={testIdSuffix}
-        />
-      )}
-      {showApproval && (
-        <ClassicReviewApprovalIndicator
-          testIdSuffix={testIdSuffix}
-          plain={focused}
-          isMergeReady={status.isMergeReady === true}
-          hasUnresolvedComments={(status.unresolvedCommentCount ?? 0) > 0}
-        />
-      )}
-    </>
-  );
-  return (
-    <HoverCard
-      surfaceClassName="min-w-65 max-w-85"
-      surfacePadding="card"
-      preferRightPlacement
-      content={<PrBadgeTooltipContent pr={status} textScale={textScale} />}
-    >
-      {status.url ? (
-        <TextLink
-          href={status.url}
-          target="_blank"
-          rel="noopener noreferrer"
-          onClick={(event) => event.stopPropagation()}
-          variant="worktree-pr-metadata"
-          tone={tone}
-          data-testid={withTestIdSuffix('worktree-row-pr-badge', testIdSuffix)}
-        >
-          {content}
-        </TextLink>
-      ) : (
-        <span
-          className={`inline-flex h-4 items-center gap-1 whitespace-nowrap align-bottom font-normal leading-4 ${tone}`}
-          data-testid={withTestIdSuffix('worktree-row-pr-badge', testIdSuffix)}
-        >
-          {content}
-        </span>
-      )}
-    </HoverCard>
-  );
-}
-
 function prStatusAriaLabel(status: WorktreeRowPrStatus): string {
   const prLabel = status.label ?? 'Pull request';
   // The name carries the state the glyph draws.
@@ -2267,6 +2182,16 @@ function WorktreeRowImpl(
     : 'pull-request';
   const PrStatusIcon = PR_STATUS_ICONS[prIconKind];
   const isPrApproved = lastKnownPrStatus?.reviewStatus === 'approved';
+  // A queued PR swaps the approval check for the merge queue glyph: it is
+  // past approval, and "not ready to merge" would misdescribe it.
+  const showClassicMergeQueueIcon =
+    lastKnownPrStatus !== undefined &&
+    lastKnownPrStatus.hasConflicts !== true &&
+    isPrStatusInMergeQueue(lastKnownPrStatus);
+  const showClassicApprovalIcon =
+    isPrApproved &&
+    lastKnownPrStatus?.state === 'open' &&
+    !showClassicMergeQueueIcon;
   const pipelineDisclosureEnabled =
     onPipelineIconMouseEnter !== undefined ||
     onPipelineIconClick !== undefined ||
@@ -2899,17 +2824,98 @@ function WorktreeRowImpl(
       subtitleBody
     );
 
+  const prMetadataColor: WorktreePrLinkTone =
+    lastKnownPrStatus === undefined
+      ? ''
+      : focusedStatus
+        ? focusedPrStatusColor(lastKnownPrStatus)
+        : classicPrStatusColor(lastKnownPrStatus);
   const classicPrMetadata =
     isClassicSidebar &&
     showPrBadge &&
     prLabel !== undefined &&
     lastKnownPrStatus !== undefined ? (
-      <WorktreePrMetadata
-        status={lastKnownPrStatus}
-        textScale={textScale}
-        focused={focusedStatus}
-        testIdSuffix={testIdSuffix}
-      />
+      <HoverCard
+        surfaceClassName="min-w-65 max-w-85"
+        surfacePadding="card"
+        preferRightPlacement
+        content={
+          <PrBadgeTooltipContent pr={lastKnownPrStatus} textScale={textScale} />
+        }
+      >
+        {lastKnownPrStatus.url ? (
+          <TextLink
+            href={lastKnownPrStatus.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(event) => event.stopPropagation()}
+            variant="worktree-pr-metadata"
+            tone={prMetadataColor}
+            data-testid={withTestIdSuffix(
+              'worktree-row-pr-badge',
+              testIdSuffix,
+            )}
+          >
+            <span
+              data-testid={withTestIdSuffix(
+                'worktree-row-pr-label',
+                testIdSuffix,
+              )}
+            >
+              {prLabel}
+            </span>
+            {showClassicMergeQueueIcon && (
+              <ClassicMergeQueueIndicator
+                status={lastKnownPrStatus}
+                testIdSuffix={testIdSuffix}
+              />
+            )}
+            {showClassicApprovalIcon && (
+              <ClassicReviewApprovalIndicator
+                testIdSuffix={testIdSuffix}
+                plain={focusedStatus}
+                isMergeReady={lastKnownPrStatus.isMergeReady === true}
+                hasUnresolvedComments={
+                  (lastKnownPrStatus.unresolvedCommentCount ?? 0) > 0
+                }
+              />
+            )}
+          </TextLink>
+        ) : (
+          <span
+            className={`inline-flex h-4 items-center gap-1 whitespace-nowrap align-bottom font-normal leading-4 ${prMetadataColor}`}
+            data-testid={withTestIdSuffix(
+              'worktree-row-pr-badge',
+              testIdSuffix,
+            )}
+          >
+            <span
+              data-testid={withTestIdSuffix(
+                'worktree-row-pr-label',
+                testIdSuffix,
+              )}
+            >
+              {prLabel}
+            </span>
+            {showClassicMergeQueueIcon && (
+              <ClassicMergeQueueIndicator
+                status={lastKnownPrStatus}
+                testIdSuffix={testIdSuffix}
+              />
+            )}
+            {showClassicApprovalIcon && (
+              <ClassicReviewApprovalIndicator
+                testIdSuffix={testIdSuffix}
+                plain={focusedStatus}
+                isMergeReady={lastKnownPrStatus.isMergeReady === true}
+                hasUnresolvedComments={
+                  (lastKnownPrStatus.unresolvedCommentCount ?? 0) > 0
+                }
+              />
+            )}
+          </span>
+        )}
+      </HoverCard>
     ) : null;
 
   if (isClassicSidebar) {

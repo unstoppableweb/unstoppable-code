@@ -12,12 +12,12 @@ import {
   isRecordedId,
   WorkerGitScopeError,
   type WorkerGitWorktreeAddMode,
-  type WorkerGitWorktreeAdded,
   type WorkerGitWorktreeScope,
   type WorkerGitWorktreeWritePort,
 } from '@canopy/core-runtime/node/git';
 import {
   WORKER_GIT_GRANTS,
+  WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
   type CanopyCallerDescriptor,
   type WorkerGitCheckoutScope,
   type WorkerGitWorktreeAddParams,
@@ -131,61 +131,38 @@ function port(
     prune: () => sendWorktreePrune(scope, repoPath),
   };
 }
-/**
- * Each mode runs the `createWorktree*` helper worktree create runs for it,
- * and says whether the add made its branch (CAN-10536 revision 4).
- */
-async function addWorktree(
+/** Each mode runs the `createWorktree*` helper worktree create runs for it. */
+function addWorktree(
   repoPath: string,
   worktreePath: string,
   branch: string,
   backgroundPriority: boolean | undefined,
   mode: WorkerGitWorktreeAddMode | undefined,
-): Promise<WorkerGitWorktreeAdded> {
-  // A helper that never tells (a test double) made nothing this add knows of.
-  let made = false;
-  const onAdded = (added: WorkerGitWorktreeAdded): void => {
-    made = added.created;
-  };
-  if (mode === undefined) {
-    const added = await createWorktree(repoPath, worktreePath, branch, {
+): Promise<string> {
+  if (mode === undefined)
+    return createWorktree(repoPath, worktreePath, branch, {
       backgroundPriority,
-      onAdded,
     });
-    return { branch: added, created: made };
-  }
   // As worktree create passes them: its priority options or none.
   const priority =
     backgroundPriority === undefined ? {} : { backgroundPriority };
-  if (mode.kind === 'existingBranch') {
-    const added = await createWorktreeForExistingBranch(
-      repoPath,
-      worktreePath,
-      branch,
-      {
-        ...priority,
-        ...(mode.namespace === undefined ? {} : { namespace: mode.namespace }),
-        onAdded,
-      },
-    );
-    return { branch: added, created: made };
-  }
-  // `worktree add -b`: Git refuses a branch that exists, so the add made it.
-  return {
-    branch: await createWorktreeFromStartPoint(
-      repoPath,
-      worktreePath,
-      branch,
-      mode.startPoint,
-      {
-        ...priority,
-        ...(mode.trackingRef === undefined
-          ? {}
-          : { trackingRef: mode.trackingRef }),
-      },
-    ),
-    created: true,
-  };
+  if (mode.kind === 'existingBranch')
+    return createWorktreeForExistingBranch(repoPath, worktreePath, branch, {
+      ...priority,
+      ...(mode.namespace === undefined ? {} : { namespace: mode.namespace }),
+    });
+  return createWorktreeFromStartPoint(
+    repoPath,
+    worktreePath,
+    branch,
+    mode.startPoint,
+    {
+      ...priority,
+      ...(mode.trackingRef === undefined
+        ? {}
+        : { trackingRef: mode.trackingRef }),
+    },
+  );
 }
 export function createDesktopWorktreeGitAdapter(): ReturnType<
   typeof createWorkerGitWorktreeWriteHandlers
@@ -337,9 +314,7 @@ function addParams(
 }
 /**
  * The routed add's params: revision 3 with the checkout name create computed,
- * which the daemon checks against its own records (CAN-9221). Revision 3, not
- * the current 4: desktop create's cancel follows the archive rule (CAN-9065)
- * and reads no `created` (CAN-10536 is daemon-only).
+ * which the daemon checks against its own records (CAN-9221).
  */
 function routedAddParams(
   checkout: CreatedWorktreeCheckout,
@@ -353,7 +328,7 @@ function routedAddParams(
   return {
     ...addParams(checkout.scope, branch, add),
     ...(expectedCheckoutName !== undefined && {
-      revision: 3,
+      revision: WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
       expectedCheckoutName,
     }),
   };

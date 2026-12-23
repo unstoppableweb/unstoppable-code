@@ -84,8 +84,6 @@ import type * as ResumeModule from '../ipc/usage-limited-chats';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
 import { usageLimitDaemon } from './helpers/usage-limit-daemon';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
-import type * as StorageModule from '@canopy/core-runtime/storage';
-import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type * as AutomationsModule from '../automations/service';
 import type * as PathsModule from '../lib/paths';
 import type * as RunArchiveModule from '@canopy/core-runtime/node/automation/run-archive';
@@ -803,40 +801,9 @@ async function endDiagnostics(): Promise<void> {
   await peekObservabilityService()?.dispose();
 }
 
-/**
- * One app process. CAN-6995: it keeps its chats in process. The compiled
- * rows hand chat storage to core-daemon, where main reads no chat itself, so
- * the process runs on the in-process rows (the compiled rows less the two
- * chat writer rows; the usage-limit rows stay the daemon's), as
- * chat-storage-newer-manifest does. Lazy: the hosting module reads these
- * rows while it loads.
- */
 async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
-    jest.doMock('@canopy/core-runtime/storage', () => {
-      const actual = jest.requireActual<typeof StorageModule>(
-        '@canopy/core-runtime/storage',
-      );
-      let inProcessRows: readonly StorageOwnershipRow[] | undefined;
-      return {
-        __esModule: true,
-        ...actual,
-        get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
-          if (!inProcessRows) {
-            const chatWriters: ReadonlySet<string> = new Set(
-              jest.requireActual<typeof HostingModule>(
-                '@canopy/core-runtime/node/agent/hosting',
-              ).CHAT_STORAGE_WRITER_NAMESPACES,
-            );
-            inProcessRows = actual.STORAGE_OWNERSHIP.filter(
-              (row) => !chatWriters.has(row.id),
-            );
-          }
-          return inProcessRows;
-        },
-      };
-    });
     const paths = await import('../lib/paths');
     const uninstallRowSource = paths.installDesktopWorktreeRowSource();
     const simulated: SimulatedProcess = { schedulers: new Set(), quit: false };
@@ -862,7 +829,6 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
     } finally {
       runningProcess = null;
       uninstallRowSource();
-      jest.dontMock('@canopy/core-runtime/storage');
     }
   });
   if (!outcome) throw new Error('The app process returned no result.');

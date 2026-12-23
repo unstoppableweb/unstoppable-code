@@ -196,11 +196,15 @@ async function ensureBridge(operation: string): Promise<ProxySession> {
       handle.close();
       throw unavailableError(NOT_REACHED);
     }
+    // `session.client` throws once `session.signal` has aborted
+    // (electron-daemon-connection). close() runs inside that abort, so
+    // the client signal is captured while the session is still live.
+    const clientSignal = session.client.signal;
     const onAbort = (): void => {
       if (activeBridge?.session === session) detachBridge();
     };
     session.signal.addEventListener('abort', onAbort, { once: true });
-    session.client.signal.addEventListener('abort', onAbort, { once: true });
+    clientSignal.addEventListener('abort', onAbort, { once: true });
     // Frames delivered while the stream attaches wait for the bridge; an end
     // among them means it is already gone, so no dead bridge is cached.
     let attached = false;
@@ -237,7 +241,7 @@ async function ensureBridge(operation: string): Promise<ProxySession> {
     });
     const close = (): void => {
       session.signal.removeEventListener('abort', onAbort);
-      session.client.signal.removeEventListener('abort', onAbort);
+      clientSignal.removeEventListener('abort', onAbort);
       unsubscribe();
       handle.close();
     };

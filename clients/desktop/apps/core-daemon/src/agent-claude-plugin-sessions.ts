@@ -1,4 +1,3 @@
-import { bindClaudeBotTools } from './agent-claude-bot-tools';
 import type { Options as QueryOptions } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AgentProvider,
@@ -23,6 +22,7 @@ import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import type { DaemonClaudeHostTurn } from './agent-claude-host-ports';
 import {
+  DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
   DAEMON_CLAUDE_CHAT_BUSY,
   DAEMON_CLAUDE_HOST_STOPPED,
   DAEMON_CLAUDE_TEARDOWN_DEADLINE_MS,
@@ -448,21 +448,15 @@ export function createDaemonClaudePluginSessions(
           nativeAuthenticated: true,
           modelPermitted: true,
           localMemoryEnabled: false,
-          botModeToolRefusal: bindClaudeBotTools(
-            params.scope,
-            options.checkBotTool,
-            AbortSignal.any([signal, owner.ended.signal]),
-            () =>
-              owner.current?.host === host &&
-              !owner.closing &&
-              !shared.harnessStopped(),
-            () => {
-              const server = asks();
-              return server === undefined
-                ? undefined
-                : `mcp__${server}__${shared.ASK_TOOL}`;
-            },
-          ),
+          botModeToolRefusal: (_chat, toolName) => {
+            const server = asks();
+            return Promise.resolve(
+              server !== undefined &&
+                toolName === `mcp__${server}__${shared.ASK_TOOL}`
+                ? null
+                : DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
+            );
+          },
         };
         owner.lastHost = host;
         owner.preferences = { ...read, promptSuggestionsEnabled: false };

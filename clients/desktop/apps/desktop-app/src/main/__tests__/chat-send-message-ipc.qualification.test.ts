@@ -75,9 +75,6 @@ import {
 } from '../approvals/rule-revisions';
 import { setRemoteControllerNameResolver } from '../remote-control/host/remote-sender-label';
 import * as agentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
-import type * as StorageModule from '@canopy/core-runtime/storage';
-import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
-import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 const mockEditRetainedTerminalAgentInput = jest
   .fn<Promise<void>, [unknown]>()
   .mockResolvedValue(undefined);
@@ -108,36 +105,6 @@ const mockOllamaDaemon: {
   usages: [],
   preferences: { mode: 'manual', port: 11534, executablePath: '' },
 };
-// CAN-6995: this file qualifies Electron main's in-process send path: its
-// chat queue, chat state and IPC handlers. The compiled rows hand chats to
-// core-daemon, where main never builds its queue, so the file runs on the
-// in-process rows (the compiled rows less the two chat writer rows), as
-// chat-storage-newer-manifest does. Cases that cover the daemon route still
-// select it per case. Lazy: the hosting module reads these rows while it
-// loads.
-jest.mock('@canopy/core-runtime/storage', () => {
-  const actual = jest.requireActual<typeof StorageModule>(
-    '@canopy/core-runtime/storage',
-  );
-  let inProcess: readonly StorageOwnershipRow[] | undefined;
-  return {
-    __esModule: true,
-    ...actual,
-    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
-      if (!inProcess) {
-        const chatWriters: ReadonlySet<string> = new Set(
-          jest.requireActual<typeof HostingModule>(
-            '@canopy/core-runtime/node/agent/hosting',
-          ).CHAT_STORAGE_WRITER_NAMESPACES,
-        );
-        inProcess = actual.STORAGE_OWNERSHIP.filter(
-          (row) => !chatWriters.has(row.id),
-        );
-      }
-      return inProcess;
-    },
-  };
-});
 jest.mock('../ollama/daemon-ollama-route', () => {
   const actual = jest.requireActual<typeof DaemonOllamaRouteModule>(
     '../ollama/daemon-ollama-route',

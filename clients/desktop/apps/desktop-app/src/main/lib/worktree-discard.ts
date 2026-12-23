@@ -1189,36 +1189,19 @@ export async function describeWorktreeDiscard(
   worktreeId: string,
   options?: WorktreeDiscardDescribeOptions,
 ): Promise<WorktreeDiscardDescription> {
-  const description = inspectWorktreeDiscard(
+  const description = await inspectWorktreeDiscard(
     workspaceId,
     worktreeId,
     options,
-  ).then((inspection) => inspection.description);
-  if (!options?.recovery) return description;
-  if (options.includeRecoveryDiagnosis === false)
-    return description.catch(() =>
-      unavailableDiscardDescription(workspaceId, worktreeId),
-    );
-  return withDiscardRecoveryDiagnosis(
-    workspaceId,
-    worktreeId,
-    options.recovery,
-    description,
-  );
-}
-
-/** Recovery is an optional desktop projection. A failed inspection never
- * authorizes discard or retries inspection against a different host. */
-export async function withDiscardRecoveryDiagnosis(
-  workspaceId: string,
-  worktreeId: string,
-  recovery: WorktreeRecoveryRequest,
-  inspection: Promise<WorktreeDiscardDescription>,
-): Promise<WorktreeDiscardDescription> {
-  const description = await inspection.catch(() =>
-    unavailableDiscardDescription(workspaceId, worktreeId),
-  );
-  const request = { workspaceId, worktreeId, ...recovery };
+  )
+    .then((inspection) => inspection.description)
+    .catch((error: unknown) => {
+      if (!options?.recovery) throw error;
+      return unavailableDiscardDescription(workspaceId, worktreeId);
+    });
+  if (!options?.recovery || options.includeRecoveryDiagnosis === false)
+    return description;
+  const request = { workspaceId, worktreeId, ...options.recovery };
   return {
     ...description,
     recovery: await describeWorktreeRecovery(request, description).catch(() =>
@@ -1480,10 +1463,6 @@ export async function withTypedArchiveRefusal<
     expectedCreatedAt?: string;
   },
   run: () => Promise<T>,
-  describe: (
-    workspaceId: string,
-    worktreeId: string,
-  ) => Promise<WorktreeDiscardDescription> = describeWorktreeDiscard,
 ): Promise<
   T | (ArchiveWorktreeResponse & { refusal: WorktreeArchiveTypedRefusal })
 > {
@@ -1542,7 +1521,7 @@ export async function withTypedArchiveRefusal<
         expectedCreatedAt: expectedCreatedAt ?? null,
       };
       const fallback = recoveryFromRefusal(recoveryRequest, error);
-      const discard = await describe(
+      const discard = await describeWorktreeDiscard(
         request.workspaceId,
         request.worktreeId,
       ).catch(() => null);

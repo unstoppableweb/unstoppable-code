@@ -36,6 +36,8 @@ import {
   revokeReplacedDesktopKeyInDaemon,
 } from '../canopy-cloud/daemon-cloud-sign-in-keys';
 import { OAuthLoginEndedError } from '../canopy-cloud/oauth-login-errors';
+import { mkdir, rm } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { parseLinearIssueSearchQuery } from '@canopy/protocol/reference-previews';
 import { BRAND } from '@canopy/brand/current';
 import { parseCanopyCloudSignInRequest } from '../canopy-cloud/sign-in-request';
@@ -180,6 +182,14 @@ import {
   readPreferencesFile,
   writePreferencesFile,
 } from '../lib/preferences-store';
+import {
+  invalidateLinearTokenCache,
+  readStoredLinearTokenWithStatus,
+} from '../lib/linear-auth';
+import {
+  getLegacyLinearTokenFilePath,
+  getLinearTokenFilePath,
+} from '../lib/paths';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import type { CoreIntegrationDispatcher } from '../canopy-runtime/core-integration-adapter';
@@ -192,17 +202,17 @@ import {
   validateStoredLinearTokenForIpc,
 } from '../canopy-runtime/linear-integration-dispatch';
 import { searchLinearIssuesInDaemon } from '../canopy-runtime/daemon-linear-issue-search-route';
-import {
-  readLinearCredentialPresenceOnDaemon,
-  saveLinearTokenOnDaemon,
-} from '../canopy-runtime/daemon-linear-token-route';
+import { readLinearCredentialPresenceOnDaemon } from '../canopy-runtime/daemon-linear-token-route';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
+import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
+import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
 import {
   desktopCredentialValidateRoute,
   validateCanopyCloudApiKeyThroughCore,
   validateModelGatewayCredentialForIpc,
   type CredentialValidateRoute,
 } from '../canopy-runtime/credential-validate-dispatch';
-import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github/core-integration';
+import type { CredentialProbeOutcome } from '@canopy/core-runtime/node/github';
 import {
   REQUIRED_CANOPY_CLOUD_CAPABILITIES,
   type CoreIntegrationCredentialValidateResult,
@@ -224,6 +234,8 @@ import {
   readClaudeSettingsAuthStatus,
 } from '../auth/provider-auth-state';
 import { invalidateReconcileViewerCache } from '../lib/github-pr-reconcile';
+import { isMissingFileError } from '../lib/fs-utils';
+import { writeFileAtomically } from '../lib/atomic-file';
 import {
   getSecretStoragePolicy,
   getSecureStorageFailure,
@@ -1040,33 +1052,6 @@ function disconnectedAiCreditsState(): CanopyCloudAiCreditsState {
 }
 
 /**
- * CAN-5727: the connected account's AI Credits balance as `owner`'s runs see
- * it, read on its own: a failed subscription read never hides it. Null when
- * no account is connected or the balance read fails. Never throws.
- */
-export async function loadCanopyCloudAiCreditsBalance(
-  owner: WorkOwner,
-): Promise<AiCreditsBalance | null> {
-  const account = toPublicCanopyCloudAccountState(
-    await loadCanopyCloudAccount(),
-  );
-  if (!account.hasApiKey) return null;
-  try {
-    const balance = await requestCanopyCloudJson<AiCreditsBalance>(
-      '/api/v1/ai-credits/balance',
-      {
-        headers: {
-          [AI_CREDITS_WORK_OWNER_HEADER]: serializeWorkspaceContext(owner),
-        },
-      },
-    );
-    return scopeAiCreditsBalanceToWorkOwner(balance, owner);
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Load the connected account's UD AI Credits subscription + balance from the
  * cloud. Never throws: a disconnected account yields a disconnected state, a
  * missing UD account sets `noUdAccount`, and a transient failure sets `error`.
@@ -1823,10 +1808,17 @@ async function loadLinearCredentialPresence(): Promise<
   // Sampled before the read: a write that lands during it leaves a newer
   // revision, so this answer never passes for the key that write saved.
   const revision = linearCredentialRevision;
-  const state = await readLinearCredentialPresenceOnDaemon();
-  return state === 'unreadable'
-    ? { success: false, error: "Couldn't read saved credentials." }
-    : { success: true, stored: state === 'stored', revision };
+  // CAN-10593: under owned custody the daemon's vault is the only copy.
+  if (LINEAR_TOKEN_OWNED_CUSTODY) {
+    const state = await readLinearCredentialPresenceOnDaemon();
+    return state === 'unreadable'
+      ? { success: false, error: "Couldn't read saved credentials." }
+      : { success: true, stored: state === 'stored', revision };
+  }
+  const result = credentialReadResult(await readStoredLinearTokenWithStatus());
+  return typeof result === 'string'
+    ? { success: true, stored: result.trim().length > 0, revision }
+    : result;
 }
 
 /**
@@ -2337,11 +2329,45 @@ export function broadcastModelGatewayCredentialChanged(
 
 async function saveLinearToken(token: string): Promise<void> {
   try {
-    await saveLinearTokenOnDaemon(token);
+    await writeLinearToken(token);
   } finally {
-    // An acknowledgement can be lost after the vault commit.
+    // A failed write may still have removed or replaced a file.
     linearCredentialRevision += 1;
   }
+}
+
+async function writeLinearToken(token: string): Promise<void> {
+  const normalized = token.trim();
+  const filePath = getLinearTokenFilePath();
+
+  if (!normalized) {
+    await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
+      (error: unknown) => {
+        if (!isMissingFileError(error)) throw error;
+      },
+    );
+    try {
+      await rm(filePath);
+    } catch (error) {
+      if (!isMissingFileError(error)) throw error;
+    }
+    void daemonCredentialRoute.writeThrough('linear.apiToken', '');
+    return;
+  }
+
+  const encrypted = getSecretStoragePolicy().encrypt(normalized);
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  getSecretStoragePolicy().assertCanWrite();
+  await writeFileAtomically(filePath, encrypted, { mode: 0o600 });
+  const generation = legacyPatCiphertextGeneration(encrypted);
+  await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
+    () => undefined,
+  );
+  void daemonCredentialRoute.writeThrough(
+    'linear.apiToken',
+    normalized,
+    generation,
+  );
 }
 
 /** The Settings API key save, shared with App Advisor (CAN-6008). */
@@ -2873,6 +2899,7 @@ export function registerSettingsHandlers(runtime: {
         await captureLinearTokenSave(token, {
           save: saveLinearToken,
           storageFailure: credentialStorageFailure,
+          invalidateCache: invalidateLinearTokenCache,
         }),
         (error, failure) =>
           reportCredentialSaveFailure('linear-token', error, failure),

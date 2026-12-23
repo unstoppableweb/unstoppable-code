@@ -4,10 +4,7 @@ import type {
 } from '../agents/claude-sdk-message-types';
 import { readClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
 import { CHILD_TOOL_LIVENESS_STAMP } from '@canopy/agent-transcript';
-import {
-  BOT_QUIET_TURN_STAMP,
-  BOT_SILENT_TURN_STAMP,
-} from '@canopy/agent-transcript/lib/bot-silence';
+import { BOT_SILENT_TURN_STAMP } from '@canopy/agent-transcript/lib/bot-silence';
 import type {
   AiCreditsNoBillingSourceEventData,
   AiCreditsRoutingStatusEventData,
@@ -24,11 +21,7 @@ import {
   type CanopyAuthFailureEventData,
   type CodexAccountModelAccessFailure,
 } from '@canopy/protocol/auth-recovery';
-import {
-  AI_CREDITS_BILLING_OWNER_EVENT_FIELD,
-  AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
-  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
-} from '@canopy/protocol/llm-gateway';
+import { AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG } from '@canopy/protocol/llm-gateway';
 import {
   isAgentDelegationTranscript,
   type AgentDelegationSnapshot,
@@ -180,9 +173,6 @@ const CANOPY_STAMPS = {
   canopy_hidden: 'boolean',
   // The AI Credits proxy found no billing source behind this failure.
   [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: 'boolean',
-  [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: 'boolean',
-  // The wallet the refused turn billed: `personal` or `org:<uuid>`.
-  [AI_CREDITS_BILLING_OWNER_EVENT_FIELD]: 'id',
   [CHILD_TOOL_LIVENESS_STAMP]: {
     kind: 'token',
     liveParentToolUseIds: 'id',
@@ -192,10 +182,6 @@ const CANOPY_STAMPS = {
   [BOT_SILENT_TURN_STAMP]: {
     messageId: 'id',
     input: 'token',
-  },
-  // A check-in turn that reported nothing (quiet rule); no text.
-  [BOT_QUIET_TURN_STAMP]: {
-    reason: 'token',
   },
   canopy_session_recovery: {
     kind: 'token',
@@ -348,9 +334,6 @@ const CODEX_LIFECYCLE_EVENT = {
   completedAt: 'timestamp',
   timestamp: 'timestamp',
   [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: 'boolean',
-  [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: 'boolean',
-  // The wallet the refused turn billed: `personal` or `org:<uuid>`.
-  [AI_CREDITS_BILLING_OWNER_EVENT_FIELD]: 'id',
   source: 'token',
   model: 'token',
   reasoning_effort: 'token',

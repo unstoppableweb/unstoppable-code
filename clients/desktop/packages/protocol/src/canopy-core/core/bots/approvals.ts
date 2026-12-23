@@ -1,7 +1,5 @@
 import { z } from 'zod';
 
-import { BOT_MODE_ORIGINS_MAX } from '../../../bots/bot-mode-origins';
-import { BotIdSchema } from './record';
 import { BOT_MODES } from '../../../bots/bot-mode';
 import { canopyJsonValueSchemaWithin } from '../../errors';
 
@@ -232,46 +230,6 @@ export const BotModeExceptionsFileSchema = z
  * in-process fallback answer alike.
  */
 const ToolUseIdSchema = IdSchema.nullable();
-
-// CAN-9905: the caller supplies the observed call only. The daemon obtains
-// mode and ownership facts separately from its connected desktop owner.
-export const BotToolCheckParamsSchema = z.strictObject({
-  chat: ChatSchema,
-  toolName: IdSchema,
-  toolInput: canopyJsonValueSchemaWithin(1024 * 1024),
-  toolUseId: ToolUseIdSchema,
-});
-export const BotToolCheckResultSchema = z.strictObject({
-  refusal: z.string().min(1).max(2048).nullable(),
-});
-export const BotToolFactsSchema = z.strictObject({
-  chat: ChatSchema,
-  enabled: z.boolean(),
-  shell: z.boolean(),
-  accountId: IdSchema.nullable(),
-  context: ContextSchema,
-  mode: z.enum(BOT_MODES),
-  origins: z.discriminatedUnion('kind', [
-    z.strictObject({
-      kind: z.literal('floor'),
-      egress: z.literal('held').optional(),
-    }),
-    z.strictObject({
-      kind: z.literal('set'),
-      bots: z
-        .array(
-          z.strictObject({
-            botId: BotIdSchema,
-            mode: z.enum(BOT_MODES),
-          }),
-        )
-        .max(BOT_MODE_ORIGINS_MAX),
-    }),
-  ]),
-});
-export type BotToolCheckParams = z.infer<typeof BotToolCheckParamsSchema>;
-export type BotToolCheckResult = z.infer<typeof BotToolCheckResultSchema>;
-export type BotToolFacts = z.infer<typeof BotToolFactsSchema>;
 
 export const BotApprovalResolveParamsSchema = z.strictObject({
   request: BotApprovalRequestSchema,

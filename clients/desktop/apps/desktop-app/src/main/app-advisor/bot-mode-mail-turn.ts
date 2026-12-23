@@ -9,7 +9,69 @@
  * Pure: no I/O.
  */
 import type { AppAdvisorToolKey } from '@canopy/desktop-shared/lib/app-advisor-tools';
-export { isMailTurnNativeRead } from '@canopy/core-runtime/node/bots/tool-mode';
+import { BOT_MODE_REQUEST_TOOL } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
+
+/**
+ * Native tools that stay reads. ToolSearch only loads the schema of a tool
+ * already enabled, which is gated again when called; CronList only lists.
+ * Bash is a read only for the gate's closed read-only command list.
+ */
+const MAIL_TURN_NATIVE_READS: ReadonlySet<string> = new Set([
+  'Read',
+  'Grep',
+  'Glob',
+  'LS',
+  'NotebookRead',
+  'TodoWrite',
+  'TaskCreate',
+  'TaskList',
+  'TaskGet',
+  'TaskUpdate',
+  'ToolSearch',
+  'AskUserQuestion',
+  'BashOutput',
+  'TaskOutput',
+  'ExitPlanMode',
+  'EnterPlanMode',
+  'CronList',
+  'Bash',
+]);
+
+function field(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null
+    ? Reflect.get(value, key)
+    : undefined;
+}
+
+/**
+ * Whether a native or MCP read stays a read in a mail turn. Bash only in the
+ * foreground: background work outlives the turn. A provider request with
+ * several effects only when every op does.
+ */
+export function isMailTurnNativeRead(
+  toolName: string,
+  toolInput: unknown,
+): boolean {
+  if (toolName === BOT_MODE_REQUEST_TOOL) {
+    const ops = field(toolInput, 'ops');
+    return (
+      Array.isArray(ops) &&
+      ops.length > 0 &&
+      ops.every((op: unknown) => {
+        const tool = field(op, 'tool');
+        return (
+          typeof tool === 'string' &&
+          tool !== BOT_MODE_REQUEST_TOOL &&
+          isMailTurnNativeRead(tool, field(op, 'input'))
+        );
+      })
+    );
+  }
+  if (!MAIL_TURN_NATIVE_READS.has(toolName)) return false;
+  if (toolName !== 'Bash') return true;
+  const background = field(toolInput, 'run_in_background');
+  return background === undefined || background === false;
+}
 
 /**
  * Every Canopy tool: true when its read stays a read in a mail turn. False
@@ -52,11 +114,6 @@ const MAIL_TURN_TOOL_READS: { readonly [K in AppAdvisorToolKey]: boolean } =
     run_approved_action: false,
     run_check: false,
     record_decision: true,
-    // The person's work record: a turn an email started neither reads nor
-    // writes it, as a restricted Slack turn gets none of it.
-    track_work: false,
-    list_work: false,
-    suggest: false,
   });
 
 /** Whether a Canopy tool's read stays a read in a mail turn. */

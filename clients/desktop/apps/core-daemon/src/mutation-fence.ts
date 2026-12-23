@@ -3,7 +3,6 @@ import { WorktreeRegistryUnreadableError } from '@canopy/core-runtime/node/w5/wo
 import {
   CanopyOperationError,
   defineRuntimeModule,
-  type CanopyHandlerContext,
   type RuntimeInstructionGuard,
   type RuntimeModule,
 } from '@canopy/core-runtime';
@@ -848,25 +847,21 @@ function worktreeWriteScopeOf(
 }
 
 /**
- * Why the trusted records could not place a write's worktree (CAN-10516):
- * `missing` when they have no such worktree (the root lookup refused the
- * scope as not found, or found no root for it), `untrusted` when they can't
- * be trusted to say (a malformed or unreadable row, or an incomplete list).
- * Null for anything else, including a root that fails to resolve on disk.
+ * The records have no such worktree: the root lookup refused the scope, or
+ * found no root for it. A root that fails to resolve on disk is not this.
  */
-function scopeFailureOf(error: unknown): 'missing' | 'untrusted' | null {
-  if (!(error instanceof CanopyOperationError)) return null;
+function namesNoWorktree(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
   const { kind, code, details } = error.payload;
-  // The lookup's own scope refusal; asWriteScopeError keeps the reader's kind.
-  if (code?.startsWith('worker.filesystem.') === true)
-    return kind === 'not_found' ? 'missing' : 'untrusted';
-  return error.runtimeCause === undefined &&
+  if (kind === 'not_found' && code === 'worker.filesystem.root.notFound')
+    return true;
+  return (
+    error.runtimeCause === undefined &&
     typeof details === 'object' &&
     details !== null &&
     !Array.isArray(details) &&
     details.fence === 'unresolved'
-    ? 'missing'
-    : null;
+  );
 }
 
 const HOOK_PAUSE_OPERATIONS: ReadonlySet<string> = new Set([
@@ -891,8 +886,8 @@ function hookPauseNotFound(
   });
 }
 
-/** A worktree write whose checkout cannot be resolved from trusted records. */
-function worktreeCheckoutUnavailable(cause: unknown): CanopyOperationError {
+/** A branch rename whose worktree checkout cannot be resolved from trusted records. */
+function branchRenameCheckoutUnavailable(cause: unknown): CanopyOperationError {
   return new CanopyOperationError(
     {
       kind: 'failed_precondition',
@@ -943,19 +938,6 @@ const GIT_SCOPE_UNSUPPORTED_CODES: ReadonlyMap<
     'worker.git.checkoutWrite.scopeUnsupported',
   ],
   ['worker.git.patch.apply', 'worker.git.checkoutWrite.scopeUnsupported'],
-  // The repository-scoped and worktree writes, refused on any recorded
-  // worktree the records can't place (CAN-10516).
-  ['worker.git.merge', 'worker.git.merge.scopeUnsupported'],
-  ['worker.git.branch.delete', 'worker.git.branch.scopeUnsupported'],
-  ['worker.git.remote.attach', 'worker.git.checkoutWrite.scopeUnsupported'],
-  ['worker.git.worktree.add', 'worker.git.worktree.scopeUnsupported'],
-  ['worker.git.worktree.remove', 'worker.git.worktree.scopeUnsupported'],
-  ['worker.git.worktree.prune', 'worker.git.worktree.scopeUnsupported'],
-  // CAN-10735: a repository shadow declares its own scope code.
-  [
-    'worker.git.checkout.repoShadow.ensure',
-    'worker.git.repoShadow.scopeUnsupported',
-  ],
 ]);
 
 /** A Git write for a missing worktree, refused as the daemon's Git host refuses it. */
@@ -972,66 +954,6 @@ function gitScopeUnsupported(
       retry: { kind: 'never' },
     },
     cause,
-  );
-}
-
-/**
- * A workspace or member-repository write whose worktree the trusted records
- * can't place, under its namespace's declared codes.
- */
-function namespacedScopeRefusal(
-  namespace: 'core.workspace' | 'core.worktree.repo',
-  failure: 'missing' | 'untrusted',
-  cause: unknown,
-): CanopyOperationError {
-  return new CanopyOperationError(
-    {
-      kind: failure === 'missing' ? 'not_found' : 'failed_precondition',
-      code:
-        failure === 'missing'
-          ? `${namespace}.notFound`
-          : `${namespace}.invalidState`,
-      message:
-        'The selected scope cannot be resolved from trusted workspace records.',
-      retry: { kind: 'never' },
-    },
-    cause,
-  );
-}
-
-/**
- * The one answer for a fenced write whose worktree the trusted records can't
- * place (CAN-10516): each operation's own declared pre-effect refusal, or the
- * code-free unresolved fence every operation declares, so a scope refusal
- * never leaves the guard as an undeclared error. A Files write keeps the
- * scope refusal it declares; anything that isn't a scope refusal passes on.
- */
-function scopeRefusal(
-  operation: string,
-  scope: CanopyWorkspaceScope,
-  error: unknown,
-): unknown {
-  const failure = scopeFailureOf(error);
-  if (failure === null || operation.startsWith('worker.filesystem.'))
-    return error;
-  if (HOOK_PAUSE_OPERATIONS.has(operation))
-    return hookPauseNotFound(scope, operation);
-  if (operation === 'core.worktree.repair')
-    return failure === 'missing'
-      ? hookPauseNotFound(scope, operation)
-      : worktreeCheckoutUnavailable(error);
-  if (operation === 'core.worktree.branch.rename')
-    return worktreeCheckoutUnavailable(error);
-  if (operation === 'core.workspace.sourceChanges.apply')
-    return namespacedScopeRefusal('core.workspace', failure, error);
-  // CAN-10735: a member add is fenced as a worktree add, and answers as itself.
-  if (operation === 'core.worktree.repo.add')
-    return namespacedScopeRefusal('core.worktree.repo', failure, error);
-  const gitCode = GIT_SCOPE_UNSUPPORTED_CODES.get(operation);
-  if (gitCode) return gitScopeUnsupported(gitCode, error);
-  return unresolvedWrite(
-    "This write's worktree could not be resolved from trusted records, so it is treated as fenced.",
-    error,
   );
 }
 
@@ -1096,19 +1018,13 @@ export type RecordedWorktreeList = (
   | typeof RECORDED_WORKTREE_LIST_UNREADABLE
 >;
 
-function unresolvedWrite(
-  message: string,
-  cause?: unknown,
-): CanopyOperationError {
-  return new CanopyOperationError(
-    {
-      kind: 'failed_precondition',
-      message,
-      details: { fence: 'unresolved' },
-      retry: { kind: 'never' },
-    },
-    cause,
-  );
+function unresolvedWrite(message: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    message,
+    details: { fence: 'unresolved' },
+    retry: { kind: 'never' },
+  });
 }
 
 async function rootIsGone(root: string): Promise<boolean> {
@@ -1139,7 +1055,6 @@ async function rootIsGone(root: string): Promise<boolean> {
  * sibling's Auto Delete clock keeps running.
  */
 async function admitRepository(
-  operation: string,
   workspaceId: string,
   scope: CanopyWorkspaceScope,
   listRecordedWorktrees: RecordedWorktreeList | undefined,
@@ -1170,27 +1085,14 @@ async function admitRepository(
   // Each key, and whether the worktree the write names is behind it.
   const keys = new Map<string, boolean>();
   for (const worktreeId of worktreeIds) {
-    try {
-      const root = await lookupWorktreeRoot(workspaceId, worktreeId);
-      if (root !== undefined && (await rootIsGone(root))) continue;
-      const key = await worktreeFenceKey(
-        workspaceId,
-        worktreeId,
-        lookupWorktreeRoot,
-      );
-      keys.set(key, keys.get(key) === true || worktreeId === scope.worktreeId);
-    } catch (error) {
-      // A create on a project whose record the scope reader rejects answers
-      // as an unreadable list, not untyped (condor; CAN-10516 generalizes).
-      if (
-        create &&
-        error instanceof CanopyOperationError &&
-        error.payload.code?.startsWith('worker.filesystem.root.') === true
-      )
-        throw new WorktreeRegistryUnreadableError();
-      if (create) throw error;
-      throw scopeRefusal(operation, scope, error);
-    }
+    const root = await lookupWorktreeRoot(workspaceId, worktreeId);
+    if (root !== undefined && (await rootIsGone(root))) continue;
+    const key = await worktreeFenceKey(
+      workspaceId,
+      worktreeId,
+      lookupWorktreeRoot,
+    );
+    keys.set(key, keys.get(key) === true || worktreeId === scope.worktreeId);
   }
   const releases: (() => void)[] = [];
   const releaseAll = (): void => {
@@ -1210,27 +1112,13 @@ async function admitRepository(
   return releaseAll;
 }
 
-/**
- * The fence guard. `answerAs` names the operation the client called when the
- * fence is checked under another's admission policy (a prune under a branch
- * delete's, a rollback remove or a member add under a worktree add's), so a
- * scope refusal answers the code that operation declares (CAN-10735).
- */
-export type MutationFenceGuard = (
-  operation: string,
-  params: unknown,
-  context: CanopyHandlerContext,
-  answerAs?: string,
-) => ReturnType<RuntimeInstructionGuard>;
-
 export function createMutationFenceGuard(options: {
   readonly registry: MutationFenceRegistry;
   readonly lookupWorktreeRoot: WorktreeRootLookup<string | undefined>;
   /** Without it, a repository-scoped Git write is refused as unresolved. */
   readonly listRecordedWorktrees?: RecordedWorktreeList;
-}): MutationFenceGuard {
-  return async (operation, params, _context, answerAs) => {
-    const answeredAs = answerAs ?? operation;
+}): RuntimeInstructionGuard {
+  return async (operation, params) => {
     // CAN-10304: a worktree create names no worktree yet. The module calls
     // this guard after its key is admitted and before it reserves the row,
     // so a held workspace refuses before the first effect (the key is freed)
@@ -1254,7 +1142,6 @@ export function createMutationFenceGuard(options: {
           retry: { kind: 'never' },
         });
       return admitRepository(
-        answeredAs,
         workspaceId,
         { workspaceId },
         options.listRecordedWorktrees,
@@ -1312,7 +1199,6 @@ export function createMutationFenceGuard(options: {
     if (operation === 'worker.git.action.cancel') return;
     if (repositoryScoped)
       return admitRepository(
-        answeredAs,
         scope.workspaceId,
         // CAN-9912: a branch list's repair writes only the shared
         // origin/HEAD, never a worktree. Naming none admits every key
@@ -1336,7 +1222,14 @@ export function createMutationFenceGuard(options: {
         options.lookupWorktreeRoot,
       );
     } catch (error) {
-      throw scopeRefusal(answeredAs, scope, error);
+      if ((hookPause || repair) && namesNoWorktree(error))
+        throw hookPauseNotFound(scope, operation);
+      if (branchRename && namesNoWorktree(error))
+        throw branchRenameCheckoutUnavailable(error);
+      const gitCode = GIT_SCOPE_UNSUPPORTED_CODES.get(operation);
+      if (gitCode && namesNoWorktree(error))
+        throw gitScopeUnsupported(gitCode, error);
+      throw error;
     }
     return options.registry.admit(key, scope);
   };

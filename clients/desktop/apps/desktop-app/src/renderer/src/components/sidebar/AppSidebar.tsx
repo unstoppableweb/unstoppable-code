@@ -107,8 +107,6 @@ import {
   desktopSidebarSectionsStore,
   useDesktopSidebarSections,
 } from '@/stores/sidebarSectionsStore';
-import { useLiveShareSharedWithYouNews } from '@/live-share/useLiveShareSharedWithYouNews';
-import { SHARED_WITH_YOU_HIDDEN_NEWS_LABEL } from '@canopy/ui-app/sidebar';
 import { sidebarSectionCollapseKey } from '@canopy/app-state';
 import {
   Surface,
@@ -169,7 +167,6 @@ import {
   CHATS_CONTENT_SELECTOR,
   CHATS_HEADER_SELECTOR,
   CHATS_HEADER_STUCK_ATTR,
-  CHATS_HEADER_SEAT_BOTTOM_ATTR,
   isChatsContentOccluded,
 } from '@canopy/ui-app/sidebar';
 import { formatShortcut as formatShortcutHint } from '@canopy/ui-shared/lib/shortcuts';
@@ -582,26 +579,6 @@ function resolveSeatedBotsHeader(
   return position === 'sticky' ? header : null;
 }
 
-/**
- * Tells the Chats header's way back where its seat ends when the seat is
- * under the band, the user's order putting Chats after Projects (CAN-10701);
- * `null` removes it. Written with the seat itself, from the same numbers.
- */
-function publishChatsSeatBottom(
-  header: HTMLElement | null,
-  seatBottom: number | null,
-): void {
-  if (header === null) return;
-  if (seatBottom === null) {
-    header.removeAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR);
-    return;
-  }
-  const value = String(seatBottom);
-  if (header.getAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR) !== value) {
-    header.setAttribute(CHATS_HEADER_SEAT_BOTTOM_ATTR, value);
-  }
-}
-
 /** Seats the Bots header at `top`, or hands it back to its stylesheet. */
 function seatBotsHeader(header: HTMLElement | null, top: number | null): void {
   if (header === null) return;
@@ -674,10 +651,6 @@ function applyStickyWorkspaceHeaderOffset(
       viewport.querySelector<HTMLElement>(SIDEBAR_BOTS_HEADER_SELECTOR),
       null,
     );
-    publishChatsSeatBottom(
-      viewport.querySelector<HTMLElement>(CHATS_HEADER_SELECTOR),
-      null,
-    );
     const workspacesContent = viewport.querySelector<HTMLElement>(
       WORKSPACES_ROWS_SELECTOR,
     );
@@ -745,10 +718,6 @@ function applyStickyWorkspaceHeaderOffset(
   if (chatsHeader !== null && chatsHeader.style.top !== chatsHeaderTop) {
     chatsHeader.style.top = chatsHeaderTop;
   }
-  publishChatsSeatBottom(
-    chatsHeader,
-    chatsAboveProjects ? null : seats.chatsPinSeatTop,
-  );
   // The selected chat's seat is the header's zero-height sibling, stuck at
   // the header's bottom edge.
   const chatsPinSeat = viewport.querySelector<HTMLElement>(
@@ -3127,12 +3096,6 @@ export function AppSidebar({
   const appAdvisorCollapsed = useDesktopSidebarSections(
     (s) => s.rendered.collapsed[sidebarSectionCollapseKey('bots')] === true,
   );
-  // A new invite or unread activity behind a hidden "Shared with you" puts
-  // the unread dot on More (CAN-10740).
-  const sharedWithYouHidden = useDesktopSidebarSections((s) =>
-    s.rendered.layout.hidden.includes('shared'),
-  );
-  const sharedWithYouNews = useLiveShareSharedWithYouNews();
 
   // The shared Bots section (BOTS-08): while it shows, it replaces the
   // Orchestrator nav row in both regions, before overflow. The stored nav
@@ -3586,9 +3549,6 @@ export function AppSidebar({
       onboardingAnchor="sidebar-more"
       landmarkLabel="Project navigation actions"
       menuSize="sidebar"
-      {...(sharedWithYouHidden && sharedWithYouNews
-        ? { attentionLabel: SHARED_WITH_YOU_HIDDEN_NEWS_LABEL }
-        : {})}
     >
       {rolledMainItems}
       {rolledMainItems.length > 0 && hasCustomGroup && (

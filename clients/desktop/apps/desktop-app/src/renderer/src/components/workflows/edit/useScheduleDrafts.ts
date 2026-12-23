@@ -138,11 +138,6 @@ export interface UseScheduleDraftsOptions {
     key: string,
     pending: FormState | undefined,
   ) => void;
-  /**
-   * CAN-10697: the checksum of the workflow text the page shows
-   * (`PipelineInfo.textChecksum`), sent with every turn-on of its schedules.
-   */
-  readonly reviewedWorkflowText?: string;
 }
 
 export interface ScheduleDraftsApi {
@@ -256,20 +251,15 @@ function toDraft(source: ScheduleDraftSource, entries: Drafts): ScheduleDraft {
 
 /**
  * CAN-10514: a turn-on names the revision the form shows, so main can refuse
- * it when the routine was held and has changed since. CAN-10697: and, on a
- * workflow's page, the workflow text the page shows.
+ * it when the routine was held and has changed since.
  */
 function turnOnRequest(
   request: AutomationUpdateRequest,
   { reviewedRevision }: DraftEntry,
-  reviewedWorkflowText: string | undefined,
 ): AutomationUpdateRequest {
-  if (request.enabled !== true) return request;
-  return {
-    ...request,
-    ...(reviewedRevision === undefined ? {} : { reviewedRevision }),
-    ...(reviewedWorkflowText === undefined ? {} : { reviewedWorkflowText }),
-  };
+  return request.enabled === true && reviewedRevision !== undefined
+    ? { ...request, reviewedRevision }
+    : request;
 }
 
 function isDirty(entry: DraftEntry): boolean {
@@ -510,13 +500,7 @@ export function useScheduleDrafts(
       const response =
         built.mode === 'create'
           ? await createActivity(built.request)
-          : await updateActivity(
-              turnOnRequest(
-                built.request,
-                entry,
-                optionsRef.current.reviewedWorkflowText,
-              ),
-            );
+          : await updateActivity(turnOnRequest(built.request, entry));
       if (!response.ok) {
         setError(key, { message: response.error, section: null });
         return { ok: false, message: response.error };
@@ -802,11 +786,7 @@ export function useScheduleDrafts(
       const stored =
         sourcesRef.current.find((item) => item.key === key)?.stored === true;
       const pending = updateActivity(
-        turnOnRequest(
-          { id: activity.id, enabled: next },
-          entry,
-          optionsRef.current.reviewedWorkflowText,
-        ),
+        turnOnRequest({ id: activity.id, enabled: next }, entry),
       )
         .then((response): string | null => {
           if (!response.ok) {

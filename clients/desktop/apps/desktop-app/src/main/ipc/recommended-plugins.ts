@@ -11,16 +11,6 @@ import {
 } from '../lib/recommended-plugins';
 import { inspectRecommendedPluginsInDaemon } from '../lib/daemon-plugin-read-route';
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
-import { afterSave } from '../canopy-runtime/electron-daemon-worktree-settings-access';
-import { accountMcpRefsSaveAccount } from '../lib/daemon-account-mcp-refs';
-import { prepareDaemonPluginDefaultsSave } from '../lib/workspace-persistence';
-import { assertWritableScope } from '../lib/read-only-scope';
-import { pluginWriteOutageError } from '../plugins/plugin-write-outage';
-import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
-import {
-  releasePluginCompanionLinks,
-  resyncHarnessInstallsAfterUpdate,
-} from '../plugins/harness-install-runtime';
 import { daemonPluginWriteRoute } from '../lib/daemon-plugin-write-route';
 import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
 import { normalizeDefaultPluginSelections } from '../lib/workspace-plugin-defaults';
@@ -92,65 +82,26 @@ export function registerRecommendedPluginHandlers(runtime: {
       ) {
         return inProcess();
       }
-      assertWritableScope(request.workspaceId);
-      const account = accountMcpRefsSaveAccount();
-      // The daemon derives the defaults. Normalize inherited chats against
-      // the exact manifest it will guard, including on an opt-out-only save.
-      const pluginDefaultsPreimage = await prepareDaemonPluginDefaultsSave(
-        request.workspaceId,
-        null,
+      const outcome = await daemonPluginWriteRoute.applyRecommendedPlugins(
+        {
+          workspaceId: request.workspaceId,
+          worktreeId: request.worktreeId,
+          ...(request.repoId !== undefined ? { repoId: request.repoId } : {}),
+          selectedKeys,
+          ...(optOutKeys !== undefined ? { optOutKeys } : {}),
+          ...(clearOptOutKeys !== undefined ? { clearOptOutKeys } : {}),
+          origin: bridge
+            ? {
+                kind: 'remoteDevice',
+                deviceId: bridge.controllerDeviceId,
+                clientInstanceId: caller.clientInstanceId,
+              }
+            : { kind: 'window', clientInstanceId: caller.clientInstanceId },
+        },
+        inProcess,
       );
-      const outcome = await daemonPluginWriteRoute
-        .applyRecommendedPlugins(
-          {
-            pluginDefaultsPreimage,
-            ...(account && { expectedCloudAccountId: account }),
-            workspaceId: request.workspaceId,
-            worktreeId: request.worktreeId,
-            ...(request.repoId !== undefined ? { repoId: request.repoId } : {}),
-            selectedKeys,
-            ...(optOutKeys !== undefined ? { optOutKeys } : {}),
-            ...(clearOptOutKeys !== undefined ? { clearOptOutKeys } : {}),
-            origin: bridge
-              ? {
-                  kind: 'remoteDevice',
-                  deviceId: bridge.controllerDeviceId,
-                  clientInstanceId: caller.clientInstanceId,
-                }
-              : { kind: 'window', clientInstanceId: caller.clientInstanceId },
-          },
-          (fallback): Promise<never> =>
-            Promise.reject(
-              pluginWriteOutageError(fallback?.outage ?? 'host_unavailable'),
-            ),
-        )
-        .finally(() =>
-          afterSave({
-            operation: 'core.workspace.plugins.update',
-            workspaceId: request.workspaceId,
-          }),
-        );
-      if (!outcome.routed) return outcome.result;
-      const installed = outcome.result.results.flatMap((item) =>
-        item.status === 'installed-and-selected' && item.installedItem
-          ? [item.installedItem]
-          : [],
-      );
-      if (installed.length) {
-        refreshInvocableInventoryAfterMutation('recommended-plugins:apply');
-        for (const item of installed) {
-          if (item.kind === 'plugin') {
-            await releasePluginCompanionLinks(item);
-            await resyncHarnessInstallsAfterUpdate({
-              plugins: {
-                marketplaceId: item.marketplaceId,
-                name: item.pluginName,
-              },
-            });
-          } else {
-            await resyncHarnessInstallsAfterUpdate({ skills: [item] });
-          }
-        }
+      if (!outcome.routed) {
+        return outcome.result;
       }
       return {
         workspaceId: outcome.result.workspaceId,

@@ -25,7 +25,6 @@ import {
   isAppAdvisorLedgerToolKey,
   isAppAdvisorBotChatToolKey,
   isAppAdvisorDecisionToolKey,
-  isAppAdvisorWorkToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import type { PipelineEditorToolKey } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
@@ -177,14 +176,6 @@ export interface CanopyWorktreeSessionRoute {
    * RecordDecision. Never restored from a persisted route.
    */
   appAdvisorDecisionTool?: true;
-  /**
-   * Host-only: set only for an Orchestrator route of a Bot chat session that
-   * has the memory tools and started with the Bot work switch on, never for
-   * a restricted Slack turn. Without it the route neither advertises nor
-   * runs TrackWork, ListWork or Suggest. Never restored from a persisted
-   * route.
-   */
-  appAdvisorWorkTools?: true;
   /**
    * Host-only: set only by a pipeline agent step's host after its own
    * exposure check (a `dangerous_all` Claude or Codex step in a real project,
@@ -550,10 +541,6 @@ export class CanopyToolRouter {
       if (isDecisionCall && route.appAdvisorDecisionTool !== true) {
         return jsonRpcError(id, -32602, 'Unknown Orchestrator MCP tool');
       }
-      const isWorkCall = isAppAdvisorWorkToolKey(canonicalKey);
-      if (isWorkCall && route.appAdvisorWorkTools !== true) {
-        return jsonRpcError(id, -32602, 'Unknown Orchestrator MCP tool');
-      }
       const args = isRecord(params.arguments) ? params.arguments : {};
       try {
         // Claude and Codex are gated before they reach this seam; a Cursor
@@ -614,14 +601,6 @@ export class CanopyToolRouter {
               }
             : {}),
           ...(isDecisionCall ? { decisionTool: true } : {}),
-          // A work write keys its request by the provider invocation, so a
-          // retried call applies once.
-          ...(isWorkCall
-            ? {
-                ...this.ledgerInvocationContext(nonce, id, params._meta),
-                workTools: true,
-              }
-            : {}),
           ...(canonicalKey === 'run_approved_action' &&
           requestContext?.approvedRunTransportFor !== undefined
             ? {

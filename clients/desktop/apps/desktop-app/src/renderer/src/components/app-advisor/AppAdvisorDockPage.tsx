@@ -27,7 +27,6 @@ import {
   useRef,
   useState,
   type JSX,
-  type ReactNode,
 } from 'react';
 import type { AppAdvisorDockRect } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
@@ -94,23 +93,6 @@ import {
   setBotConversationsOpen,
   useBotConversationsStore,
 } from '@/stores/botConversationsStore';
-import {
-  closeBotWorkPanel,
-  openBotWorkPanel,
-  takeBotWorkPanelRequest,
-  useBotWorkPanelStore,
-} from '@/stores/botWorkPanelStore';
-import {
-  DesktopBotWorkPanel,
-  noteBotWorkPanelOpenedFromHeader,
-  useDesktopBotWorkEnabled,
-} from '@/components/bots/DesktopBotWork';
-import {
-  BotWorkTrigger,
-  botWorkNeedsYou,
-  useBotWorkRecord,
-} from '@canopy/ui-app/bots/work';
-import { useOptionalCanopyClient } from '@canopy/app-state';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
@@ -185,11 +167,7 @@ function BotConversationsNav({
     <div className="electron-no-drag flex shrink-0 items-center gap-1">
       <BotConversationsButton
         open={open}
-        onToggle={(): void => {
-          // One aside at a time: Conversations replaces Work.
-          if (!open) closeBotWorkPanel();
-          setBotConversationsOpen(!open);
-        }}
+        onToggle={(): void => setBotConversationsOpen(!open)}
         count={count}
         panelId={panelId}
         testId="app-advisor-dock-conversations"
@@ -205,62 +183,14 @@ function BotConversationsNav({
   );
 }
 
-/**
- * The Bot's glyph and name as the button that opens its Work panel, with the
- * attention dot while an item needs the person. Without Bot work on, the
- * glyph and name show as before.
- */
-function BotWorkHeaderTrigger({
-  botId,
-  panelId,
-  children,
-}: {
-  botId: string | null;
-  panelId: string;
-  children: ReactNode;
-}): JSX.Element {
-  const enabled = useDesktopBotWorkEnabled();
-  const client = useOptionalCanopyClient();
-  const bots = client?.capabilities.bots === true ? client.bots : undefined;
-  const open = useBotWorkPanelStore((s) => s.open);
-  const { state } = useBotWorkRecord(
-    enabled && botId !== null ? bots : undefined,
-    botId ?? '',
-  );
-  if (!enabled || botId === null || bots?.botWork === undefined)
-    return <>{children}</>;
-  return (
-    <span className="electron-no-drag flex min-w-0 items-center">
-      <BotWorkTrigger
-        open={open}
-        needsYou={state.status === 'ready' && botWorkNeedsYou(state.items)}
-        onToggle={(): void => {
-          if (open) closeBotWorkPanel();
-          else {
-            setBotConversationsOpen(false);
-            openBotWorkPanel();
-            noteBotWorkPanelOpenedFromHeader(botId);
-          }
-        }}
-        panelId={panelId}
-        testId="app-advisor-dock-work"
-      >
-        {children}
-      </BotWorkTrigger>
-    </span>
-  );
-}
-
 function AppAdvisorDockTopBar({
   conversationsBot,
   conversations,
   conversationsPanelId,
-  workPanelId,
 }: {
   conversationsBot: BotRecord | null;
   conversations: BotConversationsModel;
   conversationsPanelId: string;
-  workPanelId: string;
 }): JSX.Element {
   const openDocked = useAppAdvisorStore((s) => s.openDocked);
   const activeWorkEntryId = useActiveWorkEntryId();
@@ -295,29 +225,19 @@ function AppAdvisorDockTopBar({
           >
             {titleBot === null ? (
               <>
-                <BotWorkHeaderTrigger
-                  botId={conversationsBot?.botId ?? null}
-                  panelId={workPanelId}
-                >
-                  <OrchestratorGlyph
-                    size="xs"
-                    fallback={
-                      <AppAdvisorIcon
-                        size={16}
-                        aria-hidden="true"
-                        className="shrink-0 fg-secondary"
-                      />
-                    }
-                  />
-                  <Heading
-                    level={1}
-                    variant="title"
-                    truncate
-                    className="min-w-0"
-                  >
-                    <OrchestratorName />
-                  </Heading>
-                </BotWorkHeaderTrigger>
+                <OrchestratorGlyph
+                  size="xs"
+                  fallback={
+                    <AppAdvisorIcon
+                      size={16}
+                      aria-hidden="true"
+                      className="shrink-0 fg-secondary"
+                    />
+                  }
+                />
+                <Heading level={1} variant="title" truncate className="min-w-0">
+                  <OrchestratorName />
+                </Heading>
                 <DesktopBotModeControl
                   botId={APP_ADVISOR_BOT_ID}
                   botName={orchestratorName}
@@ -325,26 +245,12 @@ function AppAdvisorDockTopBar({
               </>
             ) : (
               <>
-                <BotWorkHeaderTrigger
-                  botId={
-                    conversationsBot?.botId === titleBot.botId
-                      ? titleBot.botId
-                      : null
-                  }
-                  panelId={workPanelId}
-                >
-                  <BotGlyph value={titleBot.glyph} size="xs" />
-                  <Heading
-                    level={1}
-                    variant="title"
-                    truncate
-                    className="min-w-0"
-                  >
-                    <span className={POSTHOG_REPLAY_MASK_CLASS}>
-                      {titleBot.name}
-                    </span>
-                  </Heading>
-                </BotWorkHeaderTrigger>
+                <BotGlyph value={titleBot.glyph} size="xs" />
+                <Heading level={1} variant="title" truncate className="min-w-0">
+                  <span className={POSTHOG_REPLAY_MASK_CLASS}>
+                    {titleBot.name}
+                  </span>
+                </Heading>
                 <DesktopBotModeControl
                   botId={titleBot.botId}
                   botName={titleBot.name}
@@ -669,35 +575,8 @@ function BotConversationsAside({
   );
 }
 
-/**
- * The shown Bot's Work panel beside its page: a side panel when the page is
- * wide, above the page when it is narrow, as Conversations shows.
- */
-function BotWorkAside({
-  id,
-  bot,
-}: {
-  id: string;
-  bot: BotRecord | null;
-}): JSX.Element | null {
-  const open = useBotWorkPanelStore((s) => s.open);
-  const enabled = useDesktopBotWorkEnabled();
-  if (bot === null || !open || !enabled) return null;
-  return (
-    <div
-      id={id}
-      className="flex h-1/2 min-h-0 w-full shrink-0 flex-col @3xl:order-last @3xl:h-auto @3xl:w-80"
-      style={{ paddingTop: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
-      data-testid="bot-work-aside"
-    >
-      <DesktopBotWorkPanel botId={bot.botId} />
-    </div>
-  );
-}
-
 export function AppAdvisorDockPage(): JSX.Element {
   const conversationsPanelId = useId();
-  const workPanelId = useId();
   const bot = useConversationsBot();
   const open = useBotConversationsStore((s) => s.open);
   // One list for the button's count and the panel; it polls only while the
@@ -708,36 +587,8 @@ export function AppAdvisorDockPage(): JSX.Element {
   const botId = bot?.botId ?? null;
   useEffect(() => {
     setBotConversationsOpen(false);
-    closeBotWorkPanel();
   }, [botId]);
-  useEffect(
-    () => (): void => {
-      setBotConversationsOpen(false);
-      closeBotWorkPanel();
-    },
-    [],
-  );
-  // Open on a tracking line or the check-in card asked for this Bot's Work
-  // panel (after the reset above, so a Bot change doesn't close it again),
-  // or for another Bot's: the page moves to that Bot first, once.
-  const workRequest = useBotWorkPanelStore((s) => s.request);
-  const movedForRequest = useRef<number | null>(null);
-  useEffect(() => {
-    if (botId === null || workRequest === null) return;
-    if (takeBotWorkPanelRequest(botId)) {
-      setBotConversationsOpen(false);
-      return;
-    }
-    if (
-      workRequest.botId !== botId &&
-      movedForRequest.current !== workRequest.requestedAt
-    ) {
-      movedForRequest.current = workRequest.requestedAt;
-      useAppAdvisorStore
-        .getState()
-        .openBot(workRequest.botId, { docked: true });
-    }
-  }, [botId, workRequest]);
+  useEffect(() => (): void => setBotConversationsOpen(false), []);
   return (
     <section
       className="flex h-full flex-col"
@@ -747,7 +598,6 @@ export function AppAdvisorDockPage(): JSX.Element {
         conversationsBot={bot}
         conversations={conversations}
         conversationsPanelId={conversationsPanelId}
-        workPanelId={workPanelId}
       />
       <div
         // Reaches up over the top bar's bottom edge, which draws nothing
@@ -767,7 +617,6 @@ export function AppAdvisorDockPage(): JSX.Element {
             bot={bot}
             model={conversations}
           />
-          <BotWorkAside id={workPanelId} bot={bot} />
           <AppAdvisorDockSlot />
         </div>
       </div>

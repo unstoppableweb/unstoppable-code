@@ -85,13 +85,9 @@ import {
 import { startBotTriggerReplies } from './bots/bot-trigger-reply';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
-import { registerBotWorkHandlers } from './ipc/bot-work';
-import { registerBotWorkBrowserReadHandler } from './ipc/bot-work-browser-read';
-import { isBotWorkEnabled } from './bots/bot-work-rollout';
 import {
   disposeDaemonBotsRoute,
   getLegacyTaskMigrationInDaemon,
-  listBotWorkInDaemon,
   listLegacyTaskMigrationsInDaemon,
   notifyBotDeliveriesStartupUnlocked,
   readBotAlwaysAllow,
@@ -6311,6 +6307,15 @@ void app.whenReady().then(async (): Promise<void> => {
       await import('./e2e-fixtures/lifetime-limit-fixture');
     await seedDelegationLifetimeLimitFixture();
   }
+  if (__CANOPY_E2E__ && process.env.CANOPY_E2E_SEED_STREAM_FIXTURE) {
+    // The fixture seeds main's own chat store, so a flipped build skips it.
+    const seedChatState = getAdmittedChatStateService();
+    if (seedChatState) {
+      const { seedDelegationStreamFixture } =
+        await import('./e2e-fixtures/delegation-stream-fixture');
+      await seedDelegationStreamFixture(seedChatState);
+    }
+  }
   startPipelineTransientRetries(activeDesktopCanopyRuntime, getMainWindow);
   closeCanopyCloudSessionStatusPush = subscribeCanopyCloudSessionStatus(
     (): void => {
@@ -6493,22 +6498,6 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
   });
-  // A Bot's Work panel: its work record and the person's changes.
-  registerBotWorkHandlers({
-    isTrustedSender: isOwnAppWindowSender,
-    isEnabled: () => isBotsExperimentEnabled() && isBotWorkEnabled(),
-    // The panel sits beside the Bot page in the main window, which docks
-    // the Bot's page when it shows elsewhere.
-    showPanel: (request): void => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      focusMainWindow();
-      sendToWebContents(
-        mainWindow.webContents,
-        IPC_CHANNELS.botWorkPanelOpen,
-        request,
-      );
-    },
-  });
   // CAN-10159: a Bot chat's "Waiting for you" rows.
   registerBotApprovalHandlers({
     isTrustedSender: isOwnAppWindowSender,
@@ -6595,13 +6584,6 @@ void app.whenReady().then(async (): Promise<void> => {
     listSchedules: listBotScheduleSources,
     timeZone: computerTimeZone,
     now: () => new Date(),
-  });
-  // A Bot's work record for web Remote Control's read-only Work panel.
-  registerBotWorkBrowserReadHandler({
-    isBrowserBridge: (event) =>
-      remoteBridgeControllerKind(event.sender) === 'browser',
-    isEnabled: () => isBotsExperimentEnabled() && isBotWorkEnabled(),
-    list: (botId) => listBotWorkInDaemon({ botId, status: 'all' }),
   });
   registerBotAvatarGenerationHandlers({
     isTrustedSender: isOwnAppWindowSender,

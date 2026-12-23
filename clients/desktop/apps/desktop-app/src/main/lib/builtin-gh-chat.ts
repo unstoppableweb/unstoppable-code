@@ -244,12 +244,6 @@ export interface LaunchBuiltinGhChatArgs {
    */
   turnSource: AgentTurnSource;
   /**
-   * Whether the new chat becomes its worktree's active tab. False for an
-   * agent action from a Bot turn the person didn't start (CAN-10546), so the
-   * tab is added without moving them. Absent: true.
-   */
-  activateTab?: boolean;
-  /**
    * The IPC sender's caller. Under the daemon agent host route the chat is
    * created and started on core-daemon for this caller only (CAN-9912 L6);
    * without one that route refuses typed. The in-process route ignores it.
@@ -351,7 +345,7 @@ async function launchBuiltinGhChatWithScopeLease(
         projectId: args.projectId,
         worktreeId: args.worktreeId,
         tab,
-        activateTab: args.activateTab ?? true,
+        activateTab: true,
       });
 
       const delivered = sendToWindow(
@@ -362,7 +356,7 @@ async function launchBuiltinGhChatWithScopeLease(
           worktreeId: args.worktreeId,
           chatId,
           tab,
-          activateTab: args.activateTab ?? true,
+          activateTab: true,
         },
       );
       if (!delivered) {
@@ -478,7 +472,7 @@ async function launchBuiltinGhChatThroughDaemon(
           worktreeId: args.worktreeId,
           chatId: prepared.chatId,
           tab,
-          activateTab: args.activateTab ?? true,
+          activateTab: true,
         });
       },
     },

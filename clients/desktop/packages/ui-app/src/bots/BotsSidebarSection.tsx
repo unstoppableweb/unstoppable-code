@@ -73,11 +73,6 @@ export interface BotsSidebarSuggestions {
   readonly hideStateFor?: (botId: string) => SuggestedBotHideState | undefined;
   /** Opens the normal Add dialog for the suggested Bot. */
   readonly onTurnOn: (botId: string) => void;
-  /**
-   * Opens the suggested Bot's preview (CAN-10751); omitted, the name is
-   * plain text.
-   */
-  readonly onPreview?: (botId: string) => void;
   /** Hides the suggestion for this member; omitted, rows offer no Hide. */
   readonly onHide?: (botId: string) => void;
 }
@@ -691,9 +686,6 @@ export function BotsSidebarSection({
                     organizationName={suggestions.organizationName}
                     onTurnOn={suggestions.onTurnOn}
                     touch={touch}
-                    {...(suggestions.onPreview === undefined
-                      ? {}
-                      : { onPreview: suggestions.onPreview })}
                     {...(suggestions.onHide === undefined
                       ? {}
                       : { onHide: suggestions.onHide })}

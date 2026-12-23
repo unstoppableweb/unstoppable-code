@@ -4,6 +4,7 @@ import type {
 } from '@canopy/protocol/canopy-core/core/bots/record';
 import {
   botPinsInScope,
+  keepsUnsurePins,
   resolveBotScope,
 } from '@canopy/protocol/bots/bot-scope';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
@@ -64,7 +65,8 @@ export async function readBotPinScopeEvidence(
 }
 
 /**
- * CAN-10694, the one decision every pin write and pin reader uses: of
+ * CAN-10694, the one decision every pin reader uses, and every pin write
+ * through {@link pinsToSave}: of
  * `pins`, the ones in the scope the Bot has with exactly these pins (its
  * stored scope, else what these pins and the memberships infer). A pin
  * whose project's owner is unknown stays, and so does every pin while the
@@ -90,4 +92,24 @@ export function pinsInOwnScope<Pin extends { readonly projectId: string }>(
     { memberships: evidence.memberships },
   );
   return botPinsInScope(pins, resolution, owner);
+}
+
+/**
+ * The pins a save writes. A Bot with no settled scope has the one its pins
+ * infer, and an owner that is unknown now can change that answer. Every pin
+ * stays then: a read can be wrong for a moment, but a pin not saved is gone.
+ */
+export function pinsToSave<Pin extends { readonly projectId: string }>(
+  bot: {
+    readonly kind: BotRecord['kind'];
+    readonly ownerScope?: BotOwnerScope | undefined;
+  },
+  pins: readonly Pin[],
+  evidence: BotPinScopeEvidence,
+): Pin[] {
+  const owner = (projectId: string): WorkspaceContext | null =>
+    evidence.owners.get(projectId) ?? null;
+  return keepsUnsurePins(bot, pins, owner)
+    ? [...pins]
+    : pinsInOwnScope(bot, pins, evidence);
 }

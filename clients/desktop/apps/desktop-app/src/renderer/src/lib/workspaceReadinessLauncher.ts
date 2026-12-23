@@ -1,4 +1,3 @@
-import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type {
   ChatTabPluginSelections,
@@ -36,17 +35,6 @@ export interface LaunchWorkspaceReadinessFixOptions {
    * error state.
    */
   navigateToChat?: boolean;
-  /**
-   * CAN-10546: a launch a Bot turn the person didn't start makes. It
-   * navigates nowhere (as `navigateToChat: false`) and creates the new
-   * worktree in the background, so the person's selection stays.
-   */
-  background?: true;
-  /**
-   * CAN-10712: set with `background`. A create that needs repair opens no
-   * repair dialog; the launch fails and this is called.
-   */
-  onNeedsPerson?: OnBackgroundTurnNeedsPerson;
 }
 
 const activeLaunches = new Set<string>();
@@ -116,8 +104,6 @@ export async function launchWorkspaceReadinessFix(
 ): Promise<WorkspaceReadinessLaunchResult> {
   const fixPrompt = issue.fixPrompt;
   if (fixPrompt === null) return { ok: false, message: issue.message };
-  const navigates =
-    options?.background !== true && options?.navigateToChat !== false;
 
   const issueKey = workspaceReadinessIssueKey(issue);
   const initialWorkspace = useProjectsStore
@@ -163,7 +149,7 @@ export async function launchWorkspaceReadinessFix(
     // A record this inventory does not list reopens its saved destination.
     const { worktreeId } = readinessLaunchRoute(retained);
     const { chatId } = retained.saved.record;
-    if (navigates) {
+    if (options?.navigateToChat !== false) {
       await navigateToWorkspaceReadinessChat(workspaceId, worktreeId, chatId);
     }
     return { ok: true, worktreeId, chatId };
@@ -203,18 +189,10 @@ export async function launchWorkspaceReadinessFix(
       currentBaseWorktreeId === undefined
         ? await projectsStore.createWorktree(workspaceId, {
             suppressStartPage: true,
-            ...(options?.background ? { background: true } : {}),
-            ...(options?.onNeedsPerson
-              ? { onNeedsPerson: options.onNeedsPerson }
-              : {}),
           })
         : await projectsStore.createWorktree(workspaceId, {
             baseWorktreeId: currentBaseWorktreeId,
             suppressStartPage: true,
-            ...(options?.background ? { background: true } : {}),
-            ...(options?.onNeedsPerson
-              ? { onNeedsPerson: options.onNeedsPerson }
-              : {}),
           });
     if (!created) {
       return {
@@ -277,7 +255,7 @@ export async function launchWorkspaceReadinessFix(
       launchedAt: new Date().toISOString(),
     });
     try {
-      if (navigates) {
+      if (options?.navigateToChat !== false) {
         useNavigationStore.getState().navigate('main');
       }
       await useChatStore

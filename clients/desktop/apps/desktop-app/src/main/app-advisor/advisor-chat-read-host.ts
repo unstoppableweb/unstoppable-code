@@ -256,11 +256,8 @@ export function mainAdvisorChatReadHost(options: {
       }
       return messages;
     },
-    readPluginInventories: async (kind) => {
+    readPluginInventories: async () => {
       const skills = loadSkills();
-      // Only a list that can show MCP rows reads the daemon's index, so its
-      // outage refuses those lists and leaves the other kinds served.
-      const readsMcp = kind === undefined || kind === 'mcp';
       const [annotated, marketplaces, collections, mcp] = await Promise.all([
         skills.success && skills.data
           ? annotateSharedSkillInstalls(
@@ -269,9 +266,7 @@ export function mainAdvisorChatReadHost(options: {
           : Promise.resolve(undefined),
         loadMarketplacesForPresentation(),
         readCollectionIndex(),
-        readsMcp
-          ? readMcpServersIndexForPresentation()
-          : Promise.resolve({ servers: [] }),
+        readMcpServersIndexForPresentation(),
       ]);
       return {
         skills: annotated ? { ...skills, data: annotated } : skills,

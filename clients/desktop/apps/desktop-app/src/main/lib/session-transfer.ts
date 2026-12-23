@@ -302,8 +302,6 @@ export const SESSION_TRANSFER_FIELD_EXHAUSTIVENESS: Record<
   // Stripped: the billing-source failure belongs to the source account and
   // must be re-derived if a transferred chat encounters it again.
   aiCreditsNoBillingSource: true,
-  // Stripped with it: the refused inputs belong to the source account too.
-  aiCreditsRefusedInputs: true,
   dismissedLlmProviderUsageLimitBannerKey: true,
   // Deprecated read-compat aliases; canonical load migrates them away.
   claudeUsageLimitBanner: true,

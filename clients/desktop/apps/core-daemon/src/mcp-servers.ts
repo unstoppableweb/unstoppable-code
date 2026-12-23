@@ -15,7 +15,6 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
-import type { McpServerSecretsStore } from '@canopy/core-runtime/node/vault';
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
@@ -114,16 +113,10 @@ export function createDaemonMcpServerRepository(
      * it (CAN-10242). Without it, only the cached copy is read.
      */
     curatedCatalog?: Pick<CoreMcpCuratedCatalogService, 'list'>;
-    /**
-     * The `mcp-server` vault document (CAN-10581 M-1b), composed only where
-     * the daemon's flag selects the family. Without it nothing is kept.
-     */
-    secrets?: McpServerSecretsStore;
   },
 ): McpServerDiskRepository {
   const secureFiles = options?.secureFiles;
   const curatedCatalog = options?.curatedCatalog;
-  const secrets = options?.secrets;
   const repository: McpServerDiskRepository = new McpServerDiskRepository(
     dataRoot,
     {
@@ -133,7 +126,6 @@ export function createDaemonMcpServerRepository(
       ...(curatedCatalog && {
         listCuratedCatalog: () => curatedCatalog.list(),
       }),
-      ...(secrets && { secrets }),
       ...(secureFiles && {
         removalEvidence: createMcpRemovalEvidenceDiskHost({
           dataRoot,
@@ -174,7 +166,7 @@ export function readDaemonMcpServerForCopy(
  * context revision, and the requested scope still current (a membership, or
  * scoping still off).
  */
-export function fenceHolds(
+function fenceHolds(
   current: DaemonWorkspaceContextHeld,
   fence: CatalogMcpServerDeleteScopeFence,
 ): boolean {
@@ -367,7 +359,6 @@ export function createDaemonMcpServers(options: {
     listDetected: (selections) => probe.listDetected(selections),
   });
 
-  let secretsImport: Promise<void> = Promise.resolve();
   const module = defineRuntimeModule({
     name: 'core.catalog.mcpServer',
     plane: 'core',
@@ -399,26 +390,6 @@ export function createDaemonMcpServers(options: {
             daemonWarn('MCP publication recovery failed at startup', error);
           }
         },
-      },
-      {
-        // CAN-10581 M-1b: the first import into the `mcp-server` vault
-        // document, then each start's re-import. In the background: opening
-        // the vault can take seconds, and nothing at startup needs it.
-        // Shutdown aborts it, which stops it between file reads and before
-        // its write, and its stop waits for it (within the phase deadline)
-        // before the vault is disposed.
-        name: 'core.catalog.mcpServer.secretsImport',
-        plane: 'core',
-        required: false,
-        start: (signal: AbortSignal): Promise<void> => {
-          secretsImport = repository
-            .importSecrets(signal)
-            .catch((error: unknown) => {
-              daemonWarn('MCP server secrets import failed', error);
-            });
-          return Promise.resolve();
-        },
-        stop: { 3: (): Promise<void> => secretsImport },
       },
     ],
   });

@@ -84,11 +84,9 @@ function PairedChatLoadNotice({
       (state.worktreeChats[`${projectId}/${worktreeId}`]?.tabs.length ?? 0) > 0,
   );
   return hasChats ? null : (
-    <div className="px-3">
-      <ComposerNoticeStack data-testid="paired-task-state-notices">
-        <ChatStateNotices projectId={projectId} worktreeId={worktreeId} />
-      </ComposerNoticeStack>
-    </div>
+    <ComposerNoticeStack data-testid="paired-task-state-notices">
+      <ChatStateNotices projectId={projectId} worktreeId={worktreeId} />
+    </ComposerNoticeStack>
   );
 }
 

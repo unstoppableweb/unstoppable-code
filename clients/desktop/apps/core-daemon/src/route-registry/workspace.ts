@@ -96,8 +96,6 @@ export const WORKSPACE_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     ...CORE_WORKSPACE_LOCAL_REPOSITORY_OPERATIONS,
     // CAN-9912: the external project imports ledger (Electron main's peer).
     ...CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_OPERATIONS,
-    // CAN-9912 L6 (stacked on CAN-6995): unstarted Cowork send rollback.
-    'core.workspace.cowork.send.rollback',
     // CAN-9912 L6: Cowork (chat project) instructions, template share, and provisioning.
     ...CORE_COWORK_CHAT_PROJECT_OPERATIONS,
     // CAN-9912 L6: member multi-repo project creation.
@@ -107,8 +105,6 @@ export const WORKSPACE_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     'core.workspace.sharedMultiRepo.resumePending',
     // CAN-9912 L6: worktree discard execute (lease-bound proven desktop peer).
     ...CORE_WORKTREE_DISCARD_EXECUTE_OPERATIONS,
-    'core.workspace.removal.hostStep',
-    'core.workspace.delete',
     // CAN-9912 L6: temporary-workspace split destructive approval mint & consume (lease-bound proven desktop peer).
     ...CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_OPERATIONS,
     // CAN-9912 L6: personal-to-organization project conversion & status (Electron main's peer).
@@ -122,7 +118,6 @@ export const WORKSPACE_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     'core.workEntry.autoDelete.',
   ],
   sameKeyFencedOperations: [
-    'core.workspace.delete',
     ...W5_HOSTED_METADATA_OPERATIONS,
     ...W5_HOSTED_HOOK_PAUSE_OPERATIONS,
     ...W5_HOSTED_BRANCH_RENAME_OPERATIONS,

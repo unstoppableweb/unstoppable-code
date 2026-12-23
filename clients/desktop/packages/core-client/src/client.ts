@@ -25,7 +25,6 @@ import {
   WORKER_GIT_BRANCH_LIST_CANCEL,
   CORE_CATALOG_ENTRY_IMPORT_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
-  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
   CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   CORE_SUMMARY_REGENERATE_CANCEL,
   CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
@@ -727,15 +726,12 @@ class ClientSession {
         // CAN-9912: an abandoned discovery is told to stop its provider. A
         // read has nothing to drain, so the call settles now; a lost cancel
         // never fails the connection (the core's own timeout bounds it).
-        // CAN-10598: so is a gateway re-probe, which then never sends the key.
         const discoveryCancel =
           method === 'core.workspace.homeEnvironment.discover'
             ? CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL
             : method === 'core.workspace.worktreeEnvironment.discover'
               ? CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL
-              : method === 'core.integration.modelGateway.credential.probe'
-                ? CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL
-                : undefined;
+              : undefined;
         if (
           !draining &&
           discoveryCancel !== undefined &&
@@ -1116,8 +1112,7 @@ class ClientSession {
       | typeof CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL
       | typeof CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL
       | typeof CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL
-      | typeof CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL
-      | typeof CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
+      | typeof CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL,
     requestId: number,
   ): Promise<void> {
     await this.connection.send({

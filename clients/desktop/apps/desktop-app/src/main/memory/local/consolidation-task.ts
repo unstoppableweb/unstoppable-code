@@ -17,7 +17,6 @@ import {
   finalizeObservedHelperTask,
   startObservedHelperTask,
 } from '../../lib/helper-observed-task';
-import { CONSOLIDATION_MAX_MODEL_TURNS } from '@canopy/memory-consolidation/model-budget';
 import { runLocalMemoryStructuredHelper } from './structured-helper';
 
 /*
@@ -111,7 +110,6 @@ export async function generateStructuredOutput<T = unknown>(
       resultValidationSchema: request.resultValidationSchema,
       onResultRejected: request.onResultRejected,
       isResult: request.isResult,
-      maxTurns: CONSOLIDATION_MAX_MODEL_TURNS,
     });
     const usage = result.usage;
     return {

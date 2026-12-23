@@ -31,8 +31,6 @@ export const PIPELINE_HOST_FAILURE_REASONS = [
   'setup_timed_out',
   'turn_failed',
   'reply_timed_out',
-  // CAN-5727: the watched turn was refused because its AI Credits ran out.
-  'no_credits',
 ] as const;
 
 export type PipelineHostFailureReason =

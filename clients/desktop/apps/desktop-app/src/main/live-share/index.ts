@@ -1,10 +1,7 @@
 import { app, type BrowserWindow } from 'electron';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { LiveShareHostScope } from '@canopy/protocol/canopy-core';
-import type {
-  LiveShareOwnerPerson,
-  LiveShareViewerEvent,
-} from '@canopy/protocol/live-share';
+import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
 import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
@@ -12,7 +9,6 @@ import { CanopyCloudClientError } from '../canopy-cloud/client';
 import { getFeatureFlagService } from '../feature-flags';
 import { showOsNotification } from '../ipc/os-notifications';
 import {
-  getCanopyCloudCredentials,
   peekCanopyCloudAccount,
   peekCanopyCloudAccountId,
   subscribeCanopyCloudAccountChanges,
@@ -27,17 +23,12 @@ import { RelayClient } from '../remote-control/transport/relay-client';
 import { setLiveShareEntryRemovalHandler } from './entry-removal';
 import { LiveShareHosting } from './hosting';
 import { LiveShareOwnerService } from './owner-service';
-import { LiveShareOwnerActivity } from './owner-activity';
-import { LiveSharePresenceNotices } from './presence-notices';
-import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
-import { desktopChatReader } from '../canopy-runtime/desktop-runtime-identity';
 import type { LiveShareOwnerLayoutOptions } from './owner-layout';
 import {
   LiveShareViewerService,
   type LiveShareViewerServiceOptions,
 } from './viewer-service';
 import { LIVE_SHARE_WEB_CORE } from './web-core-calls';
-import { subscribeSharedWithMeSignals } from './shared-with-me-signals';
 import { LiveShareMediaSource, setLiveShareMediaSource } from './media-source';
 import {
   LiveShareFollowedBrowsers,
@@ -56,14 +47,6 @@ import { realpath } from 'node:fs/promises';
  * you". Nothing runs at startup beyond a deferred list read, so launch cost
  * is unchanged for people who don't use it.
  */
-
-/**
- * The owner's own chat events, read to report a shared entry's activity
- * (CAN-10740); never offered to a viewer. A read-only main feature, so the
- * dispatcher serves it wherever the chats are hosted: in process, or on
- * core-daemon after the agent-host flip.
- */
-const OWNER_ACTIVITY_READER = desktopChatReader('live-share-activity');
 
 /** Startup work waits this long, off the launch path. */
 const STARTUP_DELAY_MS = 8_000;
@@ -156,8 +139,6 @@ export function initializeLiveShare(options: {
 }): LiveShare {
   if (instance) return instance;
   let owner: LiveShareOwnerService | null = null;
-  let notices: LiveSharePresenceNotices | null = null;
-  let activity: LiveShareOwnerActivity | null = null;
   const hosting = new LiveShareHosting({
     flagEnabled,
     ownerAccountId,
@@ -167,18 +148,10 @@ export function initializeLiveShare(options: {
     onPresenceChange: (): void => {
       const event: LiveShareViewerEvent = { type: 'ownerPresenceChanged' };
       sendToAllWindows(IPC_CHANNELS.liveShareEvent, event);
-      notices?.changed();
     },
     // Web deletes ended shares still owe are retried with each refresh.
     onRefreshed: (): void => {
       if (owner && signedIn()) void owner.retryEndedSharesAfterRefresh();
-      activity?.sync();
-      notices?.changed();
-    },
-    // A share whose entry went without ending it leaves its viewers' lists
-    // once a viewer reaches this computer (CAN-10738).
-    onViewerSeen: (): void => {
-      if (owner) void owner.sweepSoon();
     },
     entryName: liveShareEntryName,
     entryRoots: liveShareEntryRoots,
@@ -197,48 +170,6 @@ export function initializeLiveShare(options: {
       if (!runtime) throw new Error('Remote Control is not ready.');
       return runtime.service.thisRelayDeviceId();
     },
-    log,
-  });
-  const ownerForNotices = owner;
-  // "Sergii joined" and "Sergii left" in the owner's windows (CAN-10740).
-  notices = new LiveSharePresenceNotices({
-    shares: (): ReturnType<LiveShareHosting['hostedShares']> =>
-      hosting.hostedShares(),
-    viewingNow: (shareId): readonly string[] => hosting.viewingNow(shareId),
-    people: async (share): Promise<readonly LiveShareOwnerPerson[]> => {
-      const result = await ownerForNotices.viewing(share);
-      return result.ok ? result.state.people : [];
-    },
-    emit: (notice): void =>
-      sendToAllWindows(IPC_CHANNELS.liveShareEvent, notice),
-    log,
-  });
-  // Viewers' unread dots: a shared entry's activity reaches the web
-  // (CAN-10740).
-  activity = new LiveShareOwnerActivity({
-    shares: (): ReturnType<LiveShareHosting['hostedShares']> =>
-      hosting.hostedShares(),
-    watch: async (entry, onItem, onEnd): Promise<() => void> => {
-      let closed = false;
-      const handle = await getDesktopCanopyRuntime().openStream(
-        'core.chat.events',
-        { scope: { projectId: entry.projectId, worktreeId: entry.entryId } },
-        {
-          caller: OWNER_ACTIVITY_READER,
-          onFrame: (frame) => {
-            if (closed) return;
-            if (frame.kind === 'item') onItem(frame.item);
-            else onEnd();
-          },
-        },
-      );
-      return (): void => {
-        closed = true;
-        handle.close();
-      };
-    },
-    touch: (shareId): Promise<boolean> =>
-      LIVE_SHARE_WEB_CORE.touchShare(shareId),
     log,
   });
   let followed: LiveShareFollowedBrowsers | null = null;
@@ -279,14 +210,6 @@ export function initializeLiveShare(options: {
       );
     },
     signedIn,
-    // The web says when this person's list changes (CAN-10738), so a new
-    // invite or an ended share shows within seconds.
-    signals: (onSignal): (() => void) =>
-      subscribeSharedWithMeSignals({
-        credentials: getCanopyCloudCredentials,
-        onSignal,
-        log,
-      }),
     log,
     onTunnelsChange: (grantId): void => followed?.tunnelsChanged(grantId),
     onViewClosed: (grantId): void => {
@@ -343,11 +266,7 @@ export function initializeLiveShare(options: {
     void ownerService.endEntry(params);
   });
 
-  getFeatureFlagService().onSnapshotChanged(() => {
-    hosting.flagChanged();
-    activity?.sync();
-    notices?.changed();
-  });
+  getFeatureFlagService().onSnapshotChanged(() => hosting.flagChanged());
   // Only a different account (or signing out) resets the viewer; profile
   // updates of the same account leave open views alone.
   let account = ownerAccountId();
@@ -358,10 +277,6 @@ export function initializeLiveShare(options: {
     viewer.stop();
     if (signedIn()) viewer.start();
     void hosting.refresh();
-    // Nothing of the previous account's shares keeps reporting, even when
-    // that refresh fails (CAN-10740).
-    activity?.sync();
-    notices?.changed();
   });
   app.on('browser-window-focus', () => {
     if (signedIn()) viewer.refreshOnFocus();

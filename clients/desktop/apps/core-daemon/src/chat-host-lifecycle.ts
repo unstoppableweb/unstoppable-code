@@ -481,7 +481,7 @@ function surfaceAdmitsDaemonArchive(projectId: string): boolean {
 }
 
 /** Workflow assistant scopes are managed only where their owner check runs. */
-export function assertScopeServed(scope: ScopeKey): void {
+function assertScopeServed(scope: ScopeKey): void {
   const project = scope.projectId.toLowerCase();
   const worktree = scope.worktreeId.toLowerCase();
   if (
@@ -1748,7 +1748,7 @@ export function createDaemonChatLifecycleModule(
     fingerprint: string,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
-      const { sourceTabId, targetTabId, atMessageId, activate } = params.action;
+      const { sourceTabId, targetTabId, atMessageId } = params.action;
       let workspaceId: string;
       try {
         workspaceId = await readCoworkWorkspaceId(
@@ -1796,10 +1796,7 @@ export function createDaemonChatLifecycleModule(
           }
           return [
             { type: 'tab.created', tab, transcriptSourceChatId: source.id },
-            // CAN-10546: a background fork keeps the scope's active tab.
-            ...(activate === false
-              ? []
-              : [{ type: 'tab.active_changed' as const, activeTabId: tab.id }]),
+            { type: 'tab.active_changed', activeTabId: tab.id },
           ];
         },
         {

@@ -582,16 +582,6 @@ function codePlacementSnapshot(
         )
         .map((worktree) => worktree.uuid),
     ),
-    pinnedItemIds: new Set(
-      project.worktrees
-        .filter(
-          (worktree) =>
-            Boolean(worktree.pinned) &&
-            !worktree.hidden &&
-            !stacked.has(worktree.uuid),
-        )
-        .map((worktree) => worktree.uuid),
-    ),
     stackUnits,
   };
 }
@@ -736,9 +726,6 @@ function createCoworkPlacement(
     groups: scopeGroups,
     movableItemIds: new Set(
       entries.filter((entry) => !entry.pinned).map((entry) => entry.id),
-    ),
-    pinnedItemIds: new Set(
-      entries.filter((entry) => Boolean(entry.pinned)).map((entry) => entry.id),
     ),
   });
   const acceptedEntries = new WeakMap<
@@ -898,9 +885,6 @@ export function observeCoworkSidebarEntries(
     groups: controller.getState().confirmed.groups,
     movableItemIds: new Set(
       entries.filter((entry) => !entry.pinned).map((entry) => entry.id),
-    ),
-    pinnedItemIds: new Set(
-      entries.filter((entry) => Boolean(entry.pinned)).map((entry) => entry.id),
     ),
   });
 }

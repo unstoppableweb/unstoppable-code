@@ -32,7 +32,6 @@ export * from './execution-secret-reader';
 export * from './user-environment-document';
 export * from './user-environment-copy';
 export * from './mcp-server-secrets-document';
-export * from './mcp-server-secrets-store';
 export * from './model-gateway-document';
 export * from './local-model-gateway-document';
 export * from './model-gateway-custody';

@@ -51,6 +51,8 @@ import {
 } from './useArchivedStepLog';
 import { usePipelineExecutionDetailData } from './usePipelineExecutionDetailData';
 import type { ArchivedPipelineSource } from './pipelineDetailTypes';
+import { StepLogReadError } from './StepLogReadError';
+import { omittedStepLogFooter } from '@/lib/pipelineRunOutput';
 
 function hasTimingData(
   startedAt: string | undefined,
@@ -136,8 +138,9 @@ function InlineStepDetail({
       : undefined;
 
   const logMessage = archivedStepLogMessage(archivedLog);
-  const footer = archivedStepLogFooter(archivedLog);
   const lines = archived ? archivedLog.lines : liveLog.lines;
+  const footer =
+    archivedStepLogFooter(archivedLog) ?? omittedStepLogFooter(lines);
   const loading = archived ? archivedLog.loading : liveLog.status === 'loading';
   const hasConfig =
     Object.keys(resolved.stepDef.with ?? {}).length > 0 ||
@@ -200,6 +203,9 @@ function InlineStepDetail({
             <LoadingSpinner tone="active" />
           )}
         </div>
+        {!archived && liveLog.failure && (
+          <StepLogReadError failure={liveLog.failure} />
+        )}
         {archivedLog.retry ? (
           <ErrorBanner
             error={logMessage}
@@ -212,9 +218,11 @@ function InlineStepDetail({
             {logMessage ?? 'Loading output…'}
           </div>
         ) : lines.length === 0 ? (
-          <div className="flex min-h-15 items-center justify-center text-2xs fg-secondary">
-            No output available.
-          </div>
+          archived || !liveLog.failure ? (
+            <div className="flex min-h-15 items-center justify-center text-2xs fg-secondary">
+              No output available.
+            </div>
+          ) : null
         ) : (
           <AnsiOutput lines={lines} className="max-h-62.5" />
         )}

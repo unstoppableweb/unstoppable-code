@@ -71,8 +71,6 @@ export interface DaemonOperationServiceOptions {
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly onError?: OperationServiceOptions['onError'];
-  /** Delivers cancels of owner-claimed kinds to the owner (CAN-9907). */
-  readonly ownerCancel?: OperationServiceOptions['ownerCancel'];
   /** Told when the ledger sets a failure reference aside (CAN-8606). */
   readonly onDiagnostic?: OperationLedgerOptions['onDiagnostic'];
   readonly openBusyTimeoutMs?: number;
@@ -414,7 +412,6 @@ export function createDaemonOperationService(
       }
     },
     ...(options.onError && { onError: options.onError }),
-    ...(options.ownerCancel && { ownerCancel: options.ownerCancel }),
   });
 }
 

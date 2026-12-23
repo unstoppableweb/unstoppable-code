@@ -5,7 +5,6 @@ import {
 import { removeCachedWorktreeDiffStats } from '../services/worktree-diff-stats-cache';
 import { sendToAllWindows } from './window-send';
 import { readWorkspaceWorktrees } from './workspace-persistence';
-import { discardWorktreeThroughDaemon } from './daemon-worktree-discard-route';
 import { discardWorktree } from './worktree-discard';
 
 /**
@@ -17,11 +16,7 @@ import { discardWorktree } from './worktree-discard';
 export async function discardWorktreeFromInterface(
   request: Parameters<typeof discardWorktree>[0],
 ): Promise<WorktreeDiscardResult> {
-  // The host closure captures this validated request. Never accept a path
-  // or replacement target from the reverse step.
-  const result = await discardWorktreeThroughDaemon(request, () =>
-    discardWorktree(request),
-  );
+  const result = await discardWorktree(request);
   if (result.status !== 'discarded') return result;
   const { workspaceId, worktreeId } = request;
   removeCachedWorktreeDiffStats(workspaceId, worktreeId);

@@ -3,7 +3,7 @@ import {
   type GitHubMergePolicy,
   type GitHubPullRequestRef,
   type GitHubRepositoryRef,
-} from '@canopy/core-runtime/node/github/request-handle';
+} from '@canopy/core-runtime/node/github';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import { readPrMergeQueueMembership } from '../../lib/pr-merge-queue';
 import type { MergePrRepoOutcome, PrMergeMethod } from '../../types/github';

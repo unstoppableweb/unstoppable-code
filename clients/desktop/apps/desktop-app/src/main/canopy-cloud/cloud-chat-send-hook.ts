@@ -5,10 +5,7 @@ import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   type CanopyJsonRpcMessage,
 } from '@canopy/protocol/canopy-core';
-import {
-  agentSendFromCaller,
-  hostSendFromCaller,
-} from '../canopy-runtime/core-chat-message-command-adapter';
+import { agentSendFromCaller } from '../canopy-runtime/core-chat-message-command-adapter';
 import type {
   RelayBindingConnection,
   RelayBindingProvider,
@@ -289,9 +286,6 @@ export function withCloudChatSendHook(
         // for stale skills can republish a copy on the caller's behalf.
         if (isRecord(message.params) && 'agentSend' in message.params)
           throw agentSendFromCaller();
-        // CAN-9908: main's own send's facts are the desktop daemon's only.
-        if (isRecord(message.params) && 'hostSend' in message.params)
-          throw hostSendFromCaller();
         const margin = Math.min(CLOUD_CHAT_SEND_HOOK_MARGIN_MS, timeoutMs / 2);
         const notes = await withTimeout(
           beforeCloudChatSend(

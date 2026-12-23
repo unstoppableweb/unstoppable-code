@@ -24,7 +24,6 @@ import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
 import { liveSharePersonKey } from '@canopy/protocol/live-share';
 import {
   endLiveShareHostSharesInDaemon,
-  endMissingLiveShareHostSharesInDaemon,
   getLiveShareHostShareInDaemon,
   listLiveShareHostEndedSharesInDaemon,
   listLiveShareHostSharesInDaemon,
@@ -105,15 +104,6 @@ export interface LiveShareHostList {
   endShare(
     params: LiveShareHostShareEndParams,
   ): Promise<readonly LiveShareHostShare[]>;
-  /**
-   * Ends the shares whose entries this computer no longer has, each then
-   * owed a web delete (CAN-10738), and says when to sweep again for an
-   * entry gone for the first time. Absent, nothing is swept.
-   */
-  endMissing?(): Promise<{
-    readonly ended: readonly LiveShareHostShare[];
-    readonly recheckAfterMs?: number;
-  }>;
   endedShares(): Promise<readonly LiveShareHostEndedShare[]>;
   settleEndedShare(shareId: string): Promise<unknown>;
   /** `label` names the viewer's messages: the email the owner entered. */
@@ -127,7 +117,6 @@ const DAEMON_HOST_LIST: LiveShareHostList = {
   putShare: putLiveShareHostShareInDaemon,
   removeShare: removeLiveShareHostShareInDaemon,
   endShare: endLiveShareHostSharesInDaemon,
-  endMissing: endMissingLiveShareHostSharesInDaemon,
   endedShares: listLiveShareHostEndedSharesInDaemon,
   settleEndedShare: settleLiveShareHostEndedShareInDaemon,
   putViewer: putLiveShareHostViewerInDaemon,
@@ -157,13 +146,6 @@ const ENDED_RETRY_FIRST_MS = 60_000;
 const ENDED_RETRY_MAX_MS = 30 * 60_000;
 /** Web deletes per pass inside the owner's queue; the rest follow. */
 const ENDED_DELETES_PER_PASS = 16;
-/**
- * A viewer reaching this computer, or refused by it, sweeps for shares whose
- * entries are gone at most this often (CAN-10738).
- */
-const SWEEP_MIN_INTERVAL_MS = 10_000;
-/** Past the host's confirmation interval, so the second sweep counts. */
-const SWEEP_CONFIRM_MARGIN_MS = 1_000;
 
 function errorField(
   error: unknown,
@@ -236,11 +218,6 @@ export class LiveShareOwnerService {
   private ending = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private retryDelayMs = ENDED_RETRY_FIRST_MS;
-  private lastSweepAt: number | null = null;
-  /** The sweep that confirms entries gone for the first time. */
-  private sweepTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Logged once until a sweep succeeds, not on every refresh. */
-  private sweepFailureLogged = false;
 
   constructor(private readonly options: LiveShareOwnerServiceOptions) {
     this.host = options.hostList ?? DAEMON_HOST_LIST;
@@ -492,53 +469,6 @@ export class LiveShareOwnerService {
     return this.retryEndedShares();
   }
 
-  /**
-   * A viewer reached this computer or was refused by it (CAN-10738): end
-   * the shares whose entries are gone, and delete just those on the web, so
-   * a share its entry outlived leaves its viewers' lists. At most every
-   * SWEEP_MIN_INTERVAL_MS; owed deletes keep their own backoff. Never
-   * rejects.
-   */
-  sweepSoon(): Promise<void> {
-    const now = this.now();
-    // Recorded before the sweep runs, so a failing one also waits.
-    if (
-      this.lastSweepAt !== null &&
-      now - this.lastSweepAt < SWEEP_MIN_INTERVAL_MS
-    )
-      return Promise.resolve();
-    this.lastSweepAt = now;
-    return this.sweepNow();
-  }
-
-  /** A sweep that deletes on the web only what it just ended. */
-  private sweepNow(): Promise<void> {
-    return this.serial(async () => {
-      const ended = new Set(
-        (await this.endMissingOnHost()).map((share) => share.shareId),
-      );
-      if (ended.size > 0)
-        await this.deleteEndedNow((owed) => ended.has(owed.shareId));
-    }).catch((error: unknown) => {
-      this.options.log?.('Live share sweep failed', {
-        errorName: error instanceof Error ? error.name : typeof error,
-      });
-    });
-  }
-
-  /**
-   * An entry read as gone for the first time: the host ends its share only
-   * if it still is after the confirmation interval, so sweep again then.
-   */
-  private scheduleConfirmingSweep(afterMs: number): void {
-    if (this.sweepTimer) return;
-    this.sweepTimer = setTimeout(() => {
-      this.sweepTimer = null;
-      void this.sweepNow();
-    }, afterMs + SWEEP_CONFIRM_MARGIN_MS);
-    this.sweepTimer.unref?.();
-  }
-
   private readonly logFailure = (error: unknown): void => {
     this.options.log?.('Live share end failed', {
       errorName: error instanceof Error ? error.name : typeof error,
@@ -573,42 +503,6 @@ export class LiveShareOwnerService {
       this.scheduleRetry();
       return [];
     }
-    return this.endedOnHost(ended);
-  }
-
-  /**
-   * The shares whose entries are gone (CAN-10738), ended as an archive ends
-   * them. A failure ends nothing and is tried at the next sweep.
-   */
-  private async endMissingOnHost(): Promise<readonly LiveShareHostShare[]> {
-    let swept:
-      | {
-          readonly ended: readonly LiveShareHostShare[];
-          readonly recheckAfterMs?: number;
-        }
-      | undefined;
-    try {
-      swept = await this.host.endMissing?.();
-    } catch (error) {
-      // An earlier daemon refuses the operation on every sweep.
-      if (!this.sweepFailureLogged)
-        this.options.log?.('Live share sweep failed', {
-          errorName: error instanceof Error ? error.name : typeof error,
-        });
-      this.sweepFailureLogged = true;
-      return [];
-    }
-    if (swept === undefined) return [];
-    this.sweepFailureLogged = false;
-    if (swept.recheckAfterMs !== undefined)
-      this.scheduleConfirmingSweep(swept.recheckAfterMs);
-    return this.endedOnHost(swept.ended);
-  }
-
-  /** Shares just ended here: their sessions end, then hosting follows. */
-  private async endedOnHost(
-    ended: readonly LiveShareHostShare[],
-  ): Promise<readonly LiveShareHostShare[]> {
     if (ended.length === 0) return ended;
     for (const share of ended) {
       this.lastRead.delete(entryKey(share));
@@ -635,11 +529,9 @@ export class LiveShareOwnerService {
   private async deleteEndedNow(
     only?: (owed: LiveShareHostEndedShare) => boolean,
   ): Promise<void> {
-    if (only === undefined) {
+    if (only === undefined)
       for (const params of [...this.unended.values()])
         await this.endOnHost(params);
-      await this.endMissingOnHost();
-    }
     const owner = this.options.ownerAccountId();
     if (!owner) return;
     let owed: readonly LiveShareHostEndedShare[];

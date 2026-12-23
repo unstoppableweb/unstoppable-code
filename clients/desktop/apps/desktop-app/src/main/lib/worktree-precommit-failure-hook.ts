@@ -4,7 +4,6 @@ import {
   WORKSPACE_ROOT_REPO_ID,
 } from '@canopy/desktop-shared/types';
 import type { HookAction, HookScope } from '@canopy/desktop-shared/hooks';
-import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
 import type { HookTriggerName } from '@canopy/desktop-shared/hooks';
 import { isMultiRepoWorkspace } from './workspace-registry';
 import { readWorkspaceConfig } from './workspace-persistence';
@@ -176,7 +175,7 @@ export async function triggerWorktreePrecommitFailureHook(args: {
     repoId: args.repo.repoId,
   });
   const hookKey = hook?.hookKey ?? fallbackHookKey;
-  const paused = hookKey ? isHookKeyPaused(pausedHookKeys, hookKey) : false;
+  const paused = hookKey ? pausedHookKeys.has(hookKey) : false;
   const env: NodeJS.ProcessEnv = {
     [WORKTREE_PRECOMMIT_FAILURE_ERROR_ENV]: getPrecommitFailureErrorText(
       args.error,

@@ -93,14 +93,10 @@ export function labTranscriptDimensionsDigest(fixture, expected = {}) {
     .digest('hex');
 }
 
-/**
- * Leave the format flag inherited from the parent's resolved launch environment.
- * The Electron-main stream fixture env seam was retired when delegation_records
- * moved to daemon ownership (CAN-9909).
- */
+/** Leave the format flag inherited from the parent's resolved launch environment. */
 export function labTranscriptLaunchEnvironment(streamFixtureSpecPath) {
   requiredString(streamFixtureSpecPath, 'stream fixture spec path');
-  return {};
+  return { CANOPY_E2E_SEED_STREAM_FIXTURE: streamFixtureSpecPath };
 }
 
 export function normalizeLabTranscriptReceipt(receipt) {
@@ -477,9 +473,7 @@ export async function callLabTranscriptHook(electronApp, request) {
   const receipt = await electronApp.evaluate((_electron, input) => {
     const hook = globalThis.__CANOPY_E2E_LAB_TRANSCRIPT__;
     if (typeof hook !== 'function') {
-      throw new Error(
-        'The E2E lab transcript hook is not installed (retired with delegation-stream-fixture under CAN-9909)',
-      );
+      throw new Error('The E2E lab transcript hook is not installed');
     }
     return hook(input);
   }, request);

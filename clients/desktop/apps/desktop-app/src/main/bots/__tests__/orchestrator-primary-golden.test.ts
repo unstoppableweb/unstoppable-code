@@ -54,10 +54,6 @@ import { runInNewContext } from 'node:vm';
 import { BRAND } from '@canopy/brand/current';
 import type { appAdvisorWorkspaceSender } from '../../lib/daemon-app-advisor-route';
 import type * as ChatStateServiceModule from '../../services/chat-state-service';
-import type * as StorageModule from '@canopy/core-runtime/storage';
-import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
-import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
-import type * as ChatStateServiceFixtureModule from '../../__tests__/helpers/chat-state-service-fixture';
 
 const gate = { enabled: false };
 /** A 32-pixel PNG, the smallest Bot image avatar. */
@@ -603,44 +599,9 @@ let previousDataDir: string | undefined;
 /** Every main graph this test started, drained in `afterEach`. */
 let hosts: Host[] = [];
 
-/**
- * CAN-6995: each simulated main graph keeps its chats in process. The
- * compiled rows hand chat storage to core-daemon, where main refuses to
- * build its chat state, so every restarted graph reads the in-process rows:
- * the compiled rows less the two chat writer rows, as the host
- * authorization golden names them. Lazy: the hosting module reads these
- * rows while it loads. `afterEach` lifts the mock.
- */
-function keepChatsInProcess(): void {
-  jest.doMock('@canopy/core-runtime/storage', () => {
-    const actual = jest.requireActual<typeof StorageModule>(
-      '@canopy/core-runtime/storage',
-    );
-    let inProcess: readonly StorageOwnershipRow[] | undefined;
-    return {
-      __esModule: true,
-      ...actual,
-      get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
-        if (!inProcess) {
-          const chatWriters: ReadonlySet<string> = new Set(
-            jest.requireActual<typeof HostingModule>(
-              '@canopy/core-runtime/node/agent/hosting',
-            ).CHAT_STORAGE_WRITER_NAMESPACES,
-          );
-          inProcess = actual.STORAGE_OWNERSHIP.filter(
-            (row) => !chatWriters.has(row.id),
-          );
-        }
-        return inProcess;
-      },
-    };
-  });
-}
-
 /** A fresh main process over the same data directory. */
 function restart(): Host {
   jest.resetModules();
-  keepChatsInProcess();
   resetResolvedCanopyDataDirForTests();
   const appAdvisorRoute = jest.requireActual<DaemonAppAdvisorRoute>(
     '../../lib/daemon-app-advisor-route',
@@ -999,11 +960,7 @@ afterEach(async () => {
       'app-quit',
     );
   for (const host of hosts) await host.chatState.getChatStateService().drain();
-  // A restarted graph's modules loaded on the in-process rows; drop them so
-  // a later block loads its modules on the compiled rows, as before.
-  if (hosts.length > 0) jest.resetModules();
   hosts = [];
-  jest.dontMock('@canopy/core-runtime/storage');
   if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = previousDataDir;
   resetResolvedCanopyDataDirForTests();
@@ -4512,192 +4469,6 @@ describe("A background Bot turn's presentation actions and questions never move 
         composerHasDraft: true,
       }),
     ).toBe('waits');
-  });
-
-  /**
-   * CAN-10546: records the Bot chat's turn as its send does, then runs a
-   * legacy write through the real `dispatchRendererAction`, and returns the
-   * request main sends to the window.
-   */
-  const writeRequestFrom = async (
-    request: Parameters<
-      typeof PresentationStateModule.resolveSendPresentationSource
-    >[1],
-    turnId: string,
-    payloadPresentation?: 'background',
-  ): Promise<{ presentation?: 'background' }> => {
-    const presentation =
-      await import('@canopy/desktop-shared/node/lib/presentation-state');
-    const ipc = await import('../../ipc/app-advisor');
-    const { createAppAdvisorToolRuntime } =
-      await import('../../app-advisor/runtime');
-    const key = presentation.presentationChatKey(DUMMY_ORIGIN);
-    presentation.recordPresentationTurn(
-      key,
-      turnId,
-      presentation.resolveSendPresentationSource(
-        DUMMY_ORIGIN.projectId,
-        request,
-        'user',
-      ),
-    );
-    const sent: Parameters<typeof ipc.requestAppAdvisorRendererTool>[0][] = [];
-    const window = jest
-      .spyOn(ipc, 'requestAppAdvisorRendererTool')
-      .mockImplementation((rendererRequest) => {
-        sent.push(rendererRequest);
-        return Promise.resolve({ requestId: 'write', ok: true });
-      });
-    try {
-      const runtime = createAppAdvisorToolRuntime(
-        {
-          getMainWindow: () => null,
-          getAppAdvisorWindow: () => null,
-          openAppAdvisorWindow: jest.fn(),
-          ensureAppAdvisorWindow: jest.fn(),
-        },
-        {
-          projectId: DUMMY_ORIGIN.projectId,
-          worktreeId: DUMMY_ORIGIN.worktreeId,
-          chatId: DUMMY_ORIGIN.chatTabId,
-        },
-      );
-      const action = {
-        type: 'worktree.run_git_action' as const,
-        projectId: 'project-x',
-        worktreeId: 'worktree-x',
-        action: 'pull' as const,
-        // A model-supplied field rides in the action, never on the request.
-        ...(payloadPresentation ? { presentation: payloadPresentation } : {}),
-      };
-      await expect(
-        runtime.dispatchRendererAction(action, undefined, 'write'),
-      ).resolves.toMatchObject({ ok: true });
-      expect(sent).toHaveLength(1);
-      const [only] = sent;
-      if (only?.kind !== 'dispatch_action')
-        throw new Error('The write never reached the window.');
-      return only;
-    } finally {
-      window.mockRestore();
-      presentation.clearPresentationTurn(key, turnId);
-    }
-  };
-
-  it("a watcher's or another Bot's write reaches the window marked background; the person's own is not (CAN-10546)", async () => {
-    expect(
-      (await writeRequestFrom(WATCHER_WAKE, 'watcher-write')).presentation,
-    ).toBe('background');
-    expect(
-      (await writeRequestFrom({ agentSent: BOT_SENDER }, 'bot-write'))
-        .presentation,
-    ).toBe('background');
-    const person = await writeRequestFrom(
-      { initiationSource: 'user' },
-      'person-write',
-    );
-    expect('presentation' in person).toBe(false);
-  });
-
-  it("main never copies an action's own presentation onto the request, and the window's rule reads only the request (CAN-10546)", async () => {
-    const person = await writeRequestFrom(
-      { initiationSource: 'user' },
-      'person-payload',
-      'background',
-    );
-    expect('presentation' in person).toBe(false);
-    const { requestMayMovePerson } =
-      await import('../../../renderer/src/lib/app-actions/request-presentation');
-    expect(requestMayMovePerson(person)).toBe(true);
-    expect(requestMayMovePerson({})).toBe(true);
-    expect(requestMayMovePerson({ presentation: 'background' })).toBe(false);
-  });
-
-  it("a watcher's or another Bot's browser.open_external never opens the system browser; the person's own does (CAN-10712)", async () => {
-    const presentation =
-      await import('@canopy/desktop-shared/node/lib/presentation-state');
-    const { createAppAdvisorToolRuntime } =
-      await import('../../app-advisor/runtime');
-    const registry = await import('../../browser/browser-service-registry');
-    // This computer's own turn: no chat state service runs in this golden,
-    // so its read would refuse every turn as another computer's (CAN-8335).
-    const remoteTurn = jest
-      .spyOn(
-        await import('../../remote-control/host/remote-turn'),
-        'isRemoteTurn',
-      )
-      .mockResolvedValue(false);
-    const openExternal = jest.fn<Promise<void>, [string]>(() =>
-      Promise.resolve(),
-    );
-    const previous = registry.getBrowserService();
-    registry.setBrowserService(
-      // A URL action reaches only the task's state load and the
-      // system-browser open.
-      Object.assign(Object.create(null), {
-        loadWorktreeState: (): Promise<void> => Promise.resolve(),
-        openExternal,
-      }) as NonNullable<typeof previous>,
-    );
-    const openFrom = async (
-      request: Parameters<
-        typeof PresentationStateModule.resolveSendPresentationSource
-      >[1],
-      turnId: string,
-    ): Promise<unknown> => {
-      const key = presentation.presentationChatKey(DUMMY_ORIGIN);
-      presentation.recordPresentationTurn(
-        key,
-        turnId,
-        presentation.resolveSendPresentationSource(
-          DUMMY_ORIGIN.projectId,
-          request,
-          'user',
-        ),
-      );
-      try {
-        const runtime = createAppAdvisorToolRuntime(
-          {
-            getMainWindow: () => null,
-            getAppAdvisorWindow: () => null,
-            openAppAdvisorWindow: jest.fn(),
-            ensureAppAdvisorWindow: jest.fn(),
-          },
-          {
-            projectId: DUMMY_ORIGIN.projectId,
-            worktreeId: DUMMY_ORIGIN.worktreeId,
-            chatId: DUMMY_ORIGIN.chatTabId,
-          },
-        );
-        return await runtime.dispatchRendererAction(
-          { type: 'browser.open_external', url: 'https://example.com/' },
-          undefined,
-          turnId,
-        );
-      } finally {
-        presentation.clearPresentationTurn(key, turnId);
-      }
-    };
-    try {
-      for (const [request, turnId] of [
-        [WATCHER_WAKE, 'watcher-open'],
-        [{ agentSent: BOT_SENDER }, 'bot-open'],
-      ] as const) {
-        await expect(openFrom(request, turnId)).resolves.toMatchObject({
-          ok: false,
-          error: { code: 'surface_unavailable', retryable: false },
-        });
-      }
-      expect(openExternal).not.toHaveBeenCalled();
-      await expect(
-        openFrom({ initiationSource: 'user' }, 'person-open'),
-      ).resolves.toMatchObject({ ok: true });
-      expect(openExternal).toHaveBeenCalledTimes(1);
-      expect(openExternal).toHaveBeenCalledWith('https://example.com/');
-    } finally {
-      registry.setBrowserService(previous);
-      remoteTurn.mockRestore();
-    }
   });
 });
 
@@ -12643,23 +12414,6 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     const transientId = await reserveOne('transient');
     const goodId = await reserveOne('good');
 
-    // Each transient failure arms the post-startup retry timer, by default
-    // 1 s and then 2 s. On a loaded runner it can fire before the first-pass
-    // assertions and confirm transientId early, so only the two daemon
-    // recoveries below may run a pass. Arming caps the next delay at 30 s,
-    // so the delay is held again before the first recovery, whose
-    // transientId failure arms the timer that would race.
-    const internals = watchers as unknown as {
-      pendingInlineConfirmations: Map<string, unknown>;
-      postStartupRetryDelayMs: number;
-    };
-    // Fails if the field is renamed, rather than silently not holding.
-    expect(internals.postStartupRetryDelayMs).toBe(1_000);
-    const holdRetryTimer = (): void => {
-      internals.postStartupRetryDelayMs = 10 * 60_000;
-    };
-    holdRetryTimer();
-
     // Queue all four in pendingInlineConfirmations via initial transient failures.
     const queueSpy = jest
       .spyOn(storeMock, 'commitWatcherStore')
@@ -12756,7 +12510,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       });
 
     try {
-      holdRetryTimer();
+      const internals = watchers as unknown as {
+        pendingInlineConfirmations: Map<string, unknown>;
+      };
       daemonHealth.observe({ kind: 'unreachable', reason: 'start_failed' });
       daemonHealth.observe({ kind: 'reached' });
       // goodId must be confirmed in this pass even though earlier entries failed.
@@ -14388,27 +14144,6 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         const chatStateSvcMod = jest.requireActual<
           typeof ChatStateServiceModule
         >('../../services/chat-state-service');
-        // CAN-6995: the compiled rows refuse to build main's chat state; the
-        // turn state read runs on a host that keeps chats in process.
-        const inProcessChats = jest
-          .requireActual<
-            typeof ChatStateServiceFixtureModule
-          >('../../__tests__/helpers/chat-state-service-fixture')
-          .createChatStateServiceFixture({
-            ownershipRows: jest
-              .requireActual<
-                typeof StorageModule
-              >('@canopy/core-runtime/storage')
-              .STORAGE_OWNERSHIP.filter(
-                ({ id }) =>
-                  !(
-                    jest.requireActual<typeof HostingModule>(
-                      '@canopy/core-runtime/node/agent/hosting',
-                    ).CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]
-                  ).includes(id),
-              ),
-          });
-        chatStateSvcMod.resetChatStateServiceForTests(inProcessChats.service);
         const sTurnState = jest
           .spyOn(chatStateSvcMod.getChatStateService(), 'getTurnState')
           .mockReturnValue({
@@ -14434,8 +14169,6 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         } finally {
           sReadStore.mockRestore();
           sTurnState.mockRestore();
-          chatStateSvcMod.resetChatStateServiceForTests();
-          await inProcessChats.dispose();
         }
 
         // A failed `stopped_turn` replay logs 'Stopped chat watcher replay failed.'
@@ -22868,7 +22601,6 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
     }
     // Before the registry decides the scope, the read is unreadable: neither
     // the daemon nor main's store answers. Watchers share the rule.
-    state.watcherScopeServed = false;
     state.watcherScopeDecided = false;
     const reads = state.snapshotReads;
     await expect(list.runtime.readTaskTabs(PROJECT, 't-tabs')).rejects.toThrow(
@@ -23022,7 +22754,6 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
       jest.useRealTimers();
     }
     // An undecided scope is unreadable without any read.
-    state.watcherScopeServed = false;
     state.watcherScopeDecided = false;
     const reads = state.snapshotReads;
     await expect(route('open')).rejects.toThrow(
@@ -23156,375 +22887,6 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
     await expect(resolve('empty')).rejects.toThrow(
       'Chat state could not be read.',
     );
-  });
-
-  it('decides committedChatReadsCore on ownerDecisionScope for legacy standalone-chat scopes (CAN-9910 FU-14938)', async () => {
-    const previousDataDir = process.env.CANOPY_DATA_DIR;
-    const tempDir = await mkdtemp(join(tmpdir(), 'can-9910-fu14938-'));
-    process.env.CANOPY_DATA_DIR = tempDir;
-    const localMocks = [
-      '@canopy/desktop-shared/node/agent-host-route/selector',
-      '../../canopy-runtime/desktop-runtime-access',
-      '../../lib/workspace-registry',
-      '../../lib/chat-tabs-reader',
-      '../../lib/terminal-driven-chat',
-      '../../project-discovery/sources',
-    ];
-    for (const path of MOCKED) forgetDoMock(path);
-    jest.resetModules();
-    try {
-      await jest.isolateModulesAsync(async () => {
-        let route: 'daemon' | 'in_process' = 'daemon';
-        let registryComplete = false;
-        const workspaceTypes: Record<string, 'single-repo' | 'cowork'> = {
-          'project-1': 'single-repo',
-          'cowork-typed': 'cowork',
-        };
-        const daemonSnapshotQueries = jest.fn(
-          (
-            _operation: string,
-            params: { scope: { workspaceId: string; worktreeId: string } },
-          ): Promise<unknown> =>
-            Promise.resolve({
-              workspaceId: params.scope.workspaceId,
-              worktreeId: params.scope.worktreeId,
-              tabs: {
-                items: [
-                  {
-                    chatId: 'tab-daemon',
-                    kind: 'chat',
-                    readOnly: false,
-                    createdAt: 100,
-                    facts: {
-                      watcherInputs: {
-                        start: { inputId: 'u1', occurredAt: 100 },
-                        rows: [{ inputId: 'u1', acceptedAt: 100, settled: [] }],
-                        truncated: false,
-                      },
-                    },
-                  },
-                  {
-                    chatId: 'tab-archived',
-                    kind: 'chat',
-                    readOnly: true,
-                    createdAt: 101,
-                    facts: {
-                      watcherInputs: {
-                        start: null,
-                        rows: [],
-                        truncated: false,
-                      },
-                    },
-                  },
-                ],
-              },
-              runtimeByChatId: {
-                'tab-daemon': {
-                  queuedInputs: [{ queueId: 'q1', inputId: 'u2' }],
-                },
-              },
-            }),
-        );
-        const readChatTabsFile = jest.fn(
-          (): Promise<{ tabs: Array<{ id: string; kind: 'chat' }> }> =>
-            Promise.resolve({ tabs: [{ id: 'tab-main', kind: 'chat' }] }),
-        );
-        const readCommittedTaskSnapshot = jest.fn(
-          (
-            projectId: string,
-            worktreeId: string,
-          ): Promise<{
-            projectId: string;
-            worktreeId: string;
-            tabsFile: { tabs: [] };
-            runtimeByChatId: Record<string, never>;
-          }> =>
-            Promise.resolve({
-              projectId,
-              worktreeId,
-              tabsFile: { tabs: [] },
-              runtimeByChatId: {},
-            }),
-        );
-
-        jest.doMock(
-          '@canopy/desktop-shared/node/agent-host-route/selector',
-          () => ({
-            selectAgentHostRoute: (): 'daemon' | 'in_process' => route,
-          }),
-        );
-        jest.doMock('../../canopy-runtime/desktop-runtime-access', () => ({
-          getDesktopCanopyRuntime: (): {
-            query: typeof daemonSnapshotQueries;
-          } => ({
-            query: daemonSnapshotQueries,
-          }),
-        }));
-        jest.doMock('../../lib/workspace-registry', () => ({
-          ...jest.requireActual<object>('../../lib/workspace-registry'),
-          getWorkspaceType: (
-            projectId: string,
-          ): 'single-repo' | 'cowork' | null =>
-            workspaceTypes[projectId] ?? null,
-          hasCompleteWorkspaceRegistryIndex: (): boolean => registryComplete,
-        }));
-        jest.doMock('../../lib/chat-tabs-reader', () => ({
-          ...jest.requireActual<typeof ChatTabsReaderModule>(
-            '../../lib/chat-tabs-reader',
-          ),
-          readChatTabsFile,
-        }));
-        jest.doMock('../../lib/terminal-driven-chat', () => ({
-          claudeTerminalTurnStates: (): Promise<() => undefined> =>
-            Promise.resolve(() => undefined),
-        }));
-        jest.doMock('../../project-discovery/sources', () => ({
-          ...jest.requireActual<object>('../../project-discovery/sources'),
-          readCommittedTaskSnapshot,
-        }));
-
-        const {
-          CODE_REVIEW_CHAT_PROJECT_ID,
-          PIPELINE_EDITOR_PROJECT_ID,
-          PLAN_EXPLORE_CHAT_PROJECT_ID,
-          STANDALONE_CHAT_PROJECT_ID,
-        } = await import('@canopy/protocol/chat-targets');
-        const coworkMap = await import('../../lib/cowork-migration-map');
-        const runtime = await import('../../project-discovery/runtime-state');
-
-        await coworkMap.writeCoworkMigrationMap({
-          'legacy-mapped': 'cowork-mapped',
-        });
-        try {
-          // Pre-registry: an unmapped legacy standalone-chat scope is undecided
-          // and must fail closed as unreadable rather than falling back to main.
-          const unmappedStandalone = {
-            projectId: STANDALONE_CHAT_PROJECT_ID,
-            worktreeId: 'cowork-not-typed-yet',
-          };
-          expect(() =>
-            runtime.committedChatReadsCore(unmappedStandalone),
-          ).toThrow('Chat state could not be read.');
-          await expect(
-            runtime.readTaskTabs(
-              STANDALONE_CHAT_PROJECT_ID,
-              'cowork-not-typed-yet',
-            ),
-          ).rejects.toThrow('Chat state could not be read.');
-          await expect(
-            runtime.readTaskWatcherChats(
-              STANDALONE_CHAT_PROJECT_ID,
-              'cowork-not-typed-yet',
-            ),
-          ).rejects.toBeInstanceOf(runtime.WatcherChatUnreadableError);
-          expect(() =>
-            runtime.taskChatSettingsReadByMain(
-              STANDALONE_CHAT_PROJECT_ID,
-              'cowork-not-typed-yet',
-            ),
-          ).toThrow('Chat state could not be read.');
-          await expect(
-            runtime.routeTaskChatSettingsRead(
-              STANDALONE_CHAT_PROJECT_ID,
-              'cowork-not-typed-yet',
-              'tab-main',
-            ),
-          ).rejects.toThrow('Chat state could not be read.');
-          expect(daemonSnapshotQueries).not.toHaveBeenCalled();
-          expect(readChatTabsFile).not.toHaveBeenCalled();
-          expect(readCommittedTaskSnapshot).not.toHaveBeenCalled();
-
-          // Pre-registry: a mapped legacy standalone-chat scope (and its
-          // canonical cowork home) is already served by the daemon via the
-          // migration map and stays readable at startup across all 4 callers.
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: STANDALONE_CHAT_PROJECT_ID,
-              worktreeId: 'legacy-mapped',
-            }),
-          ).toBe(true);
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: 'cowork-mapped',
-              worktreeId: 'home',
-            }),
-          ).toBe(true);
-          await expect(
-            runtime.readTaskTabs(STANDALONE_CHAT_PROJECT_ID, 'legacy-mapped'),
-          ).resolves.toEqual([
-            { chatId: 'tab-daemon', kind: 'chat', readOnly: false },
-            { chatId: 'tab-archived', kind: 'chat', readOnly: true },
-          ]);
-          expect(
-            runtime.taskChatSettingsReadByMain(
-              STANDALONE_CHAT_PROJECT_ID,
-              'legacy-mapped',
-            ),
-          ).toBe(false);
-          await expect(
-            runtime.routeTaskChatSettingsRead(
-              STANDALONE_CHAT_PROJECT_ID,
-              'legacy-mapped',
-              'tab-daemon',
-            ),
-          ).resolves.toEqual({ kind: 'settings_unserved' });
-          await expect(
-            runtime.routeTaskChatSettingsRead(
-              STANDALONE_CHAT_PROJECT_ID,
-              'legacy-mapped',
-              'tab-archived',
-            ),
-          ).resolves.toEqual({ kind: 'read_only' });
-          await expect(
-            runtime.routeTaskChatSettingsRead(
-              STANDALONE_CHAT_PROJECT_ID,
-              'legacy-mapped',
-              'tab-missing',
-            ),
-          ).resolves.toEqual({ kind: 'missing' });
-          await expect(
-            runtime.readTaskWatcherChats(
-              STANDALONE_CHAT_PROJECT_ID,
-              'legacy-mapped',
-            ),
-          ).resolves.toEqual([
-            {
-              chatId: 'tab-daemon',
-              createdAt: 100,
-              inputs: {
-                start: { inputId: 'u1', occurredAt: 100 },
-                rows: [{ inputId: 'u1', acceptedAt: 100, settled: [] }],
-                truncated: false,
-              },
-              queuedInputs: [{ queueId: 'q1', inputId: 'u2' }],
-            },
-            {
-              chatId: 'tab-archived',
-              createdAt: 101,
-              inputs: { start: null, rows: [], truncated: false },
-              queuedInputs: [],
-            },
-          ]);
-          expect(daemonSnapshotQueries).toHaveBeenCalledTimes(5);
-          for (const [operation, params] of daemonSnapshotQueries.mock.calls) {
-            expect(operation).toBe('core.chat.snapshot.get');
-            expect(params).toEqual({
-              scope: {
-                workspaceId: STANDALONE_CHAT_PROJECT_ID,
-                worktreeId: 'legacy-mapped',
-              },
-            });
-          }
-          expect(readChatTabsFile).not.toHaveBeenCalled();
-          expect(readCommittedTaskSnapshot).not.toHaveBeenCalled();
-
-          // Pre-registry: a standalone selector whose workspace is already typed
-          // as cowork is decided and served; one already typed as non-cowork is
-          // decided and stays on main.
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: STANDALONE_CHAT_PROJECT_ID,
-              worktreeId: 'cowork-typed',
-            }),
-          ).toBe(true);
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: STANDALONE_CHAT_PROJECT_ID,
-              worktreeId: 'project-1',
-            }),
-          ).toBe(false);
-
-          // Pre-registry: workflow standalone scopes are NOT remapped and stay
-          // decided-unserved on main.
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: STANDALONE_CHAT_PROJECT_ID,
-              worktreeId: 'wf-00000000-0000-4000-8000-000000000001',
-            }),
-          ).toBe(false);
-
-          // Pre-registry: only the exact standalone sentinel is remapped; a
-          // differently-cased projectId is not remapped to cowork-typed and
-          // fails closed until the registry completes.
-          expect(() =>
-            runtime.committedChatReadsCore({
-              projectId: 'STANDALONE-CHAT',
-              worktreeId: 'cowork-typed',
-            }),
-          ).toThrow('Chat state could not be read.');
-
-          // Pre-registry: non-standalone callers keep their existing behavior.
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: 'project-1',
-              worktreeId: 'wt-1',
-            }),
-          ).toBe(true);
-          expect(() =>
-            runtime.committedChatReadsCore({
-              projectId: 'project-unknown',
-              worktreeId: 'wt-1',
-            }),
-          ).toThrow('Chat state could not be read.');
-          for (const projectId of [
-            PIPELINE_EDITOR_PROJECT_ID,
-            PLAN_EXPLORE_CHAT_PROJECT_ID,
-            CODE_REVIEW_CHAT_PROJECT_ID,
-          ]) {
-            expect(
-              runtime.committedChatReadsCore({
-                projectId,
-                worktreeId: 'wt-1',
-              }),
-            ).toBe(false);
-          }
-
-          // Once the registry is complete: unmapped standalone is decided and
-          // falls back to main's read; mapped standalone is decided and served;
-          // wrong-case standalone stays unserved.
-          registryComplete = true;
-          expect(runtime.committedChatReadsCore(unmappedStandalone)).toBe(
-            false,
-          );
-          await expect(
-            runtime.readTaskTabs(
-              STANDALONE_CHAT_PROJECT_ID,
-              'cowork-not-typed-yet',
-            ),
-          ).resolves.toEqual([
-            { chatId: 'tab-main', kind: 'chat', readOnly: false },
-          ]);
-          expect(readChatTabsFile).toHaveBeenCalledTimes(1);
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: STANDALONE_CHAT_PROJECT_ID,
-              worktreeId: 'legacy-mapped',
-            }),
-          ).toBe(true);
-          expect(
-            runtime.committedChatReadsCore({
-              projectId: 'STANDALONE-CHAT',
-              worktreeId: 'cowork-typed',
-            }),
-          ).toBe(false);
-
-          // In-process route always stays on main, even before registry completes.
-          registryComplete = false;
-          route = 'in_process';
-          expect(runtime.committedChatReadsCore(unmappedStandalone)).toBe(
-            false,
-          );
-        } finally {
-          coworkMap.coworkMigrationMapTestExports.resetCache();
-        }
-      });
-    } finally {
-      for (const path of localMocks) forgetDoMock(path);
-      jest.resetModules();
-      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-      else process.env.CANOPY_DATA_DIR = previousDataDir;
-      await rm(tempDir, { recursive: true, force: true });
-    }
   });
 });
 
@@ -26425,10 +25787,6 @@ describe("A Bot's Answer Telegram messages setting (CAN-10495)", () => {
       triggers: settings.triggers,
       answersTelegram: settings.answersTelegram,
       createdFromTemplate: settings.createdFromTemplate,
-      // Version 11: the check-in settings, as the core module returns them.
-      checkIns: settings.checkIns,
-      activeHours: settings.activeHours,
-      suggestionsPerDay: settings.suggestionsPerDay,
     });
   };
   const saveResult = (raw: unknown): unknown => {

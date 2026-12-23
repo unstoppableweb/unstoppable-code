@@ -68,7 +68,6 @@ import {
   forwardBotRegistryChanges,
   onBotMonitorsWritten,
   onBotUpdatesChanged,
-  onBotWorkWritten,
 } from '../bots/registry-change-events';
 import { onHeldStartsChanged } from '../bots/bot-held-starts';
 import { onBotPausesChanged } from '../bots/bot-pause';
@@ -295,7 +294,6 @@ export function registerBotRegistryHandlers(
         subscribeDaemonBotEvents(() => listener()),
         onBotMonitorsWritten(listener),
         onBotUpdatesChanged(listener),
-        onBotWorkWritten(listener),
         onHeldStartsChanged(listener),
         onBotPausesChanged(listener),
       ];

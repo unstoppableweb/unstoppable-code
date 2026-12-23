@@ -75,7 +75,6 @@ import type { UsageInitiationSource } from '@canopy/execution-engine/types/obser
 import type {
   PipelineAgentChatAddress,
   PipelineChatSendRecord,
-  PipelineCreditsRefusal,
   PipelineExecutionInitiator,
 } from '@canopy/execution-engine/types/pipeline';
 import type { ResolvedActionRuntime } from '../action-resolver';
@@ -894,7 +893,6 @@ export async function runHostAction(
     outputs: Record<string, string>;
     error?: string;
     chatSend?: PipelineChatSendRecord;
-    creditsRefusal?: PipelineCreditsRefusal;
   }): StepResult => {
     return {
       ...options.logMetadata,
@@ -910,9 +908,6 @@ export async function runHostAction(
       ...(partial.chatSend !== undefined
         ? { chat_send: partial.chatSend }
         : {}),
-      ...(partial.creditsRefusal !== undefined
-        ? { credits_refusal: partial.creditsRefusal }
-        : {}),
     };
   };
 
@@ -921,11 +916,6 @@ export async function runHostAction(
     error: string,
     outputs: Record<string, string>,
     chatSend?: PipelineChatSendRecord,
-    /** The host's record of the refused chat, off the outputs. */
-    hostRefusal?: {
-      billingOwner: string;
-      signInProvider?: 'claude' | 'codex' | 'either';
-    },
   ): Promise<StepResult> => {
     await appendHostLog(
       options.logFile,
@@ -939,21 +929,6 @@ export async function runHostAction(
         [PIPELINE_HOST_FAILURE_REASON_OUTPUT]: failureReason,
       },
       ...(chatSend !== undefined ? { chatSend } : {}),
-      // CAN-5727: only the host's reply wait reports this refusal, and a
-      // send its billing preflight refused, by the host's own record.
-      ...(failureReason === 'no_credits' &&
-      (actionId === 'wait-for-agent-reply' ||
-        (actionId === 'send-agent-message' && hostRefusal !== undefined))
-        ? {
-            creditsRefusal: {
-              billing_owner:
-                hostRefusal?.billingOwner ?? outputs.billing_owner ?? '',
-              ...(hostRefusal?.signInProvider === undefined
-                ? {}
-                : { sign_in_provider: hostRefusal.signInProvider }),
-            },
-          }
-        : {}),
     });
   };
 
@@ -979,7 +954,6 @@ export async function runHostAction(
         result.error,
         result.outputs,
         chatSend,
-        result.creditsRefusal,
       );
     }
     await appendHostLog(options.logFile, `${label} success`);

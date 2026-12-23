@@ -98,14 +98,9 @@ import {
 } from '@/lib/desktopMcpSignIn';
 import { useSettledSetUpHarnesses } from '@/hooks/useSetUpHarnesses';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
-import {
-  loadMcpServerUnlessGone,
-  presentMcpRewriteFailure,
-  sendMcpRetire,
-} from '@/lib/mcpRewriteFailure';
+import { presentMcpRewriteFailure } from '@/lib/mcpRewriteFailure';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   matchesStockCuratedServer,
@@ -293,15 +288,6 @@ type DeviceAccountRoute =
 /** The device server to replace, as it was when the move started. */
 interface DeviceReplacement extends CuratedMcpReplacedDeviceServer {
   readonly fingerprint: string;
-}
-
-type ReplacingConnection = Pick<AccountMcpConnection, 'serverKey' | 'configId'>;
-
-/** A retire whose outcome is unconfirmed; Try again re-sends it unchanged. */
-interface PendingRetire {
-  readonly replaced: DeviceReplacement;
-  readonly connection: ReplacingConnection;
-  readonly accountId: string | null | undefined;
 }
 
 function deviceServerOf(
@@ -586,21 +572,12 @@ function AppMcpConnectionDetail({
   }>();
   const [moveNotice, setMoveNotice] = useState<string>();
   const [moveFailure, setMoveFailure] = useState<AppError>();
-  // Only an answered or unconfirmed retire writes it: reloads, error clears
-  // and refused sends keep it.
-  const [pendingRetire, setPendingRetire] = useState<PendingRetire>();
-  const [retryingRetire, setRetryingRetire] = useState(false);
   const statusGeneration = useRef(0);
   const { account } = useCanopyCloudAccountState();
   const catalogSessionKey = entry
     ? JSON.stringify(['catalog', entry.key])
     : undefined;
   const accountId = account ? (account.account?.id ?? null) : undefined;
-  const accountIdRef = useRef(accountId);
-  accountIdRef.current = accountId;
-  const [firstAccountId, setFirstAccountId] = useState(accountId);
-  if (firstAccountId === undefined && accountId !== undefined)
-    setFirstAccountId(accountId);
   const savedInstallController = useRef<AbortController | undefined>(undefined);
   const abortSavedInstall = useCallback((): void => {
     const controller = savedInstallController.current;
@@ -1018,70 +995,55 @@ function AppMcpConnectionDetail({
   );
 
   /**
-   * Main checks the fingerprint, moves the references and removes the device
-   * server as one step, so a save that lands meanwhile wins. A retire left
-   * unconfirmed stays pending for Try again (q-24).
+   * Hands a device server over to the account connection that now holds its
+   * sign-in: saved defaults and chats follow the connection, then the device
+   * server and its own sign-in go (REG-3052).
    */
-  const retireDeviceServer = useCallback(
-    async (request: PendingRetire, unconfirmed: boolean): Promise<void> => {
-      const { replaced, connection } = request;
+  const replaceDeviceServer = useCallback(
+    async (
+      replaced: DeviceReplacement,
+      connection: Pick<AccountMcpConnection, 'serverKey' | 'configId'>,
+    ): Promise<void> => {
+      const unchanged = async (): Promise<boolean | undefined> => {
+        try {
+          const reloaded = (
+            await window.mcpServers.loadServer(replaced.serverId)
+          ).server;
+          if (stableStringify(reloaded) === replaced.fingerprint) return true;
+          if (mounted.current)
+            setMoveNotice(deviceSetupChangedMessage(reloaded.definition.name));
+          await onServersChanged();
+          return false;
+        } catch {
+          if (mounted.current) setError(REPLACE_DEVICE_FAILED);
+          return undefined;
+        }
+      };
+      if ((await unchanged()) !== true) return;
+      // Main checks the fingerprint, moves the references and removes the
+      // device server as one step, so a save that lands meanwhile wins.
       replacedServerIds.current.add(replaced.serverId);
       statusGeneration.current += 1;
-      const reply = await sendMcpRetire(
-        () =>
-          pointRefsAt(
-            [{ serverId: replaced.serverId, configId: replaced.configId }],
-            { serverId: connection.serverKey, configId: connection.configId },
-            { serverId: replaced.serverId, fingerprint: replaced.fingerprint },
-          ),
-        unconfirmed,
-      );
-      // `changed` with the server gone counts as removed: a re-send finished
-      // it, or an older main no longer found the definition.
-      const reloaded =
-        reply.kind !== 'answered'
-          ? undefined
-          : reply.retired === 'removed'
-            ? 'gone'
-            : await loadMcpServerUnlessGone(replaced.serverId);
-      const untouched =
-        typeof reloaded === 'object' &&
-        stableStringify(reloaded) === replaced.fingerprint;
-      // Main answers `changed` when it cannot read the source, so after an
-      // unconfirmed reply an untouched server means the retire is unfinished.
-      const pending =
-        reply.kind === 'unconfirmed' ||
-        (reply.kind === 'answered' &&
-          (reloaded === undefined || (reply.resent && untouched)));
-      // A refused fresh send leaves an earlier pending retire unresolved.
-      if (mounted.current && reply.kind !== 'failed')
-        setPendingRetire(pending ? request : undefined);
-      if (reply.kind === 'failed') {
+      let retired: 'removed' | 'changed' | undefined;
+      try {
+        ({ retired } = await pointRefsAt(
+          [{ serverId: replaced.serverId, configId: replaced.configId }],
+          { serverId: connection.serverKey, configId: connection.configId },
+          { serverId: replaced.serverId, fingerprint: replaced.fingerprint },
+        ));
+      } catch (cause) {
         replacedServerIds.current.delete(replaced.serverId);
         if (!mounted.current) return;
-        await presentMcpRewriteFailure(reply.cause, {
+        await presentMcpRewriteFailure(cause, {
           showTyped: setMoveFailure,
           showUntyped: (): void => setError(REPLACE_DEVICE_FAILED),
           reload: onServersChanged,
         });
         return;
       }
-      if (reloaded === undefined || pending) {
+      if (retired !== 'removed') {
         replacedServerIds.current.delete(replaced.serverId);
-        // The references may have moved and the server may be gone.
-        try {
-          await onServersChanged();
-        } catch (reloadFailure) {
-          reportClientAppError(reloadFailure);
-        }
-        return;
-      }
-      if (reloaded !== 'gone') {
-        replacedServerIds.current.delete(replaced.serverId);
-        if (untouched) return;
-        if (mounted.current)
-          setMoveNotice(deviceSetupChangedMessage(reloaded.definition.name));
-        await onServersChanged();
+        await unchanged();
         return;
       }
       if (mounted.current) {
@@ -1091,36 +1053,6 @@ function AppMcpConnectionDetail({
       await onServersChanged();
     },
     [onServersChanged],
-  );
-  /**
-   * Hands a device server over to the account connection that now holds its
-   * sign-in: saved defaults and chats follow the connection, then the device
-   * server and its own sign-in go (REG-3052).
-   */
-  const replaceDeviceServer = useCallback(
-    async (
-      replaced: DeviceReplacement,
-      connection: ReplacingConnection,
-    ): Promise<void> => {
-      const startedUnder = accountIdRef.current;
-      const reloaded = await loadMcpServerUnlessGone(replaced.serverId);
-      // The move belongs to the account that started it; one not yet read
-      // (undefined) takes the first account read.
-      const accountId = accountIdRef.current;
-      if (startedUnder !== undefined && accountId !== startedUnder) return;
-      if (typeof reloaded !== 'object') {
-        if (mounted.current) setError(REPLACE_DEVICE_FAILED);
-        return;
-      }
-      if (stableStringify(reloaded) !== replaced.fingerprint) {
-        if (mounted.current)
-          setMoveNotice(deviceSetupChangedMessage(reloaded.definition.name));
-        await onServersChanged();
-        return;
-      }
-      await retireDeviceServer({ replaced, connection, accountId }, false);
-    },
-    [onServersChanged, retireDeviceServer],
   );
   /**
    * The account half of the shared Add rule: the catalog's setup dialog when
@@ -1482,43 +1414,6 @@ function AppMcpConnectionDetail({
     deviceAccountRoute,
     reportDetailPending,
     signInThroughAccount,
-  ]);
-  // Hidden, not dropped, while another account is signed in. One sent before
-  // the account was read belongs to the first account read.
-  const retireAccountId =
-    pendingRetire?.accountId === undefined
-      ? firstAccountId
-      : pendingRetire.accountId;
-  const shownRetire = retireAccountId === accountId ? pendingRetire : undefined;
-  const retryRetire = useCallback(async (): Promise<void> => {
-    const request = shownRetire;
-    if (inFlight.current || !request) return;
-    inFlight.current = true;
-    if (accountFlowKey) reportDetailPending?.(new Set([accountFlowKey]));
-    setSaving(true);
-    setRetryingRetire(true);
-    clearErrors();
-    try {
-      await retireDeviceServer(request, true);
-    } catch (cause) {
-      reportClientAppError(cause);
-      if (mounted.current)
-        setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) {
-        if (!accountSetupRef.current && !setupCapturePending.current)
-          reportDetailPending?.(new Set());
-        setSaving(false);
-        setRetryingRetire(false);
-      }
-    }
-  }, [
-    accountFlowKey,
-    clearErrors,
-    reportDetailPending,
-    retireDeviceServer,
-    shownRetire,
   ]);
   const deviceTarget =
     entry && server && !accountConnection
@@ -1999,13 +1894,7 @@ function AppMcpConnectionDetail({
                 <ErrorBanner
                   className=""
                   errorSource="mcp-browse-detail-move"
-                  error={shownRetire ? REPLACE_DEVICE_FAILED : moveFailure}
-                  // Fixed copy or catalog copy, so it stays recorded.
-                  blockMessageFromReplay={false}
-                  onRetry={
-                    shownRetire ? (): void => void retryRetire() : undefined
-                  }
-                  retrying={retryingRetire}
+                  error={moveFailure}
                   testId="mcp-browse-detail-move-failure"
                 />
                 {cloudLeftover && (

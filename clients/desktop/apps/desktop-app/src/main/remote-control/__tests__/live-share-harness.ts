@@ -15,18 +15,10 @@ import {
   type CoreChatEventsItem,
   type LiveShareHostFileWatchItem,
   type LiveShareHostScope,
-  type LiveShareSharedWithMe,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
-import type {
-  DeviceRelayDeviceInfo,
-  DeviceRelayTokenResponse,
-} from '@canopy/protocol/device-relay';
-import type {
-  LiveShareSharedWithMeRow,
-  LiveShareViewerEvent,
-  LiveShareViewerStatus,
-} from '@canopy/protocol/live-share';
+import type { DeviceRelayDeviceInfo } from '@canopy/protocol/device-relay';
+import type { LiveShareViewerStatus } from '@canopy/protocol/live-share';
 import type {
   LiveShareHelloPerson,
   LiveShareHelloResult,
@@ -75,15 +67,7 @@ import type {
   RelayFrameSendFailure,
   RelayFrameSendOptions,
 } from '../transport/session-manager';
-import type {
-  RelayClientOptions,
-  RemoteRelay,
-} from '../transport/relay-client';
-import {
-  LiveShareViewerService,
-  type LiveShareViewerServiceOptions,
-} from '../../live-share/viewer-service';
-import type { LiveShareWebCore } from '../../live-share/web-core-calls';
+import type { RemoteRelay } from '../transport/relay-client';
 import {
   flushRelay,
   InMemoryLiveShareHost,
@@ -344,11 +328,6 @@ export interface Harness {
   readonly hideSharedChat: () => void;
   /** Times the owner's windows were told who is here changed (CAN-10563). */
   readonly presenceChanges: () => number;
-  /**
-   * The owner's own feed of the entry's chat events, the one `pushChat`
-   * drives: what the owner's activity reports read (CAN-10740).
-   */
-  readonly subscribeChats: LiveShareChatSource['subscribe'];
 }
 
 export interface HarnessOptions {
@@ -380,12 +359,6 @@ export interface HarnessOptions {
   ) => Promise<readonly LiveShareHelloPerson[]>;
   /** The shared entry has a second chat, `chat-2` (CAN-10563). */
   readonly secondChat?: boolean;
-  /** The transport's own presence callback, as hosting passes it on. */
-  readonly onPresenceChange?: () => void;
-  /** A viewer reached the host or was refused (CAN-10738). */
-  readonly onViewerSeen?: () => void;
-  /** How long an entry stays gone before its share ends (CAN-10738). */
-  readonly missingConfirmMs?: number;
 }
 
 export async function createHarness(
@@ -454,7 +427,6 @@ export async function createHarness(
     store,
     files,
     ...(readmit !== undefined && { readmitIntervalMs: readmit }),
-    missingConfirmMs: options.missingConfirmMs ?? 0,
   });
   const chats = chatSource({ secondChat: options.secondChat === true });
   const admitted: LiveShareViewerIdentity[] = [];
@@ -591,7 +563,6 @@ export async function createHarness(
                     onItem,
                     () =>
                       onEnd({ code: 'core.liveShareHost.storeUnavailable' }),
-                    features,
                   ),
                   onEnd,
                 ),
@@ -683,10 +654,6 @@ export async function createHarness(
       }),
     }),
     ...(options.people && { people: options.people }),
-    ...(options.onPresenceChange && {
-      onPresenceChange: options.onPresenceChange,
-    }),
-    ...(options.onViewerSeen && { onViewerSeen: options.onViewerSeen }),
     // Stands in for secretSafeView: the recorded value never leaves.
     secretSafe: async (value): Promise<unknown> => {
       const ready = options.secretSafeReady;
@@ -728,7 +695,6 @@ export async function createHarness(
     ownerContext: context,
     hideSharedChat: chats.hideSharedChat,
     presenceChanges: () => presenceChanges,
-    subscribeChats: chats.source.subscribe,
   };
 }
 
@@ -739,8 +705,6 @@ export interface Viewer {
   readonly frames: Array<{ subscriptionId: string; frame: unknown }>;
   /** Each hello the host answered, as the viewer read it. */
   readonly hellos: LiveShareHelloResult[];
-  /** Each owner's dot the connection reported (CAN-10738). */
-  readonly online: boolean[];
 }
 
 export function createViewer(
@@ -753,7 +717,6 @@ export function createViewer(
   const statuses: LiveShareViewerStatus[] = [];
   const hellos: LiveShareHelloResult[] = [];
   const frames: Array<{ subscriptionId: string; frame: unknown }> = [];
-  const online: boolean[] = [];
   let relay: InMemoryLiveShareViewer | null = null;
   const info = (): DeviceRelayDeviceInfo => ({
     deviceId: identity.deviceId,
@@ -784,37 +747,14 @@ export function createViewer(
       statuses.push(status);
       if (hello) hellos.push(hello);
     },
-    onOwnerOnline: (value): void => {
-      online.push(value);
-    },
+    onOwnerOnline: (): void => undefined,
     onFrame: (subscriptionId, frame): void => {
       frames.push({ subscriptionId, frame });
     },
     ...(options.helloFeatures && { helloFeatures: options.helloFeatures }),
   });
   connection.start();
-  return { connection, relay: () => relay, statuses, frames, hellos, online };
-}
-
-/**
- * A relay for the viewer's own `LiveShareViewerService` (CAN-10740): the
- * in-memory relay to this harness's host, attested as `userId`.
- */
-export function viewerServiceRelay(
-  harness: Harness,
-  grantId: string,
-  userId: string,
-): (options: RelayClientOptions) => RemoteRelay {
-  return (options) => {
-    const info = (): DeviceRelayDeviceInfo => options.deviceInfo();
-    return new InMemoryLiveShareViewer(
-      harness.routes,
-      info,
-      userId,
-      { grantId, hostDeviceId: harness.host.endpoint.deviceId },
-      (peers) => options.onPeersChange?.(peers),
-    );
-  };
+  return { connection, relay: () => relay, statuses, frames, hellos };
 }
 
 /** Waits for real I/O (the grant list and files are on disk), not only the relay. */
@@ -845,168 +785,4 @@ export { flushRelay };
 export async function disposeLiveShareHarness(): Promise<void> {
   if (dataRoot)
     await rm(paths.dirname(dataRoot), { recursive: true, force: true });
-}
-
-/** A relay that never connects; it asks for its token once when started. */
-function idleRelay(options: RelayClientOptions): RemoteRelay {
-  function sendFrame(
-    peer: string,
-    payload: Uint8Array,
-    options: RelayFrameSendOptions,
-  ): boolean | RelayFrameSendFailure;
-  function sendFrame(peer: string, payload: Uint8Array): boolean;
-  function sendFrame(): boolean {
-    return false;
-  }
-  const none = (): (() => void) => () => undefined;
-  return {
-    connectionStatus: 'connecting',
-    peers: [],
-    features: [],
-    start: () => {
-      void options.fetchToken().catch(() => undefined);
-    },
-    stop: () => undefined,
-    announce: () => undefined,
-    reconnectNow: () => undefined,
-    sendFrame,
-    onFrame: none,
-    onPeerOffline: none,
-    onPeerOnline: none,
-    onUndeliverable: none,
-  };
-}
-
-/** A "Shared with you" row as the web lists it, for a viewer service. */
-export function sharedWithMe(
-  grantId: string,
-  title: string,
-): LiveShareSharedWithMe {
-  return {
-    shareId: SHARE_ID,
-    grantId,
-    kind: 'worktree',
-    title,
-    owner: { userId: '44444444-4444-4444-8444-444444444444', name: 'Aaron' },
-    organization: null,
-    hostDeviceId: 'a'.repeat(22),
-    sharedAt: '2026-12-21T10:00:00.000Z',
-  };
-}
-
-export interface ViewerServiceHarness {
-  readonly service: LiveShareViewerService;
-  /** What the web lists now; change it, then signal or poll. */
-  shares: LiveShareSharedWithMe[];
-  /** Whether the web serves `sharedWithMe.dismiss`. */
-  dismissable: boolean;
-  /** Reads of the list, in order. */
-  readonly reads: number[];
-  readonly dismissed: string[];
-  readonly events: LiveShareViewerEvent[];
-  readonly banners: string[];
-  /** The web's push, once the service holds it. */
-  signal: (() => void) | null;
-  /** Holds the next list read until released. */
-  hold: () => () => void;
-  /** Whether the relay refuses each share a token, as for a removed grant. */
-  refuseTokens: boolean;
-}
-
-/** A viewer service over a fake web and relays that never connect. */
-export function createViewerService(): ViewerServiceHarness {
-  const identity = generateDeviceKeyPair();
-  let held: Promise<void> | null = null;
-  const harness: Omit<ViewerServiceHarness, 'service'> = {
-    shares: [],
-    dismissable: true,
-    reads: [],
-    dismissed: [],
-    events: [],
-    banners: [],
-    signal: null,
-    refuseTokens: false,
-    hold: () => {
-      let release = (): void => undefined;
-      held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      return () => {
-        held = null;
-        release();
-      };
-    },
-  };
-  const web: LiveShareWebCore = {
-    createShare: () => Promise.reject(new Error('not used')),
-    deleteShare: () => Promise.reject(new Error('not used')),
-    addViewer: () => Promise.reject(new Error('not used')),
-    removeViewer: () => Promise.reject(new Error('not used')),
-    listViewers: () => Promise.reject(new Error('not used')),
-    touchShare: () => Promise.reject(new Error('not used')),
-    openSharedWithMe: () => Promise.resolve(true),
-    dismissSharedWithMe: (grantId) => {
-      harness.dismissed.push(grantId);
-      harness.shares = harness.shares.filter(
-        (share) => share.grantId !== grantId,
-      );
-      return Promise.resolve(true);
-    },
-    sharedWithMe: async () => {
-      const snapshot = [...harness.shares];
-      harness.reads.push(snapshot.length);
-      if (held) await held;
-      return {
-        shares: snapshot,
-        nextCursor: null,
-        dismissable: harness.dismissable,
-      };
-    },
-  };
-  const service = new LiveShareViewerService({
-    web,
-    identity: (): ReturnType<LiveShareViewerServiceOptions['identity']> =>
-      Promise.resolve({
-        identity,
-        deviceInfo: (): DeviceRelayDeviceInfo => ({
-          deviceId: identity.deviceId,
-          name: 'Viewer',
-          platform: 'linux',
-          appVersion: '1.0.0',
-          publicKey: identity.publicKey,
-          acceptsRemoteControl: false,
-        }),
-      }),
-    fetchToken: (): Promise<DeviceRelayTokenResponse> =>
-      harness.refuseTokens
-        ? Promise.reject(new Error('live_share_unavailable'))
-        : new Promise<never>(() => undefined),
-    isRemoval: (): boolean => harness.refuseTokens,
-    createRelay: idleRelay,
-    emit: (event): void => {
-      harness.events.push(event);
-    },
-    notify: (share): void => {
-      harness.banners.push(share.title);
-    },
-    signedIn: (): boolean => true,
-    signals: (onSignal): (() => void) => {
-      harness.signal = onSignal;
-      return (): void => {
-        harness.signal = null;
-      };
-    },
-  });
-  return Object.assign(harness, { service });
-}
-
-/** The rows the service last told its windows. */
-export function lastRows(
-  harness: ViewerServiceHarness,
-): readonly LiveShareSharedWithMeRow[] {
-  for (let i = harness.events.length - 1; i >= 0; i -= 1) {
-    const event = harness.events[i];
-    if (event?.type === 'sharedWithMe') return event.shares;
-  }
-  return [];
 }

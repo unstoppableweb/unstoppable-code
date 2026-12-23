@@ -1,10 +1,4 @@
-import {
-  chatTurnTimerId,
-  hydrateChatTurnState,
-  initialChatTurnState,
-  reduceChatTurnHostEvent,
-  serializeChatTurnState,
-} from '@canopy/agent-transcript/turn';
+import { chatTurnTimerId } from '@canopy/agent-transcript/turn';
 import type {
   ChatTurnEffect,
   ChatTurnRecord,
@@ -280,41 +274,6 @@ export function snapshotTimerRows(
   return Array.from(rows.values());
 }
 
-/**
- * The root status of a chat whose turn `current` runs: awaiting input while
- * a decision or any pause is open, else streaming. Shared by the projection
- * below and the daemon's host pause commit (CAN-6995).
- */
-export function projectRunningTurnRuntime(
-  previous: ChatRuntimeState | undefined,
-  turn: PersistedChatTurnState & {
-    readonly current: NonNullable<PersistedChatTurnState['current']>;
-  },
-): ChatRuntimeState {
-  const base = previous ?? { status: 'idle', queuedMessageIds: [] };
-  const current = turn.current;
-  const paused =
-    turn.decisionPending ||
-    current.pauses.some((pause) => pause.endedAtMs === undefined);
-  return {
-    ...base,
-    turn,
-    status: paused ? 'awaiting_input' : 'streaming',
-    // An unbound root (no root receipt to bind it) keeps its host's
-    // dispatch identity; the host never mints a T, it only labels this one.
-    activeTurn: current.userMessageId
-      ? {
-          userMessageId: current.userMessageId,
-          startedAt: current.startedAtMs,
-          ...(base.activeTurn?.userMessageId === current.userMessageId &&
-          base.activeTurn.sessionId
-            ? { sessionId: base.activeTurn.sessionId }
-            : {}),
-        }
-      : base.activeTurn,
-  };
-}
-
 /** Pure root-status projection. Host queues and metadata never create a T. */
 export function projectTurnRuntime(
   previous: ChatRuntimeState | undefined,
@@ -323,7 +282,28 @@ export function projectTurnRuntime(
 ): ChatRuntimeState {
   const base = previous ?? { status: 'idle', queuedMessageIds: [] };
   const current = turn.current;
-  if (current) return projectRunningTurnRuntime(previous, { ...turn, current });
+  if (current) {
+    const paused =
+      turn.decisionPending ||
+      current.pauses.some((pause) => pause.endedAtMs === undefined);
+    return {
+      ...base,
+      turn,
+      status: paused ? 'awaiting_input' : 'streaming',
+      // An unbound root (no root receipt to bind it) keeps its host's
+      // dispatch identity; the host never mints a T, it only labels this one.
+      activeTurn: current.userMessageId
+        ? {
+            userMessageId: current.userMessageId,
+            startedAt: current.startedAtMs,
+            ...(base.activeTurn?.userMessageId === current.userMessageId &&
+            base.activeTurn.sessionId
+              ? { sessionId: base.activeTurn.sessionId }
+              : {}),
+          }
+        : base.activeTurn,
+    };
+  }
   const dispatch = ownership.dispatchOwners.find(
     (owner) => owner.reason === 'awaiting-start',
   );
@@ -352,58 +332,4 @@ export function projectTurnRuntime(
           ? 'failed'
           : (turn.lastEnded?.outcome ?? 'idle'),
   };
-}
-
-/** A host pause committed for Electron main (CAN-9909 Z-ING-a2). */
-export interface ChatTurnPauseCommit {
-  readonly type: 'PauseOpened' | 'PauseClosed';
-  readonly ownerKind: 'approval' | 'question';
-  readonly ownerId: string;
-  readonly turnId?: string;
-}
-
-/**
- * The chat runtime a host pause leaves, or undefined when it changes
- * nothing: the pause reduced into the committed turn with the shared turn
- * reducer at `atMs`. Without `turnId` an open binds to the current turn and a
- * close to the current turn while it holds that owner's open pause, as main's
- * turn handoff binds them; a pause on any other turn changes nothing. Timer
- * rows are left as they are until the provider-event reducer composes
- * (CAN-9199 S6b-4b).
- */
-export function planChatTurnPauseCommit(
-  runtime: ChatRuntimeState | undefined,
-  pause: ChatTurnPauseCommit,
-  atMs: number,
-): ChatRuntimeState | undefined {
-  const before = hydrateChatTurnState(runtime?.turn) ?? initialChatTurnState();
-  const current = before.current;
-  if (!current) return undefined;
-  const openByOwner = current.pauses.some(
-    (open) =>
-      open.ownerKind === pause.ownerKind &&
-      open.ownerId === pause.ownerId &&
-      open.endedAtMs === undefined,
-  );
-  const turnId =
-    pause.turnId ??
-    (pause.type === 'PauseOpened' || openByOwner ? current.id : undefined);
-  if (turnId !== current.id) return undefined;
-  const { state } = reduceChatTurnHostEvent(before, {
-    type: pause.type,
-    turnId,
-    ownerKind: pause.ownerKind,
-    ownerId: pause.ownerId,
-    atMs,
-    hostSequence: (before.cursors.host ?? 0) + 1,
-  });
-  const turn = serializeChatTurnState(state);
-  const running = turn.current;
-  if (
-    !running ||
-    JSON.stringify(running) ===
-      JSON.stringify(serializeChatTurnState(before).current)
-  )
-    return undefined;
-  return projectRunningTurnRuntime(runtime, { ...turn, current: running });
 }

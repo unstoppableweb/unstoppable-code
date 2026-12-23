@@ -1,8 +1,5 @@
 import { createAndVerifyGitCheckout } from './branch-writes';
-import type {
-  WorkerGitWorktreeAddMode,
-  WorkerGitWorktreeAdded,
-} from './worker-git-worktree-writes';
+import type { WorkerGitWorktreeAddMode } from './worker-git-worktree-writes';
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -76,18 +73,11 @@ export async function addGitWorktreeWithMode(
   port: GitWorktreeModeAddPort,
   branch: string,
   mode: WorkerGitWorktreeAddMode,
-): Promise<WorkerGitWorktreeAdded> {
-  // Every `-b` add makes its branch (Git refuses one that exists); checking
-  // out an existing local branch does not (CAN-10536).
+): Promise<string> {
   if (mode.kind === 'startPoint')
-    return {
-      branch: await addFromStartPoint(port, branch, mode.startPoint, {
-        ...(mode.trackingRef !== undefined && {
-          trackingRef: mode.trackingRef,
-        }),
-      }),
-      created: true,
-    };
+    return addFromStartPoint(port, branch, mode.startPoint, {
+      ...(mode.trackingRef !== undefined && { trackingRef: mode.trackingRef }),
+    });
   const { namespace } = mode;
   await port.fetch();
   if (namespace === 'origin') {
@@ -98,14 +88,11 @@ export async function addGitWorktreeWithMode(
     // A local branch of the same name is a different identity; never attach it.
     if (await port.localBranchExists(branch))
       throw new Error(`Branch "${branch}" exists locally`);
-    return {
-      branch: await addFromStartPoint(port, branch, `${commit}^{commit}`, {
-        trackingRef: ref,
-        exactBranchName: true,
-        forceTracking: true,
-      }),
-      created: true,
-    };
+    return addFromStartPoint(port, branch, `${commit}^{commit}`, {
+      trackingRef: ref,
+      exactBranchName: true,
+      forceTracking: true,
+    });
   }
   if (await port.localBranchExists(branch)) {
     await port.add(branch, null, false, {
@@ -118,13 +105,13 @@ export async function addGitWorktreeWithMode(
       await port.removeTarget();
       throw new Error(`Branch "${branch}" could not be checked out`);
     }
-    return { branch, created: false };
+    return branch;
   }
   if (namespace !== 'local' && (await port.remoteBranchExists(branch))) {
     await port.add(branch, `refs/remotes/origin/${branch}`, true, {
       track: true,
     });
-    return { branch, created: true };
+    return branch;
   }
   throw new Error(`Branch "${branch}" was not found`);
 }

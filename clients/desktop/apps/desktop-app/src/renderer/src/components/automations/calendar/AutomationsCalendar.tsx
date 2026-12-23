@@ -1,7 +1,6 @@
 import { useCallback, useMemo, type JSX, type ReactNode } from 'react';
 import { Notice } from '@canopy/ui-shared/components';
 import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
-import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
 import {
   WorkflowScheduleLanes,
   describeLaneSummary,
@@ -153,68 +152,46 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       group.endsAt.getTime() >= created
     );
   };
-  // CAN-5727: a schedule held for credits skips its times until there are
-  // credits again, so its lane predicts no fire still to come.
-  const held = new Set(
-    input.activities
-      .filter(
-        (activity) =>
-          activity.enabled && creditsHoldLabel(activity) !== undefined,
-      )
-      .map((activity) => activity.id),
-  );
-  const predicted = (group: CalendarEventGroup): boolean =>
-    !held.has(group.activityId) ||
-    group.representative.kind === 'run' ||
-    group.endsAt.getTime() < now.getTime();
   const marksOf = (activityId: string): ScheduleLaneMark[] =>
-    (groupsByActivity.get(activityId) ?? [])
-      .filter((group) => happened(group) && predicted(group))
-      .map((group) => {
-        const event = group.representative;
-        const chip = calendarEventChipAttributes(
-          event,
-          input.selectedActivityId === group.activityId,
-        );
-        const count = formatGroupCount(group.count);
-        const opens =
-          (input.onOpenRun !== undefined &&
-            event.kind === 'run' &&
-            event.runId !== undefined) ||
-          isCalendarEventClickable(event);
-        return {
-          key: group.key,
-          at: group.at.getTime(),
-          endsAt: group.endsAt.getTime(),
-          state: laneMarkState(group, now),
-          count: group.count,
-          hoverLabel: `${formatGroupTimeRange(group)} · ${event.name}${count === null ? '' : ` ${count}`}`,
-          attributes: {
-            'data-testid': chip['data-testid'],
-            'data-activity-id': chip['data-activity-id'],
-            'data-event-kind': chip['data-event-kind'],
-            'data-selected': chip['data-selected'],
-            'data-run-status': chip['data-run-status'],
-            'data-activity-deleted': chip['data-activity-deleted'],
-            'data-event-count': group.count,
-          },
-          ...(opens ? { onSelect: (): void => input.onEventClick(event) } : {}),
-        };
-      });
+    (groupsByActivity.get(activityId) ?? []).filter(happened).map((group) => {
+      const event = group.representative;
+      const chip = calendarEventChipAttributes(
+        event,
+        input.selectedActivityId === group.activityId,
+      );
+      const count = formatGroupCount(group.count);
+      const opens =
+        (input.onOpenRun !== undefined &&
+          event.kind === 'run' &&
+          event.runId !== undefined) ||
+        isCalendarEventClickable(event);
+      return {
+        key: group.key,
+        at: group.at.getTime(),
+        endsAt: group.endsAt.getTime(),
+        state: laneMarkState(group, now),
+        count: group.count,
+        hoverLabel: `${formatGroupTimeRange(group)} · ${event.name}${count === null ? '' : ` ${count}`}`,
+        attributes: {
+          'data-testid': chip['data-testid'],
+          'data-activity-id': chip['data-activity-id'],
+          'data-event-kind': chip['data-event-kind'],
+          'data-selected': chip['data-selected'],
+          'data-run-status': chip['data-run-status'],
+          'data-activity-deleted': chip['data-activity-deleted'],
+          'data-event-count': group.count,
+        },
+        ...(opens ? { onSelect: (): void => input.onEventClick(event) } : {}),
+      };
+    });
 
   const lanes: ScheduleLane[] = [];
   const shownIds = new Set<string>();
   for (const activity of input.activities) {
     if (!activity.enabled && !input.showDisabled) continue;
     shownIds.add(activity.id);
-    // CAN-5727: a credits hold, like a usage limit, shows its wait instead.
-    const waiting = activity.enabled
-      ? (creditsHoldLabel(activity) ?? usageWaitLabel(activity))
-      : undefined;
-    const next =
-      activity.enabled && !held.has(activity.id)
-        ? getAutomationNextRun(activity, now)
-        : null;
+    const waiting = activity.enabled ? usageWaitLabel(activity) : undefined;
+    const next = activity.enabled ? getAutomationNextRun(activity, now) : null;
     const nextLabel = !activity.enabled
       ? 'Off'
       : (waiting ??
@@ -228,7 +205,6 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       cadence: automationTrigger(activity, undefined, { localClock: true })
         .text,
       ...(nextLabel === undefined ? {} : { nextRunLabel: nextLabel }),
-      ...(held.has(activity.id) ? { nextRunTone: 'attention' as const } : {}),
       ...(next === null ? {} : { nextRunAt: next.getTime() }),
       off: !activity.enabled,
       ...(input.runsInByActivityId?.has(activity.id)

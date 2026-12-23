@@ -25,7 +25,6 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
-  isReservedPipelinePluginCollectionId,
   PIPELINE_MODEL_ALIAS_MAX,
   PIPELINE_PREFERENCE_GRANTS,
   PipelineModelAliasesSetParamsSchema,
@@ -86,22 +85,8 @@ export function selectDaemonPipelinePreferences(): boolean {
   }
 }
 
-type RouteOperation = typeof GET | typeof SET | typeof SET_PLUGIN_COLLECTIONS;
-
-const PLUGIN_REFUSAL_MESSAGES = {
-  unavailable:
-    "Couldn't save the workflow's plugin choices because the app's background service isn't available. Try again in a moment.",
-  notOffered:
-    "Couldn't save the workflow's plugin choices because the app's background service doesn't offer them. Quit and reopen the app.",
-} as const;
-
-const routeRefusals = new WeakMap<
-  CanopyOperationError,
-  keyof typeof PLUGIN_REFUSAL_MESSAGES
->();
-
 function unavailable(cause?: unknown): CanopyOperationError {
-  const error = new CanopyOperationError(
+  return new CanopyOperationError(
     {
       kind: 'unavailable',
       message:
@@ -110,8 +95,6 @@ function unavailable(cause?: unknown): CanopyOperationError {
     },
     cause,
   );
-  routeRefusals.set(error, 'unavailable');
-  return error;
 }
 
 const UNCONFIRMED_MESSAGES = {
@@ -167,28 +150,12 @@ function definitiveAnswer(error: unknown): boolean {
 }
 
 function notOffered(): CanopyOperationError {
-  const error = new CanopyOperationError({
+  return new CanopyOperationError({
     kind: 'capability_unavailable',
     message:
       "Couldn't reach the workflow models because the app's background service doesn't offer them. Quit and reopen the app.",
     retry: { kind: 'never' },
   });
-  routeRefusals.set(error, 'notOffered');
-  return error;
-}
-
-function forOperation(operation: RouteOperation, error: unknown): unknown {
-  const refusal =
-    operation === SET_PLUGIN_COLLECTIONS &&
-    error instanceof CanopyOperationError
-      ? routeRefusals.get(error)
-      : undefined;
-  return refusal && error instanceof CanopyOperationError
-    ? new CanopyOperationError(
-        { ...error.payload, message: PLUGIN_REFUSAL_MESSAGES[refusal] },
-        refusal === 'unavailable' ? error.runtimeCause : undefined,
-      )
-    : error;
 }
 
 type Choices = PipelineModelAliasesSetParams['preferences'];
@@ -226,7 +193,7 @@ export function pipelinePreferenceSender(
     notOffered,
   });
   const run = async <T>(
-    operation: RouteOperation,
+    operation: typeof GET | typeof SET | typeof SET_PLUGIN_COLLECTIONS,
     call: Parameters<typeof sessions.run<T>>[1],
   ): Promise<T> => {
     const deadline = AbortSignal.timeout(10_000);
@@ -238,7 +205,7 @@ export function pipelinePreferenceSender(
           return call(session, options);
         });
       } catch (error) {
-        if (acquired) throw forOperation(operation, error);
+        if (acquired) throw error;
         const busy =
           error instanceof CanopyOperationError ? error.runtimeCause : null;
         if (
@@ -246,7 +213,7 @@ export function pipelinePreferenceSender(
           busy === null ||
           !(await host.connections().idle?.(busy, deadline))
         )
-          throw forOperation(operation, error);
+          throw error;
       }
     }
   };
@@ -449,19 +416,6 @@ interface PluginCollectionSave {
   readonly base?: Readonly<Record<string, PipelinePluginCollectionPreference>>;
 }
 
-function assertNoReservedCollectionKeys(
-  map: Readonly<Record<string, unknown>> | undefined,
-): void {
-  if (!map || typeof map !== 'object' || Array.isArray(map)) return;
-  if (Object.keys(map).some(isReservedPipelinePluginCollectionId))
-    throw new CanopyOperationError({
-      kind: 'invalid_argument',
-      message:
-        "Couldn't save the workflow's plugin choices because a plugin collection ID isn't allowed.",
-      retry: { kind: 'never' },
-    });
-}
-
 /**
  * Saves the plugin collection preferences on core-daemon, their writer for
  * this desktop. Both maps go as the in-process store normalized them, so a
@@ -470,8 +424,6 @@ function assertNoReservedCollectionKeys(
 export async function savePipelinePluginCollectionsInDaemon(
   request: PluginCollectionSave,
 ): Promise<SavePluginCollectionPreferencesResponse> {
-  assertNoReservedCollectionKeys(request.preferences);
-  assertNoReservedCollectionKeys(request.base);
   const preferences = normalizePipelinePluginCollectionPreferences(
     request.preferences,
   );

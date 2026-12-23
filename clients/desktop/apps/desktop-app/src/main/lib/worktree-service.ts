@@ -346,6 +346,8 @@ import {
 } from './worktree-setup-cancellation';
 import { cleanupCompatibilitySymlinks } from './adhoc-multi-repo-workspaces';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import { getChatQueueService } from '../services/chat-queue-service';
+import { getChatStateService } from '../services/chat-state-service';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
 import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import {
@@ -360,7 +362,6 @@ import {
   stageExactMacosWorktreeDirectoryForRemoval,
 } from './macos-worktree-directory-cleanup';
 import { eagerSeedNewWorktreeCodeGraph } from './code-graph-eager-seed';
-import { ambientArchivedContainerCapture } from '../canopy-runtime/chat-scope-fence-hold';
 import {
   beginArchivedContainerCapture,
   broadcastArchivedContainersChanged,
@@ -4613,9 +4614,6 @@ async function prepareWorktreeArchiveContainer(options: {
   await requireArchivePublicationDaemon(
     options.lockAfterArchive ? 'core.worktree.archive' : 'core.worktree.delete',
   );
-  // CAN-9912 L6: under the removal's core-daemon fence the daemon captures
-  // the chats; with chats in process main's own capture runs, as before.
-  const captureChats = ambientArchivedContainerCapture();
   const capture = options.captureWorkspaceRootFiles
     ? await destructiveCall(
         'retained-payload-capture',
@@ -4627,7 +4625,6 @@ async function prepareWorktreeArchiveContainer(options: {
           managedRepoIds: options.managedRepoIds,
           expectedCreatedAt: options.persistedWorktree.createdAt,
           sourceWorktreeId: options.worktreeId,
-          ...(captureChats ? { captureChats } : {}),
         },
       )
     : await destructiveCall(
@@ -4638,7 +4635,6 @@ async function prepareWorktreeArchiveContainer(options: {
         {
           expectedCreatedAt: options.persistedWorktree.createdAt,
           sourceWorktreeId: options.worktreeId,
-          ...(captureChats ? { captureChats } : {}),
         },
       );
   try {
@@ -5383,20 +5379,12 @@ interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
  */
 export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCaptureTypes> =
   {
-    begin: (target, options) => {
-      // CAN-9912 L6: the daemon captures the chats under the held fence.
-      const captureChats = ambientArchivedContainerCapture();
-      return beginArchivedContainerCapture(
-        target.workspaceId,
-        target.containerId,
-        {
-          ...options,
-          expectedCreatedAt: target.expectedCreatedAt,
-          sourceWorktreeId: target.worktreeId,
-          ...(captureChats ? { captureChats } : {}),
-        },
-      );
-    },
+    begin: (target, options) =>
+      beginArchivedContainerCapture(target.workspaceId, target.containerId, {
+        ...options,
+        expectedCreatedAt: target.expectedCreatedAt,
+        sourceWorktreeId: target.worktreeId,
+      }),
     captureGit: (target, input) =>
       captureArchivedContainerGitState({
         ...input,
@@ -6053,26 +6041,6 @@ function withAppAdvisorWatchers(
   };
 }
 
-async function readSingleRepoArchiveConfig({
-  workspaceId,
-  repoPath: requestedRepoPath,
-}: Pick<SingleRepoArchiveOptions, 'workspaceId' | 'repoPath'>): Promise<{
-  config: WorkspaceConfigFile;
-  repoPath: string;
-}> {
-  const config = await readWorkspaceConfig(workspaceId);
-  const repoPath = config.repoPath;
-  if (!repoPath) {
-    throw new Error(`Project ${workspaceId} is missing a repo path`);
-  }
-  if (requestedRepoPath && requestedRepoPath !== repoPath) {
-    throw new Error(
-      'Cannot archive the worktree because the requested repository does not match the project repository.',
-    );
-  }
-  return { config, repoPath };
-}
-
 async function archiveSingleRepoWorktreeWithoutOperationLock(
   options: SingleRepoArchiveOptions,
 ): Promise<ArchiveWorktreeResponse> {
@@ -6088,7 +6056,18 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(
   const host: W5WorktreeArchiveHostPort<ElectronWorktreeArchiveHostTypes> = {
     ...electronWorktreeArchiveHost,
     async prepare(options, persistedWorktree) {
-      const { config, repoPath } = await readSingleRepoArchiveConfig(options);
+      const config = await readWorkspaceConfig(options.workspaceId);
+      const repoPath = config.repoPath ?? '';
+      if (!repoPath) {
+        throw new Error(
+          `Project ${options.workspaceId} is missing a repo path`,
+        );
+      }
+      if (options.repoPath && options.repoPath !== repoPath) {
+        throw new Error(
+          'Cannot archive the worktree because the requested repository does not match the project repository.',
+        );
+      }
       const runtime = runtimeForMode(
         options.observabilityMode ?? 'persisted-only',
       );
@@ -6742,9 +6721,6 @@ async function archiveSingleRepoWorktreeAdmitted(
     options.expectedBranchName,
     getWorkspaceWorktreeDir(options.workspaceId, options.worktreeId),
   );
-  // Reject a mismatched repository before chat queue deletion. Preparation
-  // checks again under the archive lock in case the project changed.
-  if (options.repoPath) await readSingleRepoArchiveConfig(options);
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
@@ -6933,25 +6909,17 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
         return runWithBrowserRetirementDeadlineScope(work);
       });
     },
-    // CAN-4737: the scope's chat fence and chat queue deletion, on whichever
-    // process owns the scope's chats (main's services, or core-daemon's
-    // `core.chat.scope.deletion.*` fence once main builds no chat services).
-    async withScopeDeletion({ workspaceId, worktreeId }, work) {
-      const { getChatScopeDeletion } =
-        await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-      return getChatScopeDeletion().runWithScopeDeletionLifecycle(
+    withScopeDeletion: ({ workspaceId, worktreeId }, work) =>
+      getChatStateService().runWithScopeDeletionLifecycle(
         { projectId: workspaceId, worktreeId },
         () =>
           runWithWorkspaceTargetActivityDeletion(workspaceId, worktreeId, work),
-      );
-    },
+      ),
     async withQueueDeletion({ workspaceId, worktreeId }, work) {
-      const { beginChatQueueScopeDeletion } =
-        await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-      const queueDeletion = beginChatQueueScopeDeletion({
-        projectId: workspaceId,
+      const queueDeletion = getChatQueueService().beginWorktreeDeletion(
+        workspaceId,
         worktreeId,
-      });
+      );
       let queueDeletionCommitted = false;
       let sessionsDestroyed = false;
       const commitQueueDeletion = (): void => {

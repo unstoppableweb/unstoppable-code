@@ -3,29 +3,22 @@ import {
   IPC_CHANNELS,
   type CopilotConnectionStatus,
 } from '@canopy/desktop-shared/types';
-import type { WorkerAgentCopilotConnectionAction } from '@canopy/protocol/canopy-core';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { readCopilotSetupStep } from '@canopy/desktop-shared/node/copilot/setup-step';
 import { registerIpcHandler } from './register';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToWebContents } from '../lib/web-contents-send';
-import {
-  getCopilotConnectionDaemonRoute,
-  peekCopilotConnectionDaemonRoute,
-} from '../copilot/daemon-copilot-connection-access';
+import { COPILOT_SETUP_TIMEOUT_MS } from '../copilot/connection';
+import { copilotSetupInProgressError } from '../copilot/service-errors';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { notifyModelCatalogChanged } from '../remote-projection/agent-catalog-compatibility';
 
-/*
- * CAN-9909 (Option A): core-daemon admits, serializes, cancels and times out
- * every Copilot setup and read attempt (`worker.agent.copilotConnection.*`);
- * a status read stays main's own read of its connection record. Main runs
- * each attempt only under the daemon's ticket, through
- * `copilot/connection.ts`, and stays the only holder of the Copilot
- * credential. See `copilot/daemon-copilot-connection-route.ts`.
- */
-
-const running = new Set<Promise<unknown>>();
+const operations = new Set<{
+  owner: number;
+  controller: AbortController;
+  done: Promise<unknown>;
+  mutation: boolean;
+}>();
 let shuttingDown = false;
 
 function assertOwner(event: IpcMainInvokeEvent): void {
@@ -38,48 +31,50 @@ function assertOwner(event: IpcMainInvokeEvent): void {
     throw new Error('Copilot setup window is unavailable.');
 }
 
-/** The window's key on the daemon: an id, never a credential. */
-function ownerKey(event: IpcMainInvokeEvent): string {
-  return `window:${event.sender.id}`;
-}
-
 async function owned<T>(
   event: IpcMainInvokeEvent,
-  action: WorkerAgentCopilotConnectionAction,
+  mutation: boolean,
   run: (
     signal: AbortSignal,
     progress: (status: CopilotConnectionStatus) => void,
   ) => Promise<T>,
 ): Promise<T> {
   assertOwner(event);
+  if (Array.from(operations).some((operation) => operation.mutation))
+    throw copilotSetupInProgressError('Copilot setup is already running.');
+  const controller = new AbortController();
+  const stop = (): void => controller.abort();
   const owner = event.sender;
-  const gone = new AbortController();
-  const stop = (): void => gone.abort();
   owner.once('destroyed', stop);
   owner.once('render-process-gone', stop);
   owner.once('did-start-navigation', stop);
-  const done = getCopilotConnectionDaemonRoute().run(
-    ownerKey(event),
-    action,
-    (signal) => {
-      assertOwner(event);
-      return run(signal, (status) => {
-        if (!owner.isDestroyed() && !signal.aborted)
+  const previous = mutation ? Array.from(operations) : [];
+  const done = Promise.resolve().then(async () => {
+    for (const operation of previous) operation.controller.abort();
+    await Promise.allSettled(previous.map((operation) => operation.done));
+    assertOwner(event);
+    controller.signal.throwIfAborted();
+    return run(
+      AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(mutation ? COPILOT_SETUP_TIMEOUT_MS : 60_000),
+      ]),
+      (status) => {
+        if (!owner.isDestroyed() && !controller.signal.aborted)
           sendToWebContents(
             owner,
             IPC_CHANNELS.copilotConnectionProgress,
             status,
           );
-      });
-    },
-    { stop: gone.signal },
-  );
-  const tracked = done.catch(() => undefined);
-  running.add(tracked);
+      },
+    );
+  });
+  const operation = { owner: owner.id, controller, done, mutation };
+  operations.add(operation);
   try {
     return await done;
   } finally {
-    running.delete(tracked);
+    operations.delete(operation);
     owner.off('destroyed', stop);
     owner.off('render-process-gone', stop);
     owner.off('did-start-navigation', stop);
@@ -129,26 +124,22 @@ function publish(): void {
 
 export async function shutdownCopilotConnections(): Promise<void> {
   shuttingDown = true;
-  const stopping = peekCopilotConnectionDaemonRoute()?.abortAll();
+  for (const operation of Array.from(operations)) operation.controller.abort();
   const { shutdownCopilotRuntimes } = await import('../copilot/connection');
   await Promise.allSettled([
     shutdownCopilotRuntimes(),
-    stopping,
-    ...Array.from(running),
+    ...Array.from(operations).map((operation) => operation.done),
   ]);
 }
 
 export function registerCopilotConnectionHandlers(): void {
-  // Status stays in main: it reads only main's own connection record, which
-  // the daemon never refuses, so it answers as before while the daemon is
-  // unreachable (CAN-9909 review I5).
   registerIpcHandler(IPC_CHANNELS.copilotConnectionStatus, async (event) => {
     assertOwner(event);
     const { copilotConnectionStatus } = await import('../copilot/connection');
     return copilotConnectionStatus();
   });
   registerIpcHandler(IPC_CHANNELS.copilotConnectionModels, (event) =>
-    owned(event, 'models', async (signal) => {
+    owned(event, false, async (signal) => {
       const { listCopilotModels } = await import('../copilot/connection');
       const models = await listCopilotModels(signal);
       publish();
@@ -156,7 +147,7 @@ export function registerCopilotConnectionHandlers(): void {
     }),
   );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionAccount, (event) =>
-    owned(event, 'account', async () => {
+    owned(event, false, async () => {
       const { readCopilotAccount } = await import('../copilot/connection');
       return readCopilotAccount();
     }),
@@ -165,25 +156,21 @@ export function registerCopilotConnectionHandlers(): void {
     event: IpcMainInvokeEvent,
     change: boolean,
   ): Promise<CopilotConnectionStatus> =>
-    owned(
-      event,
-      change ? 'changeAccount' : 'connect',
-      async (signal, progress) => {
-        const { connectCopilot, listCopilotModels } =
-          await import('../copilot/connection');
-        try {
-          const status = await connectCopilot(signal, progress, change);
-          // A temporary catalog failure does not undo a confirmed account sign-in.
-          await listCopilotModels(signal).catch(() => undefined);
-          return status;
-        } catch (error) {
-          logConnectFailure(error, change);
-          throw error;
-        } finally {
-          publish();
-        }
-      },
-    );
+    owned(event, true, async (signal, progress) => {
+      const { connectCopilot, listCopilotModels } =
+        await import('../copilot/connection');
+      try {
+        const status = await connectCopilot(signal, progress, change);
+        // A temporary catalog failure does not undo a confirmed account sign-in.
+        await listCopilotModels(signal).catch(() => undefined);
+        return status;
+      } catch (error) {
+        logConnectFailure(error, change);
+        throw error;
+      } finally {
+        publish();
+      }
+    });
   registerIpcHandler(IPC_CHANNELS.copilotConnectionConnect, (event) =>
     connect(event, false),
   );
@@ -192,10 +179,14 @@ export function registerCopilotConnectionHandlers(): void {
   );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionCancel, async (event) => {
     assertOwner(event);
-    await getCopilotConnectionDaemonRoute().cancel(ownerKey(event));
+    const pending = Array.from(operations).filter(
+      (operation) => operation.owner === event.sender.id,
+    );
+    for (const operation of pending) operation.controller.abort();
+    await Promise.allSettled(pending.map((operation) => operation.done));
   });
   registerIpcHandler(IPC_CHANNELS.copilotConnectionDisconnect, (event) =>
-    owned(event, 'disconnect', async () => {
+    owned(event, true, async () => {
       const { disconnectCopilot } = await import('../copilot/connection');
       await disconnectCopilot();
       publish();

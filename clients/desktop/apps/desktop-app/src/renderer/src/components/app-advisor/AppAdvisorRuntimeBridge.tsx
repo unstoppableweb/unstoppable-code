@@ -325,10 +325,6 @@ function RuntimeBridge({
         ...(request.botModeOrigins
           ? { botModeOrigins: request.botModeOrigins }
           : {}),
-        // CAN-10546: main's own marker, never the action's.
-        ...(request.presentation === 'background'
-          ? { presentation: 'background' as const }
-          : {}),
         ...(request.originChatTabId && request.originWorktreeId
           ? {
               originChat: {

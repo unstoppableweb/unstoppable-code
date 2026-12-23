@@ -3,7 +3,6 @@
   "projected": {
     "app-advisor:get-state": ["url"],
     "app-advisor:settings-view": ["sourceUrl", "url"],
-    "bots:work:read": ["url"],
     "chat-project:blueprints-list": ["url"],
     "chat-project:blueprints-refresh": ["url"],
     "chat-project:create": ["url"],
@@ -566,19 +565,19 @@
     {
       "field": "url",
       "merge": "kept-or-refused",
-      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (core-daemon's mergeMcpControllerServerUrls, inside its locked save turn).",
+      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (mergeControllerServerUrls, inside the server's lease).",
       "channels": ["mcp-servers:save-server"]
     },
     {
       "field": "authorizationUrl",
       "merge": "kept-or-refused",
-      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (core-daemon's mergeMcpControllerServerUrls, inside its locked save turn).",
+      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (mergeControllerServerUrls, inside the server's lease).",
       "channels": ["mcp-servers:save-server"]
     },
     {
       "field": "tokenUrl",
       "merge": "kept-or-refused",
-      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (core-daemon's mergeMcpControllerServerUrls, inside its locked save turn).",
+      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (mergeControllerServerUrls, inside the server's lease).",
       "channels": ["mcp-servers:save-server"]
     },
     {

@@ -76,10 +76,7 @@ export type AppAdvisorToolKey =
   | 'read_memory'
   | 'run_approved_action'
   | 'run_check'
-  | 'record_decision'
-  | 'track_work'
-  | 'list_work'
-  | 'suggest';
+  | 'record_decision';
 
 /**
  * The Agent Ledger tools in the App Advisor registry. Unlike App Advisor's
@@ -331,24 +328,6 @@ export const APP_ADVISOR_TOOL_REGISTRY: Record<
     claudeToolName: claudeAppAdvisorTool('RecordDecision'),
     codexToolName: codexAppAdvisorTool('record_decision'),
   },
-  track_work: {
-    canonicalKey: 'track_work',
-    displayName: 'TrackWork',
-    claudeToolName: claudeAppAdvisorTool('TrackWork'),
-    codexToolName: codexAppAdvisorTool('track_work'),
-  },
-  list_work: {
-    canonicalKey: 'list_work',
-    displayName: 'ListWork',
-    claudeToolName: claudeAppAdvisorTool('ListWork'),
-    codexToolName: codexAppAdvisorTool('list_work'),
-  },
-  suggest: {
-    canonicalKey: 'suggest',
-    displayName: 'Suggest',
-    claudeToolName: claudeAppAdvisorTool('Suggest'),
-    codexToolName: codexAppAdvisorTool('suggest'),
-  },
 };
 
 /** Ordered list of registry entries — handy for exhaustive iteration. */
@@ -385,9 +364,6 @@ export const APP_ADVISOR_TOOL_ENTRIES: readonly AppAdvisorToolExposure[] = [
   APP_ADVISOR_TOOL_REGISTRY.run_approved_action,
   APP_ADVISOR_TOOL_REGISTRY.run_check,
   APP_ADVISOR_TOOL_REGISTRY.record_decision,
-  APP_ADVISOR_TOOL_REGISTRY.track_work,
-  APP_ADVISOR_TOOL_REGISTRY.list_work,
-  APP_ADVISOR_TOOL_REGISTRY.suggest,
 ];
 
 /** Closed list of the App Advisor's canonical tool keys. */
@@ -424,9 +400,6 @@ export const APP_ADVISOR_TOOL_KEYS: readonly AppAdvisorToolKey[] = [
   'run_approved_action',
   'run_check',
   'record_decision',
-  'track_work',
-  'list_work',
-  'suggest',
 ] as const;
 
 const LEGACY_APP_ADVISOR_CODEX_TOOL_NAMES: Readonly<
@@ -473,9 +446,6 @@ const LEGACY_APP_ADVISOR_CODEX_TOOL_NAMES: Readonly<
   run_approved_action: [],
   run_check: [],
   record_decision: [],
-  track_work: [],
-  list_work: [],
-  suggest: [],
 };
 
 const APP_ADVISOR_MCP_DISPLAY_TO_KEY: ReadonlyMap<string, AppAdvisorToolKey> =
@@ -536,9 +506,6 @@ const APP_ADVISOR_CODEX_SUFFIX_TO_KEY: ReadonlyMap<string, AppAdvisorToolKey> =
     ['run_approved_action', 'run_approved_action'],
     ['run_check', 'run_check'],
     ['record_decision', 'record_decision'],
-    ['track_work', 'track_work'],
-    ['list_work', 'list_work'],
-    ['suggest', 'suggest'],
   ]);
 
 function getBrandedAppAdvisorToolKey(
@@ -550,7 +517,7 @@ function getBrandedAppAdvisorToolKey(
   }
 
   const codexMatch = toolName.match(
-    /^(.+)_app_advisor_(ask_user_question|get_script_output|read_pipeline_yaml|show_files|show_capabilities|get_file_comments|respond_to_file_comment|search_actions|get_current_ui_state|dispatch_action|get_pipeline_debug_context|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|set_auto_archive|set_chat_auto_archive|archive_chat|set_work_entry_auto_delete|set_project_work_entry_auto_delete|start_forked_agent|search_deferred_tools|load_deferred_tools|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry|save_memory|search_memory|read_memory|run_approved_action|run_check|record_decision|track_work|list_work|suggest)$/,
+    /^(.+)_app_advisor_(ask_user_question|get_script_output|read_pipeline_yaml|show_files|show_capabilities|get_file_comments|respond_to_file_comment|search_actions|get_current_ui_state|dispatch_action|get_pipeline_debug_context|search_watchers|setup_watchers|watch_github_items|get_github_pull_request_status|watch_command|schedule_wakeup|set_auto_archive|set_chat_auto_archive|archive_chat|set_work_entry_auto_delete|set_project_work_entry_auto_delete|start_forked_agent|search_deferred_tools|load_deferred_tools|add_feed_entry|search_feed_entries|update_feed_entry|add_ledger_entry|search_ledger_entries|update_ledger_entry|save_memory|search_memory|read_memory|run_approved_action|run_check|record_decision)$/,
   );
   if (codexMatch) {
     return APP_ADVISOR_CODEX_SUFFIX_TO_KEY.get(codexMatch[2]) ?? null;
@@ -629,20 +596,6 @@ export function isAppAdvisorDecisionToolKey(
   key: AppAdvisorToolKey,
 ): key is 'record_decision' {
   return key === 'record_decision';
-}
-
-/** The Bot work tools: TrackWork, ListWork and Suggest. */
-export type AppAdvisorWorkToolKey = 'track_work' | 'list_work' | 'suggest';
-
-/**
- * True for the Bot work tools, which only a Bot chat session that started
- * with the Bot work switch on advertises and runs, never a restricted Slack
- * turn.
- */
-export function isAppAdvisorWorkToolKey(
-  key: AppAdvisorToolKey,
-): key is AppAdvisorWorkToolKey {
-  return key === 'track_work' || key === 'list_work' || key === 'suggest';
 }
 
 /**

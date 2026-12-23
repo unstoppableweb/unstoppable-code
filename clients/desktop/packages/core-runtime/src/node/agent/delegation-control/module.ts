@@ -31,11 +31,6 @@ import {
   type RuntimeModule,
 } from '../../../index';
 import {
-  evaluateStorageWrite,
-  STORAGE_OWNERSHIP,
-  type StorageOwnershipRow,
-} from '../../../storage';
-import {
   DelegationHostPortsConflictError,
   installDelegationHostPorts,
   type DelegationHostPorts,
@@ -398,8 +393,6 @@ export interface CoreDelegationControlModuleOptions {
    * idempotency check until the close's drains and owner cleanup settle.
    */
   readonly scopeFence?: DelegationScopeFence;
-  /** Ownership rows deciding whether Electron main may still host live delegation. */
-  readonly ownership?: readonly StorageOwnershipRow[];
 }
 
 type DelegationScopeFence = (
@@ -583,27 +576,6 @@ export function createCoreDelegationControlModules(
             retry: { kind: 'same_idempotency_key', delayMs: 500 },
           })
         : undefined,
-    // Under daemon-owned delegation_records with no daemon-local message
-    // runtime, neither host can deliver to a retained delegate: refuse before
-    // writing a pending receipt while keeping completed-receipt replay intact.
-    refuseUndeliverable: ():
-      | StoredManagedDelegationMessageResult
-      | undefined => {
-      if (options.localRuntime?.message) return undefined;
-      const decision = evaluateStorageWrite(
-        'delegation_records',
-        'electron_main',
-        options.ownership ?? STORAGE_OWNERSHIP,
-      );
-      if (decision.allowed || decision.reason === 'unknown_namespace')
-        return undefined;
-      return {
-        ok: false,
-        code: 'parent_unavailable',
-        error:
-          'Live managed delegation is unavailable while delegation records are daemon-owned.',
-      };
-    },
     deliverToLiveBroker: async (
       request,
       signal,

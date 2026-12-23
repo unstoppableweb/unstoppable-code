@@ -51,20 +51,6 @@ export const WORKER_AGENT_HELPER_KINDS = [
 ] as const;
 export type WorkerAgentHelperKind = (typeof WORKER_AGENT_HELPER_KINDS)[number];
 
-/** Window-scoped, report-only Bot requests use the same owner broker. */
-export type BotHelperKind =
-  | 'bot_avatar_generation'
-  | 'bot_share_fix'
-  | 'bot_job_suggestion';
-
-export function isBotHelperKind(kind: string): kind is BotHelperKind {
-  return (
-    kind === 'bot_avatar_generation' ||
-    kind === 'bot_share_fix' ||
-    kind === 'bot_job_suggestion'
-  );
-}
-
 export const WORKER_AGENT_HELPER_ERROR_CODES = [
   'worker.agent.helperLaunchUnavailable',
   'worker.agent.idempotencyKeyReused',

@@ -1158,14 +1158,11 @@ function claimedSince(key: string, since: CompanionOwnershipSnapshot): boolean {
 }
 
 /**
- * Uninstalls copies an Add fetched but could not link (its rollback), queued
- * behind that Add (and any mutation already waiting), then OUTSIDE main's
- * slot: the core daemon owns the uninstall and its slot (CAN-9911 L5 R3), so
- * a call from inside main's slot would wait for itself. Inside its own slot
- * the daemon asks main again (`rollbackAdmitCompanionRemoval`) whether the
- * user has since added a copy on its own, an Add has claimed it again, or any
- * item links it; such a copy is left as it is. Never throws; a copy that
- * stays shows as installed.
+ * Uninstalls copies an Add fetched but could not link (its rollback), through
+ * the installed-item service, queued behind that Add (and any mutation
+ * already waiting), never inside its slot. Inside the queued slot, a copy the
+ * user has since added on its own, an Add has claimed again, or any item
+ * links is left as it is. Never throws; a copy that stays shows as installed.
  */
 export function uninstallItemCompanions(
   companions: readonly ItemHarnessCompanion[],
@@ -1180,34 +1177,46 @@ export function uninstallItemCompanions(
       key,
       (pendingCompanionRemovals.get(key) ?? 0) + 1,
     );
-  const snapshotId = randomUUID();
-  rollbackSnapshots.set(snapshotId, { since, keys: new Set(keys) });
-  // Behind the Add that holds the slot now; the slot is let go again first.
-  void enqueueDetachedPluginMutation(() => Promise.resolve())
-    .then(async (): Promise<void> => {
-      const { uninstallInstalledItemOnDaemon } =
-        await import('../lib/daemon-installed-item-uninstall-route');
-      for (const companion of companions) {
-        try {
-          await uninstallInstalledItemOnDaemon({
-            request: {
-              target: {
-                kind: 'plugin',
-                marketplaceId: companion.item.marketplaceId,
-                pluginName: companion.item.pluginName,
-              },
-            },
-            initiator: 'main',
-            rollbackSnapshotId: snapshotId,
-          });
-        } catch (error) {
-          logMainProcessWarn(
-            '[harness-installs]',
-            `Could not remove a companion copy: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
+  void enqueueDetachedPluginMutation(async (): Promise<void> => {
+    const { installedItemService } =
+      await import('../installed-items/installed-item-service');
+    // A copy another item still links stays (`companionKeysLinkedElsewhere`,
+    // the rule the uninstall confirmation and Works with apply too).
+    // Unreadable records keep every copy.
+    const records = await itemHarnessInstallStore
+      .read()
+      .catch((): undefined => undefined);
+    if (records === undefined) return;
+    const stillLinked = companionKeysLinkedElsewhere(
+      undefined,
+      companionLinksOf(records),
+    );
+    for (const companion of companions) {
+      const key = harnessInstallItemKey(companion.item);
+      // A copy another Add is still adopting is that Add's to link, or
+      // to remove if it fails.
+      if (
+        claimedSince(key, since) ||
+        stillLinked.has(key) ||
+        companionInstallInFlight(key)
+      )
+        continue;
+      try {
+        await installedItemService.uninstall({
+          target: {
+            kind: 'plugin',
+            marketplaceId: companion.item.marketplaceId,
+            pluginName: companion.item.pluginName,
+          },
+        });
+      } catch (error) {
+        logMainProcessWarn(
+          '[harness-installs]',
+          `Could not remove a companion copy: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
-    })
+    }
+  })
     .catch((error: unknown) => {
       logMainProcessWarn(
         '[harness-installs]',
@@ -1215,51 +1224,12 @@ export function uninstallItemCompanions(
       );
     })
     .finally(() => {
-      rollbackSnapshots.delete(snapshotId);
       for (const key of keys) {
         const left = (pendingCompanionRemovals.get(key) ?? 1) - 1;
         if (left > 0) pendingCompanionRemovals.set(key, left);
         else pendingCompanionRemovals.delete(key);
       }
     });
-}
-
-// Each pending Add rollback's ownership snapshot, by the id the daemon asks
-// with (R3).
-const rollbackSnapshots = new Map<
-  string,
-  { readonly since: CompanionOwnershipSnapshot; readonly keys: Set<string> }
->();
-
-/**
- * The daemon's in-slot check for one copy of an Add's rollback (R3): the
- * three ownership checks this rollback ran in main's slot before. False
- * (keep the copy) for an unknown snapshot or unreadable records.
- */
-export async function rollbackAdmitCompanionRemoval(
-  snapshotId: string,
-  copy: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
-): Promise<boolean> {
-  const rollback = rollbackSnapshots.get(snapshotId);
-  // Only a copy this rollback listed (security m4).
-  if (rollback === undefined || !rollback.keys.has(harnessInstallItemKey(copy)))
-    return false;
-  const { since } = rollback;
-  const records = await itemHarnessInstallStore
-    .read()
-    .catch((): undefined => undefined);
-  if (records === undefined) return false;
-  const key = harnessInstallItemKey(copy);
-  // A copy another item still links stays (`companionKeysLinkedElsewhere`,
-  // the rule the uninstall confirmation and Works with apply too). A copy
-  // another Add is still adopting is that Add's to link, or to remove.
-  return !(
-    claimedSince(key, since) ||
-    companionKeysLinkedElsewhere(undefined, companionLinksOf(records)).has(
-      key,
-    ) ||
-    companionInstallInFlight(key)
-  );
 }
 
 /**
@@ -1303,56 +1273,4 @@ export async function releasePluginCompanionLinks(
   // another Add is writing right now is released too. One it can't take is
   // applied here and sent again before the next write.
   await releaseCompanionLinksOnDaemon(item);
-}
-
-// ---------------------------------------------------------------------------
-// CAN-9911 L5 (design P): the core daemon runs an uninstall's record forget
-// and companion cascade in its own slot. What main's Add keeps in memory it
-// asks here (`companionState`); nothing here reads or writes a disk.
-// TODO(CAN-9832): main keeps its own cascade for its Add until Add moves.
-// ---------------------------------------------------------------------------
-
-// Each daemon forget's ownership snapshot, by the id it asks with.
-const daemonForgetSnapshots = new Map<string, CompanionOwnershipSnapshot>();
-
-/** A daemon forget begins: as main's own did, before reading the record. */
-export function beginDaemonItemForget(item: HarnessInstallItemRef): string {
-  const key = harnessInstallItemKey(item);
-  noteItemUninstalled(key);
-  forgettingItems.add(key);
-  const snapshotId = randomUUID();
-  daemonForgetSnapshots.set(snapshotId, snapshotCompanionOwnership());
-  return snapshotId;
-}
-
-/**
- * Whether the daemon may remove `copy` with its parent: not claimed by an
- * Add since the forget began, and no Add still adopting it. False for an
- * unknown snapshot.
- */
-export function admitDaemonCompanionRemoval(
-  snapshotId: string,
-  copy: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
-): boolean {
-  const since = daemonForgetSnapshots.get(snapshotId);
-  if (since === undefined) return false;
-  const key = harnessInstallItemKey(copy);
-  return !(claimedSince(key, since) || companionInstallInFlight(key));
-}
-
-/** The daemon took the record off its disk: the next Add stamps after it. */
-export function noteDaemonItemForgotten(
-  item: HarnessInstallItemRef,
-  repliedAt: number,
-): void {
-  recordForgetStampFloor(harnessInstallItemKey(item), repliedAt);
-}
-
-/** A daemon forget ended, however it ended. */
-export function endDaemonItemForget(
-  snapshotId: string,
-  item: HarnessInstallItemRef,
-): void {
-  forgettingItems.delete(harnessInstallItemKey(item));
-  daemonForgetSnapshots.delete(snapshotId);
 }

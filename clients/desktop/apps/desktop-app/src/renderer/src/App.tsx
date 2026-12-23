@@ -84,7 +84,6 @@ import {
 } from 'react';
 import { ImportPlanModalHost } from './components/activity/ImportPlanModal';
 import { AppAdvisorDockPage } from './components/app-advisor/AppAdvisorDockPage';
-import { useBotWorkPanelOpenRequests } from './components/bots/DesktopBotWork';
 import { AppAdvisorMinimizedBubble } from './components/app-advisor/AppAdvisorMinimizedBubble';
 import { AppAdvisorPanelShadow } from './components/app-advisor/AppAdvisorPanelShadow';
 import { AppAdvisorMainRuntimeBridge } from './components/app-advisor/AppAdvisorRuntimeBridge';
@@ -714,8 +713,6 @@ function App(): JSX.Element {
   // does (CAN-10611). Starting it closes a docked page; until main has, the
   // docked page wins.
   const newBotSetupShown = useNewBotSetupActive() && !appAdvisorDocked;
-  // A Bot chat's Open shows its Work panel beside the Bot page here.
-  useBotWorkPanelOpenRequests();
   // An open live share replaces the page in this window's content area, over
   // the Orchestrator page too (CAN-10474).
   const liveShareOpen = useLiveShareViewerStore((s) => s.openGrantId !== null);

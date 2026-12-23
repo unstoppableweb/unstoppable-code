@@ -313,20 +313,18 @@ export function createSidebarPlacementStore(
                 ),
               }))
               .filter(isSidebarItemGroupRetained);
-            const order = normalizeGroupedOrder(base.order, groups, {
-              stackUnits: base.stackUnits,
-              pinnedItemIds: base.pinnedItemIds,
-            });
             return {
               ...base,
-              groups: anchorKeptSidebarItemGroups(groups, order, {
-                ineligibleItemIds: base.order.filter(
-                  (id) => !base.movableItemIds.has(id),
-                ),
-                pinnedItemIds: base.pinnedItemIds,
-                stackUnits: base.stackUnits,
-              }),
-              order,
+              groups: anchorKeptSidebarItemGroups(
+                groups,
+                normalizeGroupedOrder(base.order, groups),
+                {
+                  ineligibleItemIds: base.order.filter(
+                    (id) => !base.movableItemIds.has(id),
+                  ),
+                },
+              ),
+              order: normalizeGroupedOrder(base.order, groups),
             };
           },
           save: async (): Promise<void> => {

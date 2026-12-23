@@ -550,12 +550,6 @@ export interface AppAdvisorToolContext extends CanopyInjectedToolContext {
    */
   decisionTool?: true;
   /**
-   * Present only for a Bot chat session that started with TrackWork,
-   * ListWork and Suggest, never a restricted Slack turn. Without it the call
-   * answers that the tools are unavailable.
-   */
-  workTools?: true;
-  /**
    * RunApprovedAction over the MCP proxy (CAN-10157 S6c): the fingerprint of
    * the stored call whose direct transport the reply has, or null when the
    * proxy couldn't read one.
@@ -1188,26 +1182,6 @@ async function runAppAdvisorTool(
       );
     case 'record_decision':
       return runRecordDecisionTool(rawArgs, context?.decisionTool === true);
-    case 'track_work':
-    case 'list_work':
-    case 'suggest': {
-      // The Bot and chat come from the runtime, never from the arguments.
-      const destination = runtime.watcherDestination;
-      const { runBotWorkTool } = await import('../bots/work-tools');
-      return runBotWorkTool(
-        canonicalKey,
-        rawArgs,
-        {
-          projectId: destination.projectId,
-          worktreeId: destination.worktreeId,
-          chatId: destination.chatId,
-          ...(context?.invocationId !== undefined
-            ? { invocationId: context.invocationId }
-            : {}),
-        },
-        context?.workTools === true,
-      );
-    }
     default: {
       const exhaustive: never = canonicalKey;
       return {

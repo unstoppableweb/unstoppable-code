@@ -7,7 +7,7 @@ export {
   computeRelationships,
   type PersonalRepository,
 } from '@canopy/core-runtime/node/org-projects/relationships';
-export { holdsOrganizationRepository } from '@canopy/core-runtime/node/org-projects/folder-inspection-policy';
+export { holdsOrganizationRepository } from '@canopy/core-runtime/node/org-projects/folder-inspection';
 
 /** One organization's catalog; `null` when it has never been fetched. */
 export interface OrganizationCatalog {

@@ -18,7 +18,6 @@ import {
 } from '@canopy/execution-engine/node/lib/connector-read-helper-launch';
 import {
   WORKER_AGENT_HELPER_REQUEST_VERSION,
-  isBotHelperKind,
   isLeasedHelperKind,
   WorkerAgentHelperUsageSchema,
   type HelperDaemonKind,
@@ -84,15 +83,26 @@ import { isRecord } from './type-guards';
  * and route lookups on the same connection, picks the answer with the
  * caller's predicate, and never runs the helper itself.
  *
- * Generators, Split PR and the Bot helpers lease an owner-selected
- * loopback route for one daemon call. The upstream credential stays with
- * the broker. Only the two Slack helpers still run in main on proxy routes.
+ * Generators, Split PR and New Bot job suggestions lease an owner-selected
+ * loopback route for one daemon call; New Bot jobs always run in the daemon.
+ * The other kinds retain their compatibility path.
  *
- * CAN-9909: for those Slack helpers, a daemon launched with credential custody
- * (`brokeredHelpers`) advertises `worker.agent.helper.run`; only then main
- * sends the funding expectation instead, and that daemon authorizes the work
- * and opens its own route. The shipped launch supplies no custody yet, so main
- * keeps running these routes (compatibility debt in the CAN-9909 checkpoint).
+ * For those other kinds only: The account proxy, a model gateway
+ * and AI Credits route through a loopback proxy main holds, and their env
+ * never leaves main (QR-4), so the daemon cannot run them. For those routes
+ * main runs the same request through its own structured helper host, the
+ * one branch naming and local memory use. A Claude helper launches as the
+ * daemon's Claude helper does (isolated-helper-launch.ts); a Codex helper
+ * runs report-only with no MCP server, on main's usual Codex environment,
+ * since a proxy's Codex provider block may read its credential from it.
+ * Nothing crosses to the daemon, and the route's
+ * credentials and billing stay where they were.
+ *
+ * CAN-9909: a daemon launched with credential custody (`brokeredHelpers`)
+ * advertises `worker.agent.helper.run`; only then main sends the funding
+ * expectation instead, and that daemon authorizes the work and opens its
+ * own route. The shipped launch supplies no custody yet, so main keeps
+ * running these routes (compatibility debt in the CAN-9909 checkpoint).
  *
  * There is no other fallback: an unreachable daemon, a refused request or a
  * platform the route does not serve fails the call typed.
@@ -104,14 +114,17 @@ export const DAEMON_HELPER_REQUEST_PLATFORMS: Readonly<
 > = { darwin: true, linux: true, win32: true };
 
 /** Kinds that may still run in main on proxy/gateway/AI Credits routes (QR-4). */
-export type InMainHelperDaemonKind = keyof typeof IN_MAIN_KIND;
+export type InMainHelperDaemonKind = Exclude<
+  HelperDaemonKind,
+  'gmail_trigger_poll' | 'bot_job_suggestion'
+>;
 
 /** The request as a caller builds it; the wire schema checks the JSON. */
 export type DaemonHelperRequest = Omit<
   WorkerAgentHelperRequestParams,
   'version' | '_meta' | 'schema' | 'kind' | 'connectorRead'
 > & {
-  readonly kind: Exclude<HelperDaemonKind, 'gmail_trigger_poll'>;
+  readonly kind: InMainHelperDaemonKind | 'bot_job_suggestion';
   readonly schema: Readonly<Record<string, unknown>>;
 };
 
@@ -163,13 +176,11 @@ const POLICY_REFUSED = 'The stored model policy blocks this helper model.';
  * map, so check-helper-model-calls can read which kinds this module runs.
  */
 const IN_MAIN_KIND = {
+  bot_avatar_generation: 'bot_avatar_generation',
+  bot_share_fix: 'bot_share_fix',
   slack_relevance: 'slack_relevance',
   slack_agent_routing: 'slack_agent_routing',
-} as const satisfies Partial<{ readonly [K in HelperDaemonKind]: K }>;
-
-function canRunInMain(kind: HelperDaemonKind): kind is InMainHelperDaemonKind {
-  return Object.prototype.hasOwnProperty.call(IN_MAIN_KIND, kind);
-}
+} as const satisfies Partial<{ readonly [K in InMainHelperDaemonKind]: K }>;
 
 /**
  * What a failure log may say about a helper error: its name, typed code and
@@ -209,7 +220,7 @@ async function runHelperInMain<T>(
   signal: AbortSignal,
 ): Promise<PortableHelperRun<T>> {
   try {
-    if (!canRunInMain(request.kind))
+    if (isLeasedHelperKind(request.kind))
       throw new DaemonHelperUnavailableError('daemon-unreachable');
     const { value, usage } = await runStructuredHelperThroughWorker<T>({
       kind: IN_MAIN_KIND[request.kind],
@@ -325,11 +336,11 @@ async function runHelperOnDaemon<T>(
 /**
  * Runs one listed helper kind: the first answer `isResult` accepts, or null.
  * Main first resolves the route itself, so a provider nothing can pay for
- * refuses here (`HelperNoBillingSourceError`). Generators, Split PR, New Bot
- * jobs and the Bot helpers lease this exact invocation for a proxy route. Only
- * the Slack helpers keep a proxy route off the daemon: they use the daemon's
- * brokered run when it advertises one, otherwise the desktop helper host.
- * Bot windows log fixed outcomes. Other failures are logged here with the
+ * refuses here (`HelperNoBillingSourceError`). Generators, Split PR and New
+ * Bot jobs keep this exact invocation for a proxy route. The remaining proxy
+ * kinds use the daemon's brokered run when it advertises one, otherwise the
+ * desktop helper host. A
+ * failure other than the caller's cancel is logged once, here, with its
  * kind, route and code, never the prompt or the provider's text. With
  * `audit`, the route is marked on the caller's observed task and the run's
  * usage is handed to it.
@@ -342,7 +353,7 @@ export async function runPortableHelper<T>(
 ): Promise<T | null> {
   let route: MainOnlyHelperRoute | 'daemon' | 'unresolved' = 'unresolved';
   try {
-    if (isBotHelperKind(request.kind)) {
+    if (request.kind === 'bot_job_suggestion') {
       signal.throwIfAborted();
       const invocation = await resolveHelperInvocation(
         request.model,
@@ -432,8 +443,8 @@ export async function runPortableHelper<T>(
   } catch (error) {
     if (audit && error instanceof StructuredHelperQueryError)
       audit.onUsage(error.usage);
-    // The window logs a fixed outcome only, even if a provider puts request text in its error name.
-    if (isBotHelperKind(request.kind)) {
+    // The window logs a fixed outcome only, even if a provider puts job text in its error name.
+    if (request.kind === 'bot_job_suggestion') {
       if (
         error instanceof CanopyClientError &&
         error.payload.code === 'worker.agent.helperPolicyBlocked'

@@ -85,8 +85,6 @@ import type {
   PipelinePackageCapabilityOverlay,
 } from '@canopy/execution-engine/types/pipeline';
 import { z } from 'zod';
-import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
-import type { ConcreteModelCreditsRefusal } from '../lib/default-model-lane-resolver';
 import { dispatchPipelineProjectBotAction } from '../agent-actions/desktop-project-bot-port';
 import {
   pipelineTrustedCaller,
@@ -1800,81 +1798,8 @@ function refused(target: SendTarget, error: PortError): SendOutcome {
   };
 }
 
-const OUT_OF_CREDITS_MESSAGE =
-  "Couldn't send this message because it ran out of credits.";
-
-/**
- * Creates the chat with its first message, or sends to the given chat. A
- * send its billing preflight refused because AI Credits ran out is a
- * `no_credits` refusal, with the wallet the preflight read, so the run's
- * schedule waits for credits (CAN-5727).
- */
+/** Creates the chat with its first message, or sends to the given chat. */
 async function dispatchSend(
-  target: SendTarget,
-  record: SendJournalRecord,
-  resolved: ResolvedSend,
-  source: PipelineSenderSource,
-  deps: SendAgentMessageHostDeps,
-  artifactsDir: string,
-  hostCaller: PipelineHostActionCaller,
-): Promise<SendOutcome> {
-  const { SendCreditsRefusedError, takeSendCreditsRefusal } =
-    await import('../lib/send-billing-refusal');
-  // The preflight's own record, under the ID this step chose: the layers
-  // between (a chat command dispatch, a new chat's first message) turn the
-  // typed error into a plain refusal.
-  const outOfCredits = (): SendOutcome | undefined => {
-    const credits = takeSendCreditsRefusal(record.ids.userMessageId);
-    return credits === undefined
-      ? undefined
-      : refusedForCredits(target, credits);
-  };
-  let sent: SendOutcome;
-  try {
-    sent = await dispatchSendUnchecked(
-      target,
-      record,
-      resolved,
-      source,
-      deps,
-      artifactsDir,
-      hostCaller,
-    );
-  } catch (error) {
-    if (error instanceof SendCreditsRefusedError) {
-      takeSendCreditsRefusal(record.ids.userMessageId);
-      return refusedForCredits(target, error.credits);
-    }
-    throw error;
-  }
-  return sent.kind === 'refused' ? (outOfCredits() ?? sent) : sent;
-}
-
-function refusedForCredits(
-  target: SendTarget,
-  credits: ConcreteModelCreditsRefusal,
-): SendOutcome {
-  const { billingOwner, signInProvider } = credits;
-  return {
-    kind: 'refused',
-    result: {
-      status: 'failure',
-      failureReason: 'no_credits',
-      error: OUT_OF_CREDITS_MESSAGE,
-      outputs: { ...target.baseOutputs },
-      creditsRefusal: {
-        billingOwner:
-          billingOwner === undefined
-            ? ''
-            : serializeWorkspaceContext(billingOwner),
-        ...(signInProvider === undefined ? {} : { signInProvider }),
-      },
-    },
-    transient: false,
-  };
-}
-
-async function dispatchSendUnchecked(
   target: SendTarget,
   record: SendJournalRecord,
   resolved: ResolvedSend,

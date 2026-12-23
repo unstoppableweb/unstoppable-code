@@ -33,8 +33,8 @@ import { validateId } from '../identifiers';
  * CAN-9912: core-daemon worktree recovery operations
  * (`core.worktree.recovery.list`, `.resolve`, `.finish`, `.setAside`).
  *
- * The production host admits reviewed mutations on the proven peer and
- * holds the workspace queue through settlement by the existing W5 owner.
+ * The production host exposes the query independently. It withholds all
+ * instructions until the journal, receipts and quarantine share a writer.
  */
 
 export const CORE_WORKTREE_RECOVERY_QUERY_OPERATIONS = [

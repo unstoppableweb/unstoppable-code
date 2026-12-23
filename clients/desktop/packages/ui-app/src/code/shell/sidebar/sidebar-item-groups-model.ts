@@ -7,7 +7,6 @@ export interface SidebarItemGroupUnit {
   itemIds: readonly string[];
   pinned?: boolean;
   hidden?: boolean;
-  groupable?: boolean;
   recencyMs?: number;
 }
 
@@ -15,10 +14,6 @@ export interface SidebarItemGroupBlock {
   kind: 'item' | 'group';
   id: string;
   group?: SidebarItemGroup;
-  /** Group membership retained by a pinned root rendered outside its group block. */
-  memberGroupId?: string;
-  /** True when the group header has 0 flow rows because every live member is pinned. */
-  allMembersPinned?: boolean;
   units: readonly SidebarItemGroupUnit[];
   visibleItemIds: readonly string[];
   retainedSelection?: boolean;
@@ -113,15 +108,11 @@ export function buildSidebarItemGroupBlocks(
     }
   }
   for (const unit of eligible) {
-    const memberGroup = membership.get(unit.rootId);
-    const group = unit.pinned ? undefined : memberGroup;
+    const group = unit.pinned ? undefined : membership.get(unit.rootId);
     if (!group) {
       blocks.push({
         kind: 'item',
         id: unit.rootId,
-        ...(unit.pinned && memberGroup
-          ? { memberGroupId: memberGroup.id }
-          : {}),
         units: [unit],
         visibleItemIds: unit.itemIds,
       });
@@ -167,18 +158,10 @@ export function buildSidebarItemGroupBlocks(
       return times.length ? Math.max(...times) : undefined;
     },
   });
-  // An empty kept group, one whose live members are all hoisted as pinned, and
-  // one whose first row is still joining it holds a compact header in the flow.
+  // An empty kept group, and one whose first row is still joining it, holds
+  // the slot it had before it emptied: above its anchor's block, else last.
   for (const group of groups) {
-    const allMembersPinned =
-      !emitted.has(group.id) &&
-      eligible.some(
-        (unit) =>
-          unit.pinned === true && membership.get(unit.rootId)?.id === group.id,
-      );
-    const empty =
-      (group.keepWhenEmpty === true || allMembersPinned) &&
-      !emitted.has(group.id);
+    const empty = group.keepWhenEmpty === true && !emitted.has(group.id);
     const joining = mode === 'manual' && group.retainedMemberIds?.length === 0;
     if (!empty && !joining) continue;
     const anchorId = group.emptyAnchorId;
@@ -190,7 +173,6 @@ export function buildSidebarItemGroupBlocks(
       kind: 'group' as const,
       id: group.id,
       group,
-      ...(allMembersPinned ? { allMembersPinned: true } : {}),
       units: [],
       visibleItemIds: [],
     };
@@ -335,34 +317,16 @@ export function stepSidebarItemGroupKeyboardDrag(
   }
   const sourceIds = new Set(
     source.kind === 'group'
-      ? sourceBlock.units.length > 0
-        ? sourceBlock.units.map((unit) => unit.rootId)
-        : [source.id]
+      ? sourceBlock.units.map((unit) => unit.rootId)
       : [source.id],
   );
   const rootsFor = (groupId: string | null): string[] =>
-    source.kind === 'group'
-      ? blocks
-          .filter((block) => block.units[0]?.pinned !== true)
-          .flatMap((block) =>
-            block.units.length > 0
-              ? block.units.map((unit) => unit.rootId)
-              : block.group
-                ? [block.group.id]
-                : [],
-          )
-      : (sourceUnit?.pinned === true
-          ? blocks
-              .filter((block) => block.units[0]?.pinned === true)
-              .flatMap((block) => [...block.units])
-          : groupId
-            ? (blocks.find((block) => block.group?.id === groupId)?.units ?? [])
-            : blocks.flatMap((block) => [...block.units])
-        ).map((unit) => unit.rootId);
+    (groupId
+      ? (blocks.find((block) => block.group?.id === groupId)?.units ?? [])
+      : blocks.flatMap((block) => [...block.units])
+    ).map((unit) => unit.rootId);
   const currentGroupId =
-    source.kind === 'item'
-      ? (sourceBlock.group?.id ?? sourceBlock.memberGroupId ?? null)
-      : null;
+    source.kind === 'item' ? (sourceBlock.group?.id ?? null) : null;
   const membershipOnly = mode !== 'manual' && sourceUnit?.pinned !== true;
   const currentRoots = rootsFor(currentGroupId);
   const currentSlot = currentRoots.findIndex((id) => sourceIds.has(id));
@@ -435,11 +399,9 @@ export function sidebarItemGroupDragCapabilities(
   mode: SidebarSortMode,
   unit: SidebarItemGroupUnit,
 ): { membership: boolean; reorder: boolean } {
-  if (unit.hidden) return { membership: false, reorder: false };
-  const groupable = unit.groupable !== false;
   return {
-    membership: groupable && !unit.pinned,
-    reorder: unit.pinned === true || (groupable && mode === 'manual'),
+    membership: !unit.pinned && !unit.hidden,
+    reorder: !unit.hidden && (unit.pinned === true || mode === 'manual'),
   };
 }
 
@@ -474,14 +436,9 @@ export function resolveSidebarItemGroupDrop(
         (target.kind === 'block' ? target.blockId : target.groupId),
   );
   const sourcePinned = source.kind === 'item' && sourceUnit?.pinned === true;
-  // An empty group has no rows for item placement; group moves anchor by group ID.
+  // An empty group has no rows to place against; it only accepts members.
   const inside = target.kind === 'collapsed-group' && target.third === 'inside';
-  if (
-    block?.units.length === 0 &&
-    !inside &&
-    (source.kind !== 'group' || !block.group)
-  )
-    return null;
+  if (block?.units.length === 0 && !inside) return null;
   if (
     !block ||
     block.units.some((unit) => unit.pinned === true) !== sourcePinned ||
@@ -503,15 +460,11 @@ export function resolveSidebarItemGroupDrop(
       : block.units[block.units.length - 1]?.rootId) !== target.rootId
   )
     return null;
-  let groupId: string | null = sourcePinned
-    ? (sourceBlock.memberGroupId ?? null)
-    : null;
+  let groupId: string | null = null;
   let before: string | undefined;
   let after: string | undefined;
   if (target.kind === 'row' && source.kind === 'item') {
-    groupId = sourcePinned
-      ? (sourceBlock.memberGroupId ?? null)
-      : (block.group?.id ?? null);
+    groupId = block.group?.id ?? null;
     if (target.half === 'before') before = target.rootId;
     else after = target.rootId;
   } else if (target.kind === 'collapsed-group' && target.third === 'inside') {
@@ -525,16 +478,9 @@ export function resolveSidebarItemGroupDrop(
         : target.kind === 'block'
           ? target.edge
           : target.third;
-    if (edge === 'before') before = block.units[0]?.rootId ?? block.group?.id;
-    else after = block.units[block.units.length - 1]?.rootId ?? block.group?.id;
+    if (edge === 'before') before = block.units[0]?.rootId;
+    else after = block.units[block.units.length - 1]?.rootId;
   }
-  if (
-    (mode === 'manual' || sourcePinned) &&
-    !inside &&
-    before === undefined &&
-    after === undefined
-  )
-    return null;
   if (source.kind === 'item' && (before === source.id || after === source.id))
     return null;
   return {
@@ -562,10 +508,7 @@ export function sidebarItemGroupMultiMoves(
   if (drop.membershipOnly) {
     const groupOf = new Map(
       blocks.flatMap((block) =>
-        block.units.map((unit) => [
-          unit.rootId,
-          block.group?.id ?? block.memberGroupId ?? null,
-        ]),
+        block.units.map((unit) => [unit.rootId, block.group?.id ?? null]),
       ),
     );
     return itemIds

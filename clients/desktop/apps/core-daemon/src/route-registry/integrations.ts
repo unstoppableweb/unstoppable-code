@@ -15,7 +15,6 @@ export const INTEGRATIONS_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     'core.integration.linear.issues.search',
     // CAN-10582: the saved Linear token check sends that token outbound too.
     'core.integration.linear.credential.check',
-    'core.integration.linear.credential.save',
     // CAN-10597: the gateway key save probes the gateway with the key.
     'core.integration.modelGatewayCredential.save',
     ...CORE_PULL_REQUEST_WATCH_LEDGER_OPERATIONS,

@@ -34,7 +34,6 @@ import {
 } from '@canopy/desktop-shared/lib/schedule-bot-group';
 import { workflowBotInputs } from '@canopy/desktop-shared/lib/shared-workflow-inputs';
 import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
-import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
 import {
   WORKFLOW_SCHEDULE_STOP_TEXT,
   workflowScheduleAgentNotice,
@@ -566,7 +565,6 @@ export function useWorkflowSchedules({
   );
   const drafts = useScheduleDrafts({
     sources,
-    reviewedWorkflowText: info?.textChecksum,
     onCreateDeleted: (key, pending) => {
       const replacement = pending && recoveredSchedule(pending);
       setNewRows((rows) =>
@@ -1507,20 +1505,10 @@ export function useWorkflowSchedules({
             </Notice>
           ) : null;
         // CAN-9815: a routine held by its provider's usage limit.
-        // CAN-5727: a schedule held for credits says when it runs again.
-        const creditsLabel =
-          activity === null ? undefined : creditsHoldLabel(activity);
         const waitLabel =
           activity === null ? undefined : usageWaitLabel(activity);
         const waitNotice =
-          creditsLabel !== undefined ? (
-            <Notice
-              intent="attention"
-              data-testid="workflow-schedule-waiting-for-credits"
-            >
-              {`${creditsLabel}. Scheduled runs start again at their next time once there are credits.`}
-            </Notice>
-          ) : waitLabel !== undefined ? (
+          waitLabel !== undefined ? (
             <Notice intent="neutral" data-testid="workflow-schedule-waiting">
               {waitLabel}
             </Notice>

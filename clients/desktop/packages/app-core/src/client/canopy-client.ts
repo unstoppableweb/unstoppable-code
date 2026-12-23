@@ -284,6 +284,12 @@ export interface SessionSnapshotArgs {
    * return the full snapshot.
    */
   readonly noticesOnly?: boolean;
+  /**
+   * Leave each chat row's model catalog, provider availability, plugin
+   * details, Claude connector availability and input delivery out, for lists
+   * that read none of them. Hosts that predate it send the full rows.
+   */
+  readonly compactChats?: boolean;
 }
 
 /** One composer attachment for `chat.attachments.upload`. */

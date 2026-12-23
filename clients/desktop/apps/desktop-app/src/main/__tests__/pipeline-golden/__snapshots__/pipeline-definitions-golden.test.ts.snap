@@ -70,7 +70,6 @@ exports[`agent actions lists and gets each source kind and refuses invalid defin
             ],
             "source": "user",
             "stepCount": 0,
-            "textChecksum": "sha256:4b38835a2b0db6563f94e6ab49abde9155f36da24fdf0eaf173268a2fd449d4c",
             "triggerTypes": [
               "dispatch",
             ],
@@ -1851,7 +1850,6 @@ exports[`desktop IPC gets each source kind and refuses unknown ones 1`] = `
           ],
           "source": "user",
           "stepCount": 2,
-          "textChecksum": "sha256:18c4d76bb4fd5449af068390fa683650ccd1de79d0760c2792f511cf8fdcadbd",
           "triggerTypes": [
             "dispatch",
             "plan_ready",
@@ -1951,7 +1949,6 @@ exports[`desktop IPC gets each source kind and refuses unknown ones 1`] = `
           ],
           "source": "user",
           "stepCount": 2,
-          "textChecksum": "sha256:18c4d76bb4fd5449af068390fa683650ccd1de79d0760c2792f511cf8fdcadbd",
           "triggerTypes": [
             "dispatch",
             "plan_ready",
@@ -2380,7 +2377,6 @@ exports[`desktop IPC refuses invalid definitions on save without persisting them
         ],
         "source": "user",
         "stepCount": 0,
-        "textChecksum": "sha256:4b38835a2b0db6563f94e6ab49abde9155f36da24fdf0eaf173268a2fd449d4c",
         "triggerTypes": [
           "dispatch",
         ],
@@ -2436,7 +2432,6 @@ exports[`installs from the curated catalog and shares imports a curated revision
           ],
           "source": "user",
           "stepCount": 1,
-          "textChecksum": "sha256:1d178e4c0a69515481d7d7ad4ce829039b26099170772e760a064a9b7a8444ba",
           "triggerTypes": [
             "dispatch",
           ],
@@ -2560,7 +2555,6 @@ exports[`installs from the curated catalog and shares installs a share through p
           ],
           "source": "user",
           "stepCount": 1,
-          "textChecksum": "sha256:9104022239eed85433b7044ab9553690492d61b16af8572c6aa07acb5e7c7311",
           "triggerTypes": [
             "plan_ready",
           ],
@@ -2679,7 +2673,6 @@ exports[`installs from the curated catalog and shares installs a share through p
           ],
           "source": "user",
           "stepCount": 1,
-          "textChecksum": "sha256:c97ce0557719dbb709cfe5defe70815e5de59cc2b5593dcc3d76c0058cba39d8",
           "triggerTypes": [
             "dispatch",
           ],
@@ -4349,7 +4342,6 @@ exports[`installs from the curated catalog and shares installs public package sh
             ],
             "source": "user",
             "stepCount": 1,
-            "textChecksum": "sha256:9104022239eed85433b7044ab9553690492d61b16af8572c6aa07acb5e7c7311",
             "triggerTypes": [
               "plan_ready",
             ],
@@ -4494,7 +4486,6 @@ exports[`workflow trigger (CAN-5782) reads and lists a workflow pipeline 1`] = `
           ],
           "source": "user",
           "stepCount": 1,
-          "textChecksum": "sha256:d6397b16a427a4bc01d160376e46bfd22001a111ac274a0e27a43bf39279901b",
           "triggerTypes": [
             "workflow",
           ],

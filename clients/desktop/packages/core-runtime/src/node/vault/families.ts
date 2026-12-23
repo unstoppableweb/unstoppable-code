@@ -175,8 +175,10 @@ export const GITHUB_PAT_OWNED_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
- * Legacy mirror shape for compatibility. Production keeps only the writer
- * for cleanup, never a second wire route or source of execution secrets.
+ * The Linear API token (CAN-10292): a mirror of main's legacy file, seeded
+ * over `credential.set` and fenced by its custody journal (q-15 C′), never a
+ * sidecar. `executionRead: 'debt'` stays inert under mirror custody (CF-0r
+ * answers `custodyLegacy`).
  */
 export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
   family: 'linear-token',
@@ -198,13 +200,19 @@ export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
- * Owned Linear custody. A separate family and journal isolate older builds.
- * credential.set only imports. The peer-only save handles explicit mutations.
+ * CAN-10593 (L-3): the Linear token under owned custody, following
+ * `github-pat.owned`: its own family name and journal, so builds before it
+ * neither read nor delete it. Its one write here is the seed, fenced to
+ * main's file: the import. A plain `credential.set` or `clear` is
+ * unsupported; L-3b adds the owned save as its own instruction.
+ * Reserved (inert) until L-3b activates it with main's
+ * `LINEAR_TOKEN_OWNED_CUSTODY` and demotes the mirror row to `wire: none`,
+ * keeping that row's writer for the cleanup.
  */
 export const LINEAR_TOKEN_OWNED_FAMILY_ROW: DaemonVaultFamilyRow =
   Object.freeze({
     family: 'linear-token.owned',
-    state: 'active',
+    state: 'reserved',
     owner: 'CAN-10593',
     wire: Object.freeze({ op: 'credential.set', kind: 'linear.apiToken' }),
     custody: 'owned',
@@ -315,20 +323,20 @@ export const WORKFLOW_VAULT_KEYS_FAMILY_ROW: DaemonVaultFamilyRow =
   } as const);
 
 /**
- * CAN-10581: the MCP server secrets family, one document of every server's
- * non-empty stored-secret slots with their destinations
+ * CAN-10581 (M-1a): reserves the MCP server secrets family, one document of
+ * every server's non-empty stored-secret slots with their destinations
  * (`mcp-server-secrets-document.ts`), the OAuth client secret included.
- * M-1b: the daemon's MCP server repository writes it in each save, delete
- * and removal turn and in each value read whose entry differs from the
- * file, and folds the server files in at startup; no seed, wire write or
- * clear serves it. The `stored-secret` `mcp.server` read-table row reads it
- * per reference, merged with the files, which keep their plaintext until
- * M-1d. Only the daemon's own flag (`mcpServerSecrets`) selects it.
+ * Inert: no writer, journal, seed or reader is composed, and the
+ * `stored-secret` `mcp.server` read-table row stays family null, so
+ * execution reads still come from the plaintext server files. M-1b owns
+ * the document and sets `selection: 'composition'` as a daemon flag
+ * activates the row; until then a reserved row mints nothing either way,
+ * and null keeps the daemon golden's composition-row list unchanged.
  */
 export const MCP_SERVER_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
   Object.freeze({
     family: 'mcp-server',
-    state: 'active',
+    state: 'reserved',
     owner: 'CAN-10581',
     wire: Object.freeze({ op: 'none' }),
     custody: 'owned',
@@ -339,10 +347,9 @@ export const MCP_SERVER_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
     legacy: null,
     readPurposes: Object.freeze([VAULT_FAMILY_EXECUTION_PURPOSE]),
     epoch: false,
-    selection: 'composition',
+    selection: null,
     executionRead: 'debt',
-    // The user-environment-secrets bound, below the vault's 1 MB entry. A
-    // larger document is never written; the files keep their plaintext.
+    // The user-environment-secrets bound, below the vault's 1 MB entry.
     maxBytes: 900_000,
     journalSlot: 'mcp-server',
   } as const);
@@ -396,7 +403,6 @@ export const MODEL_GATEWAY_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
  * (`local-model-gateway-document.ts`). Account `device`: it survives sign-out
  * and account replacement. Reserved (inert) like `model-gateway`; only its
  * create-only seed is served until leg G-1b adds its custody.
- * CAN-10670 (G-1b) adds its device custody; the row stays reserved.
  */
 export const LOCAL_MODEL_GATEWAY_FAMILY_ROW: DaemonVaultFamilyRow =
   Object.freeze({
@@ -432,13 +438,7 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
   Object.freeze([
     GITHUB_PAT_FAMILY_ROW,
     GITHUB_PAT_OWNED_FAMILY_ROW,
-    Object.freeze({
-      ...LINEAR_TOKEN_FAMILY_ROW,
-      wire: Object.freeze({ op: 'none' }),
-      seed: 'none',
-      readPurposes: Object.freeze([]),
-      executionRead: 'none',
-    } as const),
+    LINEAR_TOKEN_FAMILY_ROW,
     LINEAR_TOKEN_OWNED_FAMILY_ROW,
     USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
     Object.freeze({

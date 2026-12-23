@@ -12,13 +12,8 @@ import {
   CORE_AGENT_CLAUDE_WORKER_RUNTIME_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_COMMAND_SPOOL_INSTRUCTION_DEFINITIONS,
-  CORE_CHAT_BUNDLE_INSTRUCTION_DEFINITIONS,
-  CORE_CHAT_TERMINAL_TRANSCRIPT_INSTRUCTION_DEFINITIONS,
-  CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS,
   CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS,
-  CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
-  CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS,
   CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS,
   CORE_CLIENT_WINDOW_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
@@ -26,7 +21,6 @@ import {
   CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS,
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
-  CORE_COWORK_FOLDER_INSTRUCTIONS,
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_SESSION_SNAPSHOT_INSTRUCTIONS,
   CORE_SESSION_SNAPSHOT_QUERIES,
@@ -47,7 +41,6 @@ import {
   CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS,
   CORE_EXECUTION_STREAMS,
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
-  CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS,
   CORE_INTEGRATION_INSTRUCTIONS,
   CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
   CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
@@ -152,8 +145,6 @@ import {
   LEDGER_STORE_QUERY_DEFINITIONS,
   LEDGER_HOST_INSTRUCTION_DEFINITIONS,
   LEDGER_HOST_STREAM_DEFINITIONS,
-  CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_INSTRUCTIONS,
-  CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS,
   LEDGER_INSTRUCTION_DEFINITIONS,
   LEDGER_QUERY_DEFINITIONS,
   LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
@@ -223,9 +214,6 @@ import {
   CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS,
   CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
   CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
-  CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS,
-  CORE_LIVE_SHARE_TRANSCRIPT_STREAM_DEFINITIONS,
-  CORE_CHAT_INGEST_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS,
   BOT_QUERY_DEFINITIONS,
   CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
@@ -267,7 +255,6 @@ import {
   WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_SYNC_QUERY_DEFINITIONS,
   CORE_MEMORY_QUERY_DEFINITIONS,
-  CORE_MEMORY_BOT_USAGE_INSTRUCTIONS,
   CORE_MEMORY_SYNC_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_SYNC_STREAM_DEFINITIONS,
@@ -276,10 +263,6 @@ import {
   CORE_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS,
-  CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_SAVE_DEFINITIONS,
-  CORE_INTEGRATION_MODEL_GATEWAY_INSTRUCTION_DEFINITIONS,
-  CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS,
-  CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SYNC_INSTRUCTION_DEFINITIONS,
   CORE_CONFIG_TELEMETRY_SYNC_QUERY_DEFINITIONS,
@@ -405,7 +388,6 @@ import {
   CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
-  CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_INSTALLED_ITEM_QUERIES,
   CORE_CATALOG_ORGANIZATION_LAYER_QUERIES,
@@ -570,7 +552,7 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS: LanesBaseDefinitions = {
     ...CORE_WORKTREE_READ_QUERY_DEFINITIONS,
     // Destructive lifecycle journal inspection, proven desktop peer only (CAN-9912).
     ...CORE_WORKTREE_RECOVERY_JOURNAL_QUERY_DEFINITIONS,
-    // Worktree archive recovery list (CAN-9912).
+    // Worktree archive recovery list (CAN-9912), unwired until recovery ownership flips.
     ...CORE_WORKTREE_RECOVERY_QUERIES,
     // The Work Entry registry's rows and revision (CAN-9912 L6 W5).
     ...CORE_WORK_ENTRY_QUERY_DEFINITIONS,
@@ -601,9 +583,6 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS: LanesBaseDefinitions = {
     ...CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS,
     // CAN-10119: live share comment reads and the owner's quote.
     ...CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS,
-    // CAN-10172: a viewer's transcript page where the daemon hosts chats;
-    // CAN-9907: the viewer's chat list there too.
-    ...CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS,
     // Eligible local manual memory import lists (CAN-9123).
     'core.memory.import.sources.list':
       CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS[
@@ -658,7 +637,6 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS: LanesBaseDefinitions = {
     ...WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS,
     ...CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
-    ...CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS,
     // CAN-10295: the environments family seed, sent by the credential route.
     ...CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
     // CAN-9907: the source repository star the daemon runs with bundled `gh`.
@@ -967,8 +945,6 @@ export const ELECTRON_DAEMON_BASE_DEFINITIONS: LanesBaseDefinitions = {
     // CAN-9912 L6: user-only worktree discard describe/execute and project
     // deletion discard describe, proven desktop peer only.
     ...CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS,
-    'core.workspace.delete':
-      CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS['core.workspace.delete'],
     // CAN-9912 L6: user-only temporary-workspace split destructive approval
     // mint and consume, proven desktop peer only.
     ...CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_INSTRUCTION_DEFINITIONS,
@@ -1054,8 +1030,7 @@ export type LanesBaseDefinitions = {
     typeof CORE_MEMORY_CONSOLIDATION_QUERY_DEFINITIONS &
     typeof CORE_APPROVAL_PENDING_QUERY_DEFINITIONS &
     typeof CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS &
-    typeof CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS &
-    typeof CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS & {
+    typeof CORE_LIVE_SHARE_COMMENT_QUERY_DEFINITIONS & {
       'core.memory.import.sources.list': (typeof CORE_MEMORY_MAINTENANCE_QUERY_DEFINITIONS)['core.memory.import.sources.list'];
       'core.workspace.instructions.get': (typeof CORE_WORKSPACE_INSTRUCTIONS_QUERIES)['core.workspace.instructions.get'];
       'core.initiatedWork.source.get': (typeof CORE_INITIATED_WORK_SOURCE_QUERIES)['core.initiatedWork.source.get'];
@@ -1083,7 +1058,6 @@ export type LanesBaseDefinitions = {
     typeof WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS &
     typeof CORE_WORKSPACE_REFERENCE_REPO_INSTRUCTION_DEFINITIONS &
     typeof CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS &
-    typeof CORE_INTEGRATION_LINEAR_CREDENTIAL_SAVE_INSTRUCTIONS &
     typeof CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS & {
       'core.integration.sourceRepository.star': (typeof CORE_INTEGRATION_INSTRUCTIONS)['core.integration.sourceRepository.star'];
       'core.integration.credential.validate': (typeof CORE_INTEGRATION_INSTRUCTIONS)['core.integration.credential.validate'];
@@ -1191,10 +1165,6 @@ export type LanesBaseDefinitions = {
     } & typeof CORE_SUMMARY_INSTRUCTION_DEFINITIONS &
     typeof CORE_WORKTREE_SUMMARY_INSTRUCTION_DEFINITIONS &
     typeof CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS &
-    Pick<
-      typeof CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
-      'core.workspace.delete'
-    > &
     typeof CORE_WORKSPACE_SPLIT_TEMPORARY_APPROVAL_INSTRUCTION_DEFINITIONS;
 };
 
@@ -1268,8 +1238,6 @@ export const ELECTRON_DAEMON_BASE_STREAMS: LanesBaseStreams = {
   ...CORE_OLLAMA_STREAM_DEFINITIONS,
   // The AI Gateway model catalog's state changes (CAN-9909).
   ...CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS,
-  // CAN-10598 G-2b: which AI gateway key family a write committed to.
-  ...CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS,
   // Native provider auth state (CAN-9909 A3).
   ...CORE_PROVIDER_AUTH_STREAM_DEFINITIONS,
   // Delegation activity and lifetime change streams (CAN-3166).
@@ -1280,8 +1248,6 @@ export const ELECTRON_DAEMON_BASE_STREAMS: LanesBaseStreams = {
   ...CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS,
   // CAN-10119: a live-share viewer's comment events.
   ...CORE_LIVE_SHARE_COMMENT_STREAM_DEFINITIONS,
-  // CAN-10172: a live-share viewer's chat changes where the daemon hosts chats.
-  ...CORE_LIVE_SHARE_TRANSCRIPT_STREAM_DEFINITIONS,
   // Live started/output/complete events for daemon hook runs (CAN-3166).
   ...CORE_HOOK_RUN_STREAM_DEFINITIONS,
   // CAN-9910 advwatch S2: core-daemon watcher store live admission stream.
@@ -1290,8 +1256,6 @@ export const ELECTRON_DAEMON_BASE_STREAMS: LanesBaseStreams = {
   ...COST_INDEX_STREAM_DEFINITIONS,
   // The Agent Ledger host channel (CAN-9905 LG-3a).
   ...LEDGER_HOST_STREAM_DEFINITIONS,
-  // The installed-item uninstall's host channel (CAN-9911 L5).
-  ...CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS,
   // Reference repository status on core-daemon (CAN-9912).
   ...CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS,
   // The audit events feed core-daemon serves from main's published changes (CAN-9905).
@@ -1338,18 +1302,15 @@ export type LanesBaseStreams = {
   typeof CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS &
   typeof CORE_OLLAMA_STREAM_DEFINITIONS &
   typeof CORE_MODEL_GATEWAY_CATALOG_STREAM_DEFINITIONS &
-  typeof CORE_INTEGRATION_MODEL_GATEWAY_STREAM_DEFINITIONS &
   typeof CORE_PROVIDER_AUTH_STREAM_DEFINITIONS &
   typeof CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS &
   typeof CORE_APPROVAL_PENDING_STREAM_DEFINITIONS &
   typeof CORE_LIVE_SHARE_HOST_STREAM_DEFINITIONS &
   typeof CORE_LIVE_SHARE_COMMENT_STREAM_DEFINITIONS &
-  typeof CORE_LIVE_SHARE_TRANSCRIPT_STREAM_DEFINITIONS &
   typeof CORE_HOOK_RUN_STREAM_DEFINITIONS &
   typeof CORE_WATCHER_STORE_STREAM_DEFINITIONS &
   typeof COST_INDEX_STREAM_DEFINITIONS &
   typeof LEDGER_HOST_STREAM_DEFINITIONS &
-  typeof CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS &
   typeof CORE_WORKSPACE_REFERENCE_REPO_STREAM_DEFINITIONS &
   typeof CORE_OBSERVABILITY_STREAMS;
 
@@ -1444,9 +1405,6 @@ export const ELECTRON_DAEMON_RUNTIME_READS_QUERIES: LanesRuntimeReads = {
     CORE_QUERY_DEFINITIONS['core.config.usageDataPolicy.get'],
   // CAN-9913: Personal AI gateway per-computer opt-outs on main's proven peer.
   ...CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS,
-  // CAN-10598 G-2b: AI gateway key custody reads; sent only while the
-  // owned-custody const is on.
-  ...CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS,
   // Bot registry and monitor reads served by core-daemon (CAN-9910).
   'core.bots.list': BOT_QUERY_DEFINITIONS['core.bots.list'],
   'core.bots.get': BOT_QUERY_DEFINITIONS['core.bots.get'],
@@ -1526,8 +1484,7 @@ export type LanesRuntimeReads = {
     'core.observability.usage.query': (typeof CORE_QUERY_DEFINITIONS)['core.observability.usage.query'];
     'core.observability.summary.get': (typeof CORE_QUERY_DEFINITIONS)['core.observability.summary.get'];
     'core.config.usageDataPolicy.get': (typeof CORE_QUERY_DEFINITIONS)['core.config.usageDataPolicy.get'];
-  } & typeof CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS &
-  typeof CORE_INTEGRATION_MODEL_GATEWAY_QUERY_DEFINITIONS & {
+  } & typeof CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_QUERY_DEFINITIONS & {
     'core.bots.list': (typeof BOT_QUERY_DEFINITIONS)['core.bots.list'];
     'core.bots.get': (typeof BOT_QUERY_DEFINITIONS)['core.bots.get'];
     'core.bots.monitors.list': (typeof BOT_QUERY_DEFINITIONS)['core.bots.monitors.list'];
@@ -1573,8 +1530,6 @@ export const ELECTRON_DAEMON_CHAT_READ_QUERIES = {
   'core.chat.locate': CORE_QUERY_DEFINITIONS['core.chat.locate'],
   'core.chat.archives.list': CORE_QUERY_DEFINITIONS['core.chat.archives.list'],
   'core.chat.archive.get': CORE_QUERY_DEFINITIONS['core.chat.archive.get'],
-  // CAN-6995: legacy standalone archives, migrated by the daemon on read.
-  ...CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS,
   // CAN-9199 B2-A: the daemon chat host's queue snapshot read.
   'core.chat.queue.snapshot.get':
     CORE_QUERY_DEFINITIONS['core.chat.queue.snapshot.get'],
@@ -1593,10 +1548,6 @@ export const ELECTRON_DAEMON_CHAT_READ_QUERIES = {
  * stays within what the compiler serializes (TS7056).
  */
 export const ELECTRON_DAEMON_CHAT_INSTRUCTIONS = {
-  // CAN-6995 (rulings 2a-1..3): a project bundle's chats, copied by the daemon.
-  ...CORE_CHAT_BUNDLE_INSTRUCTION_DEFINITIONS,
-  // CAN-6995 (push 12 item 4c): terminal transcript imports, daemon-merged.
-  ...CORE_CHAT_TERMINAL_TRANSCRIPT_INSTRUCTION_DEFINITIONS,
   // CAN-9908 / CAN-9199 L2 T1: the chat transfer delete, Cloud only.
   'core.chat.transfer.delete':
     CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS['core.chat.transfer.delete'],
@@ -1655,32 +1606,6 @@ export const ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS = {
   // CAN-9199 L2-2: bots:decision-override (daemon-chat-bot-decision-route.ts).
   'core.chat.botDecision.override':
     CORE_INSTRUCTION_DEFINITIONS['core.chat.botDecision.override'],
-  // CAN-9909 Z-ING-b: Electron main's host turn pauses (daemon-chat-ingest-route.ts).
-  'core.chat.turnPause.commit':
-    CORE_CHAT_INGEST_INSTRUCTION_DEFINITIONS['core.chat.turnPause.commit'],
-  // CAN-9905: claude-terminal:launch (daemon-claude-terminal-launch-route.ts).
-  'core.terminal.claude.launch':
-    CORE_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch'],
-  'core.terminal.claude.launch.settle':
-    CORE_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch.settle'],
-  // CAN-9905: daemon-owned Claude terminal sessions and their forwarded hooks
-  // (daemon-claude-terminal-hook-route.ts).
-  'core.terminal.claude.session.open':
-    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
-      'core.terminal.claude.session.open'
-    ],
-  'core.terminal.claude.session.update':
-    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
-      'core.terminal.claude.session.update'
-    ],
-  'core.terminal.claude.session.close':
-    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
-      'core.terminal.claude.session.close'
-    ],
-  'core.terminal.claude.hook':
-    CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS[
-      'core.terminal.claude.hook'
-    ],
 };
 /**
  * CAN-9199 S27a: the chat scope flush and deletion fence ChatStateService
@@ -1689,10 +1614,6 @@ export const ELECTRON_DAEMON_CHAT_LIFECYCLE_INSTRUCTIONS = {
  * client's definition type stays within what the compiler serializes (TS7056).
  */
 export const ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS = {
-  'core.chat.scope.capture':
-    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.capture'],
-  'core.chat.scope.import':
-    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.import'],
   'core.chat.scope.flush':
     CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.flush'],
   'core.chat.scope.deletion.begin':
@@ -1713,10 +1634,8 @@ export const ELECTRON_DAEMON_CHAT_SCOPE_INSTRUCTIONS = {
     CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.split'],
   'core.chat.scope.split.undo':
     CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.split.undo'],
-  // CAN-6995: the workflow assistant Library archive when main does not
-  // compose its own chat state service.
-  'core.chat.scope.workflowArchive':
-    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.workflowArchive'],
+  'core.chat.scope.capture':
+    CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS['core.chat.scope.capture'],
 };
 
 // Delegation control instruction definitions (Lane 3, CAN-9909).
@@ -1731,7 +1650,6 @@ export const ELECTRON_DAEMON_DELEGATION_CONTROL_INSTRUCTIONS = {
   ...WORKER_AGENT_SUBAGENT_CONTROL_INSTRUCTION_DEFINITIONS,
   // Electron main's usage-limited chats registry (CAN-9909).
   ...CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS,
-  ...CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS,
   // Electron main's Codex reconstruction seed publishes (CAN-9909 P4a).
   ...CORE_AGENT_CODEX_RECONSTRUCTION_SEED_INSTRUCTION_DEFINITIONS,
   ...CORE_CODEX_SPEED_INSTRUCTIONS,
@@ -1761,7 +1679,6 @@ export const ELECTRON_DAEMON_MEMORY_TOOLS_DEFINITIONS = {
       CORE_MEMORY_QUERY_DEFINITIONS['core.memory.scopes.list'],
   },
   instructions: {
-    ...CORE_MEMORY_BOT_USAGE_INSTRUCTIONS,
     ...CORE_MEMORY_SYNC_INSTRUCTION_DEFINITIONS,
     'core.memory.entry.append':
       CORE_MEMORY_INSTRUCTION_DEFINITIONS['core.memory.entry.append'],
@@ -2019,8 +1936,6 @@ const catalogAndIntegrationInstructions = {
   // MCP harness install record commits and removal (CAN-3166 S14).
   ...CORE_CATALOG_MCP_HARNESS_INSTALL_INSTRUCTION_DEFINITIONS,
   ...CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
-  // installed-items:set-status intent commits (CAN-9911).
-  ...CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   // CAN-9911 S12: MCP account writes (remove, disconnect, tools.set) served on
   // the daemon under core.catalog.mcpAccount.write.
   ...CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
@@ -2134,8 +2049,6 @@ const pullRequestAndRuntimeInstructions = {
   // The Agent Ledger's writes and host channel on core-daemon (CAN-9905 LG-3a).
   ...LEDGER_INSTRUCTION_DEFINITIONS,
   ...LEDGER_HOST_INSTRUCTION_DEFINITIONS,
-  // Installed-item uninstall and its host channel on core-daemon (CAN-9911 L5).
-  ...CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_INSTRUCTIONS,
   // The Agent Ledger lifecycle's participants (CAN-9905 LG-3b1) and main's
   // bookkeeping writes (LG-3b2).
   ...LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
@@ -2180,10 +2093,6 @@ const pullRequestAndRuntimeInstructions = {
   ...CORE_CONFIG_TELEMETRY_SHARING_INSTRUCTION_DEFINITIONS,
   // CAN-9913: Personal AI gateway per-computer opt-outs on the daemon (main's proven peer).
   ...CORE_CONFIG_MODEL_GATEWAY_DEVICE_USE_INSTRUCTION_DEFINITIONS,
-  // CAN-10598 G-2b: AI gateway key custody writes and the keyed save; sent
-  // only while the owned-custody const is on.
-  ...CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_SAVE_DEFINITIONS,
-  ...CORE_INTEGRATION_MODEL_GATEWAY_INSTRUCTION_DEFINITIONS,
   // CAN-9905: telemetry sync single-writer instructions on the daemon (main's proven peer).
   ...CORE_CONFIG_TELEMETRY_SYNC_INSTRUCTION_DEFINITIONS,
   // CAN-9912: Settings' Browse for Git, on the same proven peer session.
@@ -2318,9 +2227,6 @@ export const ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS = {
   ...CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS,
   // A Cowork workspace's derived folder, daemon only (CAN-9912 L6).
   ...CORE_COWORK_DERIVED_INSTRUCTIONS,
-  // Unstarted Cowork send rollback (CAN-9912 L6, stacked on CAN-6995).
-  'core.workspace.cowork.send.rollback':
-    CORE_COWORK_FOLDER_INSTRUCTIONS['core.workspace.cowork.send.rollback'],
   // CAN-9912 L6: personal-to-organization project conversion, status, and host reply.
   'core.workspace.personalUpgrade.status':
     CORE_WORKSPACE_PERSONAL_UPGRADE_INSTRUCTION_DEFINITIONS[
@@ -2331,7 +2237,7 @@ export const ELECTRON_DAEMON_WORKSPACE_SETTINGS_INSTRUCTIONS = {
       'core.workspace.personalUpgrade.convert'
     ],
   ...CORE_WORKSPACE_PERSONAL_UPGRADE_HOST_INSTRUCTION_DEFINITIONS,
-  // Worktree archive recovery instructions (CAN-9912).
+  // Worktree archive recovery instructions (CAN-9912), unwired until recovery ownership flips.
   ...CORE_WORKTREE_RECOVERY_INSTRUCTIONS,
   // CAN-9907 L0 D1: the organization project setup's bound workspace creates.
   ...CORE_WORKSPACE_BOUND_CREATE_INSTRUCTION_DEFINITIONS,

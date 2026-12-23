@@ -53,11 +53,6 @@ export interface ScheduleLane {
   readonly cadence: string;
   /** `formatNextRun`, the waiting label, or `Off`; absent with none. */
   readonly nextRunLabel?: string;
-  /**
-   * `attention` when the label is a wait the person must act on, such as a
-   * schedule held until its AI Credits return (CAN-5727).
-   */
-  readonly nextRunTone?: 'attention';
   /** For ordering: the next fire, epoch milliseconds. */
   readonly nextRunAt?: number;
   /** The schedule is off: its name dims and it sorts last. */

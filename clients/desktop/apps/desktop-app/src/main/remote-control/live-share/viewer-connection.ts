@@ -16,7 +16,6 @@ import {
 } from '@canopy/protocol/remote-control';
 import { TUNNEL_INITIAL_WINDOW_BYTES } from '@canopy/protocol/remote-control';
 import type { DeviceKeyPair } from '../crypto/device-key';
-import { HandshakeError } from '../crypto/handshake';
 import type {
   RelayClientOptions,
   RemoteRelay,
@@ -101,14 +100,7 @@ export interface LiveShareViewerConnectionOptions {
     status: LiveShareViewerStatus,
     hello?: LiveShareHelloResult,
   ) => void;
-  /**
-   * Whether the owner's computer is online and lets this share in
-   * (CAN-10738): the relay listing it is not enough once it refused this
-   * share's token or handshake, as opening it would show offline.
-   */
   readonly onOwnerOnline: (online: boolean) => void;
-  /** The relay refused this share a token (CAN-10738). */
-  readonly onTokenRefused?: () => void;
   readonly onFrame: (subscriptionId: string, frame: unknown) => void;
   /**
    * What this viewer's hello asks the host for (CAN-10561); every feature
@@ -129,7 +121,6 @@ export const LIVE_SHARE_VIEWER_HELLO_FEATURES: readonly string[] = [
   LIVE_SHARE_HELLO_FEATURES.tunnel,
   LIVE_SHARE_HELLO_FEATURES.byteRange,
   LIVE_SHARE_HELLO_FEATURES.room,
-  LIVE_SHARE_HELLO_FEATURES.context,
 ];
 
 export class LiveShareViewerConnection {
@@ -144,14 +135,6 @@ export class LiveShareViewerConnection {
   private retryDelayMs = RETRY_FIRST_MS;
   private connectedAt = 0;
   private removed = false;
-  /** Whether the relay lists the owner's computer now. */
-  private hostListed = false;
-  /**
-   * The owner's computer refused this share's last handshake, or ended it
-   * as removed (CAN-10738); cleared by the next hello it answers.
-   */
-  private refusedByHost = false;
-  private reportedOnline: boolean | null = null;
   private disposed = false;
   private everConnected = false;
   private helloTimer: ReturnType<typeof setInterval> | null = null;
@@ -192,10 +175,7 @@ export class LiveShareViewerConnection {
       deviceInfo: options.deviceInfo,
       onPeersChange: (peers) => {
         const online = peers.some((peer) => peer.deviceId === hostDeviceId);
-        // A computer back on the relay gets asked afresh.
-        if (online && !this.hostListed) this.refusedByHost = false;
-        this.hostListed = online;
-        this.reportOnline();
+        options.onOwnerOnline(online);
         if (online) this.maybeConnect();
         else if (this.wanted && !this.removed)
           options.onStatus(this.everConnected ? 'reconnecting' : 'offline');
@@ -332,18 +312,6 @@ export class LiveShareViewerConnection {
       .catch(() => undefined);
   }
 
-  /**
-   * The owner's dot: online only while the relay lists their computer and
-   * it hasn't refused this share, matching what opening it shows.
-   */
-  private reportOnline(): void {
-    const online =
-      this.hostListed && !this.refusedByHost && !this.refused && !this.removed;
-    if (this.reportedOnline === online) return;
-    this.reportedOnline = online;
-    this.options.onOwnerOnline(online);
-  }
-
   /** Whether the relay refused this grant a token; the owner decides next. */
   tokenRefused(): boolean {
     return this.refused;
@@ -352,8 +320,6 @@ export class LiveShareViewerConnection {
   private markTokenRefused(): void {
     if (this.refused) return;
     this.refused = true;
-    this.reportOnline();
-    this.options.onTokenRefused?.();
     this.clearRetry();
     this.peer?.close('closed');
     this.peer = null;
@@ -365,7 +331,6 @@ export class LiveShareViewerConnection {
   private markRemoved(): void {
     if (this.removed) return;
     this.removed = true;
-    this.reportOnline();
     this.peer?.close('revoked');
     this.peer = null;
     this.options.onStatus('removed');
@@ -422,19 +387,10 @@ export class LiveShareViewerConnection {
         purpose: 'control',
         pinnedPeerPublicKey: null,
       });
-    } catch (error) {
+    } catch {
       // Refused (the host paused, or no longer admits this grant) or
       // unreachable: try again later while the view is open. A removed
-      // grant stops at its token: the relay refuses to mint one. Only a
-      // definite refusal turns the dot grey, as the view reads offline
-      // (CAN-10738); a timeout or a relay hiccup leaves it to presence.
-      if (
-        error instanceof HandshakeError &&
-        error.code === 'unauthorized_peer'
-      ) {
-        this.refusedByHost = true;
-        this.reportOnline();
-      }
+      // grant stops at its token: the relay refuses to mint one.
       if (this.wanted && !this.removed) {
         this.options.onStatus(this.everConnected ? 'reconnecting' : 'offline');
         this.scheduleRetry();
@@ -479,8 +435,6 @@ export class LiveShareViewerConnection {
       return;
     }
     this.peer = peer;
-    this.refusedByHost = false;
-    this.reportOnline();
     this.served = new Set(hello.serves ?? []);
     this.everConnected = true;
     this.connectedAt = Date.now();

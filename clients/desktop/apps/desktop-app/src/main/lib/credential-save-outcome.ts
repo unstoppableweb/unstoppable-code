@@ -55,9 +55,10 @@ export interface GitHubPatSaveSteps {
 }
 
 export interface LinearTokenSaveSteps {
-  /** The daemon writer trims and clears a blank token. */
+  /** The legacy writer; it trims, and clears a blank token. */
   save: (token: string) => Promise<void>;
   storageFailure: StorageFailureClassifier;
+  invalidateCache: () => void;
 }
 
 const WRITE_MESSAGES: Record<CredentialWriteCode, string> = {
@@ -186,12 +187,25 @@ export async function captureLinearTokenSave(
           },
     };
   }
-  return captureWrite(
+  const written = await captureWrite(
     'linear.apiToken',
     action,
     () => steps.save(token),
     steps.storageFailure,
   );
+  if (!written.ok) return written;
+  try {
+    steps.invalidateCache();
+  } catch (cause) {
+    return {
+      ok: false,
+      committed: true,
+      value: written.value,
+      cause,
+      error: followUpFailurePayload(),
+    };
+  }
+  return written;
 }
 
 /**

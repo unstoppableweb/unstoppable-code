@@ -10086,13 +10086,6 @@ export interface RemoteControlChatSummaryEntity {
   planMode?: boolean;
   /** Null clears a previous review; omission supports older paired desktops. */
   planReview?: RemoteControlChatPlanReview | null;
-  /**
-   * The chat has a plan exit awaiting a decision, so the computer refuses to
-   * close it. Unlike `planReview`, it is set even when no review can be
-   * answered from here (a revision still saving, an unlinked proposal).
-   * Absent from older hosts: read as false.
-   */
-  planExitPending?: boolean;
   /** Context disclosure for the destination fork. Null clears; omission preserves older hosts. */
   forkContext?: 'fresh' | 'visible-transcript' | null;
   /** Current thinking level. */

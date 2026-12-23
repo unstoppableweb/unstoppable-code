@@ -3,7 +3,7 @@ import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
-import { parsePullRequestId } from '@canopy/core-runtime/node/github/pull-request-ids';
+import { parsePullRequestId } from '@canopy/core-runtime/node/github';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import { invalidateGitHubPullRequest } from '@canopy/desktop-shared/node/github/github-pr-read-model';

@@ -14,9 +14,6 @@ import {
   ensureCloudAccountPeerSession,
 } from '../canopy-cloud/daemon-account-route';
 import { app } from 'electron';
-import { resolve } from 'node:path';
-import { BRAND } from '@canopy/brand/current';
-import { daemonName } from '@canopy/protocol/brand';
 import { CanopyClientError, toCanopyClientError } from '@canopy/core-client';
 import {
   attachOrStartCanopyDaemon,
@@ -171,25 +168,6 @@ function w5LaunchInputs(): ElectronDaemonHostInputs {
     },
   };
   return { w5: { beforeSpawn } };
-}
-
-/**
- * CAN-6995 (#12932): an E2E build of the app may launch the E2E-built daemon
- * (`CANOPY_E2E_BUILD=1 pnpm run build:core-daemon`), which builds into
- * `.cache/e2e-core-daemon-build` and never into `dist/core-daemon` (#12803).
- * Only with `CANOPY_E2E_STAGED_CORE_DAEMON=1`, only in an unpackaged E2E
- * build, and only that fixed path, resolved as the default daemon path is.
- * A production build compiles this to nothing; the default is unchanged.
- */
-function e2eStagedDaemonInputs(): ElectronDaemonHostInputs {
-  if (
-    !__CANOPY_E2E__ ||
-    app.isPackaged ||
-    process.env.CANOPY_E2E_STAGED_CORE_DAEMON !== '1'
-  )
-    return {};
-  const name = `${daemonName(BRAND)}${hostPlatformOperatingSystem() === 'win32' ? '.exe' : ''}`;
-  return { executable: resolve('.cache', 'e2e-core-daemon-build', name) };
 }
 
 /** Health keeps the first warning of the launch; repeats are no-ops. */
@@ -451,7 +429,7 @@ function getHost(): Promise<ElectronDaemonHost> {
   if (hostTeardown) return hostTeardown.then(getHost);
   const recovery: AbortSignal | undefined = getElectronDaemonHealth().recovery;
   if (recovery?.aborted) return Promise.reject(hostCancelled());
-  const inputs = { ...w5LaunchInputs(), ...e2eStagedDaemonInputs() };
+  const inputs = w5LaunchInputs();
   // Off main's thread; no migration facts never stops the launch.
   const pending = packagedDaemonMigration({
     // CAN-9055: why this launch does or doesn't migrate, closed codes only.

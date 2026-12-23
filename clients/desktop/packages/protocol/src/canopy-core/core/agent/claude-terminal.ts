@@ -143,29 +143,6 @@ export const CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS =
       }),
       result: z.strictObject({ state }),
     }),
-    // A window's transcript sync is admitted against the live session: the
-    // same generation, at or after its last committed observation (a host
-    // ahead of it resyncs the sequence), and not cleaning up. The transcript
-    // itself stays on the host that runs the terminal; no path or content
-    // crosses here. An admission is never queued or replayed.
-    'core.agent.claudeTerminal.syncTranscript': defineCanopyInstruction({
-      ...base,
-      params: scope.extend({
-        sessionKey: z.uuid(),
-        sequence: z.number().int().positive(),
-        requestId: z.uuid(),
-        // Only a peer still hosting this generation may restore a lost
-        // record. The turn and its PTY are installed in the same admission.
-        recovery: state
-          .omit({ sessionKey: true })
-          .extend({
-            turnState: z.enum(['starting', 'idle', 'running']),
-          })
-          .optional(),
-        _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
-      }),
-      result: z.strictObject({ state }),
-    }),
     'core.agent.claudeTerminal.cleanup': defineCanopyInstruction({
       ...base,
       params: scope.extend({

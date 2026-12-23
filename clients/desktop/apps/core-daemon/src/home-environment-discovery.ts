@@ -1408,6 +1408,23 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
           ];
         }
 
+        // The CLI applies a settings file's `env` over its process
+        // environment, so a user or project file could undo the opt-outs.
+        // Flag settings outrank those files. Empty in a default build.
+        const optOuts = applyDaemonGuardedChildEnv<Record<string, string>>(
+          {},
+          options.egressPolicy ?? createDaemonEgressPolicy(),
+        );
+        if (Object.keys(optOuts).length > 0) {
+          const base: Record<string, unknown> = {
+            ...(admissionSettings ?? nativeMemoryOptions.settings),
+          };
+          admissionSettings = {
+            ...base,
+            env: { ...(isRecord(base.env) ? base.env : {}), ...optOuts },
+          };
+        }
+
         if (abortController.signal.aborted || !(await request.canDiscover())) {
           request.signal.removeEventListener('abort', onParentAbort);
           return null;

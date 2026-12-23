@@ -68,11 +68,6 @@ import {
   visibleWorkflowEntries,
 } from '../pipeline-editor/workflow-scope-access';
 import { withVisibleWorkflowChatEvents } from '../canopy-runtime/core-chat-events-adapter';
-import type {
-  WorkflowArchiveParams,
-  WorkflowArchiveResult,
-} from '../canopy-runtime/daemon-chat-scope-workflow-archive-route';
-import { archiveWorkflowLibraryInDaemon } from '../pipeline-editor/workflow-library-archive';
 import { writeFileAtomically } from '../lib/atomic-file';
 import {
   createWorkflowChatRegistry,
@@ -158,7 +153,6 @@ import * as workflowRegistry from '../pipeline-editor/workflow-chat-registry';
 import {
   getWorkflowAttachmentStore,
   setWorkflowAttachmentOwnersForTesting,
-  WorkflowSourceAttachmentUnavailableError,
 } from '../pipeline-editor/workflow-attachments';
 import { ChatStateService } from '../services/chat-state-service';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
@@ -799,140 +793,6 @@ describe('workflow assistant chat scope sealing golden', () => {
       } finally {
         setChatScopeSealedStorageProvider(null);
       }
-    }
-  });
-
-  // CAN-6995 (boss ruling, push 12): under the daemon route main builds no
-  // chat state service, so core-daemon writes the Library archive
-  // (core.chat.scope.workflowArchive) while main keeps its registry and its
-  // attachment blobs. The route here stands in for the daemon's answers.
-  it('archives a Library through the daemon route: plans, copies the named blobs into the owner’s archive scope, then applies', async () => {
-    const registry = createWorkflowChatRegistry({
-      filePath: join(dataDir, 'workflow-registry.cwfenc'),
-      sealedStorage: createWorkflowSealedStorage({
-        keysFilePath: join(keysDir, 'workflow-vault-keys-v1.bin'),
-        encryption,
-      }),
-    });
-    // The registry is frozen: its archive scope call is observed on a copy.
-    const resolveArchive = jest.fn((archiveOwner: WorkspaceContext) =>
-      registry.resolveOrCreateLegacyWorkflowArchiveScope(archiveOwner),
-    );
-    const observedRegistry = {
-      ...registry,
-      resolveOrCreateLegacyWorkflowArchiveScope: resolveArchive,
-    };
-    setWorkflowAttachmentOwnersForTesting(async (id) =>
-      (await registry.getWorkflowChatScope(id))?.owner.kind === 'personal'
-        ? 'personal'
-        : null,
-    );
-    try {
-      const owner: WorkspaceContext = { kind: 'personal' };
-      const { scopeId: libraryId } =
-        await registry.resolveOrCreateWorkflowChatScope(
-          { kind: 'library' },
-          owner,
-        );
-      const attachmentStore = getWorkflowAttachmentStore();
-      const attachment = await attachmentStore.importBytes(libraryId, {
-        filename: 'archive-notes.txt',
-        bytes: Buffer.from('Only the pinned owner can read this.'),
-      });
-      // Each call mints its own key.
-      const anyKey: unknown = expect.any(String);
-      const sends: WorkflowArchiveParams[] = [];
-      const answers: WorkflowArchiveResult[] = [];
-      const route = {
-        isDaemon: (): boolean => true,
-        send: (
-          params: WorkflowArchiveParams,
-        ): Promise<WorkflowArchiveResult> => {
-          sends.push(params);
-          const answer = answers.shift();
-          return answer
-            ? Promise.resolve(answer)
-            : Promise.reject(new Error('No daemon answer was queued.'));
-        },
-      };
-
-      // ipc/pipeline-editor.ts hands in the same registry, store and errors.
-      const deps = {
-        route,
-        registry: observedRegistry,
-        attachments: attachmentStore,
-        isSourceUnavailable: (
-          error: unknown,
-        ): error is WorkflowSourceAttachmentUnavailableError =>
-          error instanceof WorkflowSourceAttachmentUnavailableError,
-        accessError: (): Error => new WorkflowChatScopeAccessError(),
-      };
-      // An empty Library writes nothing and creates no archive scope.
-      answers.push({ outcome: 'empty' });
-      await archiveWorkflowLibraryInDaemon(libraryId, deps);
-      expect(sends).toEqual([
-        {
-          sourceScopeId: libraryId,
-          _meta: { idempotencyKey: anyKey },
-        },
-      ]);
-      expect(resolveArchive).not.toHaveBeenCalled();
-
-      // A Library with a chat: plan, the named blob into the archive, apply.
-      sends.length = 0;
-      answers.push(
-        { outcome: 'planned', attachmentNames: [attachment.name] },
-        { outcome: 'applied', archivedChatIds: ['library-chat'] },
-      );
-      await archiveWorkflowLibraryInDaemon(libraryId, deps);
-      const { scopeId: archiveId } =
-        await registry.resolveOrCreateLegacyWorkflowArchiveScope(owner);
-      expect(archiveId).toMatch(/^wf-legacy-/);
-      expect(sends).toEqual([
-        {
-          sourceScopeId: libraryId,
-          _meta: { idempotencyKey: anyKey },
-        },
-        {
-          sourceScopeId: libraryId,
-          archiveScopeId: archiveId,
-          attachmentNames: [attachment.name],
-          _meta: { idempotencyKey: anyKey },
-        },
-      ]);
-      expect(await attachmentStore.read(archiveId, attachment.name)).toEqual(
-        await attachmentStore.read(libraryId, attachment.name),
-      );
-
-      // An unavailable source blob is still named to the daemon, and its
-      // failure follows the archive write, so the Library stays registered.
-      const second = await attachmentStore.importBytes(libraryId, {
-        filename: 'second.txt',
-        bytes: Buffer.from('Another note.'),
-      });
-      await writeFile(
-        attachmentStore.blobPath(libraryId, second.name),
-        Buffer.from('invalid attachment envelope'),
-      );
-      sends.length = 0;
-      answers.push(
-        { outcome: 'planned', attachmentNames: [second.name] },
-        { outcome: 'applied', archivedChatIds: ['library-chat'] },
-      );
-      await expect(
-        archiveWorkflowLibraryInDaemon(libraryId, deps),
-      ).rejects.toThrow('The source workflow attachment is unavailable.');
-      expect(sends).toHaveLength(2);
-      expect(sends[1]).toMatchObject({ attachmentNames: [second.name] });
-
-      // Only a Library scope is archived; the daemon is never asked otherwise.
-      sends.length = 0;
-      await expect(
-        archiveWorkflowLibraryInDaemon(archiveId, deps),
-      ).rejects.toBeInstanceOf(WorkflowChatScopeAccessError);
-      expect(sends).toEqual([]);
-    } finally {
-      setWorkflowAttachmentOwnersForTesting(null);
     }
   });
 

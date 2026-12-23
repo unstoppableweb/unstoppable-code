@@ -82,7 +82,7 @@ export interface SidebarItemGroupCreationOptions {
 export interface SidebarItemGroupInventory {
   /** Complete authoritative inventory, never a paged/filtered UI projection. */
   liveItemIds: readonly string[];
-  /** Hidden and stack-child ids supplied by the owning host. */
+  /** Pinned, hidden, and stack-child ids supplied by the owning host. */
   ineligibleItemIds?: readonly string[];
 }
 
@@ -163,9 +163,8 @@ function normalizeGroups(
         ? { labelHidden: true }
         : {}),
       ...(candidate.keepWhenEmpty === true ? { keepWhenEmpty: true } : {}),
-      ...((candidate.keepWhenEmpty === true || memberIds.length > 0) &&
+      ...(candidate.keepWhenEmpty === true &&
       typeof candidate.emptyAnchorId === 'string' &&
-      candidate.emptyAnchorId.length > 0 &&
       (projected || live.has(candidate.emptyAnchorId))
         ? { emptyAnchorId: candidate.emptyAnchorId }
         : {}),
@@ -198,19 +197,6 @@ export function isSidebarItemGroupRetained(
   group: Pick<SidebarItemGroup, 'memberIds' | 'keepWhenEmpty'>,
 ): boolean {
   return group.memberIds.length > 0 || group.keepWhenEmpty === true;
-}
-
-/** True when a group has no unpinned in-flow rows (kept empty, or all members pinned). */
-export function isSidebarItemGroupWithoutInFlowMembers(
-  group: Pick<SidebarItemGroup, 'memberIds' | 'keepWhenEmpty'>,
-  pinnedItemIds?: ReadonlySet<string>,
-): boolean {
-  return (
-    (group.keepWhenEmpty === true && group.memberIds.length === 0) ||
-    (group.memberIds.length > 0 &&
-      pinnedItemIds !== undefined &&
-      group.memberIds.every((id) => pinnedItemIds.has(id)))
-  );
 }
 
 /** Trims and clamps a candidate name; non-strings become ''. */
@@ -410,14 +396,12 @@ export function nextSidebarItemGroupColor(
 export interface SidebarItemGroupOrderOptions {
   /** Complete units, root first and descendants in their existing sibling order. */
   stackUnits?: readonly (readonly string[])[];
-  /** Pinned root ids that stay in their own slots outside contiguous group blocks. */
-  pinnedItemIds?: ReadonlySet<string> | readonly string[];
 }
 
 /**
- * Points each non-empty kept group at the first in-flow item after its last
- * unpinned row in `order`, so it holds that slot once it empties. An empty
- * group keeps its anchor, moving past it once it is pinned, hidden or stacked.
+ * Points each non-empty kept group at the first eligible item after its last
+ * row in `order`, so it holds that slot once it empties. An empty group keeps
+ * its anchor, moving past it only once it is pinned, hidden or a stack child.
  */
 export function anchorKeptSidebarItemGroups(
   groups: readonly SidebarItemGroup[],
@@ -428,51 +412,25 @@ export function anchorKeptSidebarItemGroups(
   const rootOf = new Map<string, string>();
   for (const unit of options.stackUnits ?? [])
     for (const id of unit) if (unit[0]) rootOf.set(id, unit[0]);
-  const nonFlow = new Set([
-    ...(options.ineligibleItemIds ?? []),
-    ...(options.pinnedItemIds ?? []),
-  ]);
-  const pinned = new Set(options.pinnedItemIds ?? []);
+  const ineligible = new Set(options.ineligibleItemIds);
   return groups.map((group) => {
+    if (group.keepWhenEmpty !== true) return group;
     const members = new Set(group.memberIds);
     let from = -1;
-    let hasUnpinnedMember = false;
     if (members.size > 0) {
       order.forEach((id, index) => {
-        const root = rootOf.get(id) ?? id;
-        if (!pinned.has(id) && !pinned.has(root) && members.has(root)) {
-          hasUnpinnedMember = true;
-          from = index + 1;
-        }
+        if (members.has(rootOf.get(id) ?? id)) from = index + 1;
       });
+    } else if (
+      group.emptyAnchorId !== undefined &&
+      ineligible.has(group.emptyAnchorId)
+    ) {
+      from = order.indexOf(group.emptyAnchorId);
     }
-    if (group.keepWhenEmpty !== true) {
-      if (hasUnpinnedMember) {
-        if (group.emptyAnchorId === undefined) return group;
-        const cleared = { ...group };
-        delete cleared.emptyAnchorId;
-        return cleared;
-      }
-      if (
-        group.emptyAnchorId !== undefined &&
-        nonFlow.has(group.emptyAnchorId)
-      ) {
-        from = order.indexOf(group.emptyAnchorId);
-      }
-      if (from < 0) return group;
-    } else {
-      if (
-        !hasUnpinnedMember &&
-        group.emptyAnchorId !== undefined &&
-        nonFlow.has(group.emptyAnchorId)
-      ) {
-        from = order.indexOf(group.emptyAnchorId);
-      }
-      if (from < 0) return group;
-    }
+    if (from < 0) return group;
     const anchor = order
       .slice(from)
-      .find((id) => !nonFlow.has(id) && !members.has(rootOf.get(id) ?? id));
+      .find((id) => !ineligible.has(id) && !members.has(rootOf.get(id) ?? id));
     const anchored = { ...group };
     delete anchored.emptyAnchorId;
     if (anchor !== undefined) anchored.emptyAnchorId = anchor;
@@ -481,9 +439,8 @@ export function anchorKeptSidebarItemGroups(
 }
 
 /**
- * Stable block rewrite at each group's first unpinned root slot, carrying all
- * descendants. Pinned roots remain in their own slots; stack child slots do not
- * anchor a unit.
+ * Stable block rewrite at each group's first root slot, carrying all
+ * descendants. Stack child slots do not anchor a unit; its root's slot does.
  */
 export function normalizeGroupedOrder(
   orderIds: readonly string[],
@@ -492,7 +449,6 @@ export function normalizeGroupedOrder(
 ): string[] {
   const order = Array.from(new Set(orderIds));
   const live = new Set(order);
-  const pinned = new Set(options.pinnedItemIds ?? []);
   const unitFor = new Map<string, readonly string[]>();
   for (const rawUnit of options.stackUnits ?? []) {
     // A root must be present; malformed or overlapping units cannot consume rows.
@@ -502,12 +458,7 @@ export function normalizeGroupedOrder(
       rawUnit.some((id) => unitFor.has(id))
     )
       continue;
-    const root = rawUnit[0];
-    const unit = pinned.has(root)
-      ? [root]
-      : Array.from(new Set(rawUnit)).filter(
-          (id) => live.has(id) && !pinned.has(id),
-        );
+    const unit = Array.from(new Set(rawUnit)).filter((id) => live.has(id));
     for (const id of unit) unitFor.set(id, unit);
   }
   const units: (readonly string[])[] = [];
@@ -531,18 +482,13 @@ export function normalizeGroupedOrder(
   const result: string[] = [];
   for (const unit of units) {
     const root = unit[0];
-    const group =
-      root === undefined || pinned.has(root) ? undefined : groupFor.get(root);
+    const group = root === undefined ? undefined : groupFor.get(root);
     if (!group) result.push(...unit);
     else if (!emitted.has(group)) {
       emitted.add(group);
       for (const other of units) {
         const otherRoot = other[0];
-        if (
-          otherRoot !== undefined &&
-          !pinned.has(otherRoot) &&
-          groupFor.get(otherRoot) === group
-        )
+        if (otherRoot !== undefined && groupFor.get(otherRoot) === group)
           result.push(...other);
       }
     }

@@ -342,7 +342,6 @@ export function BackgroundTray({
     approvalAgents,
     runningAgents,
     needsInputRuns,
-    unavailableRuns,
     pausedRuns,
     runningRuns,
     finishedRuns,
@@ -561,7 +560,6 @@ export function BackgroundTray({
         ...approvalAgents.map(agentRow),
         ...needsInputRuns.map(runRow),
         ...pausedRuns.map(runRow),
-        ...unavailableRuns.map(runRow),
       ],
     },
     {
@@ -639,11 +637,7 @@ export function BackgroundTray({
     viewportRef: setListRef,
     onExpandedChange: setCardExpanded,
     needsYou:
-      needsInputRuns.length +
-        pausedRuns.length +
-        unavailableRuns.length +
-        approvalAgents.length >
-      0 ? (
+      needsInputRuns.length + pausedRuns.length + approvalAgents.length > 0 ? (
         <ul className={DRAWER_ROW_LIST_CLASS}>
           {groups.find(({ group }) => group === 'needs-you')?.rows}
         </ul>
@@ -919,8 +913,7 @@ export function backgroundTrayCounts({
     needsYou:
       summary.approvalAgents.length +
       summary.needsInputRuns.length +
-      summary.pausedRuns.length +
-      summary.unavailableRuns.length,
+      summary.pausedRuns.length,
     running:
       summary.running -
       summary.runningRuns.filter((run) => run.kind !== 'pipeline').length,

@@ -31,7 +31,6 @@ import type {
 import {
   OperationCancelRefusedError,
   type OperationCancelOutcome,
-  type OperationOwnerCancelAnswer,
   type OperationCancelRequest,
   type OperationDomain,
   type OperationEventListener,
@@ -1121,122 +1120,6 @@ export class RemoteOperationService implements OperationServicePort {
           ? 'already-terminal'
           : delivered,
     };
-  }
-
-  /**
-   * Records a public cancel's requester before the ledger's process admits
-   * it (CAN-9907), for a kind this process's path cancels: a domain here or
-   * a {@link RemoteOperationServiceOptions.ledgerDomainCancel} kind. The
-   * ledger keeps the first recorded intent, so the requester stays what it
-   * was when this process admitted the cancel, whoever delivers it. Resolves
-   * null, writing nothing, for missing, finished or other kinds' work, a
-   * stale `expectedRevision`, or a refused write: the ledger's process
-   * answers those as it answers any cancel. `fresh` says this call wrote
-   * the intent (none was recorded before); `owner` says a domain here runs
-   * the kind, so the ledger's process asks this process to stop it.
-   */
-  async recordCancelRequest(
-    operationId: string,
-    request: OperationCancelRequest & { expectedRevision?: number },
-  ): Promise<{
-    operation: OperationRecord;
-    outcome: 'recorded';
-    fresh: boolean;
-    owner: boolean;
-  } | null> {
-    const current = await this.get(operationId);
-    if (
-      !current ||
-      isTerminalOperationStatus(current.status) ||
-      (request.expectedRevision !== undefined &&
-        request.expectedRevision !== current.revision) ||
-      !(
-        this.domains.has(current.kind) ||
-        this.options.ledgerDomainCancel?.kinds.includes(current.kind)
-      )
-    )
-      return null;
-    let intent: CanopySchemaOutput<
-      Instructions['core.operationLedger.cancelIntent']['result']
-    >;
-    try {
-      intent = await this.instruct('core.operationLedger.cancelIntent', {
-        operationId,
-        reason: request.reason,
-        requestedBy: request.requestedBy,
-        ...(request.expectedRevision !== undefined
-          ? { expectedRevision: request.expectedRevision }
-          : {}),
-      });
-    } catch (error) {
-      if (error instanceof OperationLedgerRefusedError) return null;
-      throw error;
-    }
-    return intent.outcome === 'recorded'
-      ? {
-          operation: intent.operation,
-          outcome: 'recorded',
-          // Whether this call wrote it, as the ledger answers atomically; a
-          // concurrent caller's kept intent is never this call's.
-          fresh: intent.created === true,
-          owner: this.domains.has(current.kind),
-        }
-      : null;
-  }
-
-  /**
-   * Withdraws an intent {@link recordCancelRequest} wrote for a cancel the
-   * ledger's process then refused before any domain heard it (CAN-9907), so
-   * a cancel the caller saw refused never takes effect at the next restart.
-   */
-  async withdrawCancelRequest(operationId: string): Promise<void> {
-    await this.instruct('core.operationLedger.withdrawCancelIntent', {
-      operationId,
-    });
-  }
-
-  /**
-   * Applies a cancel the ledger's process delivered for work a domain here
-   * runs (CAN-9907, `owner.operation.cancel`). That process admitted it and
-   * recorded the intent and records the outcome, so this writes nothing:
-   * the domain's rules answer, and a kind no domain here runs, or work of
-   * another kind or missing, is `unknown`. A domain's unexpected failure
-   * rejects, which the ledger's process takes as no answer.
-   */
-  async answerOwnerCancel(request: {
-    readonly operationId: string;
-    readonly kind: string;
-    readonly reason: string;
-    readonly requestedBy: string;
-  }): Promise<OperationOwnerCancelAnswer> {
-    const domain = this.domains.get(request.kind);
-    if (!domain) return { outcome: 'unknown' };
-    return this.serializeCancel(
-      request.operationId,
-      async (): Promise<OperationOwnerCancelAnswer> => {
-        const operation = await this.get(request.operationId);
-        if (!operation || operation.kind !== request.kind)
-          return { outcome: 'unknown' };
-        // Finished while the request crossed: nothing to stop.
-        if (isTerminalOperationStatus(operation.status))
-          return { outcome: 'requested' };
-        try {
-          return {
-            outcome: await domain.cancel(operation, {
-              reason: request.reason,
-              requestedBy: request.requestedBy,
-            }),
-          };
-        } catch (error) {
-          if (error instanceof OperationCancelRefusedError)
-            return {
-              outcome: 'refused',
-              message: error.message.slice(0, 1_024),
-            };
-          throw error;
-        }
-      },
-    );
   }
 
   /**

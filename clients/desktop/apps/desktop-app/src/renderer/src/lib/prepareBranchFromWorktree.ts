@@ -5,16 +5,10 @@ import { useBranchFromStore } from '@/stores/branchFromStore';
 export type BranchFromWorktreePreparation =
   | { status: 'ready' }
   | { status: 'cancelled' }
-  | { status: 'failed'; retryable: true }
-  | { status: 'needs_person' };
+  | { status: 'failed'; retryable: true };
 
 export interface PrepareBranchFromWorktreeOptions {
-  /**
-   * `needs-person` (CAN-10712): a Bot turn the person didn't start. A dirty
-   * source stops before the dialog, since only the person chooses whether
-   * to commit their changes.
-   */
-  uncommittedChanges?: 'prompt' | 'leave-in-source' | 'needs-person';
+  uncommittedChanges?: 'prompt' | 'leave-in-source';
 }
 
 /**
@@ -63,9 +57,6 @@ export async function prepareBranchFromWorktree(
 
   if (options.uncommittedChanges === 'leave-in-source') {
     return { status: 'ready' };
-  }
-  if (options.uncommittedChanges === 'needs-person') {
-    return { status: 'needs_person' };
   }
 
   const choice = await useBranchFromStore

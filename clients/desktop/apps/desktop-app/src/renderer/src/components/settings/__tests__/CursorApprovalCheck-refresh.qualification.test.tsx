@@ -16,6 +16,9 @@ import { CanopyClientProvider } from '@canopy/app-state/CanopyClientProvider';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { useLabsExperimentsStore } from '@/stores/labsExperimentsStore';
 import { DesktopBotAlwaysAllowSetting } from '@/components/bots/DesktopBotAlwaysAllowSetting';
+import { registerLiveStepLogSuite } from '@/components/activity/details/__tests__/live-step-log-suite';
+import { registerOnboardingTipsHistorySuite } from '@/components/onboarding-tips/__tests__/onboarding-tips-history-suite';
+import { registerDesktopSidebarActivityInventorySuite } from '@/components/sidebar/__tests__/desktop-sidebar-activity-inventory-suite';
 import { ApprovalsTab } from '../ApprovalsTab';
 import { SETTINGS_SEARCH_ENTRIES } from '../catalog';
 import { offeredSearchEntries } from '../catalog/search-facts';
@@ -406,3 +409,6 @@ describe('the Always allow Bot changes switch (CAN-9953)', () => {
 
 registerDataSharingDismissSuite();
 registerGitHubCliStatusRefetchSuite();
+registerDesktopSidebarActivityInventorySuite();
+registerOnboardingTipsHistorySuite();
+registerLiveStepLogSuite();

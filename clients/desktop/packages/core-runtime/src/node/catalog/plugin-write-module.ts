@@ -20,8 +20,6 @@ import {
   type CoreCatalogPluginWriteHandlerOptions,
 } from './plugin-write-handlers';
 
-export { createRecommendedPluginsApply } from './recommended-plugins-apply';
-
 /**
  * The daemon marketplace service (CAN-9911 T06) and the hub its progress goes
  * to. When given, add and refresh are attached from the service (on top of

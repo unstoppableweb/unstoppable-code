@@ -95,7 +95,6 @@ import type { PersistedChatTurnState } from '../turn';
 import type {
   AgentUsage,
   AiCreditsNoBillingSourceState,
-  AiCreditsRefusedInput,
   ChatAttachmentPromptContext,
   ChatTabUsage,
   ClaudeModsSkippedEntry,
@@ -1235,12 +1234,6 @@ export interface PersistedChatTab {
    * metadata so a runtime recovery banner can survive transcript hydration.
    */
   aiCreditsNoBillingSource?: AiCreditsNoBillingSourceState;
-  /**
-   * CAN-5727: the inputs AI Credits refusals named, newest last and bounded
-   * by `AI_CREDITS_REFUSED_INPUTS_MAX`. Unlike the mark, a later turn
-   * never clears it.
-   */
-  aiCreditsRefusedInputs?: AiCreditsRefusedInput[];
   /**
    * `dismissKey` of the most recently dismissed usage-limit banner. A later
    * rate-limit event with a different `dismissKey` re-shows the banner. Absent
@@ -4603,12 +4596,6 @@ export type ChatCommand =
       cloneMode?: 'continuation';
       /** Empty target metadata combined with the canonical source transcript. */
       destinationTab?: PersistedChatTab;
-      /**
-       * `false` commits the fork without making it the scope's active tab: a
-       * fork a Bot turn the person didn't start lands beside what they had
-       * open (CAN-10546). Absent or `true` activates the fork, as before.
-       */
-      activate?: boolean;
     }
   | {
       type: 'chat.reset_to_point';

@@ -1,4 +1,3 @@
-import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import type { BranchSyncAction } from '@/lib/githubBranchActions';
 import { probeGitHubConnected } from '@/lib/githubConnection';
 import { isWorktreeKeyVisible } from '@/lib/osNotifications';
@@ -290,7 +289,7 @@ interface GitHubState {
     projectId: string,
     worktreeId: string,
     repoIds?: string[],
-    options?: { source?: GitShippingSource } & BackgroundGitActionOptions,
+    options?: { source?: GitShippingSource },
   ) => Promise<void>;
   planSplitPr: (
     projectId: string,
@@ -393,16 +392,13 @@ interface GitHubState {
   commitAndPush: (
     projectId: string,
     worktreeId: string,
-    options?: {
-      pullFirst?: boolean;
-      source?: GitShippingSource;
-    } & BackgroundGitActionOptions,
+    options?: { pullFirst?: boolean; source?: GitShippingSource },
   ) => Promise<void>;
   commitOnly: (
     projectId: string,
     worktreeId: string,
     repoIds?: string[],
-    options?: { source?: GitShippingSource } & BackgroundGitActionOptions,
+    options?: { source?: GitShippingSource },
   ) => Promise<void>;
   mergeLocalBranches: (
     projectId: string,
@@ -417,15 +413,11 @@ interface GitHubState {
       confirmUnresolvedComments?: boolean;
       dryRun?: boolean;
       source?: GitShippingSource;
-    } & BackgroundGitActionOptions,
+    },
   ) => Promise<MergePrResponse | null>;
   openPrMergeWarning: (warning: PrMergeWarningState) => void;
   clearPrMergeWarning: (projectId: string, worktreeId: string) => void;
-  pushOnly: (
-    projectId: string,
-    worktreeId: string,
-    options?: BackgroundGitActionOptions,
-  ) => Promise<void>;
+  pushOnly: (projectId: string, worktreeId: string) => Promise<void>;
   /**
    * Run the one automatic continuation of a push or pull request that failed
    * on GitHub authentication, after the user connected GitHub. Its own
@@ -434,11 +426,7 @@ interface GitHubState {
   continueAfterGitHubConnect: (
     continuation: GitHubActionContinuation,
   ) => Promise<void>;
-  pull: (
-    projectId: string,
-    worktreeId: string,
-    options?: BackgroundGitActionOptions,
-  ) => Promise<void>;
+  pull: (projectId: string, worktreeId: string) => Promise<void>;
   cancelGitAction: (
     projectId: string,
     worktreeId: string,
@@ -1182,54 +1170,6 @@ interface RunCommitFlowParams {
    * Main then leaves that repository's pending commits for the bar's Push.
    */
   onNothingToCommit?: () => void;
-  onNeedsPerson?: OnBackgroundTurnNeedsPerson;
-}
-
-/**
- * CAN-10712: set only for a git action a Bot turn the person didn't start
- * asked for. The store calls `onNeedsPerson` instead of opening the commit
- * message review or the GitHub sign-in offer, and main starts any chat the
- * action launches without bringing it forward. A failure banner's Try again
- * is the person's, so retries never carry it.
- */
-interface BackgroundGitActionOptions {
-  onNeedsPerson?: OnBackgroundTurnNeedsPerson;
-}
-
-/** The request field main reads: a chat it starts stays behind. */
-function backgroundChatField(
-  onNeedsPerson: OnBackgroundTurnNeedsPerson | undefined,
-): { activateChat?: false } {
-  return onNeedsPerson ? { activateChat: false } : {};
-}
-
-type CommitReviewResult = {
-  approved: boolean;
-  messages?: CommitReviewMessage[];
-};
-
-/**
- * The one place the commit message review opens. A background turn's call
- * reports it instead and gets a declined review, so nothing is committed.
- */
-function requestCommitReview(
-  set: GitHubStoreSet,
-  key: string,
-  entry: Omit<CommitReviewPendingEntry, 'resolve'>,
-  onNeedsPerson: OnBackgroundTurnNeedsPerson | undefined,
-): Promise<CommitReviewResult> {
-  if (onNeedsPerson) {
-    onNeedsPerson('commit_message_review');
-    return Promise.resolve({ approved: false });
-  }
-  return new Promise<CommitReviewResult>((resolve) => {
-    set((state) => ({
-      commitReviewPending: {
-        ...state.commitReviewPending,
-        [key]: { ...entry, resolve },
-      },
-    }));
-  });
 }
 
 type GitHubStoreSet = (
@@ -1416,14 +1356,8 @@ function offerGitHubConnect(args: {
   operationId?: string;
   skipCommit?: boolean;
   pushCompletedRepoIds?: string[];
-  onNeedsPerson?: OnBackgroundTurnNeedsPerson;
 }): boolean {
   if (args.continuation || args.failed.length === 0) return false;
-  // CAN-10712: a background turn's failure keeps its ordinary path.
-  if (args.onNeedsPerson) {
-    args.onNeedsPerson('github_sign_in');
-    return false;
-  }
   const failedRepoIds = args.failed.flatMap((repo) =>
     repo.repoId ? [repo.repoId] : [],
   );
@@ -1681,8 +1615,6 @@ async function runCommitFlow(
     let nothingToCommit = false;
     await runCommitFlow(set, get, {
       ...params,
-      // The person's Try again.
-      onNeedsPerson: undefined,
       onNothingToCommit: (): void => {
         nothingToCommit = true;
       },
@@ -1754,7 +1686,6 @@ async function runCommitFlow(
             continuation,
             branches,
             operationId,
-            onNeedsPerson: params.onNeedsPerson,
           }),
         };
 
@@ -1839,12 +1770,17 @@ async function runCommitFlow(
         return false;
       }
 
-      const reviewResult = await requestCommitReview(
-        set,
-        key,
-        { repos: generated.repos, actionLabel },
-        params.onNeedsPerson,
-      );
+      const reviewResult = await new Promise<{
+        approved: boolean;
+        messages?: CommitReviewMessage[];
+      }>((resolve) => {
+        set((state) => ({
+          commitReviewPending: {
+            ...state.commitReviewPending,
+            [key]: { repos: generated.repos, resolve, actionLabel },
+          },
+        }));
+      });
 
       // Clean up review state
       set((state) => {
@@ -1892,7 +1828,6 @@ async function runCommitFlow(
             ...sourceField,
             ...(isCommitOnly ? { commitOnly: true, repoIds } : { pullFirst }),
             ...skipCleanPushField,
-            ...backgroundChatField(params.onNeedsPerson),
             ...(continuation
               ? {
                   repoIds,
@@ -1934,7 +1869,6 @@ async function runCommitFlow(
             ...sourceField,
             ...(isCommitOnly ? { commitOnly: true, repoIds } : { pullFirst }),
             ...skipCleanPushField,
-            ...backgroundChatField(params.onNeedsPerson),
           }),
         ),
       );
@@ -2025,11 +1959,9 @@ async function runCreatePr(
     repoIds?: string[];
     source?: GitShippingSource;
     continuation?: GitHubActionContinuation;
-    onNeedsPerson?: OnBackgroundTurnNeedsPerson;
   },
 ): Promise<boolean> {
-  const { projectId, worktreeId, repoIds, continuation, onNeedsPerson } =
-    params;
+  const { projectId, worktreeId, repoIds, continuation } = params;
   const source = params.source ?? continuation?.source;
   const sourceField = {
     ...(source ? { source } : {}),
@@ -2047,8 +1979,7 @@ async function runCreatePr(
   }
   const operationId = createGitActionOperationId();
   const failureAttemptId = clearGitActionFailure(set, key, () => {
-    // The person's Try again.
-    void runCreatePr(set, get, { ...params, onNeedsPerson: undefined });
+    void runCreatePr(set, get, params);
   });
   const branches = gitHubRepositorySnapshot(projectId, worktreeId);
   const telemetryRepoCount =
@@ -2090,7 +2021,6 @@ async function runCreatePr(
             status: 'failed',
           })),
           skipCommit: false,
-          onNeedsPerson,
         });
         if (!offered)
           rejectWhileGitHubConnectPending(get, projectId, worktreeId);
@@ -2212,15 +2142,21 @@ async function runCreatePr(
       }
 
       if (generated.repos.length > 0) {
-        const reviewResult = await requestCommitReview(
-          set,
-          key,
-          {
-            repos: generated.repos,
-            actionLabel: 'Commit, push & create PR',
-          },
-          onNeedsPerson,
-        );
+        const reviewResult = await new Promise<{
+          approved: boolean;
+          messages?: CommitReviewMessage[];
+        }>((resolve) => {
+          set((state) => ({
+            commitReviewPending: {
+              ...state.commitReviewPending,
+              [key]: {
+                repos: generated.repos,
+                resolve,
+                actionLabel: 'Commit, push & create PR',
+              },
+            },
+          }));
+        });
 
         set((state) => {
           const next = { ...state.commitReviewPending };
@@ -2266,7 +2202,6 @@ async function runCreatePr(
               operationId,
               ...sourceField,
               telemetryFlow: 'pull_request',
-              ...backgroundChatField(onNeedsPerson),
               ...(continuation
                 ? {
                     expectedHeadBranch:
@@ -2318,7 +2253,6 @@ async function runCreatePr(
             continuation,
             branches,
             operationId,
-            onNeedsPerson,
           });
         if (!commitResponse.cancelled) {
           handleCommitAndPushResponse(
@@ -2452,7 +2386,6 @@ async function runCreatePr(
       continuation,
       branches,
       operationId,
-      onNeedsPerson,
     });
     if (authFailuresOffered) {
       if (response.repos.length === 0) clearPrCreationProgress(set, key);
@@ -2582,7 +2515,6 @@ async function runPushOnly(
     projectId: string;
     worktreeId: string;
     continuation?: GitHubActionContinuation;
-    onNeedsPerson?: OnBackgroundTurnNeedsPerson;
   },
 ): Promise<boolean> {
   const { projectId, worktreeId, continuation } = params;
@@ -2596,8 +2528,7 @@ async function runPushOnly(
   }
   const operationId = createGitActionOperationId();
   const failureAttemptId = clearGitActionFailure(set, key, () => {
-    // The person's Try again.
-    void runPushOnly(set, get, { ...params, onNeedsPerson: undefined });
+    void runPushOnly(set, get, params);
   });
   const branches = gitHubRepositorySnapshot(projectId, worktreeId);
   set((state) => {
@@ -2671,7 +2602,6 @@ async function runPushOnly(
       continuation,
       branches,
       operationId,
-      onNeedsPerson: params.onNeedsPerson,
     });
     if (failedRepos.length > 0) {
       get().raiseGitActionFailure(
@@ -2818,14 +2748,13 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     projectId: string,
     worktreeId: string,
     repoIds?: string[],
-    options?: { source?: GitShippingSource } & BackgroundGitActionOptions,
+    options?: { source?: GitShippingSource },
   ): Promise<void> => {
     await runCreatePr(set, get, {
       projectId,
       worktreeId,
       repoIds,
       source: options?.source,
-      onNeedsPerson: options?.onNeedsPerson,
     });
   },
 
@@ -3399,10 +3328,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
   commitAndPush: async (
     projectId: string,
     worktreeId: string,
-    options?: {
-      pullFirst?: boolean;
-      source?: GitShippingSource;
-    } & BackgroundGitActionOptions,
+    options?: { pullFirst?: boolean; source?: GitShippingSource },
   ): Promise<void> => {
     const pullFirst = options?.pullFirst === true;
     await runCommitFlow(set, get, {
@@ -3411,7 +3337,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       mode: 'commit-and-push',
       pullFirst,
       source: options?.source,
-      onNeedsPerson: options?.onNeedsPerson,
     });
   },
 
@@ -3419,7 +3344,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     projectId: string,
     worktreeId: string,
     repoIds?: string[],
-    options?: { source?: GitShippingSource } & BackgroundGitActionOptions,
+    options?: { source?: GitShippingSource },
   ): Promise<void> => {
     await runCommitFlow(set, get, {
       projectId,
@@ -3427,7 +3352,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       mode: 'commit',
       repoIds,
       source: options?.source,
-      onNeedsPerson: options?.onNeedsPerson,
     });
   },
 
@@ -3577,7 +3501,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       confirmUnresolvedComments?: boolean;
       dryRun?: boolean;
       source?: GitShippingSource;
-    } & BackgroundGitActionOptions,
+    },
   ): Promise<MergePrResponse | null> => {
     const key = worktreeKey(projectId, worktreeId);
     const dryRun = options?.dryRun === true;
@@ -3641,7 +3565,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
             dryRun,
             operationId,
             ...(options?.source ? { source: options.source } : {}),
-            ...backgroundChatField(options?.onNeedsPerson),
           }),
       );
 
@@ -3803,11 +3726,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     }
   },
 
-  pull: async (
-    projectId: string,
-    worktreeId: string,
-    options?: BackgroundGitActionOptions,
-  ): Promise<void> => {
+  pull: async (projectId: string, worktreeId: string): Promise<void> => {
     const key = worktreeKey(projectId, worktreeId);
     const operationId = createGitActionOperationId();
     const failureAttemptId = clearGitActionFailure(set, key, () => {
@@ -3850,7 +3769,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
             projectId,
             worktreeId,
             operationId,
-            ...backgroundChatField(options?.onNeedsPerson),
           }),
       );
       if (response.cancelled) {
@@ -3953,16 +3871,8 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     }
   },
 
-  pushOnly: async (
-    projectId: string,
-    worktreeId: string,
-    options?: BackgroundGitActionOptions,
-  ): Promise<void> => {
-    await runPushOnly(set, get, {
-      projectId,
-      worktreeId,
-      onNeedsPerson: options?.onNeedsPerson,
-    });
+  pushOnly: async (projectId: string, worktreeId: string): Promise<void> => {
+    await runPushOnly(set, get, { projectId, worktreeId });
   },
 
   continueAfterGitHubConnect: async (

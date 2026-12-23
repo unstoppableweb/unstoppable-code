@@ -161,10 +161,7 @@ import {
   reconcileWorktreeRecovery,
   recordCheckoutRepository,
 } from '../lib/worktree-repair';
-import {
-  isWorktreeGitSetupPending,
-  settleWorktreeGitSetup,
-} from '../lib/worktree-git-setup';
+import { settleWorktreeGitSetup } from '../lib/worktree-git-setup';
 import { getOrgMemberMultiRepoSync } from '../lib/org-member-multi-repo-sync-deps';
 import {
   checkTrackedFolderInDaemon,
@@ -186,7 +183,6 @@ import {
   archiveWorktree,
 } from '../lib/worktree-archive';
 import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
-import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { readWorkspaceScriptCommands } from '../lib/script-source-info';
 import { mergeWorkspaceScriptCommands } from '../lib/script-definition-saves';
@@ -1688,19 +1684,15 @@ export function registerWorkspaceHandlers(
         )
           ? await repairWorktreeOnDaemon(request)
           : await repairForBridge();
-        // The deferred create ended at needs-repair without a ready event, so
-        // this repair is the row's readiness decision. Announce it like a
-        // finished Phase B: the renderer releases work it queued while the
-        // row was pending. A completion whose answer was lost leaves the setup
-        // pending, so a later plain repair announces it too (CAN-10720).
-        if (
-          completedBranchName !== undefined ||
-          isWorktreeGitSetupPending(workspaceId, worktreeId)
-        ) {
+        if (completedBranchName !== undefined) {
+          // The deferred create ended at needs-repair without a ready event,
+          // so this completion is the row's readiness decision. Announce it
+          // like a finished Phase B: the renderer releases work it queued
+          // while the row was pending.
           const readyEvent: WorktreeGitReadyEvent = {
             projectId: workspaceId,
             worktreeId,
-            branchName: completedBranchName ?? request.branchName,
+            branchName: completedBranchName,
           };
           refreshCachedDiffStats(workspaceId, worktreeId);
           sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitReady, readyEvent);
@@ -1902,7 +1894,6 @@ export function registerWorkspaceHandlers(
                   { telemetryParent: 'inherit' },
                 ),
               ),
-            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)

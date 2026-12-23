@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type {
   ArchivedProjectMcpServer,
   ChatTabPluginSelections,
@@ -9,12 +10,8 @@ import type {
 import { hasAnySelections } from '@canopy/desktop-shared/types';
 import { outsideStorageAdmission } from '@canopy/execution-engine/node/lib/storage-admission';
 import { isFilledMcpRef } from '@canopy/protocol/canopy-core';
+import { keepMcpServerChoice } from '@canopy/protocol/mcp-servers';
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
-import {
-  keepReturningChat,
-  keepTabMcpServerChoices,
-  type McpChoiceKeepInputs,
-} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   effectiveChatPluginSelections,
   INHERITED_PLUGIN_DEFAULTS_VERSION,
@@ -163,6 +160,62 @@ function mayNeedFillChange(
 }
 
 /**
+ * The chat for when "All projects" gives its project another account
+ * (CAN-7661): one that made its own choice for the server keeps exactly the
+ * accounts it runs with now ({@link keepMcpServerChoice}). Null when nothing
+ * changes. It runs before the project's defaults change, and what it saves
+ * gives the chat the same accounts under the old ones, so a fill cut off in
+ * between changes nothing.
+ */
+function keepTabMcpServerChoices(
+  tab: PersistedChatTab,
+  previous: WorkspaceConfigFile,
+  next: WorkspaceConfigFile,
+  global: ChatTabPluginSelections | undefined,
+  serverKeys: readonly string[],
+): PersistedChatTab | null {
+  const connectorScope = connectorScopeForOwnership({
+    authority: 'ok',
+    owner: next.owner,
+  });
+  let kept: PersistedChatTab | null = null;
+  for (const serverKey of serverKeys) {
+    const chat: PersistedChatTab = kept ?? tab;
+    const local = normalizePluginSelections(chat.pluginSelections);
+    const tombstones = normalizePluginSelectionTombstones(
+      chat.disabledGlobalPluginSelections,
+    );
+    const choice = {
+      added: local.mcpServerRefs ?? [],
+      removed: tombstones?.mcpServerRefs ?? [],
+    };
+    const choices = keepMcpServerChoice(
+      choice,
+      serverKey,
+      effectiveChatPluginSelections({
+        global,
+        connectorScope,
+        projectDefaults: previous.defaultPluginSelections,
+        projectTombstones: previous.disabledGlobalPluginSelections,
+        local,
+        chatTombstones: tombstones,
+      }).mcpServerRefs ?? [],
+      next.defaultPluginSelections?.mcpServerRefs ?? [],
+    );
+    if (choices === null || isDeepStrictEqual(choices, choice)) continue;
+    kept = {
+      ...chat,
+      pluginSelections: { ...local, mcpServerRefs: [...choices.added] },
+      disabledGlobalPluginSelections: normalizePluginSelectionTombstones({
+        ...tombstones,
+        mcpServerRefs: choices.removed,
+      }),
+    };
+  }
+  return kept;
+}
+
+/**
  * The global layer legacy chats inherited, from the preferences file itself.
  * Only a data directory without any preferences has no global layer: a file
  * that can't be read, or one missing while its last good copy remains, would
@@ -306,20 +359,8 @@ export async function keepWorkspaceMcpServerChoices(
         );
         const chat = pinned ?? tab;
         return (
-          keepTabMcpServerChoices(chat, {
-            serverKeys,
-            previous: {
-              defaultPluginSelections: previous.defaultPluginSelections,
-              disabledGlobalPluginSelections:
-                previous.disabledGlobalPluginSelections,
-            },
-            next: { defaultPluginSelections: next.defaultPluginSelections },
-            connectorScope: connectorScopeForOwnership({
-              authority: 'ok',
-              owner: next.owner,
-            }),
-            global,
-          }) ?? pinned
+          keepTabMcpServerChoices(chat, previous, next, global, serverKeys) ??
+          pinned
         );
       },
     );
@@ -389,26 +430,6 @@ export async function saveReturningChats<T>(
   before: readonly ArchivedProjectMcpServer[] | undefined,
   save: (keep: (tab: PersistedChatTab) => PersistedChatTab) => Promise<T>,
 ): Promise<T> {
-  return saveReturningChatsWithChoices(projectId, before, (choices) =>
-    save(
-      choices
-        ? keepReturningChat(choices)
-        : (tab: PersistedChatTab): PersistedChatTab => tab,
-    ),
-  );
-}
-
-/**
- * {@link saveReturningChats} with the rewrite's inputs instead of `keep`:
- * `choices` is present only when an "All projects" fill reached the project.
- * A bundle import sends them to core-daemon, which applies the same rewrite
- * (`core.chat.bundle.install`, CAN-6995 ruling 2a-2).
- */
-export async function saveReturningChatsWithChoices<T>(
-  projectId: string,
-  before: readonly ArchivedProjectMcpServer[] | undefined,
-  save: (choices: McpChoiceKeepInputs | undefined) => Promise<T>,
-): Promise<T> {
   // Read before the queue; an unreadable layer fails only where a fill needs it.
   const global = readInheritedGlobalLayer().then(
     (layer) => ({ layer }),
@@ -430,7 +451,7 @@ export async function saveReturningChatsWithChoices<T>(
           defaults.some((ref) => isFilledMcpRef(ref, serverKey, fill))
         )
           filled.set(serverKey, fill.filled);
-    let choices: McpChoiceKeepInputs | undefined;
+    let keep = (tab: PersistedChatTab): PersistedChatTab => tab;
     if (filled.size > 0) {
       // A recorded ref the same configuration now names for another
       // connection was another account.
@@ -462,26 +483,24 @@ export async function saveReturningChatsWithChoices<T>(
       };
       const read = await global;
       if ('error' in read) throw read.error;
-      choices = {
-        serverKeys: Array.from(filled.keys()),
-        previous: {
-          defaultPluginSelections: previous.defaultPluginSelections,
-          disabledGlobalPluginSelections:
-            previous.disabledGlobalPluginSelections,
-        },
-        next: { defaultPluginSelections: config.defaultPluginSelections },
-        connectorScope: connectorScopeForOwnership({
-          authority: 'ok',
-          owner: config.owner,
-        }),
-        global: read.layer,
-      };
+      const serverKeys = Array.from(filled.keys());
+      // A chat older than live defaults inherits none of them.
+      keep = (tab): PersistedChatTab =>
+        needsNormalization(tab)
+          ? tab
+          : (keepTabMcpServerChoices(
+              tab,
+              previous,
+              config,
+              read.layer,
+              serverKeys,
+            ) ?? tab);
     }
     return outsideStorageAdmission(() =>
       outsideW5CommitScope(() =>
         withinW5LockFreeStep(
           'chats that come back are saved under the manifest lock',
-          () => save(choices),
+          () => save(keep),
         ),
       ),
     );

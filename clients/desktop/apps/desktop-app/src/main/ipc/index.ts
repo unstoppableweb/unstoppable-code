@@ -345,7 +345,7 @@ export function registerAllIpcHandlers(
   );
   registerPlanFileVisibilityHandlers();
   registerApprovalHandlers();
-  registerSecretRequestHandlers(getMainWindow);
+  registerSecretRequestHandlers();
   registerCursorApprovalCheckHandlers();
   registerCursorConnectionHandlers();
   registerCopilotConnectionHandlers();

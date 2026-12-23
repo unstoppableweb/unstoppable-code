@@ -104,8 +104,6 @@ import {
   CANOPY_STREAM_DEFINITIONS,
   chatInitiatedIsLive,
   CANOPY_CALLER_MAX_GRANTS,
-  CANOPY_ALLOWLIST_MAX_NAMES,
-  CoreRuntimeInitializeResultSchema,
   CanopyCallerDescriptorSchema,
   CanopyErrorPayloadSchema,
   CANOPY_JSON_VALUE_SCHEMA_MARKER,
@@ -1565,11 +1563,6 @@ describe('chat scope lifecycle contract (CAN-9176)', () => {
         recoveryId: 'r1',
       },
       mode: 'discard',
-      ...key,
-    },
-    // CAN-6995: the workflow assistant Library archive's plan.
-    'core.chat.scope.workflowArchive': {
-      sourceScopeId: 'wf-0a1b2c3d-1111-4111-8111-000000000001',
       ...key,
     },
   };
@@ -3551,22 +3544,6 @@ describe('common request and error contracts', () => {
     }
   });
 
-  it('bounds an initialize allowlist by CANOPY_ALLOWLIST_MAX_NAMES, past the old 1024 (CAN-6995)', () => {
-    expect(CANOPY_ALLOWLIST_MAX_NAMES).toBe(8192);
-    const operations =
-      CoreRuntimeInitializeResultSchema.shape.capabilities.shape.operations;
-    const names = (count: number): string[] =>
-      Array.from({ length: count }, (_, i) => `core.capCheck.op${i}`);
-    for (const count of [1035, CANOPY_ALLOWLIST_MAX_NAMES]) {
-      const parsed = operations.safeParse(names(count));
-      expect(parsed.success).toBe(true);
-      expect(parsed.data).toHaveLength(count);
-    }
-    expect(
-      operations.safeParse(names(CANOPY_ALLOWLIST_MAX_NAMES + 1)).success,
-    ).toBe(false);
-  });
-
   it('bounds caller grants by CANOPY_CALLER_MAX_GRANTS, past the old 256 (CAN-9907)', () => {
     expect(CANOPY_CALLER_MAX_GRANTS).toBe(1024);
     const caller = (count: number): Record<string, unknown> => ({
@@ -3837,9 +3814,6 @@ describe('common request and error contracts', () => {
       'core.script.definition.upsert',
       // CAN-4114.
       'core.summary.regenerate',
-      // CAN-9905: Claude Code terminal launch & settlement.
-      'core.terminal.claude.launch',
-      'core.terminal.claude.launch.settle',
       'core.terminal.settings.update',
       // CAN-5899.
       'core.update.apply',
@@ -5233,9 +5207,8 @@ describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
     branch: 'topic',
   };
 
-  it('keeps revision 2 and 3 requests valid under the current revision', () => {
-    // CAN-10536: revision 4 is current (see the revision 4 block below).
-    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(4);
+  it('advertises revision 3 and keeps revision 2 requests valid', () => {
+    expect(WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION).toBe(3);
     for (const params of [
       { ...base, revision: 2, startPoint: 'main' },
       { ...base, revision: 3, startPoint: 'main' },
@@ -5260,50 +5233,9 @@ describe('worker.git.worktree.add revision 3 (CAN-9221)', () => {
       },
       { ...base, revision: 3, expectedCheckoutName: 'Reserved' },
       { ...base, revision: 3, expectedCheckoutName: `a${'-'.repeat(256)}` },
-      { ...base, revision: 5 },
+      { ...base, revision: 4 },
     ])
       expect(add.params.safeParse(params).success).toBe(false);
-  });
-});
-
-/**
- * CAN-10536: revision 4's answer says whether the add made its branch. The
- * result stays closed: `created` is its only new field, and optional, since a
- * host answers it only to a revision 4 request.
- */
-describe('worker.git.worktree.add revision 4 (CAN-10536)', () => {
-  const add =
-    WORKER_GIT_WORKTREE_WRITE_INSTRUCTION_DEFINITIONS[
-      'worker.git.worktree.add'
-    ];
-  const base = {
-    scope: { workspaceId: 'workspace', worktreeId: 'reserved' },
-    branch: 'topic',
-  };
-
-  it('accepts revision 4 with or without a mode or an expected checkout name', () => {
-    for (const params of [
-      { ...base, revision: 4 },
-      { ...base, revision: 4, startPoint: 'main' },
-      { ...base, revision: 4, existingBranch: { namespace: 'local' } },
-      { ...base, revision: 4, expectedCheckoutName: 'reserved' },
-    ])
-      expect(add.params.safeParse(params).success).toBe(true);
-  });
-
-  it('answers an optional boolean `created` beside the branch, and nothing else', () => {
-    for (const result of [
-      { branch: 'topic' },
-      { branch: 'topic', created: true },
-      { branch: 'topic', created: false },
-    ])
-      expect(add.result.safeParse(result).success).toBe(true);
-    for (const result of [
-      { branch: 'topic', created: 'yes' },
-      { branch: 'topic', created: true, reused: false },
-      { created: true },
-    ])
-      expect(add.result.safeParse(result).success).toBe(false);
   });
 });
 
@@ -5512,15 +5444,6 @@ describe('read-only chat scopes (CAN-6995 S6c-1)', () => {
     [
       'core.chat.botDecision.override',
       CANOPY_INSTRUCTION_DEFINITIONS['core.chat.botDecision.override'].error,
-    ],
-    [
-      'core.terminal.claude.launch',
-      CANOPY_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch'].error,
-    ],
-    [
-      'core.terminal.claude.launch.settle',
-      CANOPY_INSTRUCTION_DEFINITIONS['core.terminal.claude.launch.settle']
-        .error,
     ],
     [
       'core.chat.visual.stage',

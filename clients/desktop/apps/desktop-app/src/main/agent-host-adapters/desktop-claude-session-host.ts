@@ -55,13 +55,7 @@ import {
   resolveSessionWorkOwner,
 } from '../agents/work-owner';
 import { ambientTurnClaudeToolRefusal } from '../app-advisor/ambient-turn-policy';
-import {
-  botModeToolRefusal,
-  CANOPY_CLAUDE_TOOL_NAMES,
-} from '../app-advisor/bot-mode-gate';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { BotToolCheckParamsSchema } from '@canopy/protocol/canopy-core';
-import { BOT_MODE_CHECK_FAILED_MESSAGE } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
+import { botModeToolRefusal } from '../app-advisor/bot-mode-gate';
 import {
   isProviderNativelyAuthenticated,
   isProviderNativelyAuthenticatedBeforeRefusal,
@@ -232,31 +226,7 @@ function createTools(): ClaudeSessionHostToolsPort {
     openLedgerChatTools: (options) => openLedgerChatTools(options),
     ambientTurnClaudeToolRefusal: (...args) =>
       ambientTurnClaudeToolRefusal(...args),
-    botModeToolRefusal: (chat, toolName, toolInput) => {
-      // App actions still gate at their route. Non-Bot chats retain the
-      // separate carried-origin / live access policy.
-      if (
-        !isBotProjectId(chat.projectId) ||
-        CANOPY_CLAUDE_TOOL_NAMES.has(toolName)
-      )
-        return botModeToolRefusal(chat, toolName, toolInput);
-      return (async () => {
-        try {
-          const { projectId, worktreeId, chatId } = chat;
-          const params = BotToolCheckParamsSchema.parse({
-            chat: { projectId, worktreeId, chatId },
-            toolName,
-            toolInput,
-            toolUseId: chat.toolUseId || null,
-          });
-          const { checkBotToolInDaemon } =
-            await import('../lib/daemon-bots-route');
-          return await checkBotToolInDaemon(params);
-        } catch {
-          return BOT_MODE_CHECK_FAILED_MESSAGE;
-        }
-      })();
-    },
+    botModeToolRefusal: (...args) => botModeToolRefusal(...args),
     managedDelegationEnabled: (...args) => managedDelegationEnabled(...args),
     // Loaded on first use, as the session did, to keep the delegation
     // service's import cycle out of main's startup.

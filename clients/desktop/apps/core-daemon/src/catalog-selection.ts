@@ -22,10 +22,7 @@ import {
   type CoreCatalogHost,
 } from '@canopy/core-runtime/node/catalog/host';
 import type { CoreInvocableInventoryHost } from '@canopy/core-runtime/node/catalog/invocable-inventory-handlers';
-import {
-  createWorktreeSlashCommandsReader,
-  projectSlashCommandDiscovery,
-} from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
+import { createWorktreeSlashCommandsReader } from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
 import type { CollectionStore } from '@canopy/core-runtime/node/catalog/collection-store';
 import { readDaemonMcpServersIndex } from '@canopy/core-runtime/node/catalog/plugin-read-storage';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
@@ -37,9 +34,6 @@ import type { W5AccountMcpRefs } from '@canopy/core-runtime/node/w5/workspace-me
 import { createW5HostedWorktreeSettingsModule } from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
 import {
   CoreWorkspacePluginsUpdateResultSchema,
-  canopyJsonValueSchemaWithin,
-  type CanopyJsonValue,
-  type WorkerPipelineCatalogComposerChat,
   workerPipelineOwnerRequestRevision,
   pluginEntryId,
   type CatalogPluginCodexCompatPrepareParams,
@@ -57,7 +51,6 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-import type { PersistedChatTab } from './chat-host-ports';
 // CAN-9911 T05, Ruling 00:27: this file is the daemon's ONLY importer of
 // these three desktop-shared modules (oxlint exception, pinned by the
 // daemon-desktop-shared-closure golden). Remove when the selection merge
@@ -71,17 +64,10 @@ import {
   hasLegacyAccountMcpRefs,
   normalizeAccountMcpSelectionRefs,
   normalizeAccountMcpTombstoneRefs,
-  normalizePluginSelectionTombstones,
   pluginSelectionsEqual,
   splitChosenChatPluginSelections,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
-// CAN-6995 (ruling 2a-2): the CAN-7661 returning-chat rewrite, for the daemon
-// bundle import (chat-host-bundle.ts), from the same allowed module.
-export {
-  keepReturningChat,
-  type McpChoiceKeepInputs,
-} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   organizationIdOfSkillSource,
   organizationLayerSelections,
@@ -670,171 +656,20 @@ type ChatTarget = {
 };
 type ChatTab = NonNullable<MainFacts['chatTabs']>[number];
 
-/** JSON-safe data of a composer field, as the facts request carries it. */
-const composerJson = (value: unknown): CanopyJsonValue | undefined => {
-  if (value === undefined) return undefined;
-  const parsed = composerJsonSchema.safeParse(
-    JSON.parse(JSON.stringify(value)),
-  );
-  if (!parsed.success) throw unavailable();
-  return parsed.data;
-};
-const composerJsonSchema = canopyJsonValueSchemaWithin(262_144);
-
-/**
- * CAN-6995 (sec S5): only the composer fields main's facts read, never the
- * whole tab (its drafts, input delivery text and turn history stay here),
- * with whether the chat started in place of its transcript.
- */
-function composerChatRow(
-  tab: PersistedChatTab,
-): WorkerPipelineCatalogComposerChat {
-  const pluginSelections = composerJson(tab.pluginSelections);
-  const tombstones = composerJson(tab.disabledGlobalPluginSelections);
-  // sec S5: the discovery's provider and skipped Mods only.
-  const discovery = tab.discovery && {
-    ...(tab.discovery.providerType !== undefined && {
-      providerType: tab.discovery.providerType,
-    }),
-    ...(tab.discovery.skippedMods !== undefined && {
-      skippedMods: tab.discovery.skippedMods.map(({ pluginId, reason }) => ({
-        pluginId,
-        reason,
-      })),
-    }),
-  };
-  return {
-    id: tab.id,
-    ...(tab.kind !== undefined && { kind: tab.kind }),
-    ...(tab.model !== undefined && { model: tab.model }),
-    ...(tab.providerType !== undefined && { providerType: tab.providerType }),
-    ...(tab.executionHarness !== undefined && {
-      executionHarness: tab.executionHarness,
-    }),
-    started:
-      Boolean(tab.sdkSessionId) ||
-      (tab.transcript?.messageCount ?? tab.messages.length) > 0,
-    ...(tab.selectedRepoId !== undefined && {
-      selectedRepoId: tab.selectedRepoId,
-    }),
-    ...(pluginSelections !== undefined && { pluginSelections }),
-    ...(tombstones !== undefined && {
-      disabledGlobalPluginSelections: tombstones,
-    }),
-    ...(typeof tab.inheritedPluginDefaultsVersion === 'number' && {
-      inheritedPluginDefaultsVersion: tab.inheritedPluginDefaultsVersion,
-    }),
-    ...(discovery && { discovery }),
-  };
-}
-
-/**
- * CAN-6995: one chat's tab row from the daemon's own chat host where the
- * compiled rows hand chats here; null while Electron main owns them, and
- * main's read answers. A host that owns chats but isn't serving refuses
- * (sec m1): main builds no chat state then, so it is never asked.
- */
-async function ownedChatTab(
-  options: DaemonCatalogSelectionOptions,
-  scope: { workspaceId: string; worktreeId: string },
-  chatId: string,
-): Promise<PersistedChatTab | undefined | null> {
-  if (!options.chats) return null;
-  const repository = options.chats();
-  if (!repository) throw unavailable();
-  await assertDerivedChatStorageConfined(options.dataRoot, scope);
-  const { tabsFile } = await repository.getState({
-    projectId: scope.workspaceId,
-    worktreeId: scope.worktreeId,
-  });
-  return tabsFile.tabs.find(
-    (tab) => tab.id === chatId && (tab.kind ?? 'chat') === 'chat',
-  );
-}
-
-/** Main's read-only projection of one tab (core-catalog-host.ts `chatTabs`). */
-function catalogChatTab(tab: PersistedChatTab): ChatTab {
-  const tombstones = normalizePluginSelectionTombstones(
-    tab.disabledGlobalPluginSelections,
-  );
-  const selections =
-    tab.pluginSelections &&
-    desktopSharedPluginSelectionsNormalizer(tab.pluginSelections);
-  return {
-    id: tab.id,
-    ...(selections && {
-      pluginSelections: {
-        collectionIds: selections.collectionIds,
-        skillRefs: selections.skillRefs,
-        pluginRefs: selections.pluginRefs,
-        ...(selections.mcpServerRefs && {
-          mcpServerRefs: selections.mcpServerRefs,
-        }),
-        ...(selections.mcpHttpAuthPreferences && {
-          mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences,
-        }),
-        ...(selections.unresolvedCapabilities && {
-          unresolvedCapabilities: selections.unresolvedCapabilities,
-        }),
-      },
-    }),
-    ...(tombstones && { disabledGlobalPluginSelections: tombstones }),
-    ...(typeof tab.inheritedPluginDefaultsVersion === 'number' && {
-      inheritedPluginDefaultsVersion: tab.inheritedPluginDefaultsVersion,
-    }),
-  };
-}
-
-/** The daemon-owned tab's discovered commands in place of main's (sec S5). */
-function withOwnDiscovery(
-  answered: NonNullable<MainFacts['invocableChat']>,
-  owned: PersistedChatTab,
-): NonNullable<MainFacts['invocableChat']> {
-  const { discovery: mainDiscovery, ...rest } = answered;
-  void mainDiscovery;
-  return owned.discovery
-    ? { ...rest, discovery: projectSlashCommandDiscovery(owned.discovery) }
-    : rest;
-}
-
 async function readInvocableChat(
   options: DaemonCatalogSelectionOptions,
   { scope, chatId, providerType }: ChatTarget,
   enableRef?: InvocableInventoryEnableRef,
-): Promise<{
-  chat: NonNullable<MainFacts['invocableChat']>;
-  tab: ChatTab;
-  row?: WorkerPipelineCatalogComposerChat;
-}> {
-  const owned = await ownedChatTab(options, scope, chatId);
-  if (owned === undefined)
-    throw chatListRefusal(
-      'not_found',
-      'core.catalog.invocableInventory.chatNotFound',
-      'The chat was not found.',
-    );
-  // Only the composer fields main's facts read (sec S5).
-  const row = owned ? composerChatRow(owned) : undefined;
+): Promise<{ chat: NonNullable<MainFacts['invocableChat']>; tab: ChatTab }> {
   const facts = await raiseMainFacts(options, {
     snapshot: false,
     accountConnections: false,
     organization: null,
-    ...(owned === null && { chatTabs: scope }),
-    invocableChat: {
-      ...scope,
-      chatId,
-      ...(enableRef && { enableRef }),
-      ...(row !== undefined && { tab: row }),
-    },
+    chatTabs: scope,
+    invocableChat: { ...scope, chatId, ...(enableRef && { enableRef }) },
   });
-  // Where the daemon owns the chat, the composer's discovered commands come
-  // from its own tab only, as main projected them (sec S5: they never
-  // cross), and none when that tab has none: main's answer is discarded.
-  const answered = facts.invocableChat;
-  const chat = owned && answered ? withOwnDiscovery(answered, owned) : answered;
-  const tab = owned
-    ? catalogChatTab(owned)
-    : facts.chatTabs?.find(({ id }) => id === chatId);
+  const chat = facts.invocableChat;
+  const tab = facts.chatTabs?.find(({ id }) => id === chatId);
   if (!chat || !tab)
     throw chatListRefusal(
       'not_found',
@@ -847,7 +682,7 @@ async function readInvocableChat(
       'core.catalog.invocableInventory.providerMismatch',
       'providerType does not match the chat.',
     );
-  return { chat, tab, ...(row !== undefined && { row }) };
+  return { chat, tab };
 }
 
 async function chatEffectiveSelections(
@@ -1015,7 +850,7 @@ function createDaemonInvocableChatResolve(
       }
     }
     // One snapshot after preparation: a provider names items by their place.
-    const { chat, tab, row } = await readInvocableChat(options, params, ref);
+    const { chat, tab } = await readInvocableChat(options, params, ref);
     const effective = await chatEffectiveSelections(options, ports, params, tab, chat.localSelections); // prettier-ignore
     const withRow = appendEnableRef(effective, ref);
     const enables =
@@ -1034,7 +869,6 @@ function createDaemonInvocableChatResolve(
         providerType: chat.provider,
         entry,
         selections,
-        ...(row !== undefined && { tab: row }),
       },
     });
     if (!invocableResolve) throw unavailable();

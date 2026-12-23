@@ -37,11 +37,7 @@ import {
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
-import {
-  AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
-  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
-  refusedBillingOwner,
-} from '@canopy/protocol';
+import { AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG } from '@canopy/protocol';
 import { isAiCreditsFailureEventShape } from '@canopy/agent-transcript';
 import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import type {
@@ -919,14 +915,7 @@ async function resolveCodexAiCreditsRouting(
         type: 'error',
         // Stamped so the reducer persists `aiCreditsNoBillingSource` on the tab
         // and the banner survives a reload, exactly like a failed routed turn.
-        // Only a settled empty balance marks it (CAN-5727): a failed or
-        // inconclusive read keeps the live banner but marks no refusal.
-        ...(context?.creditsEligibilityKnown === true
-          ? {
-              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              ...refusedBillingOwner(attribution.workOwner),
-            }
-          : {}),
+        [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildAiCreditsRequiredError(BRAND.displayName),
       });
@@ -960,19 +949,8 @@ async function resolveCodexAiCreditsRouting(
           'ai-credits-routing',
         )));
     if (refuse) {
-      // CAN-5727: see the matching refusal in `claude-session.ts`.
-      const balanceEmpty = context !== null && context.creditsEligibilityKnown;
-      if (balanceEmpty) await emitAiCreditsNoBillingSource(emit, 'codex');
       await emit({
         type: 'error',
-        ...(balanceEmpty
-          ? {
-              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              // Signing in to Codex runs this model too (CAN-5727).
-              [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: true,
-              ...refusedBillingOwner(attribution.workOwner),
-            }
-          : {}),
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildNoBillingSourceError('Codex'),
       });
@@ -3450,7 +3428,6 @@ export class CodexProvider implements AgentProvider<
           includeLedger: ledger.tools !== null,
           includeAppAdvisorMemory: opts.appAdvisorMemoryTools === true,
           includeAppAdvisorDecision: opts.appAdvisorDecisionTool === true,
-          includeAppAdvisorWork: opts.appAdvisorWorkTools === true,
           includeSecretRequests,
           interfaceTools: opts.interfaceTools ?? [],
           isCodeReview,
@@ -3822,9 +3799,6 @@ export class CodexProvider implements AgentProvider<
                       : {}),
                     ...(opts.appAdvisorDecisionTool === true
                       ? { decisionTool: true }
-                      : {}),
-                    ...(opts.appAdvisorWorkTools === true
-                      ? { workTools: true }
                       : {}),
                   },
                 )

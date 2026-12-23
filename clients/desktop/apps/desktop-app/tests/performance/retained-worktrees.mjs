@@ -600,23 +600,6 @@ function addStaleWork(add, prefix, snapshotBuilds, stale) {
     if (key !== 'snapshot.build') add(`${prefix}stale.${key}`, value);
 }
 
-/** CAN-7148: the matched stress gate judges only the completed idle window. */
-export async function measureRetainedPhases(
-  { profile, idle, stale, focus, chat, settle },
-  env = process.env,
-) {
-  const phases = { idle };
-  if (profile === 'stress' && env.RETAINED_WORKTREES_MATCHED_GATE === 'true')
-    return phases;
-
-  phases.stale = await stale();
-  await settle();
-  phases.focus = await focus();
-  await settle();
-  phases.chat = await chat();
-  return phases;
-}
-
 /**
  * CAN-6969: the counts the work-counter ratchet reads for this scenario, as
  * its `retained` work source. Idle values are totals over the idle window;

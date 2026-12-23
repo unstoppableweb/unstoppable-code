@@ -63,12 +63,24 @@ export function botOwnerScopeContext(scope: BotOwnerScope): WorkspaceContext {
 }
 
 /**
+ * Whether a stored scope decides whatever the pins say. One saved as
+ * `single-org` doesn't: it is a guess from the person's membership, and
+ * v1.36.0 release candidates also saved it for Bots whose pins name several
+ * owners. It ranks as that guess does.
+ */
+export function isBotScopeSettled(scope: BotOwnerScope | undefined): boolean {
+  return scope !== undefined && scope.basis !== 'single-org';
+}
+
+/**
  * CAN-10681: the ONE place that decides a Bot's scope. In order: the stored
- * `ownerScope`; the organization of its org-owned pins (it wins over Personal
- * pins, rule C); its share or suggestion audience; its work; its plugins;
- * Personal-only pins; the person's only organization; otherwise
- * `unconfirmed`, which is never hidden. An inference is saved only when it
- * names an organization the person belongs to now (rules E1–E5).
+ * `ownerScope`, unless its basis is `single-org`; the organization of its
+ * org-owned pins (it wins over Personal pins, rule C); its share or suggestion
+ * audience; its work; its plugins; Personal-only pins; a stored `single-org`
+ * scope or the person's only organization, only when no pin names an owner;
+ * otherwise `unconfirmed`, which is never hidden. An inference is saved only
+ * when nothing is stored and it names an organization the person belongs to
+ * now (rules E1–E5).
  */
 export function resolveBotScope(
   bot: Pick<BotRecord, 'kind' | 'ownerScope'> & {
@@ -78,13 +90,13 @@ export function resolveBotScope(
   evidence: BotScopeEvidence,
 ): BotScopeResolution {
   if (bot.kind === 'default') return { status: 'default' };
-  if (bot.ownerScope !== undefined)
-    return {
-      status: 'decided',
-      scope: botOwnerScopeContext(bot.ownerScope),
-      basis: bot.ownerScope.basis,
-      save: null,
-    };
+  const stored: BotScopeResolution | undefined = bot.ownerScope && {
+    status: 'decided',
+    scope: botOwnerScopeContext(bot.ownerScope),
+    basis: bot.ownerScope.basis,
+    save: null,
+  };
+  if (stored !== undefined && isBotScopeSettled(bot.ownerScope)) return stored;
   const pinOrgs: string[] = [];
   let personalPin = false;
   for (const pin of bot.pins) {
@@ -101,7 +113,7 @@ export function resolveBotScope(
     scope: { kind: 'organization', organizationId },
     basis,
     save:
-      memberships?.includes(organizationId) === true
+      stored === undefined && memberships?.includes(organizationId) === true
         ? { kind: 'organization', organizationId, basis }
         : null,
   });
@@ -125,10 +137,32 @@ export function resolveBotScope(
       basis: 'personal-pins',
       save: null,
     };
+  // Pins in several organizations: one membership can't choose between them.
+  if (pinOrgs.length > 0) return { status: 'unconfirmed' };
+  if (stored !== undefined) return stored;
   const [single] = memberships ?? [];
   if (memberships?.length === 1 && single !== undefined)
     return inferred(single, 'single-org');
   return { status: 'unconfirmed' };
+}
+
+/**
+ * Whether a save of `pins` must keep them all: no settled scope decides for
+ * the Bot, and an owner that can't be told could change what the pins infer.
+ * The registry and the view a pin save starts from both ask this.
+ */
+export function keepsUnsurePins(
+  bot: Pick<BotRecord, 'kind'> & {
+    readonly ownerScope?: BotOwnerScope | undefined;
+  },
+  pins: readonly Pick<BotPin, 'projectId'>[],
+  projectOwner: BotProjectOwner,
+): boolean {
+  return (
+    bot.kind !== 'default' &&
+    !isBotScopeSettled(bot.ownerScope) &&
+    pins.some((pin) => projectOwner(pin.projectId) === null)
+  );
 }
 
 /**

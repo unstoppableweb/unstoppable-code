@@ -108,35 +108,10 @@ export type CoreChatUsageLimit = z.output<typeof CoreChatUsageLimitSchema>;
 export const CoreChatNoBillingSourceSchema = z.object({
   provider: z.enum(['claude', 'codex']),
   detectedAt: usageCount,
-  /** CAN-5727: the user message whose turn was refused, when recorded. */
-  userMessageId: z.string().min(1).max(512).optional(),
-  /** CAN-5727: the provider's own sign-in also runs the refused model. */
-  signInResolves: z.literal(true).optional(),
-  /** CAN-5727: the wallet the refused turn billed, `personal` or `org:<id>`. */
-  billingOwner: z.string().min(1).max(80).optional(),
-  /** CAN-5727: main's own billing verdict marked it, not error text alone. */
-  stamped: z.literal(true).optional(),
 });
 export type CoreChatNoBillingSource = z.output<
   typeof CoreChatNoBillingSourceSchema
 >;
-
-/**
- * CAN-5727: a user message whose turn was refused for AI Credits. It outlives
- * the refusal mark, so a reader that starts after a newer turn replaced the
- * mark still sees the refusal. Bounded to the last 16 per chat.
- */
-export const CoreChatRefusedInputSchema = z.object({
-  userMessageId: z.string().min(1).max(512),
-  provider: z.enum(['claude', 'codex']),
-  /** When the refusal was detected, so a later attempt of the input is told apart. */
-  detectedAt: usageCount,
-  /** The provider's own sign-in also runs the refused model. */
-  signInResolves: z.literal(true).optional(),
-  /** The wallet the refused attempt billed, `personal` or `org:<id>`. */
-  billingOwner: z.string().min(1).max(80).optional(),
-});
-export type CoreChatRefusedInput = z.output<typeof CoreChatRefusedInputSchema>;
 
 /**
  * Stored facts that chat rows and agent messaging read about a chat tab:
@@ -247,7 +222,6 @@ export const CoreChatTabSummarySchema = z.object({
   usage: CoreChatTabUsageSchema.optional(),
   usageLimit: CoreChatUsageLimitSchema.optional(),
   noBillingSource: CoreChatNoBillingSourceSchema.optional(),
-  refusedInputs: z.array(CoreChatRefusedInputSchema).max(16).optional(),
   /** The chat's committed transcript revision; reread transcript pages whose revision differs (CAN-4111). */
   transcriptRevision: z.number().int().nonnegative().optional(),
   /** The title the chat persisted, before any custom title (CAN-9138). */
@@ -273,22 +247,6 @@ export const CoreChatArchiveSummarySchema = z.object({
   providerId: z.string().optional(),
   modelId: z.string().optional(),
 });
-
-const count = z.number().int().nonnegative();
-
-/** CAN-9908: a chat's canonical turn, as a summary row shows it. */
-export const CoreChatRuntimeTurnSchema = z.strictObject({
-  phase: z.enum(['foreground', 'background', 'idle']),
-  /** The running turn's start (epoch ms); absent with no running turn. */
-  startedAtMs: count.optional(),
-  background: z.strictObject({
-    /** Managed delegations running and waiting to run. */
-    delegations: z.strictObject({ live: count, queued: count }),
-    /** The provider background tasks still live. */
-    tasks: count,
-  }),
-});
-export type CoreChatRuntimeTurn = z.output<typeof CoreChatRuntimeTurnSchema>;
 
 export const CoreChatRuntimeSummarySchema = z.object({
   status: z.enum([
@@ -328,13 +286,6 @@ export const CoreChatRuntimeSummarySchema = z.object({
     })
     .optional(),
   evidence: CoreChatRuntimeEvidenceSchema.optional(),
-  /**
-   * CAN-9908: the canonical turn's summary facts, as the desktop core keeps
-   * them: its phase (background work is not a running turn), the running
-   * turn's start, and its background work. Absent when the core records no
-   * turn state for the chat or does not report it.
-   */
-  turn: CoreChatRuntimeTurnSchema.optional(),
 });
 
 /** A decimal integer as Core writes it (REST reads it the same way), never converted to a number. */
@@ -496,12 +447,6 @@ export const CoreChatListResultSchema = z.object({
       workspaceId: id,
       worktreeId: id.nullable(),
       title: z.string(),
-      /**
-       * The name the chat's tab strip shows (`chatTabLabel`): a custom
-       * title, else the generated description, else its title. Archived
-       * chats have no tab and omit it.
-       */
-      tabLabel: z.string().optional(),
       state: z.enum([
         'idle',
         'queued',

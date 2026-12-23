@@ -1,8 +1,4 @@
-export const CODE_GRAPH_SCHEMA_VERSION = 6;
-// Bumped 5 -> 6: index-only (qualified name, parent symbol and relative path
-// indexes for single-repo lookups). Graph facts are untouched; a worktree
-// graph migrates in place on its next build.
-//
+export const CODE_GRAPH_SCHEMA_VERSION = 5;
 // Bumped 4 -> 5: added the symbol FTS rowid map and empty W3 dependency-table
 // schema. Existing graph facts are preserved; the ordinary engine build repairs
 // both FTS indexes and publishes the map's schema/writer completion marker.

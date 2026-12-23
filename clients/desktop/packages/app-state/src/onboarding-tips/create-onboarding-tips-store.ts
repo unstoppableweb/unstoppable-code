@@ -413,7 +413,11 @@ export function createOnboardingTipsStore(
           finishVisits(request, chats !== null);
         };
         client
-          .query('session.snapshot', { includeChatSummaries: true })
+          // This reads no chat's model catalog, about 115 KB a chat.
+          .query('session.snapshot', {
+            includeChatSummaries: true,
+            compactChats: true,
+          })
           .then((snapshot) => {
             const chats = new Map<string, 'used' | 'empty' | 'unknown'>();
             let complete = true;

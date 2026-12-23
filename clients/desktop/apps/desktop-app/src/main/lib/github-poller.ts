@@ -17,7 +17,6 @@ import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
-import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
 import type {
   DependentBaseBranchUpdate,
   GitHubRateLimitEvent,
@@ -787,9 +786,7 @@ function dispatchAutomaticHooks(args: {
         })
       : undefined;
     const hookKey = hook?.hookKey ?? fallbackHookKey;
-    const paused = hookKey
-      ? isHookKeyPaused(args.pausedHookKeys, hookKey)
-      : false;
+    const paused = hookKey ? args.pausedHookKeys.has(hookKey) : false;
     const variables = buildHookWatcherVariables({
       projectId: args.projectId,
       worktreeId: args.worktreeId,
@@ -892,8 +889,7 @@ export async function isPrHookActiveForRepo(args: {
     triggerName: args.triggerName,
     actions,
   });
-  return !isHookKeyPaused(
-    await readPausedHookKeys(args.projectId, args.worktreeId),
+  return !(await readPausedHookKeys(args.projectId, args.worktreeId)).has(
     hook.hookKey,
   );
 }

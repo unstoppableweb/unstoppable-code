@@ -73,8 +73,6 @@ export function managedAiCreditsChildValues(input: {
   readonly routeSecret: string;
   readonly guest: boolean;
   readonly providerName?: string;
-  /** Codex's provider id; an AI gateway route names its own (CAN-10600). */
-  readonly providerId?: string;
 }): OwnerValues {
   if (input.harness === 'claude') {
     const env: Record<string, string> = {
@@ -94,14 +92,13 @@ export function managedAiCreditsChildValues(input: {
       env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1';
     return { env };
   }
-  const providerId = input.providerId ?? AI_CREDITS_CODEX_PROVIDER_ID;
   return {
     env: { [LOOPBACK_BROKER_SECRET_ENV]: input.routeSecret },
     codexConfig: {
-      model_provider: providerId,
+      model_provider: AI_CREDITS_CODEX_PROVIDER_ID,
       model: input.runtimeModel,
       model_providers: {
-        [providerId]: {
+        [AI_CREDITS_CODEX_PROVIDER_ID]: {
           name: input.providerName ?? 'AI Credits',
           base_url: input.baseUrl,
           wire_api: 'responses',

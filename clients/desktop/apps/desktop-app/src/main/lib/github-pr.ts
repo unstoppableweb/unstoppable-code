@@ -1,9 +1,9 @@
-import { sameGitHubRepository } from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
+  sameGitHubRepository,
   type GitHubRepositoryRef,
   type GitHubMergePolicy,
   type GitHubPullRequestRef,
-} from '@canopy/core-runtime/node/github/request-handle';
+} from '@canopy/core-runtime/node/github';
 import { mapWithConcurrency } from './concurrency';
 import { basename } from 'node:path';
 import type { RestEndpointMethodTypes } from '@octokit/rest';

@@ -263,8 +263,10 @@ function coworkEntriesOf(
 export async function loadDesktopSidebarActivityInventory(
   client: CanopyClient,
 ): Promise<SidebarActivityHostInventory> {
+  // Activity reads no chat's model catalog, which is about 115 KB a chat.
   const snapshot = await client.query('session.snapshot', {
     includeChatSummaries: true,
+    compactChats: true,
   });
   // Read the context, drafts, and unread state as of completion, not as of
   // the click, so they agree with the inventory they classify.

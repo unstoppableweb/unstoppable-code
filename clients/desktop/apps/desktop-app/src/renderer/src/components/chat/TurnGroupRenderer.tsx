@@ -24,7 +24,6 @@ import { useBotProposalRows } from './bot-proposal-rows';
 import { useWorkStartRows } from './work-start-rows';
 import { useBotApprovalRows } from './bot-approval-rows';
 import { useBotDecisionRows } from './bot-decision-rows';
-import { useBotWorkRows } from './bot-work-rows';
 import { collapsedTurnMessages, keepsToolRow } from './collapsed-turn-messages';
 import {
   computeTurnOutcomes,
@@ -1402,18 +1401,16 @@ const TurnGroupContent = memo(function TurnGroupContent({
 
   // Bot proposals that wait for an answer keep their row (CAN-8163).
   // Started work keeps its card in view too, and so does a Bot's Decided
-  // row with its Override (CAN-10156), a held call's "Waiting for you"
-  // row (CAN-10159), and a Bot's tracking and suggestion lines.
+  // row with its Override (CAN-10156), and a held call's "Waiting for you"
+  // row (CAN-10159).
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   // One card per task in this turn (CAN-10391): read from all of its
   // messages, whatever the fold shows, so folding never changes which call
   // holds the card.
   const workCardFolds = useWorkCardFolds(group.assistantMessages, botsEnabled);
   const keepsOwnRow = useBotApprovalRows(
-    useBotWorkRows(
-      useBotDecisionRows(
-        useWorkStartRows(useBotProposalRows(chatId), workCardFolds),
-      ),
+    useBotDecisionRows(
+      useWorkStartRows(useBotProposalRows(chatId), workCardFolds),
     ),
   );
   const needsCollapsedMessages =

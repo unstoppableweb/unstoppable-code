@@ -900,17 +900,6 @@ export type PipelineHostActionResult =
       error: string;
       outputs: Record<string, string>;
       chatSend?: PipelineChatSendRecord;
-      /**
-       * CAN-5727: on a `no_credits` reply wait, the wallet the watched chat
-       * bills (`personal` / `org:<id>`); on a send its billing preflight
-       * refused, the wallet that preflight read. Not an output, so no step reads it;
-       * the engine records it as the step's `credits_refusal`.
-       */
-      creditsRefusal?: {
-        billingOwner: string;
-        /** The provider whose own sign-in also runs the refused model. */
-        signInProvider?: 'claude' | 'codex' | 'either';
-      };
     };
 
 /** In-process execution controls; not a portable DTO or IPC contract. */

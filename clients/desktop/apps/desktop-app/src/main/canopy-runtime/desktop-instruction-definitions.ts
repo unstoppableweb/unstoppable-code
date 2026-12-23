@@ -59,9 +59,6 @@ import { CORE_SOURCE_COMPOSITION_COMMAND_DEFINITIONS } from '@canopy/core-runtim
 // daemon client.
 // CAN-9909 8-C S31b: the turn launch is core-daemon's alone; Electron main
 // sends it only on its proven-peer daemon session.
-// CAN-9905: the Claude terminal launch chat-tab transaction and its
-// settlement are core-daemon's chat host's alone; Electron main sends them
-// only on its daemon session (daemon-claude-terminal-launch-route.ts).
 const {
   'worker.codeGraph.snapshot.import': codeGraphSnapshotImport,
   'core.chat.turn.launch': chatTurnLaunch,
@@ -72,8 +69,6 @@ const {
   'core.bots.share.import': botShareImport,
   // CAN-9910 run-advisor S1: core-daemon alone runs and writes the turn.
   'worker.pipeline.advisor.run': pipelineAdvisorRun,
-  'core.terminal.claude.launch': claudeTerminalLaunch,
-  'core.terminal.claude.launch.settle': claudeTerminalLaunchSettle,
   ...DESKTOP_BASE_INSTRUCTION_DEFINITIONS
 } = CANOPY_INSTRUCTION_DEFINITIONS;
 void codeGraphSnapshotImport;
@@ -84,8 +79,6 @@ void botShareStop;
 void botShareDeletion;
 void botShareImport;
 void pipelineAdvisorRun;
-void claudeTerminalLaunch;
-void claudeTerminalLaunchSettle;
 
 // The code review state writes (CAN-4167 PR 2c). Generation
 // (`core.review.create`) and view-open polling (`core.review.view.setOpen`)

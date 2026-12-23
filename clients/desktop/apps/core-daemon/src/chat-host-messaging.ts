@@ -274,67 +274,6 @@ function agentSenderUnverifiable(): CanopyOperationError {
   );
 }
 
-/**
- * CAN-9908: a delegate's request to a chat whose turn runs. Main rechecks a
- * delegate's delivery against its live delegation just before the turn runs;
- * a queue drain here cannot, so such a request is never queued by this core.
- */
-function delegateRequestQueueUnserved(): CanopyOperationError {
-  return unavailable(
-    'delegate_request_queue_unserved',
-    "A delegate's request to a chat whose turn is running is not queued by this core yet.",
-  );
-}
-
-/**
- * CAN-9908: main's own send's facts from a caller that is not the launching
- * desktop's proven peer: refused typed, never stripped or run without them.
- */
-function hostSendUntrusted(): CanopyOperationError {
-  return unavailable(
-    'host_send_untrusted',
-    'Only the desktop app can send this message on its own behalf.',
-  );
-}
-
-type HostSend = NonNullable<SendParams['hostSend']>;
-
-/** The stored-prompt facts a host send carries, as main's send stores them. */
-function hostSendPromptFacts(hostSend: HostSend | undefined): {
-  readonly autoResume?: HostSend['autoResume'];
-  readonly agentSent?: HostSend['agentSent'];
-  readonly watcherFired?: HostSend['watcherFired'];
-  readonly initiationSource?: 'automation';
-} {
-  if (!hostSend) return {};
-  return {
-    ...(hostSend.autoResume && { autoResume: hostSend.autoResume }),
-    ...(hostSend.agentSent && { agentSent: hostSend.agentSent }),
-    ...(hostSend.watcherFired && { watcherFired: hostSend.watcherFired }),
-    ...(hostSend.initiationSource && {
-      initiationSource: hostSend.initiationSource,
-    }),
-  };
-}
-
-/** What a queued host send's row keeps for its drain, as main's queue row does. */
-function hostSendQueueFacts(hostSend: HostSend | undefined): {
-  readonly resumesInterruptedTurn?: true;
-  readonly hiddenContext?: HostSend['hiddenContext'];
-  readonly internalRow?: HostSend['internalRow'];
-  readonly managedDelegationDeliveryId?: string;
-} {
-  if (!hostSend) return {};
-  return {
-    ...(hostSend.resumesInterruptedTurn && { resumesInterruptedTurn: true }),
-    ...(hostSend.hiddenContext && { hiddenContext: hostSend.hiddenContext }),
-    ...(hostSend.internalRow && { internalRow: hostSend.internalRow }),
-    ...(hostSend.managedDelegationDeliveryId !== undefined && {
-      managedDelegationDeliveryId: hostSend.managedDelegationDeliveryId,
-    }),
-  };
-}
-
 type AgentSend = NonNullable<SendParams['agentSend']>;
 
 function pendingSenderFacts({
@@ -1372,18 +1311,6 @@ export function createDaemonChatMessagingModule(
         !attempts.foregroundFree(attemptKey))
     )
       throw agentSendQueueUnserved();
-    // CAN-9908: a delegate's request likewise starts only on a free chat; a
-    // parked one would launch from a drain with no delivery recheck.
-    const delegateRequest =
-      params.hostSend?.agentSent !== undefined ||
-      params.hostSend?.managedDelegationDeliveryId !== undefined;
-    if (
-      delegateRequest &&
-      attempts &&
-      (!(await attempts.foregroundKnown(attemptKey)) ||
-        !attempts.foregroundFree(attemptKey))
-    )
-      throw delegateRequestQueueUnserved();
     if (!attempts && runtime && UNFINISHED_RUNTIME_STATUSES.has(runtime.status))
       throw unavailable(
         'execution_uncomposed',
@@ -1438,7 +1365,6 @@ export function createDaemonChatMessagingModule(
       | 'conflict'
       | 'admitted_since'
       | 'agent_queued'
-      | 'delegate_queued'
       | undefined;
     const commit = await repository.transactWith(
       scope,
@@ -1482,14 +1408,6 @@ export function createDaemonChatMessagingModule(
           precommit = 'agent_queued';
           return [];
         }
-        if (
-          delegateRequest &&
-          attempts &&
-          !attempts.foregroundFree(attemptKey)
-        ) {
-          precommit = 'delegate_queued';
-          return [];
-        }
         // A turn started meanwhile: this send would now queue behind it.
         if (
           latestRuntime &&
@@ -1502,12 +1420,6 @@ export function createDaemonChatMessagingModule(
           // SO-1: a queue drain would launch it with no sender check.
           if (agentSent) {
             precommit = 'agent_queued';
-            return [];
-          }
-          // CAN-9908: nor a delegate's request: main rechecks its delivery
-          // against the live delegation before it runs, and a drain cannot.
-          if (delegateRequest) {
-            precommit = 'delegate_queued';
             return [];
           }
           // AQ-6: queue behind it, with its attempt bound to the row.
@@ -1523,8 +1435,6 @@ export function createDaemonChatMessagingModule(
               ...(params.initiationSource === 'hook' && {
                 initiationSource: 'hook' as const,
               }),
-              ...hostSendPromptFacts(params.hostSend),
-              ...hostSendQueueFacts(params.hostSend),
             },
             origin: 'desktop',
             enqueuedAtMs: timestamp,
@@ -1539,9 +1449,6 @@ export function createDaemonChatMessagingModule(
             },
             queueEntryId: queuedRow.id,
             ...(params.launchIntent && { intent: params.launchIntent }),
-            ...(params.hostSend?.hiddenContext && {
-              hiddenContext: params.hostSend.hiddenContext,
-            }),
           });
           return [
             {
@@ -1586,7 +1493,6 @@ export function createDaemonChatMessagingModule(
                 ...(params.initiationSource === 'hook' && {
                   initiationSource: 'hook' as const,
                 }),
-                ...hostSendPromptFacts(params.hostSend),
               },
               timestamp,
             ),
@@ -1607,9 +1513,6 @@ export function createDaemonChatMessagingModule(
           key: attemptKey,
           ...(params.launchIntent && { intent: params.launchIntent }),
           ...(agentSend && { agentSend }),
-          ...(params.hostSend?.hiddenContext && {
-            hiddenContext: params.hostSend.hiddenContext,
-          }),
         });
         // The repository snapshots commandResult after this callback, in the
         // same commit as the message and attempt. Never expose the facts on the wire.
@@ -1631,7 +1534,6 @@ export function createDaemonChatMessagingModule(
     );
     if (precommit === 'admitted_since') throw admittedSinceChanged();
     if (precommit === 'agent_queued') throw agentSendQueueUnserved();
-    if (precommit === 'delegate_queued') throw delegateRequestQueueUnserved();
     if (precommit === 'rejected')
       return receipt(params, commit.revision, 'rejected', {
         ...ids,
@@ -1754,12 +1656,6 @@ export function createDaemonChatMessagingModule(
             !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
           )
             throw agentSenderUnverifiable();
-          // CAN-9908: main's own send's facts, from its proven peer only.
-          if (
-            params.hostSend &&
-            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
-          )
-            throw hostSendUntrusted();
           refuseUnserved(params);
           if (params.agentSend)
             readAgentSent(params.agentSend, params.messageId);
@@ -1826,16 +1722,6 @@ function refuseUnprovenAgentSends(module: RuntimeModule): RuntimeModule {
             !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
           )
             throw agentSenderUnverifiable();
-          // CAN-9908: main's own send's facts, even malformed, from any
-          // caller but the proven peer, before the schema reads them.
-          if (
-            typeof params === 'object' &&
-            params !== null &&
-            'hostSend' in params &&
-            params.hostSend !== undefined &&
-            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
-          )
-            throw hostSendUntrusted();
           return await send(params, context);
         },
       },

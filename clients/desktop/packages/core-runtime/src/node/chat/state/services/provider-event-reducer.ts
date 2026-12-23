@@ -5,7 +5,6 @@
  * chat state service is its only host so far; the core-daemon frame writer
  * composes it next (CAN-9199 I2).
  */
-import { AI_CREDITS_REFUSED_INPUTS_MAX } from '@canopy/agent-transcript/types';
 import {
   applyClaudeTranscriptEvent,
   applyCodexTranscriptEvent,
@@ -804,10 +803,6 @@ export async function reduceProviderEvent(
       : data.type === 'codex' && isRecord(data.event)
         ? applyCodexTranscriptEvent(base, data.event, {
             now,
-            // CAN-5727: Codex names the turn's input on the wrapper.
-            ...(typeof data.canopy_turn_user_message_id === 'string'
-              ? { wrapperTurnUserMessageId: data.canopy_turn_user_message_id }
-              : {}),
             onToolBlock,
             toolBlockCaptureLimit: PROVIDER_EVENT_ADMISSION_MAX_TOOLS + 1,
             createMessageId,
@@ -925,37 +920,6 @@ export async function reduceProviderEvent(
       ...raisedUsageLimitBanner,
       interruptedTurnId: effectiveTurnUserMessageId,
     };
-  }
-  // CAN-5727: a refusal this event raised also joins the chat's refused
-  // inputs, which outlive the mark a later turn clears. A mark carried from
-  // an earlier event is not raised again.
-  const raisedRefusal = persistedMetadata.aiCreditsNoBillingSource;
-  const carriedRefusal = eventTab.aiCreditsNoBillingSource;
-  const refusedId = raisedRefusal?.userMessageId;
-  if (
-    raisedRefusal !== undefined &&
-    // Only main's own billing verdict holds a schedule, never error text.
-    raisedRefusal.stamped === true &&
-    refusedId !== undefined &&
-    (carriedRefusal?.detectedAt !== raisedRefusal.detectedAt ||
-      carriedRefusal.userMessageId !== refusedId)
-  ) {
-    metadataTab.aiCreditsRefusedInputs = [
-      ...(eventTab.aiCreditsRefusedInputs ?? []).filter(
-        (entry) => entry.userMessageId !== refusedId,
-      ),
-      {
-        userMessageId: refusedId,
-        provider: raisedRefusal.provider,
-        detectedAt: raisedRefusal.detectedAt,
-        ...(raisedRefusal.signInResolves === true
-          ? { signInResolves: true as const }
-          : {}),
-        ...(raisedRefusal.billingOwner === undefined
-          ? {}
-          : { billingOwner: raisedRefusal.billingOwner }),
-      },
-    ].slice(-AI_CREDITS_REFUSED_INPUTS_MAX);
   }
   // The prompt that starts the chat turns off an Auto that would move it
   // to another provider (CAN-8186, CAN-8210). It has no pairing check of

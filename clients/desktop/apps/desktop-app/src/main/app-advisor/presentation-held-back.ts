@@ -112,37 +112,3 @@ export function questionPresentationFields(
     ? {}
     : { presentation: 'background' };
 }
-
-/**
- * CAN-10546: what main adds to a Bot chat's renderer `dispatch_action`
- * request: a legacy write from a turn the person didn't start runs without
- * its select, navigate or activate step. Read when the request is built.
- */
-export function rendererWritePresentationFields(
-  destination: AppAdvisorWatcherDestination,
-): { presentation?: 'background' } {
-  return botTurnMayMovePerson(destination)
-    ? {}
-    : { presentation: 'background' };
-}
-
-const BACKGROUND_TURN_NEEDS_PERSON_MESSAGE = `${BRAND.displayName} didn't do this because the person didn't start this turn (a watcher, a schedule or another chat did) and it would open something on their screen. Nothing changed. Tell them what you wanted to do; they can do it themselves or ask you from their own message.`;
-
-/**
- * CAN-10546: the refusal for an action that can't run without moving the
- * person (a system browser open), from a turn they didn't start. Its text
- * never echoes the action's input.
- */
-export function backgroundTurnNeedsPersonResponse(
-  requestId: string,
-): AppAdvisorActionResponse {
-  return {
-    requestId,
-    ok: false,
-    error: {
-      code: 'surface_unavailable',
-      message: BACKGROUND_TURN_NEEDS_PERSON_MESSAGE,
-      retryable: false,
-    },
-  };
-}

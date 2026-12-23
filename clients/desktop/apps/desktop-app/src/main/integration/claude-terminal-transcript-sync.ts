@@ -13,29 +13,21 @@ import {
   sanitizeImportedUserText,
   ATTACHMENT_MEDIA_TYPE_EXTENSIONS,
 } from '../agent-messaging/terminal-user-text';
-import { correlateTerminalAgentMessage } from '../agent-messaging/terminal-input';
+import {
+  correlateTerminalAgentMessage,
+  settleTerminalAgentImports,
+} from '../agent-messaging/terminal-input';
 import { stripTerminalPresentationMarker } from '@canopy/desktop-shared/lib/terminal-presentation';
 import { createHash } from 'node:crypto';
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { stripMemoryCitationTags } from '@canopy/agent-transcript';
 import {
-  appendUnique,
-  applyTerminalImport,
-  dropReplayedExistingPrefix,
-  fallbackTurnTimerMessage,
-  messagesHaveTurnTimer,
-  resolveTurnDiffUserMessageId,
-  terminalSettingsSync,
-  type TerminalRootTurn,
-} from '@canopy/core-runtime/node/chat/state/lib/terminal-transcript-merge';
-import {
-  importTerminalTranscriptOnDaemon,
-  routesTerminalTranscriptToDaemon,
-  terminalTranscriptWireMessage,
-} from '../canopy-runtime/daemon-chat-terminal-transcript-route';
+  blockFingerprint,
+  LAYOUT_BLOCK_TYPES,
+  stripMemoryCitationTags,
+} from '@canopy/agent-transcript';
 import { BRAND } from '@canopy/brand/current';
 import {
   STANDALONE_CHAT_PROJECT_ID,
@@ -61,10 +53,7 @@ import {
   getWorktreeAttachmentsDir,
 } from '../lib/paths';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
-import {
-  canonicalDaemonChatScope,
-  resolveCoworkWorkspaceId,
-} from '../lib/cowork-migration-map';
+import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 
 // Main-only acceptance/terminal evidence survives a missing or failed transcript
 // import. Never reconstruct owner or timestamps when replaying an observation.
@@ -179,11 +168,6 @@ export interface TranscriptSyncRequest {
 export interface TranscriptSyncResultWithMessages extends TranscriptSyncResult {
   /** Main-only durable turn context, including previously imported roots. */
   lifecycleMessages?: PersistedChatMessage[];
-  /**
-   * The chat's root turns after the sync, as core-daemon answers them under
-   * the daemon route, where main holds no chat history (CAN-6995).
-   */
-  rootTurns?: readonly TerminalRootTurn[];
   transcriptReadComplete?: boolean;
   importedMessages: PersistedChatMessage[];
   /**
@@ -607,6 +591,31 @@ function rememberToolNames(
     toolNames.delete(id);
     toolNames.set(id, name);
   }
+}
+
+/**
+ * Projected rows masked as a row projected now is. Rows stored before the
+ * masking compare equal to their replay only in this form.
+ */
+function maskedRows(
+  messages: readonly PersistedChatMessage[],
+): PersistedChatMessage[] {
+  const toolNames = new Map<string, string>();
+  return messages.map((message) => ({
+    ...message,
+    blocks: message.blocks.map((block) => {
+      if (block.type === 'tool_use') {
+        toolNames.set(block.toolUseId, block.toolName);
+        return { ...block, input: redactToolCallInput(block.input) };
+      }
+      if (block.type !== 'tool_result') return block;
+      const toolName = toolNames.get(block.toolUseId);
+      return {
+        ...block,
+        output: redactToolResultOutput(toolName, block.output),
+      };
+    }),
+  }));
 }
 
 function projectToolResults(
@@ -1172,6 +1181,107 @@ export function stripClaudeTranscriptInlineAttachments(
   };
 }
 
+/**
+ * Layout-only messages are excluded from transcript comparison. Backed by the
+ * shared `LAYOUT_BLOCK_TYPES` set so main and the renderer cannot drift again
+ * — this copy used to be missing `claude_terminal_sync_warning`, so the two
+ * dedupers disagreed about that one variant (CAN-3083).
+ */
+function isTranscriptLayoutMessage(message: PersistedChatMessage): boolean {
+  return message.blocks.every((block) => LAYOUT_BLOCK_TYPES.has(block.type));
+}
+
+function messageHasTurnTimer(message: PersistedChatMessage): boolean {
+  return message.blocks.some((block) => block.type === 'turn_timer');
+}
+
+function messagesHaveTurnTimer(messages: PersistedChatMessage[]): boolean {
+  return messages.some(messageHasTurnTimer);
+}
+
+function messageFingerprint(message: PersistedChatMessage): string {
+  return `${message.role}:${message.blocks.map(blockFingerprint).join('|')}`;
+}
+
+function comparableMessages(
+  messages: PersistedChatMessage[],
+): Array<{ index: number; fingerprint: string }> {
+  const result: Array<{ index: number; fingerprint: string }> = [];
+  messages.forEach((message, index) => {
+    if (!isTranscriptLayoutMessage(message)) {
+      result.push({ index, fingerprint: messageFingerprint(message) });
+    }
+  });
+  return result;
+}
+
+function dropReplayedExistingPrefix(
+  existing: PersistedChatMessage[],
+  incoming: PersistedChatMessage[],
+): PersistedChatMessage[] {
+  const existingComparable = comparableMessages(maskedRows(existing));
+  const incomingComparable = comparableMessages(incoming);
+  const max = Math.min(existingComparable.length, incomingComparable.length);
+  for (let count = max; count > 0; count -= 1) {
+    let matches = true;
+    for (let i = 0; i < count; i += 1) {
+      const existingIndex = existingComparable.length - count + i;
+      if (
+        existingComparable[existingIndex]?.fingerprint !==
+        incomingComparable[i]?.fingerprint
+      ) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      let start = (incomingComparable[count - 1]?.index ?? -1) + 1;
+      while (
+        start < incoming.length &&
+        isTranscriptLayoutMessage(incoming[start])
+      ) {
+        start += 1;
+      }
+      return incoming.slice(start);
+    }
+  }
+  return incoming;
+}
+
+function appendUnique<T extends { id: string }>(items: T[], item: T): T[] {
+  return items.some((candidate) => candidate.id === item.id)
+    ? items
+    : [...items, item];
+}
+
+function latestUserMessageWithoutTurnDiff(
+  messages: PersistedChatMessage[],
+  turnDiffs: Record<string, TurnDiffData> | undefined,
+): PersistedChatMessage | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role === 'user' && !turnDiffs?.[message.id]) {
+      return message;
+    }
+  }
+  return undefined;
+}
+
+function resolveTurnDiffUserMessageId(
+  existingMessages: PersistedChatMessage[],
+  importedMessages: PersistedChatMessage[],
+  existingTurnDiffs: Record<string, TurnDiffData> | undefined,
+): string | undefined {
+  const importedUserMessage = importedMessages.find(
+    (message) => message.role === 'user',
+  );
+  if (importedUserMessage) {
+    return importedUserMessage.id;
+  }
+  return latestUserMessageWithoutTurnDiff(existingMessages, existingTurnDiffs)
+    ?.id;
+}
+
 export function syncClaudeTerminalTranscript(
   input: TranscriptSyncRequest,
 ): Promise<TranscriptSyncResultWithMessages> {
@@ -1185,8 +1295,6 @@ export function syncClaudeTerminalTranscript(
 
 async function syncClaudeTerminalTranscriptUnlocked(
   input: TranscriptSyncRequest,
-  /** The daemon asked to read the transcript again from its start. */
-  daemonReconcile = false,
 ): Promise<TranscriptSyncResultWithMessages> {
   const runtimeDir =
     input.runtimeDir ??
@@ -1230,22 +1338,21 @@ async function syncClaudeTerminalTranscriptUnlocked(
         )
       : getWorktreeAttachmentsDir(input.projectId, input.worktreeId);
   let replayedFromStart = false;
-  // CAN-6995: under the daemon agent host route core-daemon reads and writes
-  // the chat (`core.chat.terminalTranscript.import`); main parses only.
-  const onDaemon = routesTerminalTranscriptToDaemon();
-  const tabsFile = onDaemon
-    ? undefined
+  const tabsFile = persistChatState
+    ? await readChatTabsFile(input.projectId, input.worktreeId, {
+        chatIds: [input.chatId],
+        fullTranscript: true,
+      })
     : await readChatTabsFile(input.projectId, input.worktreeId, {
         chatIds: [input.chatId],
         fullTranscript: true,
       });
   const targetTab = tabsFile?.tabs.find((tab) => tab.id === input.chatId);
-  const reconcileFromStart = onDaemon
-    ? daemonReconcile
-    : persistChatState &&
-      Boolean(transcriptPath) &&
-      cursor.offset > 0 &&
-      (targetTab === undefined || targetTab.messages.length === 0);
+  const reconcileFromStart =
+    persistChatState &&
+    Boolean(transcriptPath) &&
+    cursor.offset > 0 &&
+    (targetTab === undefined || targetTab.messages.length === 0);
   const imported = new Set(
     reconcileFromStart
       ? (targetTab?.messages.map((message) => message.id) ?? [])
@@ -1424,170 +1531,113 @@ async function syncClaudeTerminalTranscriptUnlocked(
   }
 
   let shouldAdvanceCursor = true;
-  let importedMessages: PersistedChatMessage[];
-  let settingsSync: ClaudeTerminalSettingsSync = {};
-  let turnDiffs: Record<string, TurnDiffData> | undefined;
-  let rootTurns: TerminalRootTurn[] | undefined;
-  if (onDaemon) {
-    const daemon = await importTerminalTranscriptOnDaemon({
-      // The daemon serves a legacy standalone scope only as its cowork
-      // workspace's `home` entry, and refuses the standalone alias.
-      scope: canonicalDaemonChatScope({
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-      }),
-      chatId: input.chatId,
-      persist: persistChatState,
-      cursorAdvanced:
-        persistChatState &&
-        !daemonReconcile &&
-        Boolean(transcriptPath) &&
-        cursor.offset > 0,
-      replayedFromStart,
-      messages: messages.map((message) =>
-        terminalTranscriptWireMessage(message, attachmentsDir),
-      ),
-      ...(detectedModel !== undefined || detectedPlanMode !== undefined
-        ? {
-            detected: {
-              ...(detectedModel !== undefined ? { model: detectedModel } : {}),
-              ...(detectedPlanMode !== undefined
-                ? { planMode: detectedPlanMode }
-                : {}),
-            },
-          }
+  let importedMessages = messages;
+  if (messages.length > 0 && replayedFromStart && targetTab) {
+    importedMessages = dropReplayedExistingPrefix(targetTab.messages, messages);
+    importedEventCount = importedMessages.length;
+  }
+  if (
+    input.fallbackTurnTimer &&
+    !messagesHaveTurnTimer(importedMessages) &&
+    !targetTab?.messages.some(
+      (message) => message.id === input.fallbackTurnTimer?.id,
+    )
+  ) {
+    const timerBlock: PersistedChatBlock = {
+      type: 'turn_timer',
+      ...(typeof input.fallbackTurnTimer.startedAt === 'number'
+        ? { startedAt: input.fallbackTurnTimer.startedAt }
         : {}),
-      ...(input.turnDiff ? { turnDiff: input.turnDiff } : {}),
-      ...(input.fallbackTurnTimer
-        ? { fallbackTurnTimer: input.fallbackTurnTimer }
-        : {}),
-    });
-    if (daemon.outcome === 'reconcile')
-      return syncClaudeTerminalTranscriptUnlocked(input, true);
-    // The daemon answers ids and outcomes only; the messages are main's own
-    // parse, under the id correlation gave them.
-    const parsedById = new Map(
-      messages.map((message) => [message.id, message]),
-    );
-    importedMessages = daemon.imported.flatMap(
-      (entry): PersistedChatMessage[] => {
-        if (entry.kind === 'fallbackTimer')
-          return input.fallbackTurnTimer
-            ? [fallbackTurnTimerMessage(input.fallbackTurnTimer)]
-            : [];
-        const parsed = parsedById.get(entry.sourceId ?? entry.id);
-        if (!parsed) return [];
-        return entry.kind === 'correlatedPrompt'
-          ? [{ ...parsed, id: entry.id, userMessageSource: 'agent' }]
-          : [parsed];
+      completedAt: input.fallbackTurnTimer.completedAt,
+    };
+    importedMessages = [
+      ...importedMessages,
+      {
+        id: input.fallbackTurnTimer.id,
+        role: 'system',
+        timestamp: input.fallbackTurnTimer.completedAt,
+        blocks: [timerBlock],
       },
+    ];
+    importedEventCount += 1;
+  }
+
+  // Settings the TUI changed out from under the Canopy tab. Only report a
+  // delta against the persisted tab so replayed session-start entries (which
+  // always restate the launch configuration) stay no-ops.
+  const settingsSync: ClaudeTerminalSettingsSync = {
+    ...(detectedModel !== undefined && detectedModel !== targetTab?.model
+      ? { model: detectedModel }
+      : {}),
+    ...(detectedPlanMode !== undefined &&
+    detectedPlanMode !== (targetTab?.planMode ?? false)
+      ? { planMode: detectedPlanMode }
+      : {}),
+  };
+  const hasSettingsSync = Object.keys(settingsSync).length > 0;
+  const turnDiffUserMessageId =
+    input.turnDiff && targetTab
+      ? resolveTurnDiffUserMessageId(
+          targetTab.messages,
+          importedMessages,
+          targetTab.turnDiffs,
+        )
+      : undefined;
+  const turnDiffs =
+    input.turnDiff && turnDiffUserMessageId
+      ? { [turnDiffUserMessageId]: input.turnDiff }
+      : undefined;
+  const hasTurnDiffs = turnDiffs !== undefined;
+  if (input.turnDiff && !turnDiffUserMessageId) {
+    errors.push(
+      'Captured Claude Code terminal turn diff but could not match it to a user message.',
     );
-    const fromTranscript = daemon.imported.filter(
-      (entry) => entry.kind !== 'fallbackTimer',
-    ).length;
-    if (messages.length > 0 && replayedFromStart)
-      importedEventCount = fromTranscript;
-    if (daemon.imported.some((entry) => entry.kind === 'fallbackTimer'))
-      importedEventCount += 1;
-    settingsSync = daemon.settingsSync ?? {};
-    turnDiffs =
-      input.turnDiff && daemon.turnDiffUserMessageId
-        ? { [daemon.turnDiffUserMessageId]: input.turnDiff }
-        : undefined;
-    if (daemon.turnDiff === 'unmatched')
-      errors.push(
-        'Captured Claude Code terminal turn diff but could not match it to a user message.',
-      );
-    if (daemon.outcome === 'tabMissing') {
+  }
+
+  if (
+    persistChatState &&
+    tabsFile &&
+    (importedMessages.length > 0 ||
+      (hasSettingsSync && targetTab) ||
+      hasTurnDiffs)
+  ) {
+    let matchedTargetTab = false;
+    const updatedTabs = tabsFile.tabs.map((tab) => {
+      if (tab.id !== input.chatId) {
+        return tab;
+      }
+      matchedTargetTab = true;
+      return {
+        ...settleTerminalAgentImports(tab, importedMessages, Date.now()),
+        messages: importedMessages.reduce(appendUnique, tab.messages),
+        ...(settingsSync.model !== undefined
+          ? { model: settingsSync.model }
+          : {}),
+        ...(settingsSync.planMode !== undefined
+          ? { planMode: settingsSync.planMode }
+          : {}),
+        ...(turnDiffs
+          ? {
+              turnDiffs: {
+                ...tab.turnDiffs,
+                ...turnDiffs,
+              },
+            }
+          : {}),
+      };
+    });
+    if (matchedTargetTab) {
+      await writeChatTabsFile(input.projectId, input.worktreeId, {
+        ...tabsFile,
+        tabs: updatedTabs,
+      });
+    } else {
       errors.push(
         `${BRAND.displayName} chat tab was not present in persisted tabs during Claude Code transcript sync.`,
       );
       shouldAdvanceCursor = false;
     }
-    rootTurns = daemon.roots;
-  } else {
-    importedMessages = messages;
-    if (messages.length > 0 && replayedFromStart && targetTab) {
-      importedMessages = dropReplayedExistingPrefix(
-        targetTab.messages,
-        messages,
-      );
-      importedEventCount = importedMessages.length;
-    }
-    if (
-      input.fallbackTurnTimer &&
-      !messagesHaveTurnTimer(importedMessages) &&
-      !targetTab?.messages.some(
-        (message) => message.id === input.fallbackTurnTimer?.id,
-      )
-    ) {
-      importedMessages = [
-        ...importedMessages,
-        fallbackTurnTimerMessage(input.fallbackTurnTimer),
-      ];
-      importedEventCount += 1;
-    }
-
-    // Settings the TUI changed out from under the Canopy tab. Only report a
-    // delta against the persisted tab so replayed session-start entries (which
-    // always restate the launch configuration) stay no-ops.
-    settingsSync = terminalSettingsSync(targetTab, {
-      ...(detectedModel !== undefined ? { model: detectedModel } : {}),
-      ...(detectedPlanMode !== undefined ? { planMode: detectedPlanMode } : {}),
-    });
-    const turnDiffUserMessageId =
-      input.turnDiff && targetTab
-        ? resolveTurnDiffUserMessageId(
-            targetTab.messages,
-            importedMessages,
-            targetTab.turnDiffs,
-          )
-        : undefined;
-    turnDiffs =
-      input.turnDiff && turnDiffUserMessageId
-        ? { [turnDiffUserMessageId]: input.turnDiff }
-        : undefined;
-    if (input.turnDiff && !turnDiffUserMessageId) {
-      errors.push(
-        'Captured Claude Code terminal turn diff but could not match it to a user message.',
-      );
-    }
-
-    if (
-      persistChatState &&
-      tabsFile &&
-      (importedMessages.length > 0 ||
-        (Object.keys(settingsSync).length > 0 && targetTab) ||
-        turnDiffs !== undefined)
-    ) {
-      let matchedTargetTab = false;
-      const updatedTabs = tabsFile.tabs.map((tab) => {
-        if (tab.id !== input.chatId) {
-          return tab;
-        }
-        matchedTargetTab = true;
-        return applyTerminalImport(
-          tab,
-          importedMessages,
-          settingsSync,
-          turnDiffs,
-          Date.now(),
-        );
-      });
-      if (matchedTargetTab) {
-        await writeChatTabsFile(input.projectId, input.worktreeId, {
-          ...tabsFile,
-          tabs: updatedTabs,
-        });
-      } else {
-        errors.push(
-          `${BRAND.displayName} chat tab was not present in persisted tabs during Claude Code transcript sync.`,
-        );
-        shouldAdvanceCursor = false;
-      }
-    }
   }
-  const hasSettingsSync = Object.keys(settingsSync).length > 0;
 
   if (shouldAdvanceCursor) {
     const content = JSON.stringify(
@@ -1619,14 +1669,10 @@ async function syncClaudeTerminalTranscriptUnlocked(
     chatId: input.chatId,
     importedEventCount,
     importedMessages,
-    ...(rootTurns
-      ? { rootTurns }
-      : {
-          lifecycleMessages: importedMessages.reduce(
-            appendUnique,
-            targetTab?.messages ?? [],
-          ),
-        }),
+    lifecycleMessages: importedMessages.reduce(
+      appendUnique,
+      targetTab?.messages ?? [],
+    ),
     transcriptReadComplete: transcriptReadComplete && errors.length === 0,
     importedEvents,
     transcriptPath,

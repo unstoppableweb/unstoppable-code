@@ -2,7 +2,6 @@ import {
   validateAutomationCreateRequest,
   validateAutomationTrigger,
 } from '@canopy/desktop-shared/lib/automations';
-import { agentVisibleActivity } from '../automations/credits-hold';
 import { isDeepStrictEqual } from 'node:util';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
@@ -2460,8 +2459,7 @@ async function automationAction(
         run.activityId === responseActivity.id && run.status === 'running',
     );
     const success = ok({
-      // CAN-5727: every schedule an agent reads, a mutation's included.
-      activity: agentVisibleActivity(responseActivity),
+      activity: responseActivity,
       ...(response.run ? { run: response.run } : {}),
       // CAN-9953: what the chat's line shows and its button takes back.
       ...(appliedWithoutAsking ? { appliedWithoutAsking } : {}),
@@ -2518,9 +2516,7 @@ async function automationAction(
       if (removedStandIns) {
         if (listContext !== undefined)
           await assertResourceContextSnapshot(listContext);
-        return ok({
-          activities: state.activities.map(agentVisibleActivity),
-        });
+        return ok({ activities: state.activities });
       }
       const projected = filterAutomationTargets(
         await service.withWorkflowTargets(
@@ -2540,11 +2536,8 @@ async function automationAction(
         service,
         provenanceChatReadDecider(callerOwner),
       );
-      const visible = made.activities.map(agentVisibleActivity);
       return ok(
-        action.includeRuns === false
-          ? { activities: visible }
-          : { ...made, activities: visible },
+        action.includeRuns === false ? { activities: made.activities } : made,
       );
     }
     case 'automation.get': {
@@ -2582,25 +2575,22 @@ async function automationAction(
         recentRuns.push(...page.runs);
         cursor = page.nextCursor ?? undefined;
       } while (cursor);
-      return withAgentArtifacts(
-        ok({ activity: agentVisibleActivity(activity), recentRuns }),
-        [
-          buildCapabilityReferenceArtifactReceipt({
-            operation: action.type,
-            itemKind: 'automation',
-            source: 'local',
-            sourceId: activity.id,
-            name: activity.name,
-            sourceLabel: 'Local',
-            state: 'installed',
-            relation: 'found',
-            navigationTarget: {
-              kind: 'automation_editor',
-              activityId: activity.id,
-            },
-          }),
-        ],
-      );
+      return withAgentArtifacts(ok({ activity, recentRuns }), [
+        buildCapabilityReferenceArtifactReceipt({
+          operation: action.type,
+          itemKind: 'automation',
+          source: 'local',
+          sourceId: activity.id,
+          name: activity.name,
+          sourceLabel: 'Local',
+          state: 'installed',
+          relation: 'found',
+          navigationTarget: {
+            kind: 'automation_editor',
+            activityId: activity.id,
+          },
+        }),
+      ]);
     }
     case 'automation.create': {
       const createInput = {

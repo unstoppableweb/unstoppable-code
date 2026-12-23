@@ -1,6 +1,6 @@
 /**
  * Fix flagged Bot instruction lines for sharing (CAN-10030): the route of
- * this computer's own app windows. The daemon request is built in `bots/share-fix.ts`,
+ * this computer's own app windows. The model call is in `bots/share-fix.ts`,
  * loaded on first use.
  *
  * - The sender must be the live main frame of one of this computer's app
@@ -152,7 +152,6 @@ export function createBotShareFixHandler(
           read,
           call,
         ),
-      { settleOnAbort: true },
     );
     return typeof outcome === 'string'
       ? { ok: false, reason: outcome }

@@ -8,7 +8,6 @@ export * from './chat/attention';
 export * from './chat/attachment-upload';
 export * from './chat/agent-tasks';
 export * from './agent/usage-limit';
-export * from './agent/secret-requests';
 export * from './workspace/reads';
 export * from './workspace/adhoc-join-options';
 export * from './workspace/personal-upgrade';
@@ -46,12 +45,6 @@ export {
   type CoreChatEventsItem,
 } from './chat/events';
 export * from './chat/child-page';
-// CAN-6995 (ruling 2b): legacy standalone archive reads, daemon-served.
-export * from './chat/history-archive';
-// CAN-6995 (rulings 2a-1..3): project bundle chats, copied by core-daemon.
-export * from './chat/bundle';
-// CAN-6995 (push 12 item 4c): terminal transcript imports, core-daemon only.
-export * from './chat/terminal-transcript';
 export * from './worktree/reads';
 export * from './worktree/operations';
 export * from './worktree/activity';
@@ -85,8 +78,6 @@ export * from './managedDelegation/control';
 export * from './managedDelegation/reads';
 export * from './execution/status';
 export * from './terminal/settings';
-export * from './terminal/claude-launch';
-export * from './terminal/claude-hooks';
 export * from './localSandbox/operations';
 export * from './localSandbox/schemas';
 export * from './observability';
@@ -180,7 +171,6 @@ export * from './catalog/mcp-proxy-ops';
 export * from './catalog/mcp-proxy-host';
 export * from './catalog/publish';
 export * from './catalog/installed-items';
-export * from './catalog/installed-item-uninstall';
 export * from './catalog/organization-layer';
 export * from './catalog/capability-setup';
 export * from './catalog/recommended-connectors';
@@ -219,7 +209,6 @@ export * from './config/git-executable';
 export * from './config/environment';
 export * from './config/provider-carryover';
 export * from './memory/operations';
-export * from './memory/bot-usage';
 export * from './memory/sync';
 export * from './memory/maintenance';
 export * from './memory/explorer';

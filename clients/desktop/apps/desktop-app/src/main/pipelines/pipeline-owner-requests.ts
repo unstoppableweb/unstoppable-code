@@ -1,5 +1,4 @@
 import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
-import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -324,16 +323,6 @@ export class PipelineOwnerRunContext {
       if (this.closed) return failed(RUN_ENDED);
       if (error instanceof AgentModelSelectionError)
         return failed(error.message);
-      // CAN-5727: the engine records it on the step, for the schedule's hold.
-      if (error instanceof PipelineCreditsRefusalError)
-        return {
-          result: {
-            status: 'failure',
-            failureReason: 'no_credits',
-            message: error.message,
-            outputs: { billing_owner: error.creditsRefusal.billing_owner },
-          },
-        };
       logMainProcessWarn('Pipeline owner request failed', {
         action: request.request.action,
         executionId: request.executionId,

@@ -15454,7 +15454,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<boolean> {
     try {
       if (watcher.destination.delegationId) {
-        const record = await new FileDelegationStorage(
+        const records = await new FileDelegationStorage(
           join(
             getWorktreeDataDir(
               watcher.destination.projectId,
@@ -15463,7 +15463,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             'delegation',
             'runs',
           ),
-        ).loadOne(watcher.destination.delegationId);
+        ).load();
+        const record = records.find(
+          (entry) =>
+            entry.state.delegationId === watcher.destination.delegationId,
+        );
         const hash = createHash('sha256')
           .update(watcher.pendingLocalDelivery?.hiddenContextText ?? '')
           .digest('hex');

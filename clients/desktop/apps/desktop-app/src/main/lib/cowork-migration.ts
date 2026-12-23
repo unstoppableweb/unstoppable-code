@@ -1,8 +1,3 @@
-/* eslint-disable admitted-writers/no-unadmitted-write -- This one-time
- * migration never writes workspace_derived (<data>/workspaces/{}/derived);
- * it names the row only by removing the legacy home/derived scaffold
- * (join(home, 'derived')), which the rule cannot tell apart. Remove when the
- * legacy standalone-chat migration is retired (CAN-6995 / CAN-9912 L6). */
 import {
   cp,
   mkdir,

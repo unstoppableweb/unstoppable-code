@@ -63,12 +63,6 @@ export interface DaemonBotsArchiveModuleOptions {
     BotShareHandlers<BotShareCall>,
     'takeDeleteAcceptance' | 'stopForDelete' | 'stopThenRun'
   >;
-  /**
-   * Removes the Bot's work record (`bot-work/{botId}.json`) once its other
-   * files are gone. The daemon is that record's only writer, so it removes
-   * it here, never main.
-   */
-  readonly removeBotWork?: (botId: BotId) => Promise<void>;
 }
 
 async function raiseOwner(
@@ -371,7 +365,6 @@ export function createDaemonBotsArchiveModule(
       answer(await deleteStep(botOf(projectId), 'retentionDays'), isCount),
     removeBotFiles: async (botId) => {
       await deleteStep(botId, 'removeBotFiles');
-      await options.removeBotWork?.(botId);
     },
     isEnabled,
     log: () => undefined,

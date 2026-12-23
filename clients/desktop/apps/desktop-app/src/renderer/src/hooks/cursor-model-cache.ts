@@ -5,31 +5,19 @@ import {
   type CursorConnectionApi,
   type CursorModelEntry,
 } from '@canopy/desktop-shared/types';
-import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
-import { toAppError } from '@canopy/protocol/app-errors';
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 
 interface CursorModelSnapshot {
   models: CursorModelEntry[];
   message: string | undefined;
-  /** Discovery found the login expired; the picker asks to reconnect. */
-  signInRequired: boolean;
   generation: number;
 }
-
-/** Matches main's `CURSOR_LOGIN_EXPIRED_MESSAGE` for chats. */
-const CURSOR_LOGIN_EXPIRED_MESSAGE =
-  'Cursor login expired. Reconnect Cursor in Settings.';
-
-const CURSOR_MODELS_FAILED_MESSAGE =
-  'Could not load Cursor models. Reopen this menu to try again.';
 
 export const EMPTY_CURSOR_MODELS: CursorModelSnapshot = {
   models: [
     { id: 'cursor-default', rawModelId: 'default[]', label: 'Cursor default' },
   ],
   message: undefined,
-  signInRequired: false,
   generation: 0,
 };
 
@@ -53,9 +41,6 @@ class CursorModelCache {
 
   hydrate = (entries: CursorModelEntry[]): void => {
     if (this.blocked && entries.length > 0) return;
-    // Main revokes the catalog when the login expires; that broadcast must
-    // not clear the reconnect prompt the failed discovery published.
-    if (this.snapshot.signInRequired && entries.length === 0) return;
     const models = [
       ...EMPTY_CURSOR_MODELS.models,
       ...entries
@@ -67,25 +52,7 @@ class CursorModelCache {
       this.snapshot.message === undefined
     )
       return;
-    // Main revokes the catalog when any chat finds the login expired. A new
-    // generation makes an open picker discover again, which reports the
-    // expired login, instead of quietly keeping Cursor Auto. Only a catalog
-    // that listed models or a failed load counts: a discovery that found no
-    // models broadcasts an empty catalog too, and must not rediscover.
-    const revoked =
-      entries.length === 0 &&
-      !this.pending &&
-      (this.snapshot.models.some((entry) => entry.id !== 'cursor-default') ||
-        this.snapshot.message === CURSOR_MODELS_FAILED_MESSAGE);
-    this.publish({
-      ...this.snapshot,
-      models,
-      message: undefined,
-      signInRequired: false,
-      generation: revoked
-        ? this.snapshot.generation + 1
-        : this.snapshot.generation,
-    });
+    this.publish({ ...this.snapshot, models, message: undefined });
   };
 
   getSnapshot = (): CursorModelSnapshot => this.snapshot;
@@ -192,29 +159,14 @@ class CursorModelCache {
           message: entries.length
             ? undefined
             : 'Reconnect Cursor in Settings to load models.',
-          signInRequired: false,
         });
       })
-      .catch((error: unknown) => {
+      .catch(() => {
         if (this.pending !== operation) return;
-        // An expired login revokes the listed models, as main already has;
-        // any other failure keeps the last good catalog and the retry hint.
-        if (
-          toAppError(resolveClientAppError(error))?.code ===
-          'external.sign_in_required'
-        ) {
-          initCursorModels([]);
-          this.publish({
-            ...this.snapshot,
-            models: EMPTY_CURSOR_MODELS.models,
-            message: CURSOR_LOGIN_EXPIRED_MESSAGE,
-            signInRequired: true,
-          });
-          return;
-        }
         this.publish({
           ...this.snapshot,
-          message: CURSOR_MODELS_FAILED_MESSAGE,
+          message:
+            'Could not load Cursor models. Reopen this menu to try again.',
         });
       })
       .finally(() => {

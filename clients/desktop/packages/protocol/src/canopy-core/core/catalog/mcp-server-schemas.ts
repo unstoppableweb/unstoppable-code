@@ -124,12 +124,11 @@ export type CatalogMcpServerFileView = z.output<typeof McpServerFileViewSchema>;
 
 /**
  * The `get` and `index.list` replies carry every value a saved server holds
- * (CAN-10371). Neither main's former writer (deleted in CAN-10242 W2b; it
- * validated no length, so older files may hold any) nor the stored-file
- * check (`normalizePersistedMcpServerFile`, types only) nor the stored index
- * bounds a value, so a string is bounded only by the transport's message
- * cap (`CANOPY_MAX_MESSAGE_BYTES`), and lists, records and config ids by that
- * same message size. Saves keep the
+ * (CAN-10371). Neither main's writer (`saveMcpServer`, which validates no
+ * length) nor the stored-file check (`normalizePersistedMcpServerFile`,
+ * types only) nor the stored index bounds a value, so a string is bounded
+ * only by the transport's message cap (`CANOPY_MAX_MESSAGE_BYTES`), and
+ * lists, records and config ids by that same message size. Saves keep the
  * narrower bounds above. Exceptions: a server id keeps 256, the most a
  * server file name holds; names and descriptions are truncated by the
  * daemon to the save bounds, so a view saves back.
@@ -733,40 +732,3 @@ export const CatalogMcpServerDetectedListResultSchema = z
 export type CatalogMcpServerDetectedListResult = z.output<
   typeof CatalogMcpServerDetectedListResultSchema
 >;
-
-// Selection ids include curated keys, cloud custom servers and legacy accounts.
-// A retirement fingerprint belongs to the desktop lease and never crosses here.
-const selectionServerId = z
-  .string()
-  .max(256)
-  .regex(/^(?:custom:|account:)?[a-z0-9][a-z0-9-]*$/);
-const selectionConfigId = z
-  .string()
-  .max(128)
-  .regex(/^[a-z0-9][a-z0-9-]*$/);
-export const CatalogMcpServerRefsRewriteParamsSchema = z.strictObject({
-  scope: z.strictObject({
-    workspaceId: z.string().min(1).max(255),
-    worktreeId: z.string().min(1).max(255),
-  }),
-  from: z
-    .array(
-      z.strictObject({
-        serverId: selectionServerId,
-        configId: selectionConfigId.optional(),
-      }),
-    )
-    .min(1)
-    .max(8),
-  to: z.strictObject({
-    serverId: selectionServerId,
-    configId: selectionConfigId,
-  }),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export type CatalogMcpServerRefsRewriteParams = z.output<
-  typeof CatalogMcpServerRefsRewriteParamsSchema
->;
-export const CatalogMcpServerRefsRewriteResultSchema = z.strictObject({
-  chats: z.number().int().nonnegative(),
-});

@@ -8,7 +8,7 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { getManagedCursorRuntime } from './connection';
 import { cursorConnectionStatus } from './runtime-status';
 import { runCursorRuntimeCommand } from '@canopy/desktop-shared/node/cursor/runtime-process';
-import { readCursorAccessToken } from '@canopy/core-platform/cursor-credentials';
+import { readCursorAccessToken } from './account-credentials';
 import { cursorUsageRateLimits } from './account-usage-data';
 import { cursorBackendHeaders, readCursorBackendJson } from './backend-request';
 

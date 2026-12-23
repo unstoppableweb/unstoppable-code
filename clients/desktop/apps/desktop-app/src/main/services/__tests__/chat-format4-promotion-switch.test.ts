@@ -75,8 +75,6 @@ import type * as RecoveryModule from '../../canopy-runtime/desktop-w5-recovery';
 import type * as ArchiveRouteModule from '../../canopy-runtime/daemon-chat-archive-route';
 import type * as CommandAdapterModule from '../../canopy-runtime/core-chat-command-adapter';
 import type * as ScopeRouteModule from '../../canopy-runtime/daemon-chat-scope-route';
-import type * as SessionChatScopeReadsModule from '../session-chat-scope-reads';
-import { readSessionChatScope } from '../session-chat-scope-reads';
 import type * as RegisterModule from '../../ipc/register';
 import type * as RepositoryModule from '../chat-state-v2-repository';
 import type * as StorageModule from '@canopy/core-runtime/storage';
@@ -196,16 +194,6 @@ jest.mock('../../canopy-runtime/daemon-chat-scope-route', () => {
     createChatScopeRoute: jest.fn(actual.createChatScopeRoute),
     // CAN-9908: chat:flush-scope sends a daemon-served flush here.
     flushDaemonChatScope: jest.fn(() => Promise.resolve()),
-  };
-});
-// CAN-9908 I2p2: a daemon-served summary reads its scope here.
-jest.mock('../session-chat-scope-reads', () => {
-  const actual = jest.requireActual<typeof SessionChatScopeReadsModule>(
-    '../session-chat-scope-reads',
-  );
-  return {
-    ...actual,
-    readSessionChatScope: jest.fn(actual.readSessionChatScope),
   };
 });
 jest.mock('../../lib/e2e-gate', () => ({ isE2eBuild: jest.fn() }));
@@ -663,8 +651,6 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     grants: ['core.chat.read'],
   };
   const scopeRoute = {
-    captureStaging: jest.fn(),
-    importStaging: jest.fn(),
     isDaemon: jest.fn(() => true),
     flush: jest.fn(() => Promise.resolve()),
     withFence: jest.fn(),
@@ -1046,38 +1032,6 @@ describe('the lazy chat-persistence callers on a full flip', () => {
     expect(legacyStateQuery).not.toHaveBeenCalled();
     expect(scopeRoute.flush).not.toHaveBeenCalled();
     expect(flushDaemonChatScope).not.toHaveBeenCalled();
-  });
-
-  it('answers a daemon-served summary plan review without main chat state (CAN-9908 I2p2)', async () => {
-    mockOwnership.rows = fullFlip;
-    const planTab = {
-      ...tab,
-      planMode: true,
-      pendingPlanExit: { source: 'claude' },
-      pendingPlanExitRequestId: 'request-1',
-      trackedPlanId: 'plan-1',
-      trackedPlanSource: 'claude',
-      trackedPlanReviewStatus: 'pending',
-      latestRevisionNumber: 2,
-    } as unknown as PersistedChatTab;
-    jest.mocked(readSessionChatScope).mockResolvedValueOnce({
-      tabsFile: { version: 1, tabs: [planTab], activeTabId: planTab.id },
-      daemon: { runtimeByChatId: {}, queue: [], turnByChatId: {} },
-    });
-    const { listWorktreeChatSummaries } = await import('../chat-service');
-
-    const summaries = await listWorktreeChatSummaries({
-      workspaceId: req.projectId,
-      worktreeId: req.worktreeId,
-    });
-
-    expect(summaries[0]?.planReview).toEqual({
-      source: 'claude',
-      requestId: 'request-1',
-      planId: 'plan-1',
-      revisionNumber: 2,
-    });
-    expect(mockOptions).toEqual([]);
   });
 });
 

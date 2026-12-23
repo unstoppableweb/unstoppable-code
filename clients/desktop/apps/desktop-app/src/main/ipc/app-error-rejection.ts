@@ -58,6 +58,7 @@ import { ipcShowsRawErrorDetail } from './app-error-policy';
 import { findInIpcErrorChain } from './error-chain';
 import { carriedDaemonError } from '../canopy-runtime/daemon-error-carrier';
 import { recordIpcRequestFailure } from './ipc-failure-diagnostics';
+import { IpcReplyTooLargeError } from './ipc-reply-limit';
 import { preservesLegacyErrorText } from './legacy-error-text-contracts';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
@@ -163,19 +164,6 @@ export const WORKTREE_CREATE_UNCERTAIN_WRITE = {
   copy: {
     title: 'The worktree may have been created.',
     description: 'Check your worktrees before trying again.',
-  },
-} as const;
-
-/**
- * A window's worktree repair main sent to core-daemon without a definite
- * answer (CAN-10428): fixed check-first copy, since the repair may have
- * landed and main keeps no key to replay it.
- */
-export const WORKTREE_REPAIR_UNCERTAIN_WRITE = {
-  code: 'core.worktree.repair.outcomeUnknown',
-  copy: {
-    title: 'The worktree may have been repaired.',
-    description: 'Check the worktree before trying again.',
   },
 } as const;
 
@@ -594,11 +582,11 @@ export function toIpcRejection(
               ? MCP_ACCOUNT_SIGN_IN_REQUIRED.copy
               : operationFailure?.code === WORKTREE_CREATE_UNCERTAIN_WRITE.code
                 ? WORKTREE_CREATE_UNCERTAIN_WRITE.copy
-                : operationFailure?.code ===
-                    WORKTREE_REPAIR_UNCERTAIN_WRITE.code
-                  ? WORKTREE_REPAIR_UNCERTAIN_WRITE.copy
-                  : (retiredScopeCopy(thrown, error.code) ??
-                    getAppErrorDefinition(error.code).copy);
+                : (retiredScopeCopy(thrown, error.code) ??
+                  (thrown instanceof IpcReplyTooLargeError
+                    ? IpcReplyTooLargeError.copy
+                    : undefined) ??
+                  getAppErrorDefinition(error.code).copy);
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy

@@ -14,7 +14,7 @@ import {
 import { terminalPersistenceStore } from '../terminal/persistence';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
 import { getChatSearchService } from '../chat-search/service';
-import { getChatScopeDeletion } from '../canopy-runtime/daemon-chat-scope-queue-deletion';
+import { getChatStateService } from '../services/chat-state-service';
 import { ChatStorageV2 } from './chat-storage-v2';
 import {
   getPlanExploreFileDir,
@@ -91,35 +91,16 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Whether the plan's sentinel chat scope has any storage: its V2 manifest or
- * directory, or (CAN-9908 fix round 2, B) any of the legacy file families a
- * pre-V2 explore chat keeps (tabs, archives, journal), so a legacy tabs-only
- * chat with no registry row still counts as present and is never reported
- * removed while its bytes remain.
- */
 async function hasPlanExploreChatStorage(planId: string): Promise<boolean> {
-  const legacy = {
+  const store = ChatStorageV2.fromLegacyPaths({
     tabs: resolveChatTabsFilePath(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
     archives: resolveChatArchivesFilePath(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
     journal: resolveChatJournalFilePath(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
-  };
-  const store = ChatStorageV2.fromLegacyPaths(legacy);
-  for (const path of [
-    store.manifestPath,
-    store.directory,
-    legacy.tabs,
-    legacy.archives,
-    legacy.journal,
-  ])
-    if (await pathExists(path)) return true;
-  return false;
-}
-
-interface SentinelSteps {
-  readonly steps: CleanupStep[];
-  /** Whether the sentinel chat scope is gone (none, or its deletion ran). */
-  readonly chatScopeRemoved: () => boolean;
+  });
+  return (
+    (await pathExists(store.manifestPath)) ||
+    (await pathExists(store.directory))
+  );
 }
 
 /**
@@ -143,7 +124,7 @@ function buildSentinelSteps(
   owner: PlanExploreTargetRef,
   hasChatScope: boolean,
   onLayoutHold: (hold: WorktreePanelLayoutCleanupHold) => void,
-): SentinelSteps {
+): CleanupStep[] {
   const scope = { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID, worktreeId: planId };
   const steps: CleanupStep[] = [];
   let chatScopeRemoved = !hasChatScope;
@@ -160,7 +141,7 @@ function buildSentinelSteps(
     steps.push({
       label: 'chat state',
       run: async (): Promise<void> => {
-        await getChatScopeDeletion().deleteScope(scope);
+        await getChatStateService().deleteScope(scope);
         chatScopeRemoved = true;
       },
     });
@@ -186,15 +167,11 @@ function buildSentinelSteps(
   }
   steps.push({
     label: 'attachments',
-    run: async (): Promise<void> => {
-      // CAN-9908 fix round 1 (S-I3): a surviving transcript still
-      // references its attachments, so a refused chat deletion keeps them.
-      if (!chatScopeRemoved) return;
-      await rm(getWorktreeAttachmentsDir(scope.projectId, scope.worktreeId), {
+    run: (): Promise<void> =>
+      rm(getWorktreeAttachmentsDir(scope.projectId, scope.worktreeId), {
         recursive: true,
         force: true,
-      });
-    },
+      }),
   });
   steps.push({
     label: 'runtime metadata',
@@ -235,20 +212,16 @@ function buildSentinelSteps(
       }
     },
   });
-  return { steps, chatScopeRemoved: () => chatScopeRemoved };
+  return steps;
 }
 
 function buildPlanFileStep(
   planId: string,
   owner: PlanExploreTargetRef,
-  chatScopeRemoved: () => boolean,
 ): CleanupStep {
   return {
     label: 'materialized plan file',
     run: async (): Promise<void> => {
-      // CAN-9908 fix round 1 (S-I3): the plan's surviving explore chat still
-      // works on this file, so a refused chat deletion keeps it too.
-      if (!chatScopeRemoved()) return;
       // Drop the sync state (pending debounce, baseline, visibility) first so
       // nothing refreshes the working copy after its directory is removed.
       const directory = getPlanExploreFileDir(
@@ -277,72 +250,20 @@ function buildPlanFileStep(
  * of the worktree that owns the plan. Returns human-readable warnings for
  * steps that failed; it never throws for a plan that was never explored.
  */
-/**
- * Whether `owner` reclaims the plan's sentinel takeover chat, and whether
- * that chat has any state. A row registered to another worktree names that
- * worktree's same-id plan: its sentinel takeover chat is not this owner's.
- */
-async function sentinelChatScope(
-  planId: string,
-  owner: PlanExploreTargetRef,
-): Promise<{
-  verified: boolean;
-  ownsSentinel: boolean;
-  hasChatScope: boolean;
-}> {
-  const ownership = await readPlanExploreTargetStrict(planId);
-  // A registry that can't be read proves no owner at all, so nothing
-  // sentinel-keyed is removed and the failure keeps the cleanup retryable
-  // (CAN-9905). Its chat may still exist, so its storage is still reported.
-  if (ownership.status !== 'ok')
-    return {
-      verified: false,
-      ownsSentinel: false,
-      hasChatScope: await hasPlanExploreChatStorage(planId),
-    };
-  const row = ownership.target;
-  // The owner may name the worktree by its saved storage key while the row
-  // reads back under the worktree's current ID, or the other way round:
-  // isSamePlanExploreScope normalizes both through the canonical worktree
-  // identity (CAN-9908 fix round 2, B).
-  const ownsSentinel = row === null || isSamePlanExploreScope(row, owner);
-  if (!ownsSentinel)
-    return { verified: true, ownsSentinel, hasChatScope: false };
-  const hasChatScope =
-    row !== null || (await hasPlanExploreChatStorage(planId));
-  return { verified: true, ownsSentinel, hasChatScope };
-}
-
-/**
- * CAN-9908 fix round 1 (S-I3): refuses, typed, a plan deletion whose explore
- * chat {@link removePlanExploreChat} could not remove: an existing sentinel
- * chat of this owner that no chat writer serves (a legacy-shape plan the
- * daemon's fence refuses, while main builds no chat state service). The
- * plan deletion runs this before it removes the plan row, so the plan, its
- * transcript and its attachments all stay.
- */
-export async function assertPlanExploreChatDeletable(
-  planId: string,
-  owner: PlanExploreTargetRef,
-): Promise<void> {
-  validateId(planId, 'planId');
-  const { hasChatScope } = await sentinelChatScope(planId, owner);
-  if (!hasChatScope) return;
-  getChatScopeDeletion().assertScopeDeletable({
-    projectId: PLAN_EXPLORE_CHAT_PROJECT_ID,
-    worktreeId: planId,
-  });
-}
-
 export async function removePlanExploreChat(
   planId: string,
   owner: PlanExploreTargetRef,
 ): Promise<string[]> {
   validateId(planId, 'planId');
-  const { verified, ownsSentinel, hasChatScope } = await sentinelChatScope(
-    planId,
-    owner,
-  );
+  const ownership = await readPlanExploreTargetStrict(planId);
+  const row = ownership.status === 'ok' ? ownership.target : null;
+  // A row registered to another worktree names that worktree's same-id plan:
+  // its sentinel takeover chat is not this owner's to reclaim. A registry
+  // that can't be read proves no owner at all, so nothing sentinel-keyed is
+  // removed and the failure keeps the cleanup retryable (CAN-9905).
+  const ownsSentinel =
+    ownership.status === 'ok' &&
+    (row === null || isSamePlanExploreScope(row, owner));
   const layoutHoldBox: { current: WorktreePanelLayoutCleanupHold | null } = {
     current: null,
   };
@@ -351,22 +272,16 @@ export async function removePlanExploreChat(
     layoutHoldBox.current = hold;
   };
   const steps: CleanupStep[] = [];
-  // An unverified registry keeps the sentinel chat, so (CAN-9908 S-I3) the
-  // plan file it works on stays too until a retry can prove the owner.
-  let chatScopeRemoved = (): boolean => verified;
   if (ownsSentinel) {
-    const sentinel = buildSentinelSteps(
-      planId,
-      owner,
-      hasChatScope,
-      setLayoutHold,
+    const hasChatScope =
+      row !== null || (await hasPlanExploreChatStorage(planId));
+    steps.push(
+      ...buildSentinelSteps(planId, owner, hasChatScope, setLayoutHold),
     );
-    steps.push(...sentinel.steps);
-    chatScopeRemoved = sentinel.chatScopeRemoved;
   }
-  steps.push(buildPlanFileStep(planId, owner, chatScopeRemoved));
+  steps.push(buildPlanFileStep(planId, owner));
   const warnings: string[] = [];
-  if (!verified)
+  if (ownership.status === 'unverified')
     warnings.push(
       buildWarning(
         planId,

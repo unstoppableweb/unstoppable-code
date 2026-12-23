@@ -5,6 +5,7 @@ import {
   runWithW5Caller,
 } from '@canopy/desktop-shared/node/work-counters';
 import { runRendererDeliveryBarriers } from '../lib/web-contents-send';
+import { refuseOversizedIpcReply } from './ipc-reply-limit';
 import { refusePairedComputerIds } from './paired-computer-id-guard';
 import { refuseSparseArrays } from '@canopy/core-runtime/runtime/array-bounds';
 import {
@@ -53,6 +54,7 @@ export function registerIpcHandler<Args extends unknown[], Result>(
     // commit published before the handler settled.
     const sender = event.sender;
     return settled
+      .then((reply) => refuseOversizedIpcReply(channel, reply))
       .catch((error: unknown): never => {
         throw toIpcRejection(channel, error);
       })

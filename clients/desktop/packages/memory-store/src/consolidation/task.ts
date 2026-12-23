@@ -43,18 +43,6 @@ import {
 } from '@canopy/memory-consolidation/input-budget';
 import { memoryConsolidationInputHashParts } from '@canopy/memory-consolidation/input-hash';
 import {
-  consolidationTokenBudget,
-  DEFAULT_CONSOLIDATION_CONTEXT_WINDOW_TOKENS,
-  MAX_CONSOLIDATION_PASSES_PER_RUN,
-  type ConsolidationTokenBudget,
-} from '@canopy/memory-consolidation/model-budget';
-import { CONSOLIDATION_SCHEMA } from '@canopy/memory-consolidation/output';
-import {
-  CONSOLIDATION_SYSTEM_PROMPT,
-  consolidationFileTokens,
-  consolidationPromptBaseTokens,
-} from '@canopy/memory-consolidation/prompt';
-import {
   inspectMemoryLinks,
   mergeUnresolvedMemoryLinks,
 } from '@canopy/memory-consolidation/link-health';
@@ -94,7 +82,6 @@ import {
   assertMemoryWriteAdmitted,
   ensureOwnerOnlyMemoryDir,
   isMemoryMarkdownFileName,
-  LocalMemoryWriteAdmissionError,
   moveWithoutReplacing,
   readMemoryFileBytes,
   readMemoryText,
@@ -165,17 +152,6 @@ export interface RunDeviceLocalConsolidationOptions {
    * pruning is conservatively vetoed. Defaults to `true`.
    */
   readonly allowTopicPruning?: boolean;
-  /**
-   * The selected model's context window in tokens, from the model registry
-   * (CAN-10328). Input is selected to fit it; absent, a conservative default
-   * window is assumed.
-   */
-  readonly contextWindowTokens?: number;
-  /**
-   * The window the model reports, when `contextWindowTokens` is a smaller
-   * budget set after a failed request. Refusals name both.
-   */
-  readonly reportedContextWindowTokens?: number;
   readonly now?: Date;
   readonly warn?: (message: string, code: string) => void;
 }
@@ -258,7 +234,6 @@ interface ConsolidationInputCandidate {
 interface ConsolidationInputBatch {
   files: ConsolidationInputFile[];
   omitted: ConsolidationInputOmission;
-  usedTokens: number;
 }
 
 interface ConsolidationImportInputBatch extends ConsolidationInputBatch {
@@ -363,14 +338,6 @@ async function selectFilesWithinBudget(options: {
   usage: Map<string, MemoryUsageEntry>;
   candidates: ConsolidationInputCandidate[];
   budgetBytes: number;
-  /** Estimated prompt tokens this section may use (CAN-10328). */
-  budgetTokens: number;
-  /**
-   * The first file selected may use this much instead, so a leading import
-   * larger than its share still drains once it has the room to itself.
-   */
-  firstFileBudgetTokens?: number;
-  tokenCost: (file: ConsolidationInputFile) => number;
   maxFiles: number;
   accepts?: (file: ConsolidationInputFile) => boolean;
   onOverBudget: 'stop' | 'skip';
@@ -381,7 +348,6 @@ async function selectFilesWithinBudget(options: {
     totalBytes: 0,
   };
   let includedBytes = 0;
-  let includedTokens = 0;
   const omitRemaining = (fromIndex: number): void => {
     for (const remaining of options.candidates.slice(fromIndex)) {
       omitted.fileCount += 1;
@@ -414,23 +380,12 @@ async function selectFilesWithinBudget(options: {
     );
     if (file === null || options.accepts?.(file) === false) continue;
     const costBytes = promptEntryCostBytes(file);
-    const costTokens = options.tokenCost(file);
-    const fileBudgetTokens = Math.max(
-      options.budgetTokens,
-      options.firstFileBudgetTokens ?? 0,
-    );
-    const roomTokens =
-      files.length === 0 ? fileBudgetTokens : options.budgetTokens;
-    if (
-      includedBytes + costBytes > options.budgetBytes ||
-      includedTokens + costTokens > roomTokens
-    ) {
+    if (includedBytes + costBytes > options.budgetBytes) {
       omitted.fileCount += 1;
       omitted.totalBytes += costBytes;
       if (
         options.onOverBudget === 'stop' &&
-        promptEntryFitsBudget(file, options.budgetBytes) &&
-        costTokens <= fileBudgetTokens
+        promptEntryFitsBudget(file, options.budgetBytes)
       ) {
         omitRemaining(index + 1);
         break;
@@ -439,17 +394,14 @@ async function selectFilesWithinBudget(options: {
     }
     files.push(file);
     includedBytes += costBytes;
-    includedTokens += costTokens;
   }
-  return { files, omitted, usedTokens: includedTokens };
+  return { files, omitted };
 }
 
 async function readInboxFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
   names: string[],
-  budgetTokens: number,
-  firstFileBudgetTokens: number,
   accepts?: (file: ConsolidationInputFile) => boolean,
 ): Promise<ConsolidationInputBatch> {
   const candidates = await inspectInputFiles(
@@ -463,9 +415,6 @@ async function readInboxFiles(
     candidates,
     ...(accepts ? { accepts } : {}),
     budgetBytes: INBOX_INPUT_BUDGET_BYTES,
-    budgetTokens,
-    firstFileBudgetTokens,
-    tokenCost: (file) => consolidationFileTokens(file, 'inbox'),
     maxFiles: MAX_INBOX_FILES_PER_RUN,
     onOverBudget: 'stop',
   });
@@ -474,7 +423,6 @@ async function readInboxFiles(
 async function readTopicFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
-  budgetTokens: number,
 ): Promise<ConsolidationInputBatch> {
   const topicsDir = join(scopeDir, 'topics');
   let names: string[];
@@ -490,7 +438,6 @@ async function readTopicFiles(
       return {
         files: [],
         omitted: { fileCount: 0, totalBytes: 0 },
-        usedTokens: 0,
       };
     }
     throw error;
@@ -509,8 +456,6 @@ async function readTopicFiles(
     usage,
     candidates: [...inspected].sort(compareUsageForRetention),
     budgetBytes: TOPICS_INPUT_BUDGET_BYTES,
-    budgetTokens,
-    tokenCost: (file) => consolidationFileTokens(file, 'topic'),
     maxFiles: Number.POSITIVE_INFINITY,
     onOverBudget: 'skip',
   });
@@ -536,8 +481,6 @@ async function readImportFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
   pending: PendingSources,
-  budgetTokens: number,
-  firstFileBudgetTokens: number,
   accepts?: (file: ConsolidationInputFile) => boolean,
 ): Promise<ConsolidationImportInputBatch> {
   warnAboutUnusableImports(pending);
@@ -572,9 +515,6 @@ async function readImportFiles(
     candidates: oldestFirst,
     ...(accepts ? { accepts } : {}),
     budgetBytes: IMPORTS_INPUT_BUDGET_BYTES,
-    budgetTokens,
-    firstFileBudgetTokens,
-    tokenCost: (file) => consolidationFileTokens(file, 'import'),
     maxFiles: Number.POSITIVE_INFINITY,
     onOverBudget: 'stop',
   });
@@ -650,44 +590,13 @@ function holdsConsumableNote(
   };
 }
 
-/**
- * The prompt budget for a model with `contextWindowTokens` (CAN-10328),
- * counting the consolidation instructions, schema and output reserves.
- */
-export function consolidationInputTokenBudget(
-  contextWindowTokens: number | undefined,
-  reportedContextWindowTokens?: number,
-): ConsolidationTokenBudget {
-  return consolidationTokenBudget({
-    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-    ...(reportedContextWindowTokens !== undefined
-      ? { reportedContextWindowTokens }
-      : {}),
-    systemPrompt: CONSOLIDATION_SYSTEM_PROMPT,
-    schema: CONSOLIDATION_SCHEMA,
-  });
-}
-
-// Pending notes take up to half of the room the instructions and index
-// leave, imports up to half of what remains, and topics the rest. The oldest
-// note or import may use all of the room, so one larger than its share still
-// drains instead of waiting forever. That pass may leave no room for topics:
-// the model then can't rewrite them, so it files the facts in new topics.
-const PENDING_SECTION_SHARE = 0.5;
-
 export async function collectConsolidationInput(
   scopeDir: string,
   options: {
     readonly allowTopicPruning?: boolean;
     consumable?: ReadonlyMap<string, LocalMemorySyncedNote>;
-    readonly contextWindowTokens?: number;
-    readonly reportedContextWindowTokens?: number;
   } = {},
 ): Promise<ConsolidationInput> {
-  const tokenBudget = consolidationInputTokenBudget(
-    options.contextWindowTokens,
-    options.reportedContextWindowTokens,
-  );
   const memoryMd = await readTextOrEmpty(scopeDir, join(scopeDir, 'MEMORY.md'));
   const complete = await readLocalMemoryState(scopeDir);
   const state = await readConsolidationState(scopeDir);
@@ -715,41 +624,16 @@ export async function collectConsolidationInput(
     options.consumable === undefined
       ? undefined
       : holdsConsumableNote(options.consumable);
-  const indexWithinLimits = isMemoryIndexWithinLimits(memoryMd);
-  let roomTokens = Math.max(
-    0,
-    tokenBudget.promptTokens -
-      consolidationPromptBaseTokens({
-        memoryMd,
-        topicFiles: [],
-        inboxFiles: [],
-        importFiles: [],
-        linkHealth,
-        inputHash: '',
-        indexWithinLimits,
-        usageTrackingSince: effectiveTrackingSince,
-      }),
-  );
   const inbox = await readInboxFiles(
     scopeDir,
     usage,
     pending.inboxFiles,
-    Math.floor(roomTokens * PENDING_SECTION_SHARE),
-    roomTokens,
     accepts,
   );
   const inboxFiles = inbox.files;
-  roomTokens -= inbox.usedTokens;
-  const imports = await readImportFiles(
-    scopeDir,
-    usage,
-    pending,
-    Math.floor(roomTokens * PENDING_SECTION_SHARE),
-    roomTokens,
-    accepts,
-  );
+  const imports = await readImportFiles(scopeDir, usage, pending, accepts);
   const importFiles = imports.files;
-  roomTokens -= imports.usedTokens;
+  const indexWithinLimits = isMemoryIndexWithinLimits(memoryMd);
   if (
     inboxFiles.length === 0 &&
     importFiles.length === 0 &&
@@ -778,11 +662,10 @@ export async function collectConsolidationInput(
       }),
       indexWithinLimits,
       usageTrackingSince: effectiveTrackingSince,
-      tokenBudget,
     };
   }
 
-  const topics = await readTopicFiles(scopeDir, usage, roomTokens);
+  const topics = await readTopicFiles(scopeDir, usage);
   const topicFiles = topics.files;
   return {
     memoryMd,
@@ -804,7 +687,6 @@ export async function collectConsolidationInput(
     }),
     indexWithinLimits,
     usageTrackingSince: effectiveTrackingSince,
-    tokenBudget,
   };
 }
 
@@ -1203,12 +1085,6 @@ export async function runDeviceLocalConsolidation(
   const priorState = await readLocalMemoryState(options.scopeDir);
   const input = await collectConsolidationInput(options.scopeDir, {
     allowTopicPruning,
-    ...(options.contextWindowTokens !== undefined
-      ? { contextWindowTokens: options.contextWindowTokens }
-      : {}),
-    ...(options.reportedContextWindowTokens !== undefined
-      ? { reportedContextWindowTokens: options.reportedContextWindowTokens }
-      : {}),
   });
 
   const apply: MemoryConsolidationPorts['apply'] = async (plan) => {
@@ -1319,226 +1195,6 @@ export async function runDeviceLocalConsolidation(
     metrics: measureMemoryConsolidation(before, before, 0),
     linkHealth: input.linkHealth,
   };
-}
-
-function carriedFiles(result: ConsolidationTaskResult): number {
-  return (
-    (result.carriedOver?.inboxFiles ?? 0) +
-    (result.carriedOver?.importFiles ?? 0)
-  );
-}
-
-// At most this many halvings below the window the model reports.
-const MAX_WINDOW_HALVINGS = 2;
-
-// The smaller window a scope's next request uses after a model call failed.
-// Keyed by scope and the window the model reports; held in this process.
-const reducedWindows = new Map<
-  string,
-  { window: number; halvings: number; floor?: true }
->();
-
-function windowKey(scopeDir: string, reportedWindow: number): string {
-  return `${scopeDir}\0${reportedWindow}`;
-}
-
-/**
- * The window the scope's next consolidation request is budgeted to: the
- * reported one, or a smaller one after a failed model call (CAN-10328).
- */
-export function consolidationWindowFor(
-  scopeDir: string,
-  contextWindowTokens: number | undefined,
-): { readonly window: number; readonly reportedWindow: number } {
-  const reportedWindow =
-    contextWindowTokens ?? DEFAULT_CONSOLIDATION_CONTEXT_WINDOW_TOKENS;
-  return {
-    window:
-      reducedWindows.get(windowKey(scopeDir, reportedWindow))?.window ??
-      reportedWindow,
-    reportedWindow,
-  };
-}
-
-/**
- * Records how a consolidation pass ended for the scope's next budget. The
- * token estimate has no tokenizer, and a failed model call's reason doesn't
- * reach the run: the daemon only learns that the helper failed. So a sent
- * request that failed halves the next budget, up to twice in all, and then
- * the budget holds. A budget the input proved too small steps back and is
- * kept as a floor, which a later failure doesn't halve, even at the full
- * window. A run that consumes everything waiting, or finds nothing to do,
- * restores the reported window. Returns whether the budget changed.
- */
-export function recordConsolidationWindow(
-  scopeDir: string,
-  contextWindowTokens: number | undefined,
-  result: ConsolidationTaskResult,
-): boolean {
-  const { window, reportedWindow } = consolidationWindowFor(
-    scopeDir,
-    contextWindowTokens,
-  );
-  const key = windowKey(scopeDir, reportedWindow);
-  const reduced = reducedWindows.get(key);
-  if (
-    result.status === 'clean' ||
-    (result.status === 'success' && carriedFiles(result) === 0)
-  ) {
-    return reducedWindows.delete(key);
-  }
-  if (result.status !== 'failed') return false;
-  // Refused before sending under a reduced budget: that budget is too small
-  // for this input, so step back one halving. Nothing was sent.
-  if (result.budgetRefused === true) {
-    if (reduced === undefined || reduced.halvings === 0) return false;
-    reducedWindows.set(key, {
-      window: Math.min(reportedWindow, reduced.window * 2),
-      halvings: reduced.halvings - 1,
-      floor: true,
-    });
-    return true;
-  }
-  // A budget stepped back from a refusal is the smallest that fits; a later
-  // failure there doesn't shrink it below the input again.
-  if (result.requestFailed !== true || reduced?.floor === true) return false;
-  const halvings = reduced?.halvings ?? 0;
-  if (halvings >= MAX_WINDOW_HALVINGS) return false;
-  reducedWindows.set(key, {
-    window: Math.floor(window / 2),
-    halvings: halvings + 1,
-  });
-  return true;
-}
-
-/**
- * Consolidates in bounded passes (CAN-10328). Each pass is one model call
- * that fits the model's context window and commits before the next starts.
- * Passes continue while notes or imports the budget left out remain and each
- * pass leaves fewer, up to `maxPasses`; the rest wait for the next run. The
- * first pass takes the snapshot.
- *
- * Each pass is budgeted to {@link consolidationWindowFor}, and its outcome is
- * recorded with {@link recordConsolidationWindow}, so a request that failed
- * is followed by a smaller one.
- *
- * Once a pass has committed, the run reports that pass. A later pass that
- * fails or throws without writing ends the run with a warning: what it
- * couldn't consume stays pending, and the next run starts with it, so a
- * failure that persists is reported then. A later partial pass did write, so
- * the run reports it. The result's metrics and input hash describe the last
- * pass the run reports.
- */
-export async function runDeviceLocalConsolidationPasses(
-  options: RunDeviceLocalConsolidationOptions & { readonly maxPasses?: number },
-): Promise<ConsolidationTaskResult & { readonly passes: number }> {
-  const maxPasses = Math.max(
-    1,
-    options.maxPasses ?? MAX_CONSOLIDATION_PASSES_PER_RUN,
-  );
-  const warn =
-    options.warn ??
-    ((message: string, code: string): void => {
-      process.emitWarning(message, { code });
-    });
-  let passes = 0;
-  let committed = false;
-  const runPass = async (): Promise<ConsolidationTaskResult> => {
-    for (;;) {
-      const { window, reportedWindow } = consolidationWindowFor(
-        options.scopeDir,
-        options.contextWindowTokens,
-      );
-      let next: ConsolidationTaskResult;
-      try {
-        next = await runDeviceLocalConsolidation({
-          ...options,
-          ...(window < reportedWindow
-            ? {
-                contextWindowTokens: window,
-                reportedContextWindowTokens: reportedWindow,
-              }
-            : {}),
-          ...(committed ? { snapshotBeforeWrite: false } : {}),
-        });
-      } catch (error) {
-        // Only a later pass's error is contained; the first one is the run's.
-        if (!committed || error instanceof LocalMemoryWriteAdmissionError)
-          throw error;
-        next = {
-          status: 'failed',
-          reason: error instanceof Error ? error.message : String(error),
-        };
-      }
-      // A refusal under a reduced budget sent nothing: step the budget back
-      // and try this pass again, without spending a model call.
-      const steppedBack =
-        next.status === 'failed' &&
-        next.budgetRefused === true &&
-        window < reportedWindow;
-      const changed = recordConsolidationWindow(
-        options.scopeDir,
-        options.contextWindowTokens,
-        next,
-      );
-      if (steppedBack && changed) continue;
-      passes += 1;
-      return next;
-    }
-  };
-
-  let result = await runPass();
-  committed = result.status === 'success';
-  // Whether the loop stopped because what's left doesn't fit the budget.
-  let budgetLimited = false;
-  let stoppedEarly = false;
-  while (passes < maxPasses && result.status === 'success') {
-    const carried = carriedFiles(result);
-    if (carried === 0) break;
-    if ((result.consumedFiles ?? 0) === 0) {
-      budgetLimited = true;
-      break;
-    }
-    if (options.shouldContinue && !(await options.shouldContinue())) {
-      stoppedEarly = true;
-      break;
-    }
-    const next = await runPass();
-    if (next.status === 'partial') {
-      result = next;
-      break;
-    }
-    if (next.status !== 'success') {
-      stoppedEarly = true;
-      if (next.status !== 'clean' && next.status !== 'cancelled')
-        warn(
-          `Local memory consolidation pass ${passes} did not finish (${next.reason ?? next.status}); ${carried} pending notes or imports wait for the next run`,
-          'LOCAL_MEMORY_CONSOLIDATION_PASS_STOPPED',
-        );
-      break;
-    }
-    // A notice from an earlier pass, such as a cut index, stays the run's.
-    result =
-      result.notice !== undefined && next.notice === undefined
-        ? { ...next, notice: result.notice }
-        : next;
-    if (carriedFiles(next) >= carried) {
-      budgetLimited = true;
-      break;
-    }
-  }
-  const left = result.status === 'success' ? carriedFiles(result) : 0;
-  if (left > 0 && budgetLimited)
-    warn(
-      `Local memory consolidation left ${left} pending notes or imports that didn't fit the model's context window this run`,
-      'LOCAL_MEMORY_CONSOLIDATION_CARRIED_OVER',
-    );
-  else if (left > 0 && !stoppedEarly && passes >= maxPasses)
-    warn(
-      `Local memory consolidation reached its ${maxPasses}-pass limit; ${left} pending notes or imports wait for the next run`,
-      'LOCAL_MEMORY_CONSOLIDATION_PASS_LIMIT',
-    );
-  return { ...result, passes };
 }
 
 /**
@@ -1693,8 +1349,6 @@ function unusedAcrossDevices(
 export interface SyncModel {
   model: string;
   thinkingLevel?: string;
-  /** The model's context window in tokens, when the registry knows it. */
-  contextWindowTokens?: number;
   generate: MemoryConsolidationPorts['model'];
   shouldContinue: () => boolean;
 }
@@ -1711,21 +1365,9 @@ export async function consolidateReplica(
   );
   if (editRevision == null) return { status: 'cancelled', reason: 'cancelled' };
   const priorState = await readLocalMemoryState(scopeDir);
-  const { window, reportedWindow } = consolidationWindowFor(
-    scopeDir,
-    model.contextWindowTokens,
-  );
   const input = await collectConsolidationInput(scopeDir, {
     consumable: synced.consumable,
     allowTopicPruning: false,
-    ...(window < reportedWindow
-      ? {
-          contextWindowTokens: window,
-          reportedContextWindowTokens: reportedWindow,
-        }
-      : model.contextWindowTokens !== undefined
-        ? { contextWindowTokens: model.contextWindowTokens }
-        : {}),
   });
   const pinned = pinInputs(input, synced.consumable);
   // The local path's checks, for a commit the cloud cannot make stale: no
@@ -1783,21 +1425,8 @@ export async function consolidateReplica(
     return true;
   };
 
-  // A refused or unbilled call says nothing about the request's size.
-  let refused = false;
-  const result = await runMemoryConsolidation(input, {
-    model: async (request) => {
-      try {
-        return await model.generate(request);
-      } catch (error) {
-        if (
-          error instanceof HelperNoBillingSourceSignalError ||
-          error instanceof HelperRefusedSignalError
-        )
-          refused = true;
-        throw error;
-      }
-    },
+  return runMemoryConsolidation(input, {
+    model: model.generate,
     shouldContinue: () => synced.shouldContinue() && model.shouldContinue(),
     listScopeTopics: () => readScopeTopicInventory(scopeDir),
     confirmPrunable: async (candidates) =>
@@ -1814,12 +1443,6 @@ export async function consolidateReplica(
     warn: (_message, code) => process.emitWarning(code),
     now: () => new Date(),
   });
-  // A refusal under a reduced budget steps it back for the next synced run;
-  // unlike device-local passes, this run doesn't retry, since the cloud
-  // holds the notes and a later run consumes them.
-  if (!refused)
-    recordConsolidationWindow(scopeDir, model.contextWindowTokens, result);
-  return result;
 }
 
 export async function previewMemoryMerge(

@@ -11,7 +11,6 @@ import {
 import { ProjectDeletionDiscardDescriptionSchema } from '../../../remote-control/shell/project-deletion-discard-schemas';
 import {
   WorktreeDiscardDescriptionSchema,
-  WorktreeDiscardHostReplySchema,
   WorktreeDiscardResultSchema,
 } from '../../../remote-control/shell/worktree-discard-schemas';
 
@@ -40,12 +39,6 @@ export const CoreWorktreeDiscardDescribeParamsSchema = z.strictObject({
   worktreeId: id,
   retainedArchives: z.boolean().optional(),
   ignoreInterruptedDeletion: z.boolean().optional(),
-  review: z
-    .strictObject({
-      operationId: z.string().uuid(),
-      expectedCreatedAt: z.string().min(1),
-    })
-    .optional(),
   inFlightOperationIds,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -138,76 +131,8 @@ export const CORE_WORKTREE_DISCARD_EXECUTE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// One leased desktop supplies the live W5 envelope for one command. No
-// callback names, paths, workspace records or error objects cross this port.
-const removalTarget = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('discard'),
-    workspaceId: id,
-    worktreeId: id,
-    confirmation: z.string().min(1).max(256),
-    retainedArchives: z.boolean(),
-  }),
-  z.strictObject({
-    kind: z.literal('delete'),
-    workspaceId: id,
-    key: id,
-    expectedRevision: z.number().int().nonnegative(),
-    projectKind: z.enum(['single-repo', 'multi-repo', 'other']),
-    userDeletion: z.boolean(),
-  }),
-]);
-export type WorkspaceRemovalTarget = z.output<typeof removalTarget>;
-
-const removalReply = z.discriminatedUnion('step', [
-  z.strictObject({
-    step: z.literal('discard'),
-    result: WorktreeDiscardHostReplySchema,
-  }),
-  z.strictObject({ step: z.enum(['fence', 'archive', 'remove']) }),
-]);
-export type WorkspaceRemovalReply = z.output<typeof removalReply>;
-
-const removalHostParams = z.strictObject({
-  request: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('open'), target: removalTarget }),
-    z.strictObject({
-      kind: z.literal('next'),
-      sessionId: z.string().uuid(),
-      reply: removalReply.optional(),
-    }),
-    z.strictObject({ kind: z.literal('close'), sessionId: z.string().uuid() }),
-  ]),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export type WorkspaceRemovalHostParams = z.output<typeof removalHostParams>;
-
-const removalHostResult = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('opened'), sessionId: z.string().uuid() }),
-  z.strictObject({
-    kind: z.enum(['discard', 'fence', 'archive', 'remove', 'done']),
-  }),
-]);
-export type WorkspaceRemovalHostResult = z.output<typeof removalHostResult>;
-
-export const CORE_WORKSPACE_REMOVAL_HOST_INSTRUCTIONS =
-  defineCanopyInstructionRegistry('core', {
-    'core.workspace.removal.hostStep': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'workspace',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'none',
-      requiredGrants: [CORE_WORKTREE_DISCARD_GRANTS.execute],
-      params: removalHostParams,
-      result: removalHostResult,
-      error: CoreWorktreeDiscardErrorSchema,
-    }),
-  });
-
 export const CORE_WORKTREE_DISCARD_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     ...CORE_WORKTREE_DISCARD_DESCRIBE_INSTRUCTION_DEFINITIONS,
     ...CORE_WORKTREE_DISCARD_EXECUTE_INSTRUCTION_DEFINITIONS,
-    ...CORE_WORKSPACE_REMOVAL_HOST_INSTRUCTIONS,
   });

@@ -7,8 +7,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
-  useState,
   type JSX,
   type ReactNode,
 } from 'react';
@@ -96,6 +94,8 @@ const EMPTY_AGENTS: readonly BackgroundTrayAgent[] = [];
 const EMPTY_RUNS: Readonly<Record<string, ChatBackgroundRunReceipt>> = {};
 const EMPTY_PULL_REQUESTS: Readonly<Record<string, ChatBackgroundPullRequest>> =
   {};
+/** Run rows the tray asked for, so a re-render doesn't ask again. */
+const requestedExecutionRows = new Set<string>();
 
 export interface ChatBackgroundTrayProps {
   readonly target: {
@@ -312,90 +312,15 @@ export function ChatBackgroundTray({
   const unloadedKey = executionIds
     .filter((_, index) => states[index] === undefined && !missing[index])
     .join('\0');
-  // Each lookup owns its retry until that ID resolves or leaves the chat.
-  // A sibling finishing must not restart the other reads.
-  const lookups = useRef(
-    new Map<string, { cancel: () => void; recover: () => void }>(),
-  );
-  const [unavailable, setUnavailable] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   useEffect(() => {
-    const active = lookups.current;
-    const recover = (): void => {
-      for (const lookup of active.values()) lookup.recover();
-    };
-    window.addEventListener('focus', recover);
-    window.addEventListener('online', recover);
-    return (): void => {
-      window.removeEventListener('focus', recover);
-      window.removeEventListener('online', recover);
-      for (const lookup of active.values()) lookup.cancel();
-      active.clear();
-    };
-  }, []);
-  useEffect(() => {
-    const active = lookups.current;
-    const ids = new Set(unloadedKey ? unloadedKey.split('\0') : []);
-    for (const [id, lookup] of active) {
-      if (ids.has(id)) continue;
-      lookup.cancel();
-      active.delete(id);
-    }
-    setUnavailable((previous) =>
-      Array.from(previous).every((id) => ids.has(id))
-        ? previous
-        : new Set(Array.from(previous).filter((id) => ids.has(id))),
-    );
-    for (const id of ids) {
-      if (active.has(id)) continue;
-      let timer: number | undefined;
-      let disposed = false;
-      let pending = false;
-      let requested = false;
-      let failed = false;
-      active.set(id, {
-        cancel(): void {
-          disposed = true;
-          window.clearTimeout(timer);
-        },
-        recover(): void {
-          // A scheduled retry already covers this event. During a read,
-          // coalesce events and retry only if that read fails.
-          if (!failed || timer !== undefined) return;
-          if (pending) requested = true;
-          else void load();
-        },
-      });
-      async function load(): Promise<void> {
-        pending = true;
-        requested = false;
-        const row = await usePipelineRunsStore
-          .getState()
-          .loadExecutionRowState(id);
-        pending = false;
-        if (
-          disposed ||
-          row !== null ||
-          isExecutionRecordMissing(usePipelineRunsStore.getState(), id)
-        ) {
-          failed = false;
-          return;
-        }
-        if (!failed) {
-          failed = true;
-          timer = window.setTimeout((): void => {
-            timer = undefined;
-            void load();
-          }, 2000);
-        } else {
-          setUnavailable((previous) =>
-            previous.has(id) ? previous : new Set(previous).add(id),
-          );
-          if (requested) void load();
-        }
-      }
-      void load();
+    if (unloadedKey === '') return;
+    for (const executionId of unloadedKey.split('\0')) {
+      if (requestedExecutionRows.has(executionId)) continue;
+      requestedExecutionRows.add(executionId);
+      void usePipelineRunsStore
+        .getState()
+        .loadExecutionRowState(executionId)
+        .finally(() => requestedExecutionRows.delete(executionId));
     }
   }, [unloadedKey]);
   // GitHub state comes from the watcher summaries main already broadcasts,
@@ -514,35 +439,33 @@ export function ChatBackgroundTray({
       dismissed: state.dismissed,
     })),
   );
-  // Transcript placement sends unresolved receipts here for lookup. Their
-  // launch status alone cannot tell us whether they are still running.
+  // A pipeline run's status reads as the transcript's placement reads it
+  // (`useLiveAgentRunKeys`): its state or row, else its summary, else its
+  // receipt, so a run no turn lists is listed here. Only a state, row or
+  // summary counts as seeing it live: a receipt says only how the run
+  // started.
+  const seenStatusKeys = new Set<string>();
   const candidates = [
     ...pipelineReceipts.flatMap((receipt, index): BackgroundTrayRun[] => {
       const state = states[index];
       const known = state?.status ?? summaryStatuses[index];
-      if (known === undefined) {
-        if (missing[index] || !unavailable.has(receipt.executionId)) return [];
-        return [
-          {
-            id: receipt.dedupeKey,
-            kind: 'pipeline',
-            name: receipt.pipelineName,
-            status: 'unavailable',
-            startedAt: null,
-            dag: null,
-            question: null,
-            repository: null,
-          },
-        ];
-      }
+      if (known !== undefined) seenStatusKeys.add(receipt.dedupeKey);
+      // A run main has no record of would otherwise stay "running" forever.
+      else if (missing[index]) return [];
       return [
-        pipelineBackgroundTrayRun(receipt.dedupeKey, receipt, known, state),
+        pipelineBackgroundTrayRun(
+          receipt.dedupeKey,
+          receipt,
+          known ?? receipt.initialStatus,
+          state,
+        ),
       ];
     }),
     // A GitHub run is live only while a watcher follows it: once no watcher
     // does, its snapshot no longer changes.
     ...liveGitHubReceipts.flatMap((receipt): BackgroundTrayRun[] => {
       const run = githubBackgroundTrayRun(receipt.dedupeKey, receipt);
+      seenStatusKeys.add(receipt.dedupeKey);
       const watched = [...watchers, ...completedWatchers].some(
         (watcher) =>
           watcher.id === receipt.watcherId && isFollowingWatcher(watcher),
@@ -553,12 +476,13 @@ export function ChatBackgroundTray({
     ...Array.from(pullRequests).flatMap(
       ([key, { active, pr }]): BackgroundTrayRun[] => {
         const run = githubPullRequestBackgroundTrayRun(key, pr);
+        seenStatusKeys.add(key);
         return run.status === 'running' && !active ? [] : [run];
       },
     ),
   ];
   const liveRunKey = candidates
-    .filter((run) => isLiveStatus(run.status))
+    .filter((run) => isLiveStatus(run.status) && seenStatusKeys.has(run.id))
     .map((run) => run.id)
     .join('\0');
   useEffect(() => {
@@ -569,7 +493,7 @@ export function ChatBackgroundTray({
   // A finished run shows only if the tray saw it running, until dismissed,
   // so an old chat's history never fills the tray.
   const runs = candidates.filter((run) => {
-    if (run.status === 'unavailable' || isLiveStatus(run.status)) return true;
+    if (isLiveStatus(run.status)) return true;
     const key = chatBackgroundRunKey(chatKey, run.id);
     return seenLive[key] === true && dismissed[key] !== true;
   });

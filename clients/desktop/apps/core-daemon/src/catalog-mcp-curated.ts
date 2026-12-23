@@ -1,8 +1,5 @@
-import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import {
-  installedItemSetStatusHandlers,
   installedItemStatusHandlers,
-  type InstalledItemIntentDocument,
   type InstalledItemPreferenceReader,
 } from './installed-item-status';
 import {
@@ -43,7 +40,6 @@ import { connectCanopyHttp } from '@canopy/core-transport/http';
 import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
 import {
   ORGANIZATION_LAYER_PEER_GRANT,
-  CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
   CORE_CATALOG_INSTALLED_ITEM_QUERIES,
   CORE_CATALOG_ORGANIZATION_LAYER_QUERIES,
   CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
@@ -142,7 +138,6 @@ export const CORE_CATALOG_MCP_CURATED_OPERATIONS: readonly string[] = [
   'core.catalog.suggestedBots.hide',
   // CAN-9911: the organization capability setup relays.
   ...Object.keys(CORE_CATALOG_INSTALLED_ITEM_QUERIES),
-  ...Object.keys(CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS),
   ...Object.keys(CORE_CATALOG_ORGANIZATION_LAYER_QUERIES),
   ...Object.keys(CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS),
   ...Object.keys(CAPABILITY_SETUP_RELAY_QUERY_DEFINITIONS),
@@ -214,9 +209,6 @@ function custodyChanged(dispatched: boolean): CanopyOperationError {
 
 export interface DaemonCatalogMcpCuratedOptions {
   readonly installedItemPreferences?: InstalledItemPreferenceReader;
-  /** `installed-items:set-status`'s fenced intent commits (CAN-9911). */
-  readonly installedItemIntent?: () => InstalledItemIntentDocument | undefined;
-  readonly workspaceContext?: Pick<DaemonWorkspaceContextStore, 'hold'>;
   readonly organizationWorkspace?: OrganizationWorkspaceReader;
   readonly dataRoot: string;
   readonly secureFiles: PlatformSecureFileServices;
@@ -1171,7 +1163,6 @@ export function createDaemonCatalogMcpCurated(
           ],
         // CAN-9911: the organization-admin capability setup writes.
         ...CORE_CATALOG_ORGANIZATION_LAYER_INSTRUCTIONS,
-        ...CORE_CATALOG_INSTALLED_ITEM_INSTRUCTIONS,
         ...CAPABILITY_SETUP_RELAY_INSTRUCTION_DEFINITIONS,
         // CAN-10223: forced removal (custody) and its daemon-only confirm
         // step, under MCP_REMOVAL_GRANT. No credential is cleared here:
@@ -1196,10 +1187,6 @@ export function createDaemonCatalogMcpCurated(
         ...capabilitySetupHandlers.instructions,
         ...removalHandlers.instructions,
         ...removalHandlers.daemonInstructions,
-        ...installedItemSetStatusHandlers({
-          preferences: () => options.installedItemIntent?.(),
-          workspaceContext: options.workspaceContext,
-        }),
       },
       streams: curatedHandlers.streams,
     },

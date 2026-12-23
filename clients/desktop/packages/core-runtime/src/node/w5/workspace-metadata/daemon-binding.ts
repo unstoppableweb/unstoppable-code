@@ -117,7 +117,6 @@ import type {
 import { createWorkspacePrivateMemoryCommand } from './private-memory';
 import {
   createW5PluginDefaultsCommand,
-  createW5RecommendedPluginsCommand,
   createW5PluginMcpAccountCommand,
   type W5PluginMcpAccountHost,
 } from './plugins';
@@ -355,9 +354,6 @@ export interface W5DaemonMetadataCommands {
   readonly worktreeSettings: W5WorktreeSettingsCommands;
   /** Cowork settings and preset-derived plugin defaults (CAN-9912). */
   readonly coworkSettings: W5CoworkSettingsCommands;
-  readonly selectRecommendedPlugins: ReturnType<
-    typeof createW5RecommendedPluginsCommand
-  >;
   readonly updatePluginDefaults: ReturnType<
     typeof createW5PluginDefaultsCommand
   >;
@@ -1037,22 +1033,6 @@ export function createW5DaemonMetadataBinding(
       .catch(claimLost);
   }
 
-  const pluginDefaults = {
-    manifest: manifestRepository,
-    storage: commandStorage,
-    ...(options.accountMcpRefs && {
-      accountMcpRefs: options.accountMcpRefs,
-    }),
-    normalizeSelections: (value: unknown): unknown => {
-      if (!options.normalizePluginSelections)
-        throw new CanopyOperationError({
-          kind: 'capability_unavailable',
-          message: 'Default plugin saves are unavailable on this host.',
-          retry: { kind: 'never' },
-        });
-      return options.normalizePluginSelections(value);
-    },
-  };
   return {
     root,
     store,
@@ -1084,11 +1064,20 @@ export function createW5DaemonMetadataBinding(
       return {
         updatePluginDefaults: createW5PluginDefaultsCommand({
           ...commandHost(principalId, call),
-          ...pluginDefaults,
-        }),
-        selectRecommendedPlugins: createW5RecommendedPluginsCommand({
-          ...commandHost(principalId, call),
-          ...pluginDefaults,
+          manifest: manifestRepository,
+          storage: commandStorage,
+          ...(options.accountMcpRefs && {
+            accountMcpRefs: options.accountMcpRefs,
+          }),
+          normalizeSelections: (value) => {
+            if (!options.normalizePluginSelections)
+              throw new CanopyOperationError({
+                kind: 'capability_unavailable',
+                message: 'Default plugin saves are unavailable on this host.',
+                retry: { kind: 'never' },
+              });
+            return options.normalizePluginSelections(value);
+          },
         }),
         addPluginMcpAccount: createW5PluginMcpAccountCommand({
           ...commandHost(principalId, call),

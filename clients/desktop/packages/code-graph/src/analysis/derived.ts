@@ -20,11 +20,15 @@ import { traceFlows } from './flows';
 // BOTH stages succeed, so a mid-way throw can never leave the derived tables
 // partially overwritten.
 
+// Mirrors impact/change-impact.ts's own (unexported) `yieldToEventLoop`.
 // Louvain (analysis/communities.ts) and flow tracing (analysis/flows.ts) are
 // both synchronous O(graph) passes over plain JS Maps/Sets -- no `await`
 // points of their own -- so a large repo would otherwise run both back to
 // back with zero chances for the event loop (Electron main) to service other
-// work. This yields once per repo, between the two analysis stages.
+// work. Duplicated rather than imported: that module's helper is private
+// (unexported), and this is the same technique applied at a different
+// granularity (once per repo, between the two analysis stages), not a
+// shared dependency worth extracting for a two-line function.
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => {
     setImmediate(() => resolve());

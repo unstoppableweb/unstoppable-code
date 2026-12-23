@@ -261,17 +261,6 @@ export interface PendingShareInstall {
   origin: ShareInstallOrigin;
   /** Ephemeral UI intent: update the copy whose installed detail was opened. */
   skillTarget?: InstalledSharedSkillTarget;
-  /** A Bot previewed from its suggestion row; kept for Bot links only. */
-  suggestion?: ShareInstallSuggestion;
-}
-
-/**
- * The suggestion a Bot preview was opened from (CAN-10751). `hide` is the
- * row's own Hide, bound to the account and organization the row was read
- * for; it resolves true once the suggestion is hidden.
- */
-export interface ShareInstallSuggestion {
-  readonly hide: () => Promise<boolean>;
 }
 
 /**
@@ -922,7 +911,6 @@ interface NavigationState {
     link: DeepLinkShareOpenEvent,
     origin: ShareInstallOrigin,
     skillTarget?: InstalledSharedSkillTarget,
-    suggestion?: ShareInstallSuggestion,
   ) => void;
   /** Marks the review as writing, or settled; settling applies a held request. */
   setShareInstallBusy: (busy: boolean) => void;
@@ -1959,14 +1947,13 @@ export const useNavigationStore = create<NavigationState>(
     },
     shareInstallBusy: false,
     shareUpdateNoticeOpen: false,
-    openShareInstall: (link, origin, skillTarget, suggestion): void => {
+    openShareInstall: (link, origin, skillTarget): void => {
       const request: PendingShareInstall = {
         link,
         origin,
         ...(link.entity === 'skill' && skillTarget
           ? { skillTarget: { ...skillTarget } }
           : {}),
-        ...(link.entity === 'bot' && suggestion ? { suggestion } : {}),
       };
       if (get().shareInstallBusy) {
         set({ heldShareInstall: request, shareUpdateNoticeOpen: false });

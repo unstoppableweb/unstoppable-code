@@ -17,8 +17,6 @@ import {
   STORAGE_OWNERSHIP,
   StorageWriteRefusedError,
   assertStorageWriteAllowed,
-  evaluateDaemonStorageWrite,
-  evaluateAdmittedWriter,
   evaluateStorageWrite,
 } from '@canopy/core-runtime/storage';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
@@ -627,43 +625,6 @@ describe('Bot memory folders (CAN-7379)', () => {
     expect(readFileSync(file, 'utf8')).toBe('async');
   });
 
-  it('CAN-9910 Bot usage admits the daemon alongside main without transferring ownership', async () => {
-    const usage = {
-      ...STORE,
-      writer: 'daemon',
-      module: 'packages/memory-store/src/usage.ts',
-    } as const;
-    for (const os of ['darwin', 'linux', 'win32'] as const) {
-      expect(
-        evaluateDaemonStorageWrite(STORE.namespace, STORAGE_OWNERSHIP, os),
-      ).toEqual({ allowed: true });
-      expect(
-        evaluateStorageWrite(STORE.namespace, 'daemon', STORAGE_OWNERSHIP, os),
-      ).toEqual({ allowed: false, reason: 'unlisted_writer' });
-      expect(
-        evaluateAdmittedWriter(
-          STORE.namespace,
-          'daemon',
-          usage.module,
-          STORAGE_OWNERSHIP,
-          os,
-        ),
-      ).toEqual({ allowed: true });
-      expect(
-        evaluateAdmittedWriter(
-          STORE.namespace,
-          'daemon',
-          'other/module',
-          STORAGE_OWNERSHIP,
-          os,
-        ),
-      ).toEqual({ allowed: false, reason: 'unadmitted_writer' });
-    }
-    const file = join(data, 'bots', 'id-1', 'memory', 'usage.json');
-    await writeFileAtomically(file, '{}', { admittedWriter: usage });
-    expect(readFileSync(file, 'utf8')).toBe('{}');
-  });
-
   it('binds the synchronous writer to the registered data root', () => {
     // A checkout may hold its own `bots/<name>/memory` folder.
     const checkout = join(base, 'checkout', 'bots', 'x', 'memory');
@@ -1149,10 +1110,8 @@ describe('agent host route selector (CAN-9129)', () => {
     // Claude worker runtime folders (W-a1'), since CAN-9911 Option A the
     // generated chat plugin folders, and the delegated command output
     // spools (CAN-9909) flip ahead of the others, with the daemon their
-    // only writer; hosting still needs every row. CAN-6995 Path 2: the chat
-    // rows are compiled legacy with Electron main as a current writer, and
-    // the main-owned delegation rows never list the daemon.
-    it('keeps compiled agent host rows unflipped except the early-flipped PID, Codex seed, Claude worker runtime, chat plugin and command spool rows (the chat and delegation rows are legacy)', () => {
+    // only writer; hosting still needs every row.
+    it('keeps compiled agent host rows unflipped except the early-flipped PID, Codex seed, Claude worker runtime, chat plugin and command spool rows (chat_search_index and delegation_records are legacy)', () => {
       const pidRow = (id: string): StorageOwnershipRow => ({
         id,
         transitionOwner: 'daemon',
@@ -1169,20 +1128,6 @@ describe('agent host route selector (CAN-9129)', () => {
         ),
       ).toEqual([
         {
-          id: 'chat_history_legacy',
-          transitionOwner: 'legacy',
-          currentWriters: ['electron_main'],
-          schemaVersion: 1,
-          backupPolicy: 'none',
-        },
-        {
-          id: 'chat_import_staging',
-          transitionOwner: 'legacy',
-          currentWriters: ['electron_main'],
-          schemaVersion: 'none',
-          backupPolicy: 'none',
-        },
-        {
           id: 'chat_plugins',
           transitionOwner: 'daemon',
           currentWriters: ['daemon'],
@@ -1197,20 +1142,6 @@ describe('agent host route selector (CAN-9129)', () => {
           transitionOwner: 'legacy',
           currentWriters: ['daemon', 'electron_main'],
           schemaVersion: 12,
-          backupPolicy: 'none',
-        },
-        {
-          id: 'chat_storage_manifests',
-          transitionOwner: 'legacy',
-          currentWriters: ['daemon', 'electron_main'],
-          schemaVersion: 1,
-          backupPolicy: 'none',
-        },
-        {
-          id: 'chat_storage_v2',
-          transitionOwner: 'legacy',
-          currentWriters: ['daemon', 'electron_main'],
-          schemaVersion: 2,
           backupPolicy: 'none',
         },
         pidRow('claude_process_pids'),
@@ -1244,14 +1175,8 @@ describe('agent host route selector (CAN-9129)', () => {
           backupPolicy: 'none',
           admittedWriters: [
             'packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts',
+            'main/e2e-fixtures/delegation-stream-fixture',
           ],
-        },
-        {
-          id: 'delegation_startup_stream_repair_checkpoint',
-          transitionOwner: 'legacy',
-          currentWriters: ['electron_main'],
-          schemaVersion: 2,
-          backupPolicy: 'none',
         },
         {
           id: 'delegation_transcript_spools',
@@ -1293,16 +1218,6 @@ describe('agent host route selector (CAN-9129)', () => {
           backupPolicy: 'none',
           admittedWriters: [
             'packages/core-runtime/src/node/chat/usage-limited-chats-store.ts',
-          ],
-        },
-        {
-          id: 'workspace_derived',
-          transitionOwner: 'legacy',
-          currentWriters: ['daemon', 'electron_main'],
-          schemaVersion: 'none',
-          backupPolicy: 'none',
-          admittedWriters: [
-            'packages/core-runtime/src/node/workspace/cowork-derived-dir.ts',
           ],
         },
       ]);
@@ -1356,6 +1271,20 @@ describe('agent host route selector (CAN-9129)', () => {
       'enforces compiled pre-flip write admission on %s',
       (namespace) => {
         const rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
+        // CAN-9909 B4-0: delegation_records is compiled legacy too.
+        if (
+          namespace === 'chat_search_index' ||
+          namespace === 'delegation_records'
+        ) {
+          expect(
+            evaluateStorageWrite(namespace, 'electron_main', rows),
+          ).toEqual({ allowed: true });
+          expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
+            allowed: false,
+            reason: 'unlisted_writer',
+          });
+          return;
+        }
         // CAN-9909 Proposal S: the daemon alone writes the PID rows and,
         // since P4a, the Codex reconstruction seeds and, since W-a1', the
         // Claude worker runtime folders; since CAN-9911 Option A, the
@@ -1383,26 +1312,11 @@ describe('agent host route selector (CAN-9129)', () => {
             });
           return;
         }
-        // CAN-6995 (boss ruling 2a-3): the daemon-only bundle staging area
-        // is not compiled until the flip.
-        if (namespace === 'chat_bundle_staging') {
-          for (const writer of ['electron_main', 'daemon'] as const)
-            expect(evaluateStorageWrite(namespace, writer, rows)).toEqual({
-              allowed: false,
-              reason: 'unknown_namespace',
-            });
-          return;
-        }
-        // CAN-9909 B4-0 and CAN-6995 Path 2: every other agent host row is
-        // compiled legacy, so the daemon's own write is refused and Electron
-        // main writes it.
-        expect(evaluateStorageWrite(namespace, 'daemon', rows)).toEqual({
-          allowed: false,
-          reason: 'unlisted_writer',
-        });
-        expect(evaluateStorageWrite(namespace, 'electron_main', rows)).toEqual({
-          allowed: true,
-        });
+        for (const writer of ['electron_main', 'daemon'] as const)
+          expect(evaluateStorageWrite(namespace, writer, rows)).toEqual({
+            allowed: false,
+            reason: 'unknown_namespace',
+          });
       },
     );
 

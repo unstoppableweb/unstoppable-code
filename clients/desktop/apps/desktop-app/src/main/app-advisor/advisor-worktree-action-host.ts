@@ -42,11 +42,6 @@ export function mainAdvisorWorktreeActionHost(options: {
    * (BOTS-21). The Orchestrator's worktrees record none, as before.
    */
   chatProjectId?: string;
-  /**
-   * CAN-10546: whether a fix chat started now becomes its worktree's active
-   * tab; false for a Bot turn the person didn't start. Absent: true.
-   */
-  activateFixChatTab?: () => boolean;
   /** A fresh Git status read of the worktree; rejects when it fails. */
   /** The project's stored worktree rows. */
   readWorktrees?: (workspaceId: string) => Promise<WorktreeData[]>;
@@ -166,7 +161,6 @@ export function mainAdvisorWorktreeActionHost(options: {
         },
         getWindow: options.getMainWindow,
         turnSource: 'agent',
-        activateTab: options.activateFixChatTab?.() ?? true,
       });
     },
     selectWorktree: options.selectWorktree,

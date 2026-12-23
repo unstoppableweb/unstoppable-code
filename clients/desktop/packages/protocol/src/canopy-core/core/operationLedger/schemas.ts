@@ -480,11 +480,6 @@ export const CoreOperationLedgerCancelIntentParamsSchema = z.strictObject({
 export const CoreOperationLedgerCancelIntentResultSchema = z.strictObject({
   operation: OperationRecordSchema,
   outcome: z.enum(['recorded', 'already-terminal']),
-  /**
-   * Whether this call wrote the intent (CAN-9907); false when an earlier
-   * one is kept. Absent from an older ledger, which reads as false.
-   */
-  created: z.boolean().optional(),
 });
 
 /** Withdraw the intent a refused cancellation recorded. */

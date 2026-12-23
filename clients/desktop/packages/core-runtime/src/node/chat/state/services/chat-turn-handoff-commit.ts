@@ -343,7 +343,6 @@ export function createChatTurnHandoffCommits(
         tabId: chatId,
         patch: { aiCreditsNoBillingSource: null },
       });
-    dropSupersededRefusals(mutations, current, chatId, snapshot);
     recordSnapshotTurnEnds(mutations, current, chatId, snapshot, host.now());
     settleAutoArchiveOwner(mutations, current, chatId, snapshot);
     const ownership = host.turnOwnership(snapshot.scope);
@@ -351,42 +350,6 @@ export function createChatTurnHandoffCommits(
       projectTurnRuntime(runtime, snapshot.turn, ownership),
     );
     return true;
-  }
-
-  /**
-   * CAN-5727: an input's refusal for credits ends when the same input runs
-   * again, as its recorded end does, so a retry that fails for another
-   * reason is never read as that refusal.
-   */
-  function dropSupersededRefusals(
-    mutations: ChatCoreMutation[],
-    current: CanonicalChatState,
-    chatId: string,
-    snapshot: ChatTurnStateHandoffSnapshot,
-  ): void {
-    const refused = current.tabsFile.tabs.find(
-      ({ id }) => id === chatId,
-    )?.aiCreditsRefusedInputs;
-    if (refused === undefined || refused.length === 0) return;
-    const started = [
-      ...(snapshot.turnRecords ?? []),
-      snapshot.turn.current,
-      snapshot.turn.lastEnded,
-    ];
-    const kept = refused.filter(
-      (entry) =>
-        !started.some(
-          (turn) =>
-            turn?.userMessageId === entry.userMessageId &&
-            turn.startedAtMs > entry.detectedAt,
-        ),
-    );
-    if (kept.length === refused.length) return;
-    mutations.push({
-      type: 'tab.metadata_patched',
-      tabId: chatId,
-      patch: { aiCreditsRefusedInputs: kept.length > 0 ? kept : null },
-    });
   }
 
   async function commitHandoffSnapshot(

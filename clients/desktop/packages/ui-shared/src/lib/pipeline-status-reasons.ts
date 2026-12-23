@@ -4,8 +4,6 @@ export interface PipelineStatusReason {
   readonly provider?: string;
   readonly code: string;
   readonly resets_at?: string;
-  /** Whose credits a `credits_depleted` reason ran out of. */
-  readonly account_scope?: string;
 }
 
 export interface PipelineStatusReasonGroup {
@@ -13,23 +11,6 @@ export interface PipelineStatusReasonGroup {
   reasons: PipelineStatusReason[];
   heading: string;
   helper: string;
-}
-
-/**
- * A step refused because its AI Credits ran out (CAN-5727). A provider's own
- * workspace credits (a native Codex account) are not AI Credits, and a
- * reason that doesn't say whose credits ran out never claims to be either.
- */
-function ranOutOfAiCredits(reason: PipelineStatusReason): boolean {
-  return (
-    reason.code === 'credits_depleted' && reason.account_scope === 'ai_credits'
-  );
-}
-
-function ranOutOfNativeCredits(reason: PipelineStatusReason): boolean {
-  return (
-    reason.code === 'credits_depleted' && reason.account_scope === 'native'
-  );
 }
 
 function providerLabel(reason: PipelineStatusReason): string {
@@ -87,21 +68,6 @@ export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
         'Resume this run when you are ready. Completed steps will be retained.',
     };
   const provider = providerLabel(reason);
-  if (ranOutOfAiCredits(reason))
-    return {
-      heading: 'Out of credits.',
-      helper: 'Buy credits or choose another model, then resume this run.',
-    };
-  if (ranOutOfNativeCredits(reason))
-    return {
-      heading: `${provider} credits ran out.`,
-      helper: `Add credits to your ${provider} account or switch accounts, then resume this run.`,
-    };
-  if (reason.code === 'credits_depleted')
-    return {
-      heading: 'Credits ran out.',
-      helper: 'Add credits or choose another model, then resume this run.',
-    };
   if (reason.kind === 'provider_authentication_required') {
     return {
       heading: `${provider} authentication is required.`,
@@ -161,13 +127,7 @@ export function groupPipelineStatusReasons(
 ): PipelineStatusReasonGroup[] {
   const grouped = new Map<string, PipelineStatusReason[]>();
   for (const reason of reasons ?? []) {
-    // Credit pauses keep their billing source apart: each has its own
-    // recovery steps (CAN-5727).
-    const scope =
-      reason.code === 'credits_depleted'
-        ? `:${reason.account_scope ?? 'unknown'}`
-        : '';
-    const key = `${reason.kind}:${reason.provider ?? 'pipeline'}:${reason.code}${scope}`;
+    const key = `${reason.kind}:${reason.provider ?? 'pipeline'}:${reason.code}`;
     const existing = grouped.get(key);
     if (existing) {
       existing.push(reason);
@@ -209,9 +169,6 @@ export function compactPipelineStatusReasonLabel(
   if (reason.kind === 'host_rollover') return 'Machine replaced';
   if (reason.kind === 'core_lost') return 'Background service stopped';
   if (reason.kind === 'input_required') return 'Needs input';
-  if (ranOutOfAiCredits(reason)) return 'Out of credits';
-  if (ranOutOfNativeCredits(reason)) return `${provider} credits ran out`;
-  if (reason.code === 'credits_depleted') return 'Credits ran out';
   if (reason.kind === 'provider_usage_limit') return `${provider} usage limit`;
   if (reason.kind === 'provider_authentication_required') {
     return `${provider} login required`;

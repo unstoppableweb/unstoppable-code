@@ -1,46 +1,7 @@
 import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discovery';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { AgentSessionOptions } from '@canopy/core-runtime/node/agent/session';
-import {
-  evaluateStorageWrite,
-  STORAGE_OWNERSHIP,
-  StorageWriteRefusedError,
-  type StorageOwnershipRow,
-} from '@canopy/core-runtime/storage';
 import { isManagedDelegationSurfaceEnabled } from '@canopy/desktop-shared/node/agent/delegation/surface-profiles';
-
-/**
- * Whether Electron main may write `delegation_records`. Mirrors
- * `GuardedDelegationStorage`: allowed while the row is legacy or absent from
- * an injected table, refused once the daemon owns the row.
- */
-export function electronMainOwnsDelegationRecords(
-  rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
-): boolean {
-  const decision = evaluateStorageWrite(
-    'delegation_records',
-    'electron_main',
-    rows,
-  );
-  return decision.allowed || decision.reason === 'unknown_namespace';
-}
-
-/** Throws `StorageWriteRefusedError` once `delegation_records` is daemon-owned. */
-export function assertElectronMainDelegationRecordsWritable(
-  rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
-): void {
-  const decision = evaluateStorageWrite(
-    'delegation_records',
-    'electron_main',
-    rows,
-  );
-  if (decision.allowed || decision.reason === 'unknown_namespace') return;
-  throw new StorageWriteRefusedError(
-    'delegation_records',
-    'electron_main',
-    decision.reason,
-  );
-}
 
 /** The saved user preference is the sole source of delegation policy. */
 export function resolveManagedDelegationMode(
@@ -63,7 +24,6 @@ export const DELEGATE_CHAT_TURN = true;
 export function managedDelegationEnabled(
   options: AgentSessionOptions,
 ): boolean {
-  if (!electronMainOwnsDelegationRecords()) return false;
   const mode = resolveManagedDelegationMode(options.managedDelegationMode);
   const surface = options.managedDelegationSurface;
   // A null host OS is one PlatformServices does not support; delegation runs

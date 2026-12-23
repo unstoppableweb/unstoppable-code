@@ -91,8 +91,6 @@ import { CanopyClientError } from '@canopy/core-client';
 import * as directoryFlush from '@canopy/core-platform/directory-flush';
 import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import type * as CoreRuntimeStorage from '@canopy/core-runtime/storage';
-import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
-import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type * as PipelineDefinitionsLegacyStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
@@ -419,26 +417,9 @@ jest.mock('@canopy/core-runtime/storage', () => {
   >(
     '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage',
   );
-  // CAN-6995: the compiled rows also hand chat storage to core-daemon. The
-  // in-process host these goldens use keeps its chats, so the two chat
-  // writer rows are unlisted too. Lazy: the hosting module reads these rows
-  // while it loads.
-  let inProcess: readonly StorageOwnershipRow[] | undefined;
   return {
     ...actual,
-    get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
-      if (!inProcess) {
-        const chatWriters: ReadonlySet<string> = new Set(
-          jest.requireActual<typeof HostingModule>(
-            '@canopy/core-runtime/node/agent/hosting',
-          ).CHAT_STORAGE_WRITER_NAMESPACES,
-        );
-        inProcess = legacyPipelineDefinitionRows(
-          actual.STORAGE_OWNERSHIP,
-        ).filter((row) => !chatWriters.has(row.id));
-      }
-      return inProcess;
-    },
+    STORAGE_OWNERSHIP: legacyPipelineDefinitionRows(actual.STORAGE_OWNERSHIP),
     assertAdmittedWriter: (
       ...args: Parameters<typeof actual.assertAdmittedWriter>
     ): void => {
@@ -3985,55 +3966,16 @@ describe('workflow trigger (CAN-5782)', () => {
 });
 
 /**
- * CAN-10697: the workflow text checksum the Workflow page's read of
- * `pipelineId` reports, as the page sends it back.
- */
-async function shownWorkflowText(
-  pipelineId: string,
-): Promise<string | undefined> {
-  const read = await invokeIpc(PIPELINE_CHANNELS.GET, pipelineId);
-  if (
-    typeof read !== 'object' ||
-    read === null ||
-    !('data' in read) ||
-    typeof read.data !== 'object' ||
-    read.data === null ||
-    !('info' in read.data) ||
-    typeof read.data.info !== 'object' ||
-    read.data.info === null ||
-    !('textChecksum' in read.data.info)
-  )
-    return undefined;
-  const { textChecksum } = read.data.info;
-  return typeof textChecksum === 'string' ? textChecksum : undefined;
-}
-
-/**
  * CAN-10514: the person's turn-on from the editor, which names the stored
- * revision it showed. CAN-10697: a workflow's schedule, from its page, also
- * names the workflow text the page read.
+ * revision it showed.
  */
-async function reviewedTurnOn(id: string): Promise<{
-  id: string;
-  enabled: true;
-  reviewedRevision?: string;
-  reviewedWorkflowText?: string;
-}> {
+async function reviewedTurnOn(
+  id: string,
+): Promise<{ id: string; enabled: true; reviewedRevision?: string }> {
   const stored = (await getAutomationsService().allActivities()).find(
     (entry) => entry.id === id,
   );
-  const workflowText =
-    stored?.action.type === 'worktree_pipeline'
-      ? await shownWorkflowText(stored.action.pipelineId)
-      : undefined;
-  return {
-    id,
-    enabled: true,
-    reviewedRevision: stored?.updatedAt,
-    ...(workflowText === undefined
-      ? {}
-      : { reviewedWorkflowText: workflowText }),
-  };
+  return { id, enabled: true, reviewedRevision: stored?.updatedAt };
 }
 
 describe('workflow schedules (CAN-5782)', () => {
@@ -13264,47 +13206,6 @@ describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
         expect((await installedFrom())?.pendingUpdate).toBeUndefined();
       }
   }, 120_000);
-
-  // CAN-10697: an Update that rewrites only the workflow leaves the person's
-  // own schedule of it, already off and held, as it was. Its turn-on names
-  // the workflow text the page read, so a page read before the rewrite can't
-  // turn on text the person hasn't seen.
-  it("a turn-on from a page read before an Update rewrote only the workflow's text is refused; one that read it again turns on", async () => {
-    const [v1, v2] = [await version(V1), await version(V2)];
-    const v3 = await version([
-      workflow('r1', 'One once more'),
-      workflow('r2', 'Two'),
-      workflow('r4', 'Four'),
-    ]);
-    await copyOf(v1);
-    const mine = await schedule('r1');
-    expect(await update(v2)).toBe('applied');
-    const read = await reviewedTurnOn(mine);
-    expect(read.reviewedWorkflowText).toMatch(/^sha256:[0-9a-f]{64}$/);
-    const held = await byId(mine);
-    expect(held).toMatchObject({ enabled: false, reviewHold: 'shared-bot' });
-    expect(await update(v3)).toBe('applied');
-    expect(storedText('r1')).toBe(textOf('One once more'));
-    // The record didn't move, so its revision alone can't tell.
-    expect(await byId(mine)).toEqual(held);
-    const refusals = [
-      await invokeIpc(IPC_CHANNELS.automationsUpdate, read),
-      await invokeIpc(IPC_CHANNELS.automationsUpdate, {
-        id: mine,
-        enabled: true,
-        reviewedRevision: read.reviewedRevision,
-      }),
-    ];
-    expect(refusals).toEqual([
-      { ok: false, error: REVIEW_HOLD_CHANGED_MESSAGE },
-      { ok: false, error: REVIEW_HOLD_REVIEW_FIRST_MESSAGE },
-    ]);
-    expect(JSON.stringify(refusals)).not.toContain('once more');
-    expect(await byId(mine)).toEqual(held);
-    await turnOn(mine);
-    expect(await byId(mine)).toMatchObject({ enabled: true });
-    expect((await byId(mine))?.reviewHold).toBeUndefined();
-  });
 
   it("a schedule turned on while Update runs keeps the old text: the Update doesn't finish, and Try again does", async () => {
     const [v1, v2] = [await version(V1), await version(V2)];
@@ -22680,23 +22581,17 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
     // This file pins the definitions' rows from before the daemon owned them
     // for its in-process cases; the daemon here writes under the rows the
     // tree has, as it did when these cases had their own suite.
-    // The mock serves its rows through a getter (CAN-6995), so the tree's
-    // rows replace them through a getter spy.
-    let c7524Ownership: jest.SpyInstance | undefined;
+    let c7524Ownership: jest.ReplaceProperty<unknown> | undefined;
     beforeAll(() => {
-      c7524Ownership = jest
-        .spyOn(
-          jest.requireMock<typeof CoreRuntimeStorage>(
-            '@canopy/core-runtime/storage',
-          ),
-          'STORAGE_OWNERSHIP',
-          'get',
-        )
-        .mockReturnValue(
-          jest.requireActual<typeof CoreRuntimeStorage>(
-            '@canopy/core-runtime/storage',
-          ).STORAGE_OWNERSHIP,
-        );
+      c7524Ownership = jest.replaceProperty(
+        jest.requireMock<typeof CoreRuntimeStorage>(
+          '@canopy/core-runtime/storage',
+        ),
+        'STORAGE_OWNERSHIP',
+        jest.requireActual<typeof CoreRuntimeStorage>(
+          '@canopy/core-runtime/storage',
+        ).STORAGE_OWNERSHIP,
+      );
       c7524ProviderSpy = jest
         .spyOn(c7524Dispatch, 'setPipelineDefinitionRouteProvider')
         .mockImplementation(() => undefined);
@@ -22732,7 +22627,7 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
     afterAll(() => {
       useGoldenRoute(null);
       c7524ProviderSpy?.mockRestore();
-      c7524Ownership?.mockRestore();
+      c7524Ownership?.restore();
       c7524ReleaseIsolatedMain();
     });
     const { createHash } =
@@ -28016,7 +27911,7 @@ describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
             success: false,
             error: refuse
               ? 'Pipeline preferences were saved by a newer version. Update to change them.'
-              : "Couldn't save the workflow's plugin choices because the app's background service isn't available. Try again in a moment.",
+              : retryMessage,
           });
           // A definite failure keeps the editor's own "wasn't saved" copy.
           expect(
@@ -28040,84 +27935,10 @@ describe("main's model alias choices go to the daemon alone (CAN-9910)", () => {
             },
           }),
         ).resolves.toEqual({ success: false, error: anyText });
-        // Reserved keys (exact or padded) are refused before normalization/dispatch.
-        for (const badKey of [
-          '__proto__',
-          ' __proto__',
-          'constructor',
-          ' prototype ',
-        ]) {
-          const badMap = Object.fromEntries([[badKey, on]]);
-          for (const extra of [
-            { preferences: badMap },
-            { preferences: { a: on }, basePreferences: badMap },
-          ])
-            await expect(
-              invokeIpc(PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES, {
-                pipelinePreferenceLocator: locator,
-                ...extra,
-              }),
-            ).resolves.toEqual({ success: false, error: anyText });
-        }
         expect(daemon.sends.length).toBe(sent);
         expect(snapshot()).toBe(before);
-        expect(Object.prototype).not.toHaveProperty('disabledDefaultKeys');
       } finally {
         await daemon.dispose();
-      }
-    });
-
-    it('uses plugin choices copy when unoffered and treats post-rename flush failure as unconfirmed', async () => {
-      const locator = locatorFor('plugin-collections-not-offered');
-      const realFlush = directoryFlush.flushDirectory;
-      let failFlush = false;
-      const flushSpy = jest
-        .spyOn(directoryFlush, 'flushDirectory')
-        .mockImplementation((folder) =>
-          failFlush && folder === world.dataDir
-            ? Promise.reject(new Error('EIO'))
-            : realFlush(folder),
-        );
-      try {
-        for (const offered of [false, true]) {
-          failFlush = offered;
-          const daemon = await standIn({ offered });
-          try {
-            await daemon.sibling();
-            daemon.answerSibling();
-            const res = (await invokeIpc(
-              PIPELINE_CHANNELS.SAVE_PLUGIN_COLLECTION_PREFERENCES,
-              { pipelinePreferenceLocator: locator, preferences: { a: on } },
-            )) as { success: boolean; error?: unknown };
-            const expected = offered
-              ? PIPELINE_PLUGIN_CHOICES_UNCONFIRMED_MESSAGE
-              : "Couldn't save the workflow's plugin choices because the app's background service doesn't offer them. Quit and reopen the app.";
-            expect(res).toEqual({ success: false, error: expected });
-            expect(
-              pluginChoicesSaveFailureMessage(res, EDITOR_SAVE_FAILED),
-            ).toBe(offered ? expected : EDITOR_SAVE_FAILED);
-            if (offered)
-              expect(
-                store().loadPipelinePluginCollectionPreferences(locator),
-              ).toEqual({ a: on });
-            await expect(
-              invokeIpc(PIPELINE_CHANNELS.SAVE_MODEL_ALIAS_PREFERENCES, {
-                pipelinePreferenceLocator: locator,
-                preferences: { m: agent },
-              }),
-            ).resolves.toEqual({
-              success: false,
-              error: offered
-                ? unconfirmedWarning
-                : "Couldn't reach the workflow models because the app's background service doesn't offer them. Quit and reopen the app.",
-            });
-            expect(daemon.sends).toHaveLength(offered ? 2 : 0);
-          } finally {
-            await daemon.dispose();
-          }
-        }
-      } finally {
-        flushSpy.mockRestore();
       }
     });
   });

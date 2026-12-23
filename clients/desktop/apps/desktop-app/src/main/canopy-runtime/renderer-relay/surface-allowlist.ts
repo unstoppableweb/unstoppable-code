@@ -100,10 +100,6 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.scriptActions.',
   // Deferred tools serve desktop agent tools through Electron main only (CAN-9909).
   'core.agent.deferredTools.',
-  // Only the leased desktop peer may answer a secret request or restart a
-  // managed launch (CAN-9909).
-  'core.agent.secretRequest.',
-  'core.agent.managedSecrets.',
   // Electron main's own Claude CLI and Codex app-server PID records (CAN-9909).
   'core.agent.processPids.',
   'core.agent.claudeTerminal.',
@@ -150,8 +146,6 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.workEntry.',
   // Bot decision Overrides: main's IPC only, after its Bot modes check.
   'core.chat.botDecision.',
-  // Claude Code terminal launch & settlement: main's IPC only (CAN-9905).
-  'core.terminal.claude.',
   // The organization project catalog acts under the daemon's Cloud account
   // and serves Electron main's catalog client only (CAN-9912 L6 A1).
   'core.orgProject.',

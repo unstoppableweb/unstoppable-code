@@ -1,4 +1,3 @@
-import { BOT_MODE_CHECK_FAILED_MESSAGE } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
 import { randomUUID } from 'node:crypto';
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -33,7 +32,6 @@ import {
   type BotProposalStore,
 } from '@canopy/core-runtime/node/bots/proposal-store';
 import type { BotProposalProposeResult } from '@canopy/core-runtime/node/bots/proposals';
-import { checkInDueCount } from '@canopy/core-runtime/node/bots/work-check-ins';
 import type {
   AppendOutcome,
   ChatStorage,
@@ -57,8 +55,6 @@ import {
   CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION,
   BOT_APPROVAL_LIMITS,
   botApprovalCallBytes,
-  type BotToolCheckParams,
-  type BotToolCheckResult,
   type BotApprovalAnswerParams,
   type BotApprovalAnswerResult,
   type BotApprovalClaimParams,
@@ -68,12 +64,6 @@ import {
   type BotApprovalResolveParams,
   type BotApprovalResolveResult,
   type BotApprovalRow,
-  type BotSuggestionClaimParams,
-  type BotSuggestionClaimResult,
-  type BotWorkApplyParams,
-  type BotWorkApplyResult,
-  type BotWorkListParams,
-  type BotWorkListResult,
   type BotEventsItem,
   type BotGetParams,
   type BotHeldTasksListResult,
@@ -120,19 +110,16 @@ import {
   type CanopyErrorPayload,
   type WorkerPipelineHostRequest,
   BOT_ARCHIVE_SHARE_REFUSALS,
-  BOT_CHECK_IN_WATCHER_KIND,
   normalizeBotWorkAtOnce,
 } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
-  botIdForProjectId,
   isBotId,
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
-import { recordBotCheckInSend } from '../bots/work-telemetry';
 import {
   OrchestratorInstructionsConflictError,
   type ChatAgentSentInfo,
@@ -152,10 +139,7 @@ import {
 } from '../bots/bot-home';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { readBotPrimary } from '../bots/primary-chat';
-import {
-  notifyBotWorkWritten,
-  onBotMonitorsWritten,
-} from '../bots/registry-change-events';
+import { onBotMonitorsWritten } from '../bots/registry-change-events';
 import {
   botArchiveLifecycle,
   BotRegistryError,
@@ -1186,18 +1170,6 @@ const botOwnerHandler = async (
         await provisionBotPrimary(req.botId);
         return ownerOk({ kind: 'bots.provisionPrimary' });
       }
-      case 'owner.bots.approvalsChanged':
-        emitBotApprovalsChanged(req.chat);
-        return ownerOk({ kind: 'bots.approvalsChanged' });
-      case 'owner.bots.toolFacts': {
-        if (!isBotsExperimentEnabled())
-          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        const { readBotToolFacts } = await import('../bots/tool-mode-facts');
-        const facts = await readBotToolFacts(req.chat);
-        if (requestSignal.aborted)
-          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
-        return ownerOk({ kind: 'bots.toolFacts', facts });
-      }
       case 'owner.bots.readPrimary': {
         if (!isBotsExperimentEnabled())
           return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
@@ -1217,25 +1189,12 @@ const botOwnerHandler = async (
       case 'owner.bots.deliverWatcherMessage': {
         if (!isBotsExperimentEnabled())
           return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        // A check-in never goes into a Primary chat a Gmail event reached:
-        // that turn gets no work tools, so it could only count misses. The
-        // check-in service records nothing for any outcome but a delivery
-        // and looks again at its next fire.
-        if (
-          req.message.watcherFired?.kind === BOT_CHECK_IN_WATCHER_KIND &&
-          (await isCheckInHeldByEgress(req.message))
-        )
-          return ownerOk({
-            kind: 'bots.deliverWatcherMessage',
-            outcome: 'parent_gone',
-          });
         const { deliverGeneratedWatcherMessageToChat } =
           await import('../services/watcher-chat-delivery');
         const outcome = await deliverGeneratedWatcherMessageToChat(
           req.message,
           { canDeliver: isBotsExperimentEnabled },
         );
-        recordDeliveredCheckIn(req.message, outcome);
         return ownerOk({ kind: 'bots.deliverWatcherMessage', outcome });
       }
       case 'owner.bots.proposerProjects': {
@@ -2184,46 +2143,6 @@ export function notifyBotDeliveriesStartupUnlocked(): void {
   startBotOwnerDeliveryConnection();
 }
 
-/** Whether a check-in's Primary chat holds egress (a Gmail event reached it). */
-async function isCheckInHeldByEgress(message: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly chatId: string;
-}): Promise<boolean> {
-  const { readTabHoldsEgress } = await import('../bots/bot-mode-origins');
-  return readTabHoldsEgress({
-    projectId: message.projectId,
-    worktreeId: message.worktreeId,
-    chatId: message.chatId,
-  });
-}
-
-/** Long enough for the daemon to record the delivery it just made. */
-const CHECK_IN_RECORDED_DELAY_MS = 2_000;
-
-/**
- * A check-in posted into a Bot's Primary chat (CAN-10696): telemetry with
- * the number of items it names, and a refresh of every open Work panel once
- * the daemon has recorded the delivery (the delivery count, each item's next
- * check, a host pause), so the person's next change isn't refused as stale.
- */
-function recordDeliveredCheckIn(
-  message: {
-    readonly projectId: string;
-    readonly text: string;
-    readonly watcherFired?: { readonly kind: string };
-  },
-  outcome: string,
-): void {
-  if (message.watcherFired?.kind !== BOT_CHECK_IN_WATCHER_KIND) return;
-  if (outcome !== 'submitted' && outcome !== 'already_delivered') return;
-  setTimeout(notifyBotWorkWritten, CHECK_IN_RECORDED_DELAY_MS).unref();
-  if (outcome !== 'submitted') return;
-  const botId = botIdForProjectId(message.projectId);
-  if (botId === null) return;
-  recordBotCheckInSend(botId, checkInDueCount(message));
-}
-
 /**
  * Registers Electron main's handler for `core:bots` owner requests
  * (`owner.bots.*`) on the shared daemon owner channel.
@@ -2680,16 +2599,13 @@ export function saveBotSettingsInDaemon(
     inProcess,
     // Recording the Autopilot card (CAN-10161), Resume after usage limits
     // (CAN-10174), a trigger change (CAN-10216), Answer Telegram messages
-    // (CAN-10495), a check-in setting or a new Bot's template (CAN-10491)
-    // changes nothing a Bot session reads, so it never marks the Bot's
-    // sessions for rebuilding.
+    // (CAN-10495) or a new Bot's template (CAN-10491) changes nothing a
+    // Bot session reads, so it never marks the Bot's sessions for
+    // rebuilding.
     params.kind === 'botModeIntroSeen' ||
       params.kind === 'resumeAfterUsageLimits' ||
       params.kind === 'triggers' ||
       params.kind === 'answersTelegram' ||
-      params.kind === 'checkIns' ||
-      params.kind === 'activeHours' ||
-      params.kind === 'suggestionsPerDay' ||
       params.kind === 'templateProvenance'
       ? null
       : { kind: 'settings_changed', botId: params.botId },
@@ -4159,32 +4075,6 @@ async function notifyingBotApprovalWrite<Result>(
   }
 }
 
-// CAN-9905: a failed check never falls back to running the decision or
-// consuming the grant here. The daemon signals any write to the owner.
-export async function checkBotToolInDaemon(
-  params: BotToolCheckParams,
-): Promise<string | null> {
-  const unavailable = (): BotToolCheckResult => ({
-    refusal: BOT_MODE_CHECK_FAILED_MESSAGE,
-  });
-  if (!isBotsExperimentEnabled()) return unavailable().refusal;
-  const result = await runDaemonBotsWrite<
-    ElectronDaemonOwnerClient,
-    BotToolCheckResult
-  >(
-    getReadyOwnerClient,
-    'core.bots.approvals.checkTool',
-    (client) =>
-      client.instruction('core.bots.approvals.checkTool', params, {
-        signal: client.signal,
-      }),
-    unavailable,
-    unavailable,
-    unavailable,
-  );
-  return result.refusal;
-}
-
 /** The gate's one write for a held call (D0 §4). */
 export function resolveBotApprovalInDaemon(
   request: BotApprovalResolveParams['request'],
@@ -4363,86 +4253,6 @@ export async function setBotAlwaysAllow(enabled: boolean): Promise<void> {
     alwaysAllowUnavailable,
     throwOperationError,
     throwPostSendWriteError,
-  );
-}
-
-// ---------------------------------------------------------------------------
-// A Bot's work record (`core.bots.work.*`), core-daemon only
-// ---------------------------------------------------------------------------
-
-/**
- * The work record has no in-process path: core-daemon is its only writer, so
- * an outage is a typed refusal and main never reads or writes the file.
- */
-function botWorkUnavailable(): Promise<never> {
-  return Promise.reject(
-    botsStorageUnavailable(
-      "This Bot's work isn't available right now. Try again.",
-    ),
-  );
-}
-
-/** A Bot's work items, over the proven owner session. */
-export function listBotWorkInDaemon(
-  params: BotWorkListParams,
-): Promise<BotWorkListResult> {
-  return runDaemonRead(
-    getReadyOwnerClient,
-    'core.bots.work.list',
-    (client) => client.query('core.bots.work.list', params),
-    botWorkUnavailable,
-    true,
-  );
-}
-
-/**
- * Creates or changes a work item. The caller is main's trusted adapter (the
- * Bot's tool or the person's panel), which sets `actor`; keyed on
- * `requestKey`, so a retry never applies twice.
- */
-export async function applyBotWorkInDaemon(
-  params: BotWorkApplyParams,
-): Promise<BotWorkApplyResult> {
-  const result = await runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.work.apply',
-    true,
-    (client) =>
-      client.instruction(
-        'core.bots.work.apply',
-        params,
-        instructionCallOptions(client.signal, params.requestKey),
-      ),
-    botWorkUnavailable,
-    null,
-    botWorkUnavailable,
-  );
-  // The windows and Remote Control read the Bot's work again.
-  notifyBotWorkWritten();
-  return result;
-}
-
-/**
- * Asks whether the Bot may send one unprompted suggestion now; a grant is
- * recorded before the Bot replies. `personRepliedSince` comes from main's
- * reading of the chat, never from the model. Keyed on `requestKey`.
- */
-export function claimBotSuggestionInDaemon(
-  params: BotSuggestionClaimParams,
-): Promise<BotSuggestionClaimResult> {
-  return runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.suggestions.claim',
-    true,
-    (client) =>
-      client.instruction(
-        'core.bots.suggestions.claim',
-        params,
-        instructionCallOptions(client.signal, params.requestKey),
-      ),
-    botWorkUnavailable,
-    null,
-    botWorkUnavailable,
   );
 }
 

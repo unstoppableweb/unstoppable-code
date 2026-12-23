@@ -58,12 +58,10 @@ import type {
 import {
   BOT_GRANTS,
   BOT_PLACEMENT_MAX_PINS,
-  BotActiveHoursSchema,
   BotDescriptionSchema,
   BotGlyphSchema,
   BotIdSchema,
   BotNameSchema,
-  BotSuggestionsPerDaySchema,
   type BotRecord,
   type BotUpdateParams,
   type CanopyCallerDescriptor,
@@ -80,8 +78,6 @@ import {
   type BotSettingsPatch,
 } from '../bots/bot-settings';
 import type { BotModeChangeRecorder } from '../bots/bot-mode-change-row';
-import { notifyBotWorkWritten } from '../bots/registry-change-events';
-import { recordBotCheckInsUpdate } from '../bots/work-telemetry';
 import type { BotPauseService } from '../bots/bot-pause';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { BOT_CREATE_MAX_INSTRUCTIONS_LENGTH } from './bot-create';
@@ -222,25 +218,6 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     botId: customBotId,
     kind: z.literal('botModeIntroSeen'),
-  }),
-  // Check-in settings; the Orchestrator has these too. Main stamps Not now.
-  z.strictObject({
-    botId: BotIdSchema,
-    kind: z.literal('checkIns'),
-    enabled: z.boolean().optional(),
-    dismissOffer: z.literal(true).optional(),
-    /** Where the person changed it, for telemetry only. */
-    surface: z.enum(['chat_card', 'item', 'settings']).optional(),
-  }),
-  z.strictObject({
-    botId: BotIdSchema,
-    kind: z.literal('activeHours'),
-    activeHours: BotActiveHoursSchema.nullable(),
-  }),
-  z.strictObject({
-    botId: BotIdSchema,
-    kind: z.literal('suggestionsPerDay'),
-    suggestionsPerDay: BotSuggestionsPerDaySchema,
   }),
   // CAN-10216: one change to the Bot's triggers. CAN-10646: the default Bot
   // has triggers too; `core.bots.settings.save` decides which kinds it takes.
@@ -615,9 +592,6 @@ export function createBotSettingsHandlers(
         triggers: settings.triggers,
         answersTelegram: settings.answersTelegram,
         createdFromTemplate: settings.createdFromTemplate,
-        checkIns: settings.checkIns,
-        activeHours: settings.activeHours,
-        suggestionsPerDay: settings.suggestionsPerDay,
       };
     }
     const settings = await dependencies
@@ -635,9 +609,6 @@ export function createBotSettingsHandlers(
       triggers: settings.triggers,
       answersTelegram: settings.answersTelegram,
       createdFromTemplate: settings.createdFromTemplate,
-      checkIns: settings.checkIns,
-      activeHours: settings.activeHours,
-      suggestionsPerDay: settings.suggestionsPerDay,
     };
   };
 
@@ -654,82 +625,6 @@ export function createBotSettingsHandlers(
       if (error instanceof BotSettingsUnreadableError) return null;
       throw error;
     }
-  };
-
-  /**
-   * A check-in setting (check-ins, active hours, suggestions per day), for a
-   * custom Bot or the Orchestrator. Nothing a Bot session reads changes.
-   */
-  const saveCheckInSetting = async (
-    next: Extract<
-      z.output<typeof saveRequestSchema>,
-      { kind: 'checkIns' | 'activeHours' | 'suggestionsPerDay' }
-    >,
-  ): Promise<BotSettingsSaveResponse> => {
-    const botId: BotId = next.botId;
-    const patch: BotSettingsPatch =
-      next.kind === 'checkIns'
-        ? {
-            checkInsChange: {
-              ...(next.enabled === undefined ? {} : { enabled: next.enabled }),
-              ...(next.dismissOffer === true ? { dismissOffer: true } : {}),
-            },
-          }
-        : next.kind === 'activeHours'
-          ? { activeHours: next.activeHours }
-          : { suggestionsPerDay: next.suggestionsPerDay };
-    const answer = (
-      settings: Pick<
-        BotSettingsFile,
-        'checkIns' | 'activeHours' | 'suggestionsPerDay'
-      >,
-    ): BotSettingsSaveResponse =>
-      next.kind === 'checkIns'
-        ? { kind: 'checkIns', checkIns: settings.checkIns }
-        : next.kind === 'activeHours'
-          ? { kind: 'activeHours', activeHours: settings.activeHours }
-          : {
-              kind: 'suggestionsPerDay',
-              suggestionsPerDay: settings.suggestionsPerDay,
-            };
-    if (dependencies.updateSettings) {
-      const saved = await updateReadableSettings(botId, patch);
-      return saved === null ? SETTINGS_UNREADABLE : answer(saved);
-    }
-    const saved = await dependencies.runtime().instruction(
-      'core.bots.settings.save',
-      next.kind === 'checkIns'
-        ? {
-            botId,
-            kind: 'checkIns',
-            ...(next.enabled === undefined ? {} : { enabled: next.enabled }),
-            ...(next.dismissOffer === true ? { dismissOffer: true } : {}),
-          }
-        : next.kind === 'activeHours'
-          ? { botId, kind: 'activeHours', activeHours: next.activeHours }
-          : {
-              botId,
-              kind: 'suggestionsPerDay',
-              suggestionsPerDay: next.suggestionsPerDay,
-            },
-      { caller: PERSON_CALLER },
-    );
-    if (saved.kind === 'refused') {
-      if (saved.reason === 'unsupported_definition_version') {
-        throw new BotDefinitionVersionError(undefined);
-      }
-      return SETTINGS_UNREADABLE;
-    }
-    if (saved.kind === 'checkIns')
-      return { kind: 'checkIns', checkIns: saved.checkIns };
-    if (saved.kind === 'activeHours')
-      return { kind: 'activeHours', activeHours: saved.activeHours };
-    if (saved.kind === 'suggestionsPerDay')
-      return {
-        kind: 'suggestionsPerDay',
-        suggestionsPerDay: saved.suggestionsPerDay,
-      };
-    return SETTINGS_UNREADABLE;
   };
 
   const saveBotMode = async (
@@ -1040,22 +935,6 @@ export function createBotSettingsHandlers(
         }
         return SETTINGS_UNREADABLE;
       }
-      case 'checkIns':
-      case 'activeHours':
-      case 'suggestionsPerDay':
-        return saveCheckInSetting(next).then((saved) => {
-          // The Work panel and the chat's check-in card show these.
-          if (saved.kind === next.kind) {
-            notifyBotWorkWritten();
-            if (next.kind === 'checkIns' && next.enabled !== undefined)
-              recordBotCheckInsUpdate(
-                next.botId,
-                next.enabled,
-                next.surface ?? 'settings',
-              );
-          }
-          return saved;
-        });
       case 'botMode':
         // Every mode save of a Bot queues, so one made while Bot modes turn
         // off never overtakes a recorded one; the switch is read in turn.

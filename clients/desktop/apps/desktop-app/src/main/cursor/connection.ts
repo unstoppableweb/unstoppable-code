@@ -39,8 +39,6 @@ import {
   type CursorRuntimeEnvironmentOptions,
 } from '@canopy/desktop-shared/node/cursor/runtime-environment';
 import { runCursorRuntimeCommand } from '@canopy/desktop-shared/node/cursor/runtime-process';
-import { cursorStatusHidesExpiredLogin } from '@canopy/core-platform/cursor-credentials';
-import { isRecord } from '../lib/type-guards';
 import { cursorConnectionStatus } from './runtime-status';
 import {
   beginDaemonOwnedTransition,
@@ -339,9 +337,6 @@ async function connectCursorImpl(
       account: signIn.account,
     };
     if (generation === accountGeneration) {
-      // A new generation for the new sign-in: work that started under the
-      // expired login, such as a turn's late refusal, can't revoke it.
-      accountGeneration += 1;
       cachedAccount = { account: signIn.account, readAt: Date.now() };
       confirmCursorAccount(signIn.account, 'in_app');
     }
@@ -473,29 +468,19 @@ function parseCursorSignIn(result: {
   return { state: 'signed-in', account: { email } };
 }
 
-/**
- * A browser login the CLI reports as authenticated but whose stored token has
- * expired reads as signed out (CAN-9418), so Connect signs in again instead of
- * keeping a token every ACP session refuses.
- */
 async function readCursorSignIn(
   launch: CursorLaunch,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
 ): Promise<CursorSignIn> {
-  const result = await runCursorRuntimeCommand(
-    launch,
-    ['status', '--format', 'json'],
-    env,
-    AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+  return parseCursorSignIn(
+    await runCursorRuntimeCommand(
+      launch,
+      ['status', '--format', 'json'],
+      env,
+      AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+    ),
   );
-  const signIn = parseCursorSignIn(result);
-  if (signIn.state !== 'signed-in') return signIn;
-  const status: unknown = JSON.parse(result.stdout);
-  return isRecord(status) &&
-    (await cursorStatusHidesExpiredLogin(status, env, signal))
-    ? { state: 'signed-out', account: null }
-    : signIn;
 }
 
 /** How long the CLI's browser sign-in may wait for the person. */
@@ -689,15 +674,6 @@ export function getCursorAccountGeneration(): number {
   return accountGeneration;
 }
 
-/**
- * Drops the cached account read without changing the account identity
- * generation: an expired login found by a probe or a turn must not cancel a
- * sign-in in progress or the delegations authorized for the current account.
- */
-export function forgetCursorAccount(): void {
-  cachedAccount = undefined;
-}
-
 export function invalidateCursorAccountCache(): void {
   cachedAccount = undefined;
   accountGeneration += 1;
@@ -858,9 +834,6 @@ async function changeCursorAccountImpl(
       account: signIn.account,
     };
     if (generation === accountGeneration) {
-      // A new generation for the new sign-in: work that started under the
-      // expired login, such as a turn's late refusal, can't revoke it.
-      accountGeneration += 1;
       cachedAccount = { account: signIn.account, readAt: Date.now() };
       confirmCursorAccount(signIn.account, 'in_app');
     }

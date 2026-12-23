@@ -37,11 +37,10 @@ import {
 } from '@canopy/core-runtime/node/identifiers';
 import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { getProviderForModel } from './chat-repository-port';
-import { chatDisplayLabel, chatTabLabel } from '@canopy/protocol';
+import { chatDisplayLabel } from '@canopy/protocol';
 import { classifyChatScopeProject } from '@canopy/protocol/chat-targets';
 import {
   CORE_CHAT_SCOPE_GRANTS,
-  CORE_CHAT_SECRET_REQUEST_MAX_SECRETS,
   CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
   CORE_QUERY_DEFINITIONS,
   CoreChatSnapshotGetResultSchema,
@@ -50,14 +49,12 @@ import {
   type CanopyQueryResult,
   type CanopyStreamCursor,
   type CoreChatNoBillingSource,
-  type CoreChatRefusedInput,
   type CoreChatTabSettings,
   type CoreChatTabUsage,
   type CoreChatTodoItem,
   type CoreChatTranscriptSearchResult,
   type CoreChatUsageLimit,
 } from '@canopy/protocol/canopy-core';
-import { isAgentSecretName } from '@canopy/protocol/agent-secrets';
 import {
   daemonToArchivedChatSummary,
   isChatScopeWriterLockError,
@@ -868,38 +865,6 @@ function projectRuntime(
       ? {}
       : { lastActivityAt: runtime.lastActivityAt }),
     evidence: projectChatRuntimeEvidence(runtime),
-    ...projectRuntimeTurn(runtime.turn),
-  };
-}
-
-/**
- * CAN-9908: the canonical turn's summary facts for a sidebar row, never the
- * reducer state itself. An unrecorded turn is left out.
- */
-function projectRuntimeTurn(
-  turn: PersistedRuntime['turn'],
-): Pick<CoreChatSnapshotGetResult['runtimeByChatId'][string], 'turn'> {
-  if (!turn) return {};
-  const started = turn.current?.startedAtMs;
-  const nonnegative = (value: number): number =>
-    Number.isSafeInteger(value) && value > 0 ? value : 0;
-  return {
-    turn: {
-      phase: turn.phase,
-      ...(turn.phase === 'foreground' &&
-      typeof started === 'number' &&
-      Number.isSafeInteger(started) &&
-      started >= 0
-        ? { startedAtMs: started }
-        : {}),
-      background: {
-        delegations: {
-          live: nonnegative(turn.background.managed.live),
-          queued: nonnegative(turn.background.managed.queued),
-        },
-        tasks: turn.background.native.length,
-      },
-    },
   };
 }
 
@@ -1004,41 +969,7 @@ function projectNoBillingSource(
 ): CoreChatNoBillingSource | undefined {
   const state = tab.aiCreditsNoBillingSource;
   if (!state || !isUsageProvider(state.provider)) return undefined;
-  return {
-    provider: state.provider,
-    detectedAt: usageCount(state.detectedAt),
-    // CAN-5727: the refused input, so a reader ties the mark to its turn.
-    ...(typeof state.userMessageId === 'string' && state.userMessageId !== ''
-      ? { userMessageId: state.userMessageId }
-      : {}),
-    ...(state.signInResolves === true ? { signInResolves: true } : {}),
-    ...ownerOf(state.billingOwner),
-    ...(state.stamped === true ? { stamped: true } : {}),
-  };
-}
-
-function projectRefusedInputs(
-  tab: PersistedTab,
-): CoreChatRefusedInput[] | undefined {
-  const entries = (tab.aiCreditsRefusedInputs ?? []).flatMap((entry) =>
-    typeof entry.userMessageId === 'string' &&
-    entry.userMessageId !== '' &&
-    typeof entry.detectedAt === 'number' &&
-    isUsageProvider(entry.provider)
-      ? [
-          {
-            userMessageId: entry.userMessageId,
-            provider: entry.provider,
-            detectedAt: usageCount(entry.detectedAt),
-            ...(entry.signInResolves === true
-              ? { signInResolves: true as const }
-              : {}),
-            ...ownerOf(entry.billingOwner),
-          },
-        ]
-      : [],
-  );
-  return entries.length === 0 ? undefined : entries.slice(-16);
+  return { provider: state.provider, detectedAt: usageCount(state.detectedAt) };
 }
 
 function projectTabExtras(
@@ -1051,7 +982,6 @@ function projectTabExtras(
   | 'usage'
   | 'usageLimit'
   | 'noBillingSource'
-  | 'refusedInputs'
   | 'facts'
 > {
   if ((tab.kind ?? 'chat') !== 'chat') return {};
@@ -1060,7 +990,6 @@ function projectTabExtras(
   const usage = projectTabUsage(tab.usage);
   const usageLimit = projectUsageLimit(tab);
   const noBillingSource = projectNoBillingSource(tab);
-  const refusedInputs = projectRefusedInputs(tab);
   return {
     settings: projectTabSettings(tab),
     ...(todos === undefined ? {} : { todos }),
@@ -1068,7 +997,6 @@ function projectTabExtras(
     ...(usage === undefined ? {} : { usage }),
     ...(usageLimit === undefined ? {} : { usageLimit }),
     ...(noBillingSource === undefined ? {} : { noBillingSource }),
-    ...(refusedInputs === undefined ? {} : { refusedInputs }),
     facts: projectChatTabFacts(tab),
   };
 }
@@ -1096,188 +1024,6 @@ export function listState(
 
 const PENDING_QUESTION =
   CoreChatSnapshotGetResultSchema.shape.pendingQuestions.unwrap().element;
-
-const isString = (value: unknown): boolean => typeof value === 'string';
-const isBoolean = (value: unknown): boolean => typeof value === 'boolean';
-const isStringList = (value: unknown): boolean =>
-  Array.isArray(value) && value.every(isString);
-const isPlainObject = (value: unknown): boolean =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-const QUESTION_CONTROLS = new Set([
-  'buttons',
-  'select',
-  'text',
-  'textarea',
-  'number',
-  'date',
-]);
-
-/**
- * Whether `value` is an object holding only the given members, each passing
- * its check, and every required member present.
- */
-function isStoredRecord(
-  value: unknown,
-  members: Readonly<Record<string, (member: unknown) => boolean>>,
-  required: readonly string[],
-): boolean {
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    Array.isArray(value) ||
-    !isPlainObject(value)
-  )
-    return false;
-  if (!required.every((key) => Reflect.get(value, key) !== undefined))
-    return false;
-  return Object.entries(value).every(([key, member]) => {
-    const check = Object.prototype.hasOwnProperty.call(members, key)
-      ? members[key]
-      : undefined;
-    return (
-      check !== undefined && (member === undefined || check(member) === true)
-    );
-  });
-}
-
-const isNonEmptyString = (value: unknown): boolean =>
-  typeof value === 'string' && value.length > 0;
-
-/** One requested secret a stored RequestSecrets form shows (`McpSecretRequestItem`). */
-const STORED_SECRET_ITEM_MEMBERS: Readonly<
-  Record<string, (value: unknown) => boolean>
-> = {
-  name: isNonEmptyString,
-  label: isString,
-  description: isString,
-  kind: (value) =>
-    value === 'password' || value === 'token' || value === 'multiline',
-  required: isBoolean,
-  hint: (value) =>
-    isStoredRecord(
-      value,
-      {
-        prefix: isString,
-        minLength: (length) =>
-          typeof length === 'number' && Number.isFinite(length),
-      },
-      [],
-    ),
-  held: isBoolean,
-};
-
-/**
- * Codex p8 (meth I2): a stored form's secrets under the canonical
- * RequestSecrets bounds: 1 to CORE_CHAT_SECRET_REQUEST_MAX_SECRETS items,
- * each a known-shape record whose name is a valid, unique secret name.
- */
-function isStoredSecretList(secrets: unknown): boolean {
-  if (
-    !Array.isArray(secrets) ||
-    secrets.length === 0 ||
-    secrets.length > CORE_CHAT_SECRET_REQUEST_MAX_SECRETS
-  )
-    return false;
-  const list: readonly unknown[] = secrets;
-  const names = new Set<string>();
-  for (const item of list) {
-    if (!isStoredRecord(item, STORED_SECRET_ITEM_MEMBERS, ['name']))
-      return false;
-    const name: unknown = Reflect.get(Object(item), 'name');
-    if (typeof name !== 'string' || !isAgentSecretName(name) || names.has(name))
-      return false;
-    names.add(name);
-  }
-  return true;
-}
-
-/**
- * CAN-7865 (Codex p7 I3): a stored RequestSecrets form (`McpSecretRequest`):
- * its reason, agent, access and storage modes, and a list of requested
- * secrets, each named. The desktop's form maps the secrets, so anything else
- * is malformed and never reaches it.
- */
-function isStoredSecretRequest(value: unknown): boolean {
-  return isStoredRecord(
-    value,
-    {
-      reason: isString,
-      agentName: isString,
-      accessMode: (mode) =>
-        mode === 'ask' || mode === 'full' || mode === 'cloud',
-      storage: (mode) => mode === 'encrypted' || mode === 'session',
-      secrets: isStoredSecretList,
-    },
-    ['reason', 'agentName', 'accessMode', 'storage', 'secrets'],
-  );
-}
-
-/**
- * The members of a stored question (`McpQuestion`) and the type each takes.
- * A question stored before CAN-9908 may also be a secret prompt or a
- * RequestSecrets form (`secret: true`, `secretRequest`), which only its own
- * form settles. A question wait stores what it opened, so the ingest bounds
- * (`CORE_CHAT_PENDING_QUESTION_LIMITS`) don't apply to stored rows.
- */
-const STORED_QUESTION_MEMBERS: Readonly<
-  Record<string, (value: unknown) => boolean>
-> = {
-  id: isString,
-  header: isString,
-  question: (value) => typeof value === 'string' && value.length > 0,
-  options: isStringList,
-  multiSelect: isBoolean,
-  optionDescriptions: isStringList,
-  allowOther: isBoolean,
-  secret: isBoolean,
-  keepTextOnPick: isBoolean,
-  control: (value) => typeof value === 'string' && QUESTION_CONTROLS.has(value),
-  required: isBoolean,
-  placeholder: isString,
-  secretRequest: isStoredSecretRequest,
-};
-
-/**
- * CAN-7865 (Codex p6 I3): whether a stored pending question's `questions`
- * are questions: at least one item, each with question text and a list of
- * string options, and no member a stored question doesn't have. Anything
- * else (an empty list, `{}`, options with no question text, unknown
- * members) is malformed: never read or settled as an ordinary question.
- */
-export function isStoredQuestionList(items: unknown): boolean {
-  if (!Array.isArray(items) || items.length < 1) return false;
-  return items.every((item: unknown) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item))
-      return false;
-    if (
-      STORED_QUESTION_MEMBERS.question?.(Reflect.get(item, 'question')) !==
-        true ||
-      STORED_QUESTION_MEMBERS.options?.(Reflect.get(item, 'options')) !== true
-    )
-      return false;
-    return Object.entries(item).every(([key, value]) => {
-      const check = Object.prototype.hasOwnProperty.call(
-        STORED_QUESTION_MEMBERS,
-        key,
-      )
-        ? STORED_QUESTION_MEMBERS[key]
-        : undefined;
-      return (
-        check !== undefined && (value === undefined || check(value) === true)
-      );
-    });
-  });
-}
-
-/** A chat read whose stored unanswered question can't be read (CAN-7865). */
-function unreadablePendingQuestion(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'internal',
-    code: 'core.chat.snapshot.invalidState',
-    message: "This chat's questions could not be read.",
-    retry: { kind: 'never' },
-  });
-}
 
 function projectSnapshot(
   scope: { workspaceId: string; worktreeId: string },
@@ -1329,12 +1075,7 @@ function projectSnapshot(
   }
   // Unanswered questions of the selected live chats in the wire shape, less
   // the host-only fact; a routed answer looks its question up by request id.
-  // A stored row that isn't one is never dropped as if the chat had none
-  // (CAN-7865: a settlement would skip its remote-answer refusal): a chat
-  // read fails, and a task-scope read names the chat in
-  // `unreadQuestionChatIds` and leaves every other chat's questions as read.
   const selectedIds = new Set(selectedTabs.map((tab) => tab.id));
-  const unreadQuestionChatIds = new Set<string>();
   const pendingQuestions = (state.tabsFile.pendingQuestions ?? []).flatMap(
     (pending) => {
       if (
@@ -1344,35 +1085,20 @@ function projectSnapshot(
       )
         return [];
       // Plain JSON first: stored rows may be structured clones.
-      let plain: unknown;
-      try {
-        plain = JSON.parse(
+      const parsed = PENDING_QUESTION.safeParse(
+        JSON.parse(
           JSON.stringify({ ...pending, remoteAnswerTurnId: undefined }),
-        );
-      } catch {
-        plain = undefined;
-      }
-      const parsed = PENDING_QUESTION.safeParse(plain);
-      if (parsed.success && isStoredQuestionList(parsed.data.questions))
-        return [parsed.data];
-      if (chatId) throw unreadablePendingQuestion();
-      unreadQuestionChatIds.add(pending.chatId);
-      return [];
+        ),
+      );
+      return parsed.success ? [parsed.data] : [];
     },
-  );
-  const unread = [...unreadQuestionChatIds];
-  // The other questions of a chat whose questions can't all be read are
-  // left out too: a client keeps the ones it shows (CAN-6319).
-  const readable = pendingQuestions.filter(
-    (question) => !unreadQuestionChatIds.has(question.chatId),
   );
   return {
     workspaceId: scope.workspaceId,
     worktreeId: scope.worktreeId,
     revision,
     ...(eventsCursor ? { eventsCursor } : {}),
-    ...(readable.length > 0 && { pendingQuestions: readable }),
-    ...(unread.length > 0 && { unreadQuestionChatIds: unread }),
+    ...(pendingQuestions.length > 0 && { pendingQuestions }),
     tabs: {
       activeTabId: state.tabsFile.activeTabId,
       items: selectedTabs.map((tab) => ({
@@ -1466,7 +1192,6 @@ function projectChatList(
           customTitle: tab.customTitle,
           fallback: tab.title,
         }),
-        tabLabel: chatTabLabel(tab),
         state: listState(state.runtimeByChatId[tab.id]?.status),
         revision,
         createdAt: tab.createdAt,
@@ -1959,11 +1684,4 @@ export function createDaemonChatReadsModule(
     },
   });
   return options.admit ? options.admit(built) : built;
-}
-
-/** CAN-5727: a refusal's billed wallet, when it is within the wire bound. */
-function ownerOf(owner: unknown): { billingOwner?: string } {
-  return typeof owner === 'string' && owner.length > 0 && owner.length <= 80
-    ? { billingOwner: owner }
-    : {};
 }

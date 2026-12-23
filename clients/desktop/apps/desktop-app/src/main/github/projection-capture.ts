@@ -3,7 +3,7 @@ import type {
   GitHubMergeResult,
   GitHubPullRequestRecord,
   GitHubPullRequestRef,
-} from '@canopy/core-runtime/node/github/request-handle';
+} from '@canopy/core-runtime/node/github';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { PullRequestSummary } from '@canopy/desktop-shared/types';
 import type { GitHubPullRequestStatusView } from '../lib/github-pr-read-model';

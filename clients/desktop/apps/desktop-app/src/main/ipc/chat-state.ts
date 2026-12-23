@@ -1104,7 +1104,6 @@ const COMMAND_KEYS: Record<ChatCommand['type'], ReadonlySet<string>> = {
     'syncWarning',
     'cloneMode',
     'destinationTab',
-    'activate',
   ]),
   'chat.reset_to_point': new Set([
     'type',
@@ -2793,7 +2792,6 @@ function validateCommand(
     readOptionalBoolean(command.keepSession, 'command.keepSession');
   }
   if (commandType === 'chat.fork_tab') {
-    readOptionalBoolean(command.activate, 'command.activate');
     if (
       command.cloneMode !== undefined &&
       command.cloneMode !== 'continuation'

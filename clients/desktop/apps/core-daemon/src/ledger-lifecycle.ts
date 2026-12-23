@@ -148,14 +148,6 @@ export interface DaemonLedgerLifecycleOptions {
     | undefined;
   /** The mirror refused summaries: main reads enforced settings again. */
   readonly onSyncProhibited?: () => void;
-  /**
-   * CAN-6995: a worktree's chat tabs from the daemon's own chat host, where
-   * the compiled rows hand chats to core-daemon; undefined while Electron
-   * main owns them, which answers the read instead.
-   */
-  readonly ownedChatTabs?: () =>
-    | LedgerHostPorts['readChatTabsFile']
-    | undefined;
 }
 
 export interface DaemonLedgerLifecycle {
@@ -219,7 +211,7 @@ function mainOnlyManifestCheck(
 /** The daemon's ports for the Ledger engine (`installLedgerHostPorts`). */
 function daemonLedgerHostPorts(
   host: DaemonLedgerHost,
-  { ask, log, ownedChatTabs }: DaemonLedgerLifecycleOptions,
+  { ask, log }: DaemonLedgerLifecycleOptions,
 ): LedgerHostPorts {
   return {
     callLedgerStore: (method, args) => host.callStore(method, args),
@@ -236,15 +228,10 @@ function daemonLedgerHostPorts(
     parseWorkEntriesFile: mainOnly,
     readWorkspaceIndex: mainOnly,
     readWorkspaceWorktreesUnlocked: mainOnly,
-    // CAN-6995: under the agent host flip main builds no chat state, so
-    // the daemon reads its own chats; otherwise main answers.
-    readChatTabsFile: (projectId, worktreeId) => {
-      const owned = ownedChatTabs?.();
-      if (owned) return owned(projectId, worktreeId);
-      return ask('chatTabs', { projectId, worktreeId }) as ReturnType<
+    readChatTabsFile: (projectId, worktreeId) =>
+      ask('chatTabs', { projectId, worktreeId }) as ReturnType<
         LedgerHostPorts['readChatTabsFile']
-      >;
-    },
+      >,
     getWorkspaceWorktreeCreatedAt: (workspaceId, worktreeId) =>
       ask('worktreeCreatedAt', { workspaceId, worktreeId }) as Promise<
         string | null

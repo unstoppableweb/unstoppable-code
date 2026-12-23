@@ -4,7 +4,6 @@ import {
   AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE,
   type CoreAutomationRunRecord,
 } from '@canopy/protocol/canopy-core';
-import { creditsHoldIsCurrent } from '@canopy/protocol/automations/credits-hold';
 import type { AutomationStore } from './store';
 import {
   commitStoredState,
@@ -87,9 +86,6 @@ export async function skipWhileHostUnavailable(
     const scheduledFor = activity.nextRunAt as string;
     const id = skippedRunId(activity.id, scheduledFor);
     byId.set(activity.id, advanced(activity, scheduledFor, now));
-    // CAN-5727: a schedule held for AI Credits passes its due times without
-    // a run row, as desktop main's scheduler does.
-    if (creditsHoldIsCurrent(activity)) continue;
     if (
       state.recentRuns.some(
         (row) => (row as { id?: unknown } | null)?.id === id,

@@ -22,10 +22,6 @@ import type {
 import { createDesktopStructuredHelperPorts } from '../helper-runs/structured-helper-ports';
 import type { WakeLockService } from '../power/wake-lock-service';
 import type * as ClaudeWorkerApprovalsModule from './daemon-claude-worker-approvals';
-import {
-  createDaemonTurnCredentialIssuer,
-  type DaemonTurnCredentialIssuer,
-} from './daemon-turn-credentials';
 
 import { setTimeout as sleep } from 'node:timers/promises';
 import { app } from 'electron';
@@ -36,8 +32,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
   BOT_APPROVAL_QUERY_DEFINITIONS,
-  BOT_WORK_INSTRUCTION_DEFINITIONS,
-  BOT_WORK_QUERY_DEFINITIONS,
   BOT_GRANTS,
   BOT_INSTRUCTION_DEFINITIONS,
   BOT_LEGACY_MIGRATION_INSTRUCTION_DEFINITIONS,
@@ -163,8 +157,6 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS['core.bots.legacyMigration.list'],
     // CAN-10157: Bot-mode approvals, owner only (the daemon serves them).
     ...BOT_APPROVAL_QUERY_DEFINITIONS,
-    // A Bot's work record, served by the daemon alone.
-    ...BOT_WORK_QUERY_DEFINITIONS,
     // CAN-9909 H2 A: the hook queue and hook chat claims, owner only.
     ...CORE_HOOK_QUEUE_QUERY_DEFINITIONS,
     // CAN-9909 B4 Batch 1: daemon Claude worker runner queries, owner only.
@@ -261,7 +253,6 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
         'core.bots.legacyMigration.run'
       ],
     ...BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
-    ...BOT_WORK_INSTRUCTION_DEFINITIONS,
     // CAN-9910 B4a: Not now and Apply on a shared Bot's update.
     'core.bots.sharedUpdates.dismiss':
       BOT_INSTRUCTION_DEFINITIONS['core.bots.sharedUpdates.dismiss'],
@@ -663,7 +654,6 @@ export async function getDaemonOwnerSession(
         BOT_GRANTS.monitorsWrite,
         BOT_GRANTS.sharedUpdatesRead,
         BOT_GRANTS.sharedUpdatesWrite,
-        BOT_GRANTS.workWrite,
         MEMORY_GRANTS.learn,
         REPO_SHADOW_PIN_GRANTS.pin,
         CORE_HOOK_QUEUE_GRANTS.owner,
@@ -721,7 +711,6 @@ export async function disposeDaemonPipelineOwner(): Promise<void> {
   releaseAllLeases();
   releaseAllWakeLocks();
   releaseAllClaudeWorkerApprovals();
-  turnCredentialIssuer?.releaseAll();
   const current = service;
   service = undefined;
   await current?.dispose();
@@ -747,22 +736,11 @@ export async function disposeDaemonPipelineOwner(): Promise<void> {
  *   ephemeral gateway proxy session is unregistered immediately in `finally`
  *   so no proxy route leaks and no credentials/URLs cross the channel.
  *   (Leased proxy routes for real daemon turns arrive with provider spawn.)
- * - `claudeTerminal.*` (CAN-9905): a daemon-owned Claude terminal session's
- *   launch voucher, approval card, advisory facts, Bot mode check and
- *   presentation (daemon-claude-terminal-owner.ts);
  * - `claudeWorker.approval.open` / `.check` / `.close` (CAN-9909 B2): Claude
  *   worker tool approvals on the shared approval service, one unattended
  *   session per worker session (daemon-claude-worker-approvals.ts). Every
  *   session is dropped when the subscription ends, so a later check is
  *   denied. Inert until the daemon Claude worker runner (B4).
- * - `owner.turnCredential.attest` / `.release` (CAN-6995 native_auth option
- *   A): main vouches for one daemon chat turn launch attempt's credential
- *   and, for a route only main reaches, leases a turn-scoped loopback route
- *   (daemon-turn-credentials.ts). Every attestation and lease is dropped
- *   when the subscription ends.
- * - `owner.model.default` (CAN-6995 G2-b): the lane-aware default a daemon
- *   chat turn that names no model runs on, resolved exactly as main's own
- *   model-less send resolves it (daemon-model-default.ts).
  * It starts with the owner session's settlement and stops with the owner's
  * lifetime, so it needs no quit stage of its own.
  */
@@ -805,74 +783,6 @@ let wakeLockServiceGetter: (() => WakeLockService) | undefined;
 let modelRoutingInFlight = 0;
 type ClaudeWorkerApprovals = typeof ClaudeWorkerApprovalsModule;
 let claudeWorkerApprovalsLoaded: ClaudeWorkerApprovals | undefined;
-let turnCredentialIssuer: DaemonTurnCredentialIssuer | undefined;
-
-/** Main's own reads behind each attestation, loaded on first use. */
-function turnCredentials(): DaemonTurnCredentialIssuer {
-  turnCredentialIssuer ??= createDaemonTurnCredentialIssuer({
-    testProfile: async (provider) => {
-      const mock = await import('@canopy/execution-engine/node/e2e-mock-env');
-      if (provider === 'claude') {
-        const env = mock.resolveAnthropicMockEnvOverride();
-        return env ? { env } : undefined;
-      }
-      return mock.resolveCodexMockAppServerOverride() ? {} : undefined;
-    },
-    nativeAuthenticated: async (provider) => {
-      const { isProviderNativelyAuthenticatedForRouting } =
-        await import('../auth/provider-auth-state');
-      return isProviderNativelyAuthenticatedForRouting(
-        provider,
-        'daemon-turn-credential',
-      );
-    },
-    userSuppliedCredential: async (provider, workspaceId) => {
-      const { hasUserSuppliedProviderCredential } =
-        await import('../agents/user-supplied-credential');
-      return hasUserSuppliedProviderCredential(provider, workspaceId);
-    },
-    routing: async (binding, model, signal) => {
-      const override = await runModelRoutingProbe(
-        {
-          kind: 'owner.model.routing',
-          provider: binding.provider,
-          turnRunId: binding.attemptRef,
-          routeSessionId: binding.attemptRef,
-          workspaceId: binding.scope.workspaceId,
-          worktreeId: binding.scope.worktreeId,
-          ...(model !== undefined && { model }),
-        },
-        binding.provider,
-        signal,
-      );
-      return (
-        override && {
-          accountProxyRouted: override.accountProxyRouted === true,
-          modelGatewayRouted: override.modelGatewayRouted === true,
-        }
-      );
-    },
-    leaseRoute: async (binding, model, signal) => {
-      if (model === undefined)
-        throw new Error('A routed turn names the model it runs on.');
-      const { routes } = helperPorts();
-      const lease = await routes.resolve(
-        {
-          model,
-          workspaceId: binding.scope.workspaceId,
-          routing: { onDeviceOnly: false },
-        },
-        signal,
-      );
-      if (lease.harness !== binding.provider) {
-        lease.release();
-        throw new Error('This route runs on another provider.');
-      }
-      return lease;
-    },
-  });
-  return turnCredentialIssuer;
-}
 
 // Loaded on the first approval request: the approval service's graph stays
 // out of the owner's startup.
@@ -991,25 +901,15 @@ async function open(lifetime: AbortSignal): Promise<void> {
 /**
  * What this owner promises a worker whose schema admits it: proxy routes
  * answered `unavailable` (revision 2, QR-4), and Claude worker tool
- * approvals (revision 3, CAN-9909 B2), and turn credential attestations
- * (revision 4, CAN-6995 native_auth option A), and model defaults for
- * chat turns that name none (revision 5, CAN-6995 G2-b), and daemon-owned
- * Claude terminal sessions (revision 6, CAN-9905).
+ * approvals (revision 3, CAN-9909 B2).
  */
 function hostRequestsOpenParams(revision: number): {
   proxyFreeHelperRoutes?: true;
   claudeWorkerToolApprovals?: true;
-  turnCredentialAttestations?: true;
-  modelDefaults?: true;
-  claudeTerminalHooks?: true;
 } {
   return {
     ...(revision >= 2 ? { proxyFreeHelperRoutes: true } : {}),
     ...(revision >= 3 ? { claudeWorkerToolApprovals: true } : {}),
-    ...(revision >= 4 ? { turnCredentialAttestations: true } : {}),
-    ...(revision >= 5 ? { modelDefaults: true } : {}),
-    // Revision 6: daemon-owned Claude terminal sessions (CAN-9905).
-    ...(revision >= 6 ? { claudeTerminalHooks: true } : {}),
   };
 }
 
@@ -1026,8 +926,6 @@ function closed(ended: Subscription): void {
   releaseAllWakeLocks();
   // Its worker sessions too: a later check for one is denied.
   releaseAllClaudeWorkerApprovals();
-  // And every turn credential it vouched for, with its lease.
-  turnCredentialIssuer?.releaseAll();
   retryLater();
 }
 
@@ -1130,35 +1028,8 @@ async function answer(
   wakeLockKey?: string;
   /** Drops the Claude worker approval session this answer opened. */
   approvalRelease?: () => void;
-  /** Drops the turn credential (and its lease) this answer attested. */
-  turnCredentialRelease?: () => void;
 }> {
   switch (request.kind) {
-    case 'owner.turnCredential.attest':
-    case 'owner.turnCredential.release': {
-      const { result, forget } = await turnCredentials().answer(
-        request,
-        signal,
-      );
-      return { result, ...(forget && { turnCredentialRelease: forget }) };
-    }
-    case 'owner.model.default':
-      return {
-        result: await (
-          await import('./daemon-model-default')
-        ).answerDaemonModelDefault(request),
-      };
-    case 'claudeTerminal.launch.credentials':
-    case 'claudeTerminal.approval.card':
-    case 'claudeTerminal.codeGraph.context':
-    case 'claudeTerminal.prompt.facts':
-    case 'claudeTerminal.botMode.check':
-    case 'claudeTerminal.hook.observed':
-      return {
-        result: await (
-          await import('./daemon-claude-terminal-owner')
-        ).answerDaemonClaudeTerminalRequest(request, signal),
-      };
     case 'claudeWorker.approval.open': {
       const { result, release } = await (
         await claudeWorkerApprovals()
@@ -1374,8 +1245,6 @@ async function settle(
     }
     // The daemon never learned this session opened: no check reaches it.
     settled.approvalRelease?.();
-    // Nor that this turn was vouched for: its lease goes now.
-    settled.turnCredentialRelease?.();
     if (settled.wakeLockKey) {
       const entry = wakeLocks.get(settled.wakeLockKey);
       if (entry) {

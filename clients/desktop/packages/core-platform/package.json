@@ -23,7 +23,6 @@
     "./directory-flush": "./src/directory-flush.ts",
     "./bundled-gh": "./src/bundled-gh.ts",
     "./provider-cli-launcher": "./src/provider-cli-launcher.ts",
-    "./cursor-credentials": "./src/cursor-credentials.ts",
     "./owner-lock-file": "./src/owner-lock-file.ts",
     "./marketplace-lock": "./src/marketplace-lock.ts",
     "./windows-shells": "./src/windows-shells.ts",

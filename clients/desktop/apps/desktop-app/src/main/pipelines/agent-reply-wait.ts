@@ -16,12 +16,6 @@ export type WatchedInput =
   | { kind: 'pending' }
   /** The input left the chat before any turn picked it up. */
   | { kind: 'never_ran' }
-  /**
-   * The input's turn `turnId` was refused for AI Credits, and the input
-   * waits in the chat's queue until the person adds credits or switches
-   * provider (CAN-5727).
-   */
-  | { kind: 'credit_refused'; turnId: string }
   | { kind: 'unknown' };
 
 export type CurrentTurn =
@@ -45,25 +39,6 @@ export interface AgentReplyWaitDeps {
   settle(turnId: string): Promise<TurnSettlement>;
   /** Called after any committed change to the chat's scope; returns an unsubscribe. */
   onChange(listener: () => void): () => void;
-  /**
-   * Whether `endedTurnId` was refused because its AI Credits ran out
-   * (CAN-5727): it is still the chat's last ended turn, no turn runs after
-   * it, and the chat's refusal mark was set while it ran.
-   */
-  creditRefused?(endedTurnId: string): Promise<boolean>;
-  /**
-   * For a turn {@link creditRefused} answered, the provider whose own sign-in
-   * also runs its model (CAN-5727); undefined when only credits fix it.
-   */
-  refusalSignInProvider?(
-    endedTurnId: string,
-  ): Promise<'claude' | 'codex' | undefined>;
-  /**
-   * For a turn {@link creditRefused} answered, the wallet the refusing
-   * session billed (`personal` / `org:<id>`), as recorded with the refusal;
-   * undefined for a refusal recorded without it.
-   */
-  refusalBillingOwner?(endedTurnId: string): Promise<string | undefined>;
 }
 
 export type SettledReplyState =
@@ -81,7 +56,6 @@ export type AgentReplyWaitResult =
     }
   | { kind: 'none' }
   | { kind: 'never_ran' }
-  | { kind: 'credit_refused'; turnId: string }
   | { kind: 'unknown_message' }
   | { kind: 'timed_out'; turnId?: string };
 
@@ -156,8 +130,6 @@ export function waitForAgentReplyTurn(
           if (done) return null;
           if (input.kind === 'unknown') return { kind: 'unknown_message' };
           if (input.kind === 'never_ran') return { kind: 'never_ran' };
-          if (input.kind === 'credit_refused')
-            return { kind: 'credit_refused', turnId: input.turnId };
           if (input.kind === 'pending') return null;
           bound = input.turnId;
         } else {

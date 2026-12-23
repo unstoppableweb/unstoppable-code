@@ -166,11 +166,6 @@ export interface PanelGridSurfaceServices {
    */
   onCloseGroup?: (layoutKey: string, groupId: string) => void;
   onCloseTabs: ClosePanelTabs;
-  /**
-   * Whether the host's batch close takes `tab` (see
-   * `PanelIntentCallbacks.canBatchCloseTab`). Omitted: every closable tab.
-   */
-  canBatchCloseTab?: (tab: PanelTabModel) => boolean;
   onCopyFilePath?: (absolutePath: string) => void;
   onCopyRelativeFilePath?: (absolutePath: string) => void;
   onOpenFileInFileManager?: (absolutePath: string) => void;
@@ -350,7 +345,6 @@ export function PanelGridSurface({
     onCloseTab,
     onCloseGroup,
     onCloseTabs,
-    canBatchCloseTab,
     onCopyFilePath,
     onCopyRelativeFilePath,
     onOpenFileInFileManager,
@@ -442,12 +436,6 @@ export function PanelGridSurface({
       onCloseTab: (groupId, panelId): void => {
         onCloseTab(key, groupId, panelId);
       },
-      // The host's batch closer, as Close others uses: its guards (busy
-      // chats, a schedule warning) cover the batch once.
-      onCloseTabs: (groupId, panelIds): void => {
-        onCloseTabs(key, groupId, [...panelIds]);
-      },
-      ...(canBatchCloseTab ? { canBatchCloseTab } : {}),
       onCloseGroup: (groupId): void => {
         if (fixedTopology) return;
         if (onCloseGroup) {
@@ -566,8 +554,6 @@ export function PanelGridSurface({
     onExpandGroup,
     fixedTopology,
     onCloseTab,
-    onCloseTabs,
-    canBatchCloseTab,
     onCloseGroup,
     onPopOutGroup,
     worktreeId,
@@ -630,7 +616,6 @@ export function PanelGridSurface({
       panelId: string,
       clientX: number,
       clientY: number,
-      selectedPanelIds?: readonly string[],
     ): void => {
       const tab = viewModel?.groups
         .find((group) => group.groupId === groupId)
@@ -643,13 +628,7 @@ export function PanelGridSurface({
       ) {
         return;
       }
-      setTabContextMenu({
-        groupId,
-        panelId,
-        x: clientX,
-        y: clientY,
-        ...(selectedPanelIds ? { selectedPanelIds } : {}),
-      });
+      setTabContextMenu({ groupId, panelId, x: clientX, y: clientY });
     },
     [canCloseTab, fixedTopology, getTabArchiveAction, viewModel],
   );
@@ -945,7 +924,6 @@ export function PanelGridSurface({
           onCloseTab={onCloseTab}
           onCloseTabs={onCloseTabs}
           canCloseTab={canCloseTab}
-          {...(canBatchCloseTab ? { canBatchCloseTab } : {})}
           onCopyFilePath={onCopyFilePath}
           onCopyRelativeFilePath={onCopyRelativeFilePath}
           onOpenFileInFileManager={onOpenFileInFileManager}

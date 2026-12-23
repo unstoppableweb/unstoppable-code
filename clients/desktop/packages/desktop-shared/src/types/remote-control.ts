@@ -355,6 +355,7 @@ export interface RemoteControlApi {
   setInventorySyncEnabled(enabled: boolean): Promise<RemoteControlState>;
   /** Opens, or replaces, the pairing link window. Needs Remote Control on. */
   openPairingWindow(): Promise<RemoteControlOpenPairingWindowResult>;
+  closePairingWindow(): Promise<RemoteControlState>;
   onPairingEvent(
     listener: (event: RemoteControlPairingEvent) => void,
   ): () => void;
@@ -544,6 +545,8 @@ export interface PairedComputersApi {
   release(holdId: string): Promise<void>;
   /** Calls a one-window channel on a computer this window holds. */
   invoke(deviceId: string, channel: string, args: unknown[]): Promise<unknown>;
+  /** Sends on a one-window channel; dropped when main refuses it. */
+  send(deviceId: string, channel: string, args: unknown[]): void;
   getState(deviceId: string): Promise<PairedComputerState>;
   /**
    * Runs an update step on a computer this window holds that needs an

@@ -95,7 +95,6 @@ export const TURN_LAUNCH_MEMBERS = {
   appAdvisorRuntime: 'host',
   appAdvisorMemoryTools: 'host',
   appAdvisorDecisionTool: 'host',
-  appAdvisorWorkTools: 'host',
   pipelineEditorRuntime: 'host',
   // Derived by main at send time, never supplied by a session.
   routing: 'launch',

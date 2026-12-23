@@ -120,7 +120,6 @@ import {
   CORE_TERMINAL_SETTINGS_QUERIES,
   CORE_TERMINAL_SETTINGS_INSTRUCTIONS,
 } from './terminal/settings';
-import { CORE_TERMINAL_CLAUDE_LAUNCH_INSTRUCTION_DEFINITIONS } from './terminal/claude-launch';
 import { CORE_CONFIG_USAGE_DATA_POLICY_QUERY_DEFINITIONS } from './config/operations';
 
 export const CORE_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
@@ -189,7 +188,6 @@ export const CORE_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     ...CORE_PULL_REQUEST_METADATA_INSTRUCTION_DEFINITIONS,
     ...CORE_INTEGRATION_INSTRUCTIONS,
     ...CORE_TERMINAL_SETTINGS_INSTRUCTIONS,
-    ...CORE_TERMINAL_CLAUDE_LAUNCH_INSTRUCTION_DEFINITIONS,
   },
 );
 export const CORE_STREAM_DEFINITIONS = defineCanopyStreamRegistry('core', {

@@ -1,6 +1,5 @@
 import {
   isAgentSecretName,
-  SecretValueMatcher,
   SecretValueRedactor,
 } from '@canopy/protocol/agent-secrets';
 
@@ -15,21 +14,12 @@ import {
 
 const PLACEHOLDER = /\[secret:([A-Z_][A-Z0-9_]{0,63})\]/g;
 
-type SecretGroups = ReadonlyArray<Readonly<Record<string, string>>>;
+export class MergedSecretRedactor {
+  private readonly redactor: SecretValueRedactor;
+  private readonly realNames = new Map<string, string>();
 
-/**
- * Secret groups compiled once, for a caller that makes many short-lived
- * redactors over the same values: each {@link MergedSecretRedactor} built
- * from it shares its matcher and keeps only its own stream state. The
- * caller replaces it when the values change.
- */
-export class CompiledSecretGroups {
-  readonly matcher: SecretValueMatcher;
-  readonly realNames: ReadonlyMap<string, string>;
-
-  constructor(groups: SecretGroups) {
+  constructor(groups: ReadonlyArray<Readonly<Record<string, string>>>) {
     const values: Record<string, string> = {};
-    const realNames = new Map<string, string>();
     const seen = new Set<string>();
     for (const group of groups)
       for (const [name, value] of Object.entries(group)) {
@@ -41,24 +31,9 @@ export class CompiledSecretGroups {
           alias = `${name.slice(0, 56)}__V${index}`;
         if (!isAgentSecretName(alias)) continue;
         values[alias] = value;
-        realNames.set(alias, name);
+        this.realNames.set(alias, name);
       }
-    this.matcher = new SecretValueMatcher(values);
-    this.realNames = realNames;
-  }
-}
-
-export class MergedSecretRedactor {
-  private readonly redactor: SecretValueRedactor;
-  private readonly realNames: ReadonlyMap<string, string>;
-
-  constructor(source: SecretGroups | CompiledSecretGroups) {
-    const compiled =
-      source instanceof CompiledSecretGroups
-        ? source
-        : new CompiledSecretGroups(source);
-    this.redactor = new SecretValueRedactor(compiled.matcher);
-    this.realNames = compiled.realNames;
+    this.redactor = new SecretValueRedactor(values);
   }
 
   get redactions(): number {

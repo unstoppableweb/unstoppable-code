@@ -45,10 +45,7 @@ import {
   type WorktreeBatchRemovalUiState,
   type WorktreeRemovalMode,
 } from '@canopy/ui-app';
-import {
-  NO_CHATS_YET_LABEL,
-  sidebarPinnedChatsContextKey,
-} from '@canopy/ui-app/sidebar';
+import { NO_CHATS_YET_LABEL } from '@canopy/ui-app/sidebar';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { useDesktopSidebarActivityHost } from './desktopSidebarActivityMode';
 import {
@@ -88,12 +85,10 @@ import {
 } from '@canopy/ui-shared/lib/worktree-discard-copy';
 import type { WorktreeDiscardDescription } from '@canopy/protocol/remote-control/shell/worktree-discard';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
-import { visibleSidebarSections } from '@canopy/app-state';
 import {
   desktopSidebarSectionsStore,
   registerDesktopProjectCollapseWriter,
   setDesktopSidebarChatsWorkspace,
-  useDesktopSidebarSections,
 } from '@/stores/sidebarSectionsStore';
 import { createDiffStatsKey } from '@/stores/projectsStore.diffStats';
 import {
@@ -186,10 +181,6 @@ import {
 import { useCanopyProjectIdentityAvailable } from '@/hooks/useCanopyCloudConnected';
 import { openNewCoworkTaskFromSidebar } from '@/lib/openNewCoworkTaskFromSidebar';
 import { SidebarCoworkWorkspaceRow } from './SidebarCoworkWorkspaceRow';
-import {
-  useHoistedPinnedChats,
-  type HoistedDesktopPinnedChat,
-} from './useHoistedPinnedChats';
 import { CloudCoworkOfflineRow } from '@/cloud-chats/CloudCoworkOfflineRow';
 import { CloudArchivedNavLink } from '@/cloud-chats/CloudArchivedTasksPage';
 import {
@@ -900,27 +891,17 @@ function DesktopChatsSectionRows({
   collapsed,
   emptyLabel,
   workEntryMultiSelect,
-  hoistedPinnedChats,
-  selectedHoistedChat,
-  pinnedChatsContextKey,
 }: {
   item: CoworkSidebarItem | undefined;
   collapsed: boolean;
   emptyLabel: string | undefined;
   workEntryMultiSelect: WorkEntryMultiSelectBinding | undefined;
-  hoistedPinnedChats: readonly HoistedDesktopPinnedChat[];
-  selectedHoistedChat: HoistedDesktopPinnedChat | undefined;
-  pinnedChatsContextKey: string;
 }): JSX.Element | null {
   if (!item) return null;
   return (
     <SidebarCoworkWorkspaceRow
       item={item}
       workEntryMultiSelect={workEntryMultiSelect}
-      excludePinnedChats
-      hoistedPinnedChats={hoistedPinnedChats}
-      selectedHoistedChat={selectedHoistedChat}
-      pinnedChatsContextKey={pinnedChatsContextKey}
       hideWorkspaceHeader
       sectionCollapsed={collapsed}
       disableDrag
@@ -1257,33 +1238,9 @@ export function DesktopSharedSidebarHost({
       initialTab: 'share',
     });
   }, []);
-  const coworkFolders = useMemo(
-    (): readonly CoworkSidebarItem[] =>
-      model.sortedProjects.filter(
-        (project): project is CoworkSidebarItem =>
-          project.type === 'cowork' &&
-          project.id !== chatsWorkspace?.id &&
-          !isWebCoreScope(project.id),
-      ),
-    [model.sortedProjects, chatsWorkspace?.id],
-  );
-  const desktopSectionLayout = useDesktopSidebarSections(
-    (state) => state.rendered.layout,
-  );
-  const chatsSectionShown =
-    chatsWorkspace !== undefined &&
-    visibleSidebarSections(desktopSectionLayout).includes('chats');
-  const pinnedChatsContextKey = sidebarPinnedChatsContextKey(scopingContext);
-  const { hoistedPinnedChats, selectedHoistedChat } = useHoistedPinnedChats({
-    chatsWorkspace,
-    coworkFolders,
-    pinnedChatsContextKey,
-    enabled: chatsSectionShown,
-  });
   // Lets a collapsed Chats section keep its selected chat's row.
   const chatsSectionHasSelectedRow =
-    useSelectedCoworkEntryId(chatsWorkspace?.id) !== null ||
-    selectedHoistedChat !== undefined;
+    useSelectedCoworkEntryId(chatsWorkspace?.id) !== null;
   const [snapshot, setSnapshot] = useState<SessionViewModel | null>(null);
   const [snapshotFailures, setSnapshotFailures] = useState(0);
   // Branch Info stays desktop's git-aware dialog (rename, base branch, repo
@@ -2786,7 +2743,6 @@ export function DesktopSharedSidebarHost({
                 .getState()
                 .projects.find((project) => project.id === workspaceId);
               if (
-                !drop.membershipOnly &&
                 latest &&
                 latest.type !== 'cowork' &&
                 latest.worktrees.find((row) => row.uuid === itemId)?.pinned
@@ -2809,19 +2765,16 @@ export function DesktopSharedSidebarHost({
                 return;
               }
               void store
-                .moveItem(
-                  {
-                    scope,
-                    itemId,
-                    groupId: drop.groupId,
-                    ...(drop.before
-                      ? { before: drop.before }
-                      : drop.after
-                        ? { after: drop.after }
-                        : {}),
-                  },
-                  drop.membershipOnly,
-                )
+                .moveItem({
+                  scope,
+                  itemId,
+                  groupId: drop.groupId,
+                  ...(drop.before
+                    ? { before: drop.before }
+                    : drop.after
+                      ? { after: drop.after }
+                      : {}),
+                })
                 .catch(report);
             },
             moveGroup: (groupId, drop): void => {
@@ -3199,9 +3152,6 @@ export function DesktopSharedSidebarHost({
             item={chatsWorkspace}
             collapsed={collapsed}
             workEntryMultiSelect={workEntryMultiSelect}
-            hoistedPinnedChats={hoistedPinnedChats}
-            selectedHoistedChat={selectedHoistedChat}
-            pinnedChatsContextKey={pinnedChatsContextKey}
             // Never a bare header: an organization's empty Chats reads like
             // its empty Projects list (CAN-3550), anywhere else it has no
             // chats yet. While Bots is on, the shared section names what
@@ -3216,10 +3166,7 @@ export function DesktopSharedSidebarHost({
         )}
         chatsSectionHasSelectedRow={chatsSectionHasSelectedRow}
         // Main's count, so the "+" does not flicker while the list loads.
-        chatsSectionEmpty={
-          (chatsWorkspace?.workEntryCount ?? 0) === 0 &&
-          hoistedPinnedChats.length === 0
-        }
+        chatsSectionEmpty={(chatsWorkspace?.workEntryCount ?? 0) === 0}
         renderCoworkWorkspace={({ workspace, workEntryMultiSelect }) => {
           const item = model.sortedProjects.find(
             (project) => project.id === workspace.localId,
@@ -3228,7 +3175,6 @@ export function DesktopSharedSidebarHost({
             <SidebarCoworkWorkspaceRow
               item={item}
               workEntryMultiSelect={workEntryMultiSelect}
-              excludePinnedChats={chatsSectionShown}
               // The shared list's DndContext hosts the row's sortable, so it
               // drags under the same rule as the legacy list.
               disableDrag={

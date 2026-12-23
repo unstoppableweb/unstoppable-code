@@ -4,7 +4,7 @@ import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import type {
   CredentialProbeOutcome,
   ModelGatewayCredentialPort,
-} from '@canopy/core-runtime/node/github/core-integration';
+} from '@canopy/core-runtime/node/github';
 import type { ModelGatewayCredentialValidation } from '@canopy/desktop-shared/types';
 import {
   CORE_INTEGRATION_GRANTS,

@@ -50,7 +50,6 @@ import {
   ANTIGRAVITY_RUNTIME_GRANT,
   WORKER_AGENT_GRANTS,
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
-  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
   WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT,
   WORKER_AGENT_PROVIDER_FACTS_PUBLISH_GRANT,
   WORKER_SHARED_ARTIFACT_GRANTS,
@@ -139,8 +138,6 @@ const RENDERER_WITHHELD_GRANTS: ReadonlySet<string> = new Set([
   ANTIGRAVITY_RUNTIME_GRANT,
   // The provider usage snapshot is Electron main's own caller only (CAN-9909).
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
-  // Copilot connection attempts are Electron main's own caller only (CAN-9909).
-  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
   // The passive usage-limits snapshot is Electron main's own caller only (CAN-9909).
   WORKER_AGENT_GRANTS.usageRead,
   WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT,

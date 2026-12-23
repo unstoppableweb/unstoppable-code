@@ -99,7 +99,6 @@ import { getHookChatClaims, getHookQueue } from './hook-initiated-work';
 import { revalidateQueuedHookWork } from './hook-recovery';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { registerHookChatPlaceholderReplayer } from './hook-chat-placeholders';
-import { buildHookChatTitle } from './hook-chat-title';
 import {
   QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
   deriveQueuedHookChatApprovalMode,
@@ -470,6 +469,10 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function buildInitialTitle(prompt: string): string {
+  return prompt.slice(0, 40) + (prompt.length > 40 ? '...' : '');
+}
+
 function buildQueuedPromptPreview(prompt: string): string {
   const normalizedPrompt = prompt.trim();
   return (
@@ -618,7 +621,7 @@ function buildHookChatTab(args: {
       ? {}
       : { executionContext: args.executionContext }),
     id: args.chatId,
-    title: buildHookChatTitle(args.prompt),
+    title: buildInitialTitle(args.prompt),
     messages: buildInitialMessages(
       args.ids,
       args.prompt,
@@ -660,7 +663,7 @@ function buildQueuedHookChatTab(
       ? {}
       : { executionContext: prepared.executionContext }),
     id: prepared.chatId,
-    title: buildHookChatTitle(prepared.prompt),
+    title: buildInitialTitle(prepared.prompt),
     messages: [],
     createdAt: new Date().toISOString(),
     thinkingLevel: prepared.thinkingLevel,

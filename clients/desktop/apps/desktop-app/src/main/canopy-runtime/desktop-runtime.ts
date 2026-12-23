@@ -55,8 +55,6 @@ import { InterfaceToolRegistry } from '@canopy/core-runtime/node/client';
 import { setSessionInterfaceToolRegistry } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { CoreChatTurnRuns } from '@canopy/core-runtime/node/agent/turns/core-chat-turn-runs';
 import { CoreSubagentRuns } from '@canopy/core-runtime/node/agent/turns/core-subagent-runs';
-import { withoutDaemonChatHostClaims } from '@canopy/core-runtime/node/agent/turns/daemon-chat-host-claims';
-import { isAgentDaemonHostingRequired } from '@canopy/core-runtime/node/agent/hosting';
 import { type CoreChatTurnApprovalAuthority } from '@canopy/core-runtime/node/agent/turns';
 import {
   CoreDeferredToolReloads,
@@ -65,7 +63,7 @@ import {
 import { createWorkerAgentAdapter } from './worker-agent-adapter';
 import { stopChatTurnExactly } from './chat-turn-stop';
 import { desktopDispatchTagsForPrincipal } from './desktop-dispatch-tag-bounds';
-import { CoreSummarySchedule } from '@canopy/core-runtime/node/summary/core-summary-schedule';
+import { CoreSummarySchedule } from '@canopy/core-runtime/node/summary';
 import { RemoteOperationService } from '@canopy/core-runtime/node/operations/remote';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { basename, join, sep } from 'node:path';
@@ -92,7 +90,6 @@ import {
   type CanopyStreamEnd,
   type WorkerFilesystemDirectoryListParams,
   type WorkerFilesystemDirectoryListResult,
-  type WorkerFilesystemDocumentBytesQueryParams,
   type WorkerFilesystemFileReadResult,
   type WorkerFilesystemLinkResolveMode,
   type WorkerFilesystemLinkResolveResult,
@@ -112,6 +109,7 @@ import {
   WORKER_FILESYSTEM_SEARCH_MAX_LIMIT,
   WORKER_GIT_COMMAND_ONLY_GRANTS,
   WORKER_GIT_WORKTREE_ADD_SCHEMA_REVISION,
+  type WorkerFilesystemDocumentBytesReadResult,
 } from '@canopy/protocol/canopy-core';
 import {
   createFilesystemSearchEngine,
@@ -226,7 +224,6 @@ import {
   routeChatResetToPoint,
 } from './daemon-chat-lifecycle-instructions-route';
 import { routeChatBotDecisionOverride } from './daemon-chat-bot-decision-route';
-import { commitChatTurnPause } from './daemon-chat-ingest-route';
 import { assertAutoArchivePatchOnly } from './auto-archive-principal-guard';
 import {
   createChatArchiveEffects,
@@ -261,7 +258,6 @@ import {
   withDaemonWorktreeSummaryRead,
 } from './daemon-worktree-read-route';
 import { daemonOperationReads } from '../lib/daemon-operation-read-route';
-import { daemonOperationCancel } from '../lib/daemon-operation-cancel-route';
 import { registerDesktopDaemonWorktreeRepairRoute } from './electron-daemon-worktree-repair-access';
 import { registerDesktopDaemonWorktreeRepoMembershipRoute } from './electron-daemon-worktree-repo-membership-access';
 import { registerDesktopDaemonWorkspaceMetadataRoute } from './electron-daemon-workspace-metadata-access';
@@ -420,7 +416,6 @@ import {
 import { createDaemonPublicationCommentHandlers } from '../lib/daemon-publication-comment-route';
 import {
   setLocalSummaryOperationCanceller,
-  cancelLocalSummaryOperation,
   type CoreOperationAdapter,
 } from './core-operation-adapter';
 import { LocalWorkerExecution } from '@canopy/core-runtime/node/operations/local-worker';
@@ -853,10 +848,8 @@ export interface CreateDesktopRuntimeOptions {
    */
   daemonFilesRoute?: () => DaemonFilesRoute;
   /**
-   * Test seam for the document bytes route. `file:read-range` always uses it
-   * (the production singleton when absent), whatever `daemonFilesRoute` is.
-   * `file:read-document-bytes` uses it when this seam or `daemonFilesRoute`
-   * is set, and otherwise reads directly.
+   * Optional test seam for `file:read-document-bytes`. In production, passing
+   * `daemonFilesRoute` automatically enables the daemon document-bytes route.
    */
   daemonDocumentBytesRoute?: () => DaemonDocumentBytesRoute;
   /**
@@ -1380,7 +1373,7 @@ export interface DesktopCanopyDispatcher extends CanopyDispatcher<
   queryDocumentBytesChunkForLegacyIpc(
     request: DocumentBytesChunkRequest,
     options: CanopyQueryOptions,
-    route: DaemonFilesRouteRequest,
+    route?: DaemonFilesRouteRequest,
   ): Promise<DocumentBytesChunkOutcome>;
   /**
    * `file-index:get` over `worker.filesystem.search`: one search per root,
@@ -2249,22 +2242,9 @@ export function createDesktopRuntime(
         'core.operation.events': routedOperationReads.events,
       }
     : operationAdapter.streams;
-  // CAN-9907: the desktop cancel goes to core-daemon, which owns admission.
-  const routedOperationCancel = options.operationAdapter
-    ? null
-    : daemonOperationCancel(
-        operationAdapter.service,
-        operationAdapter.instructions['core.operation.cancel'],
-        { localFirst: cancelLocalSummaryOperation },
-      );
   const operationQueriesAndInstructions: DesktopDomainAdapter = {
     queries: operationQueries,
-    instructions: routedOperationCancel
-      ? {
-          ...operationAdapter.instructions,
-          'core.operation.cancel': routedOperationCancel.cancel,
-        }
-      : operationAdapter.instructions,
+    instructions: operationAdapter.instructions,
   };
   const defaultChatScopesForChat = async (
     chatId: string,
@@ -2792,14 +2772,8 @@ export function createDesktopRuntime(
   // Startup failure is reported through runtime health.
   void runtime.start().catch(() => undefined);
   const dispatcher = runtime.dispatcher;
-  // CAN-6995: one claimant per kind. When the compiled rows hand chats to
-  // core-daemon, its chat host alone claims the chat turn and subagent runs
-  // and their worker.agent.* children; main claims none of them.
-  const agentRunOperations = isAgentDaemonHostingRequired()
-    ? withoutDaemonChatHostClaims(operationAdapter.service)
-    : operationAdapter.service;
   const localWorker = new LocalWorkerExecution({
-    operations: agentRunOperations,
+    operations: operationAdapter.service,
     transport: createDirectLocalWorkerTransport({
       dispatcher,
       instructions: workerInstructions,
@@ -2883,7 +2857,7 @@ export function createDesktopRuntime(
   }
   const chatTurnApprovals = createChatTurnApprovalAuthority();
   const chatTurnRuns = new CoreChatTurnRuns({
-    operations: agentRunOperations,
+    operations: operationAdapter.service,
     localWorker,
     approvals: chatTurnApprovals,
     onError: (error, context): void =>
@@ -2891,14 +2865,11 @@ export function createDesktopRuntime(
   });
   chatTurnRunsRef.current = chatTurnRuns;
   installQuestionTurnWaits(getDesktopChatWaits());
-  // CAN-9909 Z-ING-b: under the daemon route the daemon chat host commits it.
   installApprovalTurnWaits(getDesktopChatWaits(), (pause) =>
-    commitChatTurnPause(pause, (inProcess) =>
-      getChatStateService().commitTurnPause(inProcess),
-    ),
+    getChatStateService().commitTurnPause(pause),
   );
   const subagentRuns = new CoreSubagentRuns({
-    operations: agentRunOperations,
+    operations: operationAdapter.service,
     localWorker,
     onError: (error, context): void =>
       logMainProcessWarn(`[subagent-runs] ${context} failed`, error),
@@ -3412,7 +3383,7 @@ export function createDesktopRuntime(
   const queryDocumentBytesChunkForLegacyIpc = async (
     request: DocumentBytesChunkRequest,
     queryOptions: CanopyQueryOptions,
-    route: DaemonFilesRouteRequest,
+    route?: DaemonFilesRouteRequest,
   ): Promise<DocumentBytesChunkOutcome> => {
     const { workspaceId: projectId, worktreeId } = request.scope;
     const roots = await fileReadServices.getFileBrowserRoots(
@@ -3425,7 +3396,6 @@ export function createDesktopRuntime(
     );
     if (identity.kind === 'outside-missing') return { status: 'missing' };
     const chunk = {
-      scope: request.scope,
       fileRootId: identity.fileRootId,
       relativePath: identity.relativePath,
       offset: request.offset,
@@ -3434,31 +3404,35 @@ export function createDesktopRuntime(
       ...(request.expectedVersion !== undefined && {
         expectedVersion: request.expectedVersion,
       }),
-    } satisfies WorkerFilesystemDocumentBytesQueryParams<'worker.filesystem.documentBytes.read'>;
+    };
+    const direct = async (): Promise<WorkerFilesystemDocumentBytesReadResult> =>
+      (
+        await readFilesystemDocumentBytesChunk({
+          ...chunk,
+          roots: roots.roots.map((root) => ({
+            id: root.repoId,
+            absolutePath: root.absolutePath,
+          })),
+        })
+      ).result;
     const daemonRouteFactory =
-      options.daemonDocumentBytesRoute ?? getDesktopDaemonDocumentBytesRoute;
+      options.daemonDocumentBytesRoute ??
+      (options.daemonFilesRoute
+        ? getDesktopDaemonDocumentBytesRoute
+        : undefined);
     return readDocumentBytesChunkOutcome(
       () =>
-        daemonRouteFactory().readDocumentBytesChunk(
-          chunk,
-          {
-            caller: queryOptions.caller,
-            signal: queryOptions.signal ?? new AbortController().signal,
-          },
-          route,
-          // Only for an admitted Bot or excluded scope the daemon cannot
-          // resolve yet; the route refuses every other non-daemon read.
-          async () =>
-            (
-              await readFilesystemDocumentBytesChunk({
-                ...chunk,
-                roots: roots.roots.map((root) => ({
-                  id: root.repoId,
-                  absolutePath: root.absolutePath,
-                })),
-              })
-            ).result,
-        ),
+        route && daemonRouteFactory
+          ? daemonRouteFactory().readDocumentBytesChunk(
+              { ...chunk, scope: request.scope },
+              {
+                caller: queryOptions.caller,
+                signal: queryOptions.signal ?? new AbortController().signal,
+              },
+              route,
+              direct,
+            )
+          : direct(),
       request.maxFileBytes,
       identity.kind === 'found' ? identity.canonicalPath : undefined,
     );
@@ -4049,7 +4023,6 @@ export function createDesktopRuntime(
       }
       await summarySchedule.close();
       hookQueueRoute.close();
-      routedOperationCancel?.close();
       operationAdapter.close();
     },
     queryChatStateForLegacyIpc: refuseOnceShuttingDown(

@@ -1,15 +1,4 @@
 import { getWorkflowChatRegistry } from '../pipeline-editor/workflow-chat-registry';
-import { createWorkflowArchiveRoute } from '../canopy-runtime/daemon-chat-scope-workflow-archive-route';
-import {
-  daemonSession,
-  resolveChatScopeRoute,
-} from '../canopy-runtime/daemon-chat-scope-route';
-import { archiveWorkflowLibraryInDaemon } from '../pipeline-editor/workflow-library-archive';
-import {
-  getWorkflowAttachmentStore,
-  WorkflowSourceAttachmentUnavailableError,
-} from '../pipeline-editor/workflow-attachments';
-import { WorkflowChatScopeAccessError } from '../pipeline-editor/workflow-scope-access';
 import {
   serializeWorkspaceContext,
   type WorkspaceContext,
@@ -232,29 +221,9 @@ async function migrateLibraryArchive(owner: WorkspaceContext): Promise<void> {
     const registry = getWorkflowChatRegistry();
     const source = await registry.getActiveLibraryScope(owner);
     if (!source) return;
-    // CAN-6995: under the daemon route Electron main builds no chat state
-    // service, so core-daemon writes the archive and main keeps its registry
-    // and attachment blobs; in process the chat state service copies it.
-    const archiveRoute = createWorkflowArchiveRoute({
-      route: resolveChatScopeRoute(),
-      session: daemonSession,
-    });
-    if (archiveRoute.isDaemon()) {
-      await archiveWorkflowLibraryInDaemon(source.scopeId, {
-        route: archiveRoute,
-        registry,
-        attachments: getWorkflowAttachmentStore(),
-        isSourceUnavailable: (
-          error,
-        ): error is WorkflowSourceAttachmentUnavailableError =>
-          error instanceof WorkflowSourceAttachmentUnavailableError,
-        accessError: () => new WorkflowChatScopeAccessError(),
-      });
-    } else {
-      const { getChatStateService } =
-        await import('../services/chat-state-service');
-      await getChatStateService().copyWorkflowLibraryArchive(source.scopeId);
-    }
+    const { getChatStateService } =
+      await import('../services/chat-state-service');
+    await getChatStateService().copyWorkflowLibraryArchive(source.scopeId);
     await registry.retireWorkflowChatScope(source.scopeId);
   })();
   libraryArchiveCopies.set(ownerKey, copy);

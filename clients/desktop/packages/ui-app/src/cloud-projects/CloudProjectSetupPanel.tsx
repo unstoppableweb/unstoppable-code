@@ -1,13 +1,11 @@
-'use client';
-
-import { useState, type JSX } from 'react';
-import { Badge, Button, EmptyState, Notice } from '@canopy/ui-shared';
+import type { JSX } from 'react';
+import { Button, EmptyState, Notice } from '@canopy/ui-shared';
 import {
   ChoiceList,
   ChoiceField,
   FormField,
   Inline,
-  ProjectBrowseList,
+  Surface,
 } from '@canopy/ui-shared/components';
 import {
   REPLAY_BLOCK_CLASS,
@@ -102,7 +100,6 @@ export type CloudProjectSetupPanelState =
 export interface CloudProjectSetupPanelProps {
   readonly state: CloudProjectSetupPanelState;
   readonly onChoose: (projectId: string) => void;
-  readonly onCancel?: (() => void) | undefined;
   readonly onBack: () => void;
   readonly onToggleRepository: (repositoryId: string) => void;
   readonly onChangeDestination: () => void;
@@ -213,25 +210,10 @@ function entryStatus(entry: CloudProjectSetupListEntry): string {
 function ProjectList({
   projects,
   onChoose,
-  onCancel,
-}: Pick<CloudProjectSetupPanelProps, 'onChoose' | 'onCancel'> & {
+}: {
   readonly projects: readonly CloudProjectSetupListEntry[];
+  readonly onChoose: (projectId: string) => void;
 }): JSX.Element {
-  const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string>();
-  const search = query.trim().toLowerCase();
-  const visible = projects.filter((entry) =>
-    entry.name.toLowerCase().includes(search),
-  );
-  const available = (entry: CloudProjectSetupListEntry): boolean =>
-    entry.state === 'available' || entry.state === 'needs-attention';
-  const inlineStatus = (entry: CloudProjectSetupListEntry): boolean =>
-    entry.state === 'available' ||
-    entry.state === 'setting-up' ||
-    (entry.state === 'here' && !entry.offeredRepositoryCount);
-  const choice = visible.find(
-    (entry) => entry.projectId === selected && available(entry),
-  );
   if (projects.length === 0)
     return (
       <EmptyState
@@ -240,63 +222,44 @@ function ProjectList({
       />
     );
   return (
-    <div
-      className="flex min-h-0 flex-1 flex-col"
-      data-testid="cloud-project-setup"
-    >
-      <ProjectBrowseList
-        label="Projects"
-        kind="radio"
-        searchLabel="Search projects"
-        search={query}
-        onSearchChange={setQuery}
-        emptyMessage="No projects found"
-        testId="cloud-project-setup-list"
-        status={`${visible.length} ${visible.length === 1 ? 'project' : 'projects'}`}
-        rows={visible.map((entry) => ({
-          id: entry.projectId,
-          testId: `cloud-project-setup-row-${entry.projectId}`,
-          name: entry.name,
-          label: (
-            <>
-              <span className={`truncate ${REPLAY_MASK_CLASS}`}>
-                {entry.name}
-              </span>
-              {inlineStatus(entry) && <Badge>{entryStatus(entry)}</Badge>}
-            </>
-          ),
-          description: inlineStatus(entry) ? undefined : entryStatus(entry),
-          disabled: !available(entry),
-          checked: selected === entry.projectId,
-          choose: () => setSelected(entry.projectId),
-        }))}
-      />
-      <div className="shrink-0 px-6 pb-6 pt-4">
-        <Inline justify="end">
-          {onCancel && (
-            <Button variant="secondary" size="compact" onClick={onCancel}>
-              Cancel
+    <Surface as="ul" variant="outline" data-testid="cloud-project-setup-list">
+      {projects.map((entry) => (
+        <li
+          key={entry.projectId}
+          className="flex items-center gap-3 px-3 py-2"
+          data-testid={`cloud-project-setup-row-${entry.projectId}`}
+        >
+          <div className="min-w-0 flex-1">
+            <p
+              id={`cloud-project-setup-name-${entry.projectId}`}
+              className={`truncate text-s fg-primary ${REPLAY_MASK_CLASS}`}
+            >
+              {entry.name}
+            </p>
+            <p className="text-xs fg-secondary">{entryStatus(entry)}</p>
+          </div>
+          {entry.state === 'available' || entry.state === 'needs-attention' ? (
+            // Named by reference, not `aria-label`: session replay masks the
+            // project name only on the element that carries the mask class.
+            <Button
+              id={`cloud-project-setup-choose-${entry.projectId}`}
+              variant="secondary"
+              size="sm"
+              onClick={(): void => onChoose(entry.projectId)}
+              aria-labelledby={`cloud-project-setup-choose-${entry.projectId} cloud-project-setup-name-${entry.projectId}`}
+              data-testid={`cloud-project-setup-choose-${entry.projectId}`}
+            >
+              {entry.state === 'available' ? 'Choose' : 'Set up again'}
             </Button>
-          )}
-          <Button
-            variant="primary"
-            size="compact"
-            disabled={!choice}
-            onClick={() => {
-              if (choice) onChoose(choice.projectId);
-            }}
-          >
-            {choice?.state === 'needs-attention' ? 'Set up again' : 'Continue'}
-          </Button>
-        </Inline>
-      </div>
-    </div>
+          ) : null}
+        </li>
+      ))}
+    </Surface>
   );
 }
 
 export function CloudProjectSetupPanel({
   state,
-  onCancel,
   onChoose,
   onBack,
   onToggleRepository,
@@ -306,7 +269,7 @@ export function CloudProjectSetupPanel({
   if (state.kind === 'loading')
     return (
       <p
-        className="px-6 pb-6 text-s fg-secondary"
+        className="text-s fg-secondary"
         data-testid="cloud-project-setup-loading"
       >
         Finding your cloud projects…
@@ -315,7 +278,7 @@ export function CloudProjectSetupPanel({
   if (state.kind === 'unavailable')
     return (
       <p
-        className="px-6 pb-6 text-s fg-secondary"
+        className="text-s fg-secondary"
         data-testid="cloud-project-setup-unavailable"
       >
         {cloudProjectSetupUnavailableMessage(state.reason)}
@@ -323,11 +286,15 @@ export function CloudProjectSetupPanel({
     );
   if (state.kind === 'list')
     return (
-      <ProjectList
-        projects={state.projects}
-        onChoose={onChoose}
-        onCancel={onCancel}
-      />
+      <div className="flex flex-col gap-3" data-testid="cloud-project-setup">
+        {state.projects.length > 0 && (
+          <p className="text-s text-pretty fg-secondary">
+            Choose a project you use on another computer. Next, pick which
+            repositories to clone here.
+          </p>
+        )}
+        <ProjectList projects={state.projects} onChoose={onChoose} />
+      </div>
     );
   const selected = new Set(state.selectedIds);
   // A project root is always cloned, so its row carries the selection on its

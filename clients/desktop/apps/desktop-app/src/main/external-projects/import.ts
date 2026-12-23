@@ -46,16 +46,9 @@ import {
   claudeProjectDirCandidates,
   getClaudeCodeProjectsDir,
 } from '@canopy/execution-engine/node/claude/claude-project-paths';
-import {
-  resolveChatArchivesFilePath,
-  resolveChatJournalFilePath,
-  resolveChatTabsFilePath,
-  resolveWorktreeCwd,
-} from '../lib/resolve-worktree';
-import { isRecord } from '../lib/type-guards';
+import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { sendToAllWindows } from '../lib/window-send';
 import { getWorktreeAttachmentsDir } from '../lib/paths';
-import { readCommittedChatIndexes } from '@canopy/core-runtime/node/chat/storage/chat-storage-read';
 import {
   TranscriptTooLargeError,
   projectClaudeTranscriptFile,
@@ -1104,106 +1097,30 @@ async function rollbackChatDestination(
   if (workspace.type !== 'cowork') return true;
   // The deletion fence drains saves already admitted to the scope and refuses
   // new ones, so the emptiness check (live and archived chats) and the
-  // removal see the same scope.
+  // removal see the same scope. Where the fence is unavailable (the daemon
+  // owns the scope's chats, so main builds no chat state service), the
+  // destination stays.
+  if (!isChatStateConstructionAdmitted()) return true;
   const scope = { projectId: workspace.id, worktreeId };
-  // Whether the destination was kept: false once its entry was removed.
-  const remove = async (): Promise<boolean> =>
-    !(await rollbackExternalChatDestination(
-      externalProjectChatDestinationPort,
-      workspace,
-      worktreeId,
-    ));
-  let removed = false;
   try {
     const { getAdmittedChatStateService } =
       await import('../services/chat-state-service');
     const chats = getAdmittedChatStateService();
-    if (chats)
-      return await chats.runWithScopeDeletion(scope, async () => {
-        const [live, archived] = await Promise.all([
-          chats.getCompatibilityTabs(scope),
-          chats.getCompatibilityArchives(scope),
-        ]);
-        if (live.tabs.length > 0 || archived.archived.length > 0) return true;
-        return remove();
-      });
-    // CAN-6995: core-daemon hosts the scope's chats, so main builds no chat
-    // state service. The daemon's service fence holds the scope, and its
-    // committed storage, which only the daemon writes, answers emptiness
-    // without a writer claim. The fence commits (discarding the scope's
-    // queued sends) only once the entry is removed; a kept scope's fence is
-    // aborted, so its queued sends stay. A scope the daemon does not serve
-    // keeps its destination. The fence is renewed for the whole rollback and
-    // proven held (renewed) after the emptiness check and right before the
-    // removal: a fence its lease end released no longer excludes saves, so a
-    // chat saved after the check would otherwise be removed with the entry.
-    const { getChatScopeDeletion } =
-      await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-    const { assertChatScopeFenceHeld } =
-      await import('../canopy-runtime/chat-scope-fence-hold');
-    const deletion = getChatScopeDeletion();
-    if (deletion.routesToDaemon?.(scope) !== true) return true;
-    return await deletion.runWithScopeDeletion(
-      scope,
-      async () => {
-        if (!(await committedChatScopeIsEmpty(scope))) return true;
-        await assertChatScopeFenceHeld();
-        const kept = await remove();
-        removed = !kept;
-        return kept;
-      },
-      { shouldCommit: () => removed, keepAlive: true },
-    );
+    if (!chats) return true;
+    return await chats.runWithScopeDeletion(scope, async () => {
+      const [live, archived] = await Promise.all([
+        chats.getCompatibilityTabs(scope),
+        chats.getCompatibilityArchives(scope),
+      ]);
+      if (live.tabs.length > 0 || archived.archived.length > 0) return true;
+      return !(await rollbackExternalChatDestination(
+        externalProjectChatDestinationPort,
+        workspace,
+        worktreeId,
+      ));
+    });
   } catch {
-    // The entry is gone even when ending the fence after it failed.
-    return !removed;
-  }
-}
-
-/**
- * Every chat id the scope's committed storage holds, live or archived, read
- * without a writer claim, migration or repair: the storage core-daemon alone
- * writes once it hosts the scope's chats (CAN-6995). Null when the scope's
- * storage was never selected while a legacy chat file exists, which only a
- * migration can read.
- */
-async function readCommittedHeldChatIds(scope: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-}): Promise<Set<string> | null> {
-  const paths = {
-    tabs: resolveChatTabsFilePath(scope.projectId, scope.worktreeId),
-    archives: resolveChatArchivesFilePath(scope.projectId, scope.worktreeId),
-    journal: resolveChatJournalFilePath(scope.projectId, scope.worktreeId),
-  };
-  const indexes = await readCommittedChatIndexes(paths);
-  if (indexes)
-    return new Set([
-      ...indexes.live.tabs.map((tab) => tab.id),
-      ...indexes.archive.archived.map((entry) => entry.tab.id),
-    ]);
-  // A destination this import created only ever holds chats core-daemon
-  // wrote; a legacy chat file would need a migration to read.
-  for (const path of [paths.tabs, paths.archives, paths.journal])
-    if (await pathExists(path)) return null;
-  return new Set();
-}
-
-/** Whether the scope's committed storage holds no live or archived chat. */
-async function committedChatScopeIsEmpty(scope: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-}): Promise<boolean> {
-  return (await readCommittedHeldChatIds(scope))?.size === 0;
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
     return true;
-  } catch (error) {
-    if (isRecord(error) && error.code === 'ENOENT') return false;
-    throw error;
   }
 }
 
@@ -1724,7 +1641,7 @@ function heldChatIds(error: unknown): Set<string> {
   );
 }
 
-export interface ImportedChatTabsSave {
+interface ImportedChatTabsSave {
   /** The tabs that landed (newly inserted or already held in the scope). */
   readonly saved: PersistedChatTab[];
   /**
@@ -1741,8 +1658,7 @@ export interface ImportedChatTabsSave {
 }
 
 /**
- * Saves the prepared tabs (exported for its golden). While main composes its
- * chat state service this
+ * Saves the prepared tabs. While main composes its chat state service this
  * inserts only missing tab IDs in one read and one write so a retry after a
  * receipt-recording failure never overwrites a chat the user renamed or
  * edited meanwhile. When the daemon hosts chats, main builds no service and
@@ -1750,7 +1666,7 @@ export interface ImportedChatTabsSave {
  * under its tab and byte caps; each call is its own transaction, so a later
  * call's failure keeps the earlier calls' tabs.
  */
-export async function saveImportedChatTabs(args: {
+async function saveImportedChatTabs(args: {
   projectId: string;
   worktreeId: string;
   tabs: PersistedChatTab[];
@@ -1788,53 +1704,10 @@ export async function saveImportedChatTabs(args: {
   const { createChatScopeImportTabsRoute } =
     await import('../canopy-runtime/daemon-chat-scope-import-tabs-route');
   const route = createChatScopeImportTabsRoute();
+  const { batches, oversized } = importTabBatches(args.tabs);
   const saved: PersistedChatTab[] = [];
   const alreadyHeldIds = new Set<string>();
   const scope = { projectId: args.projectId, worktreeId: args.worktreeId };
-  // CAN-6995: a tab whose earlier id (an earlier run's id for the same
-  // session) the scope holds, live or archived, counts as held under that id
-  // and is not sent, as the in-process insert does. Only the import mints
-  // these ids, so one absent from the committed storage stays absent until
-  // this import writes it.
-  let pendingTabs = args.tabs;
-  if (args.aliasIdsByTabId.size > 0) {
-    let held: Set<string> | null;
-    try {
-      held = await readCommittedHeldChatIds(scope);
-    } catch (error) {
-      return {
-        saved,
-        alreadyHeldIds,
-        heldAs,
-        oversized: [],
-        failure: { error, uncertain: false },
-      };
-    }
-    if (held === null)
-      return {
-        saved,
-        alreadyHeldIds,
-        heldAs,
-        oversized: [],
-        failure: {
-          error: new Error('The destination still holds unmigrated chats'),
-          uncertain: false,
-        },
-      };
-    const heldIds = held;
-    pendingTabs = args.tabs.filter((tab) => {
-      if (heldIds.has(tab.id)) return true;
-      const alias = args.aliasIdsByTabId
-        .get(tab.id)
-        ?.find((id) => heldIds.has(id));
-      if (alias === undefined) return true;
-      saved.push(tab);
-      alreadyHeldIds.add(tab.id);
-      heldAs.set(tab.id, alias);
-      return false;
-    });
-  }
-  const { batches, oversized } = importTabBatches(pendingTabs);
   // One key per run: within a run a lost reply is resent under the same key
   // and answered from the first result, but a later run never replays an
   // earlier run's `applied` answer (the user may have archived or deleted

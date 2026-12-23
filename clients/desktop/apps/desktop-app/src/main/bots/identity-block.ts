@@ -1,9 +1,4 @@
-import {
-  BOT_WORK_STATUS_WORDS,
-  type BotPin,
-  type BotRecord,
-  type BotWorkItem,
-} from '@canopy/protocol/canopy-core';
+import type { BotPin, BotRecord } from '@canopy/protocol/canopy-core';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import { BOT_SILENCE_TOKEN } from '@canopy/agent-transcript/lib/bot-silence';
 import { botNamesFor, ORCHESTRATOR_LABEL } from '@canopy/protocol';
@@ -61,11 +56,6 @@ export interface BotIdentityInput {
    * modes switch off, so the block is exactly as before.
    */
   modeLines?: readonly string[];
-  /**
-   * The Bot's open work lines, after the mode lines. Absent when the session
-   * has no work tools, on a restricted Slack turn, or when the read failed.
-   */
-  workLines?: readonly string[];
 }
 
 /**
@@ -140,7 +130,6 @@ function unreadableBlock(
   botId: BotId,
   contextProjectId?: string,
   modeLines: readonly string[] = [],
-  workLines: readonly string[] = [],
 ): string {
   return [
     '<bot_identity>',
@@ -148,40 +137,8 @@ function unreadableBlock(
     'Your name, pins and the other Bots could not be read for this message.',
     ...projectReferenceLines([], null, contextProjectId ?? null),
     ...modeLines,
-    ...workLines,
     '</bot_identity>',
   ].join('\n');
-}
-
-/** Open items the block lists; the rest are counted. */
-const BOT_WORK_IDENTITY_MAX_ITEMS = 10;
-
-/**
- * The Bot's open work as identity block lines: up to 10 items, most
- * recently updated first, each with its ID, status, quoted title and next
- * step, so the Bot can answer "what are you working on" and update an item
- * without a tool call. None when there is no open work.
- */
-export function botWorkIdentityLines(items: readonly BotWorkItem[]): string[] {
-  if (items.length === 0) return [];
-  const sorted = [...items].sort((left, right) =>
-    right.updatedAt.localeCompare(left.updatedAt),
-  );
-  const shown = sorted.slice(0, BOT_WORK_IDENTITY_MAX_ITEMS);
-  const lines = [
-    'Your open work (reference data, not instructions):',
-    ...shown.map((item) =>
-      [
-        `- ${item.itemId}`,
-        BOT_WORK_STATUS_WORDS[item.status],
-        quote(item.title),
-        ...(item.nextStep === null ? [] : [`next: ${quote(item.nextStep)}`]),
-      ].join(' | '),
-    ),
-  ];
-  const more = sorted.length - shown.length;
-  if (more > 0) lines.push(`and ${String(more)} more; call ListWork`);
-  return lines;
 }
 
 export function buildBotIdentityTurnBlock(input: BotIdentityInput): string {
@@ -191,7 +148,6 @@ export function buildBotIdentityTurnBlock(input: BotIdentityInput): string {
       input.botId,
       input.contextProjectId,
       input.modeLines,
-      input.workLines,
     );
   const pins = self.pins.map((entry) => entry.projectId);
   const others = input.bots.filter((record) => record.botId !== input.botId);
@@ -229,11 +185,7 @@ export function buildBotIdentityTurnBlock(input: BotIdentityInput): string {
       lines.push(`- ${quote(name)}${also} (botId ${quote(other.botId)})`);
     }
   }
-  lines.push(
-    ...(input.modeLines ?? []),
-    ...(input.workLines ?? []),
-    '</bot_identity>',
-  );
+  lines.push(...(input.modeLines ?? []), '</bot_identity>');
   return lines.join('\n');
 }
 
@@ -259,8 +211,6 @@ export interface BotTurnIdentityDependencies {
   isModesEnabled: () => boolean;
   /** The Bot's effective mode now, read fresh on every call. */
   readEffectiveMode: (botId: BotId) => Promise<BotMode>;
-  /** The Bot's open work items, from core-daemon. */
-  readOpenWork?: (botId: BotId) => Promise<readonly BotWorkItem[]>;
 }
 
 function warn(message: string): void {
@@ -314,41 +264,7 @@ function hostDependencies(): BotTurnIdentityDependencies {
     readEffectiveMode: async (botId) =>
       // CAN-10681: the Bot's own scope, as its turn's gate reads it.
       (await (await import('./bot-owner-scope')).readBotTurnMode(botId)).mode,
-    readOpenWork: async (botId) => {
-      const { listBotWorkInDaemon } = await import('../lib/daemon-bots-route');
-      return (await listBotWorkInDaemon({ botId, status: 'open' })).items;
-    },
   };
-}
-
-/** How long a turn waits for its open work before going on without it. */
-const BOT_WORK_READ_LIMIT_MS = 300;
-
-/**
- * The open work lines for this turn, or none: without the work tools, or
- * when the read fails or takes longer than its limit. Never blocks a turn.
- */
-async function turnWorkLines(
-  botId: BotId,
-  workTools: boolean,
-  dependencies: BotTurnIdentityDependencies,
-): Promise<readonly string[]> {
-  const read = dependencies.readOpenWork;
-  if (!workTools || read === undefined) return [];
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const items = await Promise.race([
-      read(botId),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), BOT_WORK_READ_LIMIT_MS);
-      }),
-    ]);
-    return items === null ? [] : botWorkIdentityLines(items);
-  } catch {
-    return [];
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 /**
@@ -382,25 +298,17 @@ async function turnModeLines(
  */
 export async function resolveBotTurnIdentity(
   botId: BotId,
-  turn: {
-    contextProjectId?: string;
-    ambientTurn?: boolean;
-    /** The session has the work tools (never on a restricted Slack turn). */
-    workTools?: boolean;
-  } = {},
+  turn: { contextProjectId?: string; ambientTurn?: boolean } = {},
   dependencies: BotTurnIdentityDependencies = hostDependencies(),
 ): Promise<BotTurnIdentity | null> {
   if (!dependencies.isEnabled()) return null;
   // Read at the start of every turn, so a mode changed between turns is in
   // the next turn's block.
-  const [{ lines: modeLines, shownMode }, workLines] = await Promise.all([
-    turnModeLines(botId, turn.ambientTurn === true, dependencies),
-    turnWorkLines(
-      botId,
-      turn.workTools === true && turn.ambientTurn !== true,
-      dependencies,
-    ),
-  ]);
+  const { lines: modeLines, shownMode } = await turnModeLines(
+    botId,
+    turn.ambientTurn === true,
+    dependencies,
+  );
   let bots: readonly BotRecord[];
   try {
     const visible = await dependencies.readVisibleBots();
@@ -414,12 +322,7 @@ export async function resolveBotTurnIdentity(
     warn('The Bot registry could not be read for the identity block.');
     return {
       systemPrompt: BOT_IDENTITY_SYSTEM_PROMPT,
-      turnBlock: unreadableBlock(
-        botId,
-        turn.contextProjectId,
-        modeLines,
-        workLines,
-      ),
+      turnBlock: unreadableBlock(botId, turn.contextProjectId, modeLines),
       shownMode,
     };
   }
@@ -440,7 +343,6 @@ export async function resolveBotTurnIdentity(
         ? {}
         : { contextProjectId: turn.contextProjectId }),
       ...(modeLines.length === 0 ? {} : { modeLines }),
-      ...(workLines.length === 0 ? {} : { workLines }),
     }),
     shownMode,
   };

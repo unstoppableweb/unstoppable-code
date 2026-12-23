@@ -42,8 +42,6 @@ export interface LiveShareHostingOptions {
   readonly onPresenceChange: () => void;
   /** After each list read that succeeded. */
   readonly onRefreshed?: () => void;
-  /** A viewer reached this computer or was refused (CAN-10738). */
-  readonly onViewerSeen?: () => void;
   /** The shared entry's own name, for viewers that ask (CAN-10561). */
   readonly entryName?: (
     scope: LiveShareHostScope,
@@ -140,9 +138,6 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
       core: LIVE_SHARE_HOST_CORE,
       secretSafe: secretSafeLiveShareValue,
       onPresenceChange: this.options.onPresenceChange,
-      ...(this.options.onViewerSeen && {
-        onViewerSeen: this.options.onViewerSeen,
-      }),
       ...(this.options.entryName && { entryName: this.options.entryName }),
       ...(this.tunnelOpen && { tunnelOpen: this.tunnelOpen }),
       ...(this.options.people && { people: this.options.people }),
@@ -246,31 +241,6 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
           this.viewingNow(share.shareId).length > 0,
       )
       .map((share) => ({ projectId: share.projectId, entryId: share.entryId }));
-  }
-
-  /**
-   * The signed-in account's shares with someone on them, while the flag is
-   * on (CAN-10740): the ones whose presence and activity the owner hears of.
-   */
-  hostedShares(): Pick<
-    LiveShareHostShare,
-    'shareId' | 'kind' | 'projectId' | 'entryId' | 'title'
-  >[] {
-    if (!this.options.flagEnabled()) return [];
-    const current = this.options.ownerAccountId();
-    if (current == null) return [];
-    return this.shares
-      .filter(
-        (share) =>
-          share.ownerAccountId === current && share.viewerIds.length > 0,
-      )
-      .map(({ shareId, kind, projectId, entryId, title }) => ({
-        shareId,
-        kind,
-        projectId,
-        entryId,
-        title,
-      }));
   }
 
   /** Grants following the owner's view now (CAN-10565). */

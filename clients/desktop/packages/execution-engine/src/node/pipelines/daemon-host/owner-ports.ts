@@ -1,5 +1,4 @@
 import type { PipelineOwnerSettlement } from '@canopy/core-runtime/node/pipeline';
-import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import type {
   CanopyJsonValue,
   LedgerGlobalOwner,
@@ -148,11 +147,6 @@ function expectKind<K extends Kind>(
   kind: K,
 ): ResultOf<K> {
   const { result } = settlement;
-  // CAN-5727: the owner refused the step's model for want of AI Credits.
-  if (result.status === 'failure' && result.failureReason === 'no_credits')
-    throw new PipelineCreditsRefusalError(result.message, {
-      billing_owner: result.outputs.billing_owner ?? '',
-    });
   if (result.status === 'failure') throw new Error(result.message);
   if (result.status !== 'owner' || result.value.kind !== kind)
     throw new Error(UNANSWERED);

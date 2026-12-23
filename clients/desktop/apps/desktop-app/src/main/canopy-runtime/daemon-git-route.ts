@@ -65,11 +65,7 @@ import { estimateUntrackedChanges } from '../lib/untracked-line-estimate';
 import { readDefaultBranchHint } from '../lib/git-default-branch';
 import { resolveDiffRepository, resolveRepository } from './worker-git-adapter';
 import { isElectronDaemonRefusal } from './electron-daemon-connection';
-import { classifyError } from '@canopy/protocol/app-errors/classification';
-import {
-  DaemonGitEnvironmentError,
-  daemonGitRequestExecution,
-} from './daemon-git-environment';
+import { daemonGitRequestExecution } from './daemon-git-environment';
 import {
   evaluateReadRoute,
   isLocalWindowCaller,
@@ -347,21 +343,12 @@ export function branchListUnavailable(): CanopyOperationError {
   });
 }
 
-/**
- * Wire errors have no host cause. Keep only this operation's declared codes.
- * Main's own Git environment refusal keeps its app error code (CAN-10730):
- * nothing was sent, and the person can fix it.
- */
+/** Wire errors have no host cause. Keep only this operation's declared codes. */
 function typedFailure(
   error: unknown,
   codes: readonly string[],
   action: string,
 ): CanopyOperationError {
-  if (error instanceof DaemonGitEnvironmentError)
-    return classifyError(
-      failure('internal', action),
-      DaemonGitEnvironmentError.appErrorCode,
-    );
   if (
     !(
       error instanceof CanopyClientError ||

@@ -5,10 +5,7 @@ import type {
 } from '@canopy/core-runtime';
 import type { DelegationChatRoots } from '@canopy/core-runtime/node/agent/delegation-actor/chat-root';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-import type {
-  ChatScopeKey,
-  PinnedChatScopeKey,
-} from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
+import type { ChatScopeKey } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import type { DelegationTranscriptPort } from '@canopy/core-runtime/node/chat/delegation/transcript-port';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
@@ -62,17 +59,6 @@ export interface DaemonAgentHost {
   readonly clientLeaseEnded?: (leaseId: string) => void;
   /** The chat host's delegation roots (CAN-9908 L2-B3a); closed before brokers. */
   readonly delegationRoots?: DelegationChatRoots;
-  /**
-   * Runs an unstarted Cowork send rollback exclusively against `scope`'s chat
-   * admission and repository mutations (CAN-9912 L6).
-   */
-  readonly runWithScopeRollback?: <T>(
-    scope: ChatScopeKey,
-    operation: (
-      repository: ChatStateV2Repository,
-      pinned: PinnedChatScopeKey,
-    ) => Promise<T>,
-  ) => Promise<T>;
 }
 
 export type CreateDaemonAgentHost = (

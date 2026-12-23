@@ -280,34 +280,6 @@ async function agentPluginRefusal(
     : `${because}, as an agent started this run. To choose plugins, run the workflow yourself.`;
 }
 
-/** CAN-5727: the sign-in a creation seed's billing dead end names, if any. */
-function seedSignInProvider(
-  seed: object,
-): 'claude' | 'codex' | 'either' | undefined {
-  const provider: unknown = Reflect.get(seed, 'signInProvider');
-  return provider === 'claude' || provider === 'codex' || provider === 'either'
-    ? provider
-    : undefined;
-}
-
-/** CAN-5727: notes a confirmed credits dead end for a workflow's new chat. */
-async function noteDefaultLaneCreditsRefusal(
-  projectId: string,
-  userMessageId: string,
-  signInProvider: 'claude' | 'codex' | 'either' | undefined,
-): Promise<void> {
-  const [{ confirmDefaultLaneCreditsRefusal }, { noteSendCreditsRefusal }] =
-    await Promise.all([
-      import('../lib/default-model-lane-resolver'),
-      import('../lib/send-billing-refusal'),
-    ]);
-  const credits = await confirmDefaultLaneCreditsRefusal(
-    projectId,
-    signInProvider,
-  ).catch(() => undefined);
-  if (credits !== undefined) noteSendCreditsRefusal(userMessageId, credits);
-}
-
 /**
  * The seed of a new chat that names no model: the destination's default.
  *
@@ -918,25 +890,11 @@ async function create(
               unattended,
               action.initialMessage !== undefined,
             );
-        if ('noDispatchableModel' in defaults) {
-          // CAN-5727: a workflow send's new chat refused because its AI
-          // Credits ran out is noted under the message it would have sent,
-          // as the send preflight notes it, so the step reads it back.
-          const userMessageId = context.fixedIds?.userMessageId;
-          if (
-            userMessageId !== undefined &&
-            defaults.noDispatchableModel === 'billing-lane'
-          )
-            await noteDefaultLaneCreditsRefusal(
-              projectId,
-              userMessageId,
-              seedSignInProvider(defaults),
-            );
+        if ('noDispatchableModel' in defaults)
           throw new AgentChatSendError(
             'target_not_ready',
             'No model is available for a new chat.',
           );
-        }
         // The provider follows the resolved model; a seed cannot split them.
         if (
           newChatSeed?.providerType !== undefined &&

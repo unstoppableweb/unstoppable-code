@@ -9,13 +9,12 @@ import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
  * CAN-9909 8a-H SC-5a: the daemon's read-only view of Electron main's code
  * review registry (lib/code-review-registry.ts, its only writer), for the
  * served-scope gate. The daemon serves a review scope only in the app-managed
- * root (`app-workspaces/code-review-chat`) and only for a key with its own
- * row. Any other answer refuses, so main stays the scope's one owner. As
+ * root (`app-workspaces/code-review-chat`), only for a key with its own row,
+ * and only once main's startup namespace reconciliation has finished. Any
+ * other answer refuses, so main stays the scope's one owner. As
  * memory/policy.ts does, the root follows `workspaces/index.json`; an index
  * that cannot establish the id's absence refuses, as main's reconciliation
- * does (`indexedSentinel`). A reconciliation main has not finished (a failed
- * qualification) refuses nothing (q-34): Code Review keeps using its routed
- * root, so the daemon warns once and reads the same registry there.
+ * does (`indexedSentinel`).
  */
 export type DaemonCodeReviewScope =
   | {
@@ -64,17 +63,6 @@ function reconciliationPending(dataRoot: string): boolean {
   ].some((path) => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
 }
 
-const warnedUnqualifiedRoots = new Set<string>();
-
-/** One content-free warning per data root while main's reconciliation is unfinished. */
-function warnUnqualifiedOnce(dataRoot: string): void {
-  if (warnedUnqualifiedRoots.has(dataRoot)) return;
-  warnedUnqualifiedRoots.add(dataRoot);
-  process.stderr.write(
-    `${JSON.stringify({ level: 'warn', message: 'Code Review chats are served on their routed root while namespace qualification is unfinished.' })}\n`,
-  );
-}
-
 export function readDaemonCodeReviewScope(
   dataRoot: string,
   scopeKey: string,
@@ -89,14 +77,12 @@ export function readDaemonCodeReviewScope(
     index.rawEntriesById.has(CODE_REVIEW_CHAT_PROJECT_ID)
   )
     return { served: false, reason: 'indexed' };
-  // q-34: a failed qualification warns and continues on the routed root.
-  let pending: boolean;
   try {
-    pending = reconciliationPending(dataRoot);
+    if (reconciliationPending(dataRoot))
+      return { served: false, reason: 'unqualified' };
   } catch {
-    pending = true;
+    return { served: false, reason: 'unqualified' };
   }
-  if (pending) warnUnqualifiedOnce(dataRoot);
   const read = readSync(
     join(
       dataRoot,

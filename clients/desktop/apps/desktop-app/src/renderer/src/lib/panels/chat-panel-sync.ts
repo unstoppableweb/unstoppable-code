@@ -50,7 +50,6 @@
  * so these only exist transiently in pre-rework in-memory layouts.)
  */
 import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
-import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { useChatStore, type ChatTab } from '@/stores/chatStore';
 import { usePanelWindowsStore } from '@/stores/panelWindowsStore';
@@ -374,23 +373,8 @@ function suppressClosingChatPanels(
 }
 
 /**
- * Whether a panel batch close takes this tab: a file panel with unsaved edits
- * stays open (closing it alone asks to save it instead). The `⌄` list counts
- * its Close N with this, so the count matches what {@link closePanelTabs}
- * closes.
- */
-export function canBatchClosePanelTab(
-  tab: Pick<PanelTabModel, 'kind' | 'instance'>,
-): boolean {
-  if (tab.kind !== 'file-diff') return true;
-  const fileTabId = tab.instance?.fileTabId;
-  return !fileTabId || !desktopFileSessionController.isDirty(fileTabId);
-}
-
-/**
- * Preserve chat panels that the chat store would refuse to close, and file
- * panels with unsaved edits (the chat store's batch close skips those too),
- * while still allowing the rest of a panel-side batch close to proceed.
+ * Preserve chat panels that the chat store would refuse to close while still
+ * allowing the rest of a panel-side batch close to proceed.
  */
 function filterCloseablePanelIds(
   layoutKey: string,
@@ -407,12 +391,6 @@ function filterCloseablePanelIds(
   const protectedPanelIds = new Set<string>();
   const targetBlockers: ChatCloseBlocker[] = [];
   for (const panelTab of group.tabs) {
-    if (panelTab.kind === 'file-diff') {
-      if (!canBatchClosePanelTab(panelTab)) {
-        protectedPanelIds.add(panelTab.panelId);
-      }
-      continue;
-    }
     if (panelTab.kind !== 'chat') continue;
     const chatTabId = panelTab.instance?.chatTabId;
     if (!chatTabId) continue;

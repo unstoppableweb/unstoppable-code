@@ -15,15 +15,11 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 /*
  * `core.liveShareTranscript.*` on Electron main's in-process core (CAN-10120,
- * time-boxed main-op ratchet exception) while chat storage is main's
- * namespace. Where the agent-host rows hand it to core-daemon (CAN-6995),
- * the daemon composes this same portable module over its own chat host and
- * main's live-share host transport sends the page, the events and the
- * viewer's chat list there (daemon-live-share-transcript-route.ts,
- * CAN-10172; the chat list since CAN-9907 I1), so nothing stays here under
- * those rows. Admission goes to the live-share host in core-daemon on every
- * call; the chat reads below run as the owner on this dispatcher, for the
- * admitted entry only.
+ * time-boxed main-op ratchet exception): chat storage is still main's
+ * namespace, and core-daemon composes no chat host until the agent-host
+ * flip. The handlers are core-runtime's portable module. Admission goes to
+ * the live-share host in core-daemon on every call; the chat reads below run
+ * as the owner on this dispatcher, for the admitted entry only.
  */
 
 /** The owner's own chat reads; never offered to a viewer directly. */
@@ -64,9 +60,7 @@ function chatSource(
         for (const item of result.items)
           chats.push({
             chatId: item.chatId,
-            // The name the owner's tab strip shows (CAN-10739); a daemon
-            // that predates it sends the title alone.
-            title: item.tabLabel ?? item.title,
+            title: item.title,
             state: item.state,
             createdAt: item.createdAt,
           });

@@ -130,7 +130,6 @@ import {
   WORKER_OPERATION_RECEIPT_INSTRUCTION_DEFINITIONS,
   ANTIGRAVITY_RUNTIME_GRANT,
   WORKER_AGENT_PROVIDER_USAGE_GRANT,
-  WORKER_AGENT_COPILOT_CONNECTION_GRANT,
   WORKER_AGENT_USAGE_LOCK_GRANT,
   WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT,
   WORKER_AGENT_PROVIDER_FACTS_PUBLISH_GRANT,
@@ -619,7 +618,6 @@ export function daemonWorkerCaller(
     readonly antigravityRuntime?: boolean;
     readonly agentProviders?: boolean;
     readonly agentProviderUsage?: boolean;
-    readonly agentCopilotConnection?: boolean;
     readonly agentUsageLock?: boolean;
     readonly agentUsageLimits?: boolean;
     readonly agentProviderRegistry?: boolean;
@@ -683,10 +681,6 @@ export function daemonWorkerCaller(
       // CAN-9909: and the provider usage snapshot its proven peer publishes.
       ...(options.agentProviderUsage
         ? [WORKER_AGENT_PROVIDER_USAGE_GRANT]
-        : []),
-      // CAN-9909: and the Copilot connection's attempt admission.
-      ...(options.agentCopilotConnection
-        ? [WORKER_AGENT_COPILOT_CONNECTION_GRANT]
         : []),
       // CAN-9909: and the provider facts its proven peer publishes.
       ...(options.agentProviderRegistry
@@ -825,12 +819,6 @@ interface DaemonCoreOptions {
    * admitted with the host's grant list.
    */
   readonly liveShareComment?: RuntimeModule;
-  /**
-   * `core.liveShareTranscript.*` (CAN-10172): a viewer's read-only chats,
-   * admitted with the host's grant list, where this daemon hosts the chat
-   * storage (the agent-host rows, CAN-6995).
-   */
-  readonly liveShareTranscript?: RuntimeModule;
   /** CAN-9905: the one writer of external memory imports. */
   readonly memoryImport?: RuntimeModule;
   /** Read-only `core.config.*` queries over the data root (CAN-3166). */
@@ -859,8 +847,6 @@ interface DaemonCoreOptions {
   readonly botsGmail?: RuntimeModule;
   /** `core.bots.approvals.*` Bot-mode approvals and their notices (CAN-10157). */
   readonly botsApprovals?: RuntimeModule;
-  /** `core.bots.work.*`, a Bot's work record and its check-ins. */
-  readonly botsWork?: RuntimeModule;
   /** `core.bots.sharedUpdates.*` check, review and dismiss, shared Bots (CAN-9910 B4). */
   readonly botsShare?: RuntimeModule;
   /** `core.featureFlag.*`, the one feature flag evaluator (CAN-9905). */
@@ -1015,8 +1001,6 @@ interface DaemonCoreOptions {
   readonly agentDefinitions?: RuntimeModule;
   /** Local plugin and marketplace writes for the launching desktop peer (CAN-3166 S9). */
   readonly pluginMutation?: RuntimeModule;
-  /** Installed-item uninstall and its host channel (CAN-9911 L5). */
-  readonly installedItemUninstall?: RuntimeModule;
   readonly pluginWrites?: RuntimeModule;
   /**
    * MCP harness install records and the provider connector read (CAN-3166
@@ -1055,7 +1039,6 @@ interface DaemonCoreOptions {
   readonly integrationLinearIssuesSearch?: RuntimeModule;
   /** Whether the Linear family holds a copy, without it (CAN-10593). */
   readonly integrationLinearCredentialPresence?: RuntimeModule;
-  readonly integrationLinearCredentialSave?: RuntimeModule;
   /** The AI gateway key custody, inert while its rows are reserved (CAN-10597). */
   readonly integrationModelGatewayCustody?: RuntimeModule;
   /**
@@ -1136,8 +1119,6 @@ interface DaemonCoreOptions {
   /** Electron main's Claude CLI and Codex app-server PID records (CAN-9909). */
   readonly agentProcessPids?: RuntimeModule;
   readonly claudeTerminal?: RuntimeModule;
-  /** CAN-9905: daemon-owned Claude terminal sessions and their forwarded hooks. */
-  readonly claudeTerminalHooks?: RuntimeModule;
   /** CAN-9909 P4a: Codex reconstruction seeds, their single writer. */
   readonly agentCodexSeeds?: RuntimeModule;
   readonly codexSpeed?: RuntimeModule;
@@ -1147,7 +1128,6 @@ interface DaemonCoreOptions {
   readonly agentCommandSpools?: RuntimeModule;
   /** CAN-9909: the usage-limited chats registry, its single writer. */
   readonly agentUsageLimitedChats?: RuntimeModule;
-  readonly agentSecrets?: RuntimeModule;
   /** CAN-9911: skill share nudges and skill use counts, their single writer. */
   readonly skillShareNudges?: RuntimeModule;
   /** CAN-9911: repeat-task skill suggestions, their single writer. */
@@ -1357,11 +1337,6 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * Electron main publishes. Bundled composition only.
    */
   readonly agentProviderUsage?: RuntimeModule;
-  /**
-   * The Copilot connection's attempt admission
-   * (`worker.agent.copilotConnection.*`, CAN-9909). Bundled composition only.
-   */
-  readonly agentCopilotConnection?: RuntimeModule;
   readonly agentUsageLock?: RuntimeModule;
   /**
    * The passive usage-limits snapshot (`worker.agent.usageLimits.*`, CAN-9909)
@@ -1449,7 +1424,6 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.approvalRules ? [options.approvalRules] : []),
     ...(options.liveShareHost ? [options.liveShareHost] : []),
     ...(options.liveShareComment ? [options.liveShareComment] : []),
-    ...(options.liveShareTranscript ? [options.liveShareTranscript] : []),
     ...(options.memoryImport ? [options.memoryImport] : []),
     ...(options.configReads ? [options.configReads] : []),
     ...(options.memoryExplorer ? [options.memoryExplorer] : []),
@@ -1465,7 +1439,6 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.botsLegacyMigration ? [options.botsLegacyMigration] : []),
     ...(options.botsGmail ? [options.botsGmail] : []),
     ...(options.botsApprovals ? [options.botsApprovals] : []),
-    ...(options.botsWork ? [options.botsWork] : []),
     ...(options.botsShare ? [options.botsShare] : []),
     ...(options.botsShareWrites ? [options.botsShareWrites] : []),
     ...(options.featureFlags ? [options.featureFlags] : []),
@@ -1549,7 +1522,6 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.catalogBlueprints ? [options.catalogBlueprints] : []),
     ...(options.agentDefinitions ? [options.agentDefinitions] : []),
     ...(options.pluginMutation ? [options.pluginMutation] : []),
-    ...(options.installedItemUninstall ? [options.installedItemUninstall] : []),
     ...(options.pluginWrites ? [options.pluginWrites] : []),
     ...(options.mcpHarnessInstalls ? [options.mcpHarnessInstalls] : []),
     ...(options.invocableInventory ? [options.invocableInventory] : []),
@@ -1572,9 +1544,6 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.cloudAccountSignIn ? [options.cloudAccountSignIn] : []),
     ...(options.integrationLinearIssuesSearch
       ? [options.integrationLinearIssuesSearch]
-      : []),
-    ...(options.integrationLinearCredentialSave
-      ? [options.integrationLinearCredentialSave]
       : []),
     ...(options.integrationLinearCredentialPresence
       ? [options.integrationLinearCredentialPresence]
@@ -1607,13 +1576,11 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.agentProcessPids ? [options.agentProcessPids] : []),
     ...(options.claudeTerminal ? [options.claudeTerminal] : []),
     ...(options.codexSpeed ? [options.codexSpeed] : []),
-    ...(options.claudeTerminalHooks ? [options.claudeTerminalHooks] : []),
     ...(options.agentCodexSeeds ? [options.agentCodexSeeds] : []),
     ...(options.agentClaudeWorkerRuntime
       ? [options.agentClaudeWorkerRuntime]
       : []),
     ...(options.agentCommandSpools ? [options.agentCommandSpools] : []),
-    ...(options.agentSecrets ? [options.agentSecrets] : []),
     ...(options.agentUsageLimitedChats ? [options.agentUsageLimitedChats] : []),
     ...(options.skillShareNudges ? [options.skillShareNudges] : []),
     ...(options.skillSuggestions ? [options.skillSuggestions] : []),
@@ -1680,7 +1647,6 @@ export async function createCanopyDaemonGraph(
     antigravityRuntime: options.antigravityRuntime !== undefined,
     agentProviders: options.agentProviders !== undefined,
     agentProviderUsage: options.agentProviderUsage !== undefined,
-    agentCopilotConnection: options.agentCopilotConnection !== undefined,
     agentUsageLock: options.agentUsageLock !== undefined,
     agentUsageLimits: options.agentUsageLimits !== undefined,
     agentProviderRegistry: options.agentProviderRegistry !== undefined,
@@ -1758,9 +1724,6 @@ export async function createCanopyDaemonGraph(
       ...(options.antigravityRuntime ? [options.antigravityRuntime] : []),
       ...(options.agentProviders ? [options.agentProviders] : []),
       ...(options.agentProviderUsage ? [options.agentProviderUsage] : []),
-      ...(options.agentCopilotConnection
-        ? [options.agentCopilotConnection]
-        : []),
       ...(options.agentUsageLock ? [options.agentUsageLock] : []),
       ...(options.agentUsageLimits ? [options.agentUsageLimits] : []),
       ...(options.agentProviderRegistry ? [options.agentProviderRegistry] : []),

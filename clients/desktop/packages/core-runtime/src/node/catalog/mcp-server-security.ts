@@ -458,72 +458,45 @@ interface StoredSecretSlot {
   destination: string;
 }
 
-/** A stored-secret slot whose destination is encoded only when asked for. */
-export interface McpServerLazySecretSlot {
-  readonly slot: string;
-  readonly value: string;
-  /** Encoded once per config (or once for the definition) and cached. */
-  readonly destination: () => string;
-}
-
-function cachedDestination(encode: () => string): () => string {
-  let destination: string | undefined;
-  return () => (destination ??= encode());
-}
-
-/**
- * The slots {@link mcpServerStoredSecretSlots} lists, in its order, with each
- * destination left unencoded until read: a destination repeats command data,
- * so a bounded caller can stop before encoding the ones it never keeps.
- */
-export function* mcpServerStoredSecretSlotsLazy(
-  server: McpServerData,
-): Generator<McpServerLazySecretSlot> {
+function collectStoredSlots(server: McpServerData): StoredSecretSlot[] {
   const { definition } = server;
-  const http = cachedDestination(() => httpDestination(definition));
+  const result: StoredSecretSlot[] = [];
+  const http = httpDestination(definition);
   for (const [name, value] of Object.entries(definition.headers ?? {})) {
-    yield { slot: SECRET_SLOTS.header(name), value, destination: http };
+    result.push({ slot: SECRET_SLOTS.header(name), value, destination: http });
   }
   if (definition.oauth?.clientSecret !== undefined) {
-    yield {
+    result.push({
       slot: SECRET_SLOTS.clientSecret,
       value: definition.oauth.clientSecret,
       destination: http,
-    };
+    });
   }
   for (const config of server.configs) {
-    const destination = cachedDestination(() =>
-      configDestination(definition, config),
-    );
+    const destination = configDestination(definition, config);
     for (const [key, value] of Object.entries(config.envVars ?? {})) {
-      yield { slot: SECRET_SLOTS.envVar(config.id, key), value, destination };
+      result.push({
+        slot: SECRET_SLOTS.envVar(config.id, key),
+        value,
+        destination,
+      });
     }
     for (const [name, value] of Object.entries(config.extraHeaders ?? {})) {
-      yield {
+      result.push({
         slot: SECRET_SLOTS.extraHeader(config.id, name),
         value,
         destination,
-      };
+      });
     }
     if (config.authToken !== undefined) {
-      yield {
+      result.push({
         slot: SECRET_SLOTS.authToken(config.id),
         value: config.authToken,
         destination,
-      };
+      });
     }
   }
-}
-
-function collectStoredSlots(server: McpServerData): StoredSecretSlot[] {
-  return Array.from(
-    mcpServerStoredSecretSlotsLazy(server),
-    ({ slot, value, destination }) => ({
-      slot,
-      value,
-      destination: destination(),
-    }),
-  );
+  return result;
 }
 
 /** One stored-secret slot, with the destination a saved reference is bound to. */
@@ -541,73 +514,6 @@ export function mcpServerStoredSecretSlots(
   server: McpServerData,
 ): readonly McpServerStoredSecretSlot[] {
   return collectStoredSlots(server);
-}
-
-/**
- * The server with each stored-secret value replaced by `map`, visiting the
- * slots {@link mcpServerStoredSecretSlots} lists with the same names and
- * destinations; every other field is kept.
- */
-export function mapMcpServerStoredSecretValues(
-  server: McpServerData,
-  map: (slot: McpServerStoredSecretSlot) => string,
-): McpServerData {
-  const { definition } = server;
-  const http = httpDestination(definition);
-  const headers = mapRecord(definition.headers, (name, value) =>
-    map({ slot: SECRET_SLOTS.header(name), value, destination: http }),
-  );
-  const { oauth } = definition;
-  return {
-    definition: {
-      ...definition,
-      ...(headers !== undefined ? { headers } : {}),
-      ...(oauth?.clientSecret !== undefined
-        ? {
-            oauth: {
-              ...oauth,
-              clientSecret: map({
-                slot: SECRET_SLOTS.clientSecret,
-                value: oauth.clientSecret,
-                destination: http,
-              }),
-            },
-          }
-        : {}),
-    },
-    configs: server.configs.map((config) => {
-      const destination = configDestination(definition, config);
-      const { authToken } = config;
-      return {
-        ...config,
-        envVars:
-          mapRecord(config.envVars, (key, value) =>
-            map({
-              slot: SECRET_SLOTS.envVar(config.id, key),
-              value,
-              destination,
-            }),
-          ) ?? {},
-        extraHeaders:
-          mapRecord(config.extraHeaders, (name, value) =>
-            map({
-              slot: SECRET_SLOTS.extraHeader(config.id, name),
-              value,
-              destination,
-            }),
-          ) ?? {},
-        ...(authToken !== undefined
-          ? {
-              authToken: map({
-                slot: SECRET_SLOTS.authToken(config.id),
-                value: authToken,
-                destination,
-              }),
-            }
-          : {}),
-      };
-    }),
-  };
 }
 
 export function resolveMcpServerSecretInputs(
@@ -872,8 +778,7 @@ function hasControllerCredentialParts(value: string): boolean {
     .some((pair) => pair !== '' && !isSafeQueryPair(pair));
 }
 
-// Only a controller sees this: tell it where the change can be made.
-export const CONTROLLER_SERVER_URL_CHANGED =
+const CONTROLLER_SERVER_URL_CHANGED =
   "Couldn't save this server. Its saved URLs hold a credential, so change them on the computer you're controlling.";
 
 function mergeOneControllerUrl(

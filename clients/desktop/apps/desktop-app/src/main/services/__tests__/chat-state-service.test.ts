@@ -31356,59 +31356,6 @@ describe('chat state service', () => {
     expect(state.tabsFile.activeTabId).toBe('chat-1');
   });
 
-  it.each([
-    { activate: false as const, activeTabId: 'chat-1' },
-    { activate: undefined, activeTabId: 'fork-target' },
-  ])(
-    'a fork with activate=$activate leaves $activeTabId active (CAN-10546)',
-    async ({ activate, activeTabId }) => {
-      const { target, repository } = serviceWithRepository();
-      await createChat(target);
-      await repository.transact(
-        SCOPE,
-        [
-          {
-            type: 'message.upserted',
-            chatId: 'chat-1',
-            message: {
-              id: 'u1',
-              role: 'user',
-              timestamp: 1,
-              blocks: [{ type: 'text', text: 'Fork me' }],
-            },
-          },
-        ],
-        { source: 'migration' },
-      );
-      const published: ChatStateChange[] = [];
-      target.subscribe((event) => published.push(...event.changes));
-      await expect(
-        target.command(
-          envelope('fork-activation', {
-            type: 'chat.fork_tab',
-            sourceTabId: 'chat-1',
-            targetTabId: 'fork-target',
-            ...(activate === undefined ? {} : { activate }),
-          }),
-        ),
-      ).resolves.toMatchObject({ outcome: 'applied' });
-      // The renderer applies exactly these changes to its worktree state.
-      expect(
-        published.filter((change) => change.type === 'tab.active_changed'),
-      ).toEqual(
-        activate === false
-          ? []
-          : [{ type: 'tab.active_changed', activeTabId: 'fork-target' }],
-      );
-      const state = await target.getState(SCOPE);
-      expect(state.tabsFile.tabs.map((tab) => tab.id)).toEqual([
-        'chat-1',
-        'fork-target',
-      ]);
-      expect(state.tabsFile.activeTabId).toBe(activeTabId);
-    },
-  );
-
   it('preserveActiveTab still activates the first tab in an empty scope', async () => {
     const target = service();
     await target.command(

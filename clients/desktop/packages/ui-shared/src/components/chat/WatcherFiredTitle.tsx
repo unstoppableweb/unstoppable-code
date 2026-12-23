@@ -14,7 +14,6 @@ import {
 } from '../../primitives/HoverCard';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 import { parseBotTriggerWatcherKind } from '@canopy/protocol/bots/bot-triggers';
-import { BOT_CHECK_IN_WATCHER_KIND } from '@canopy/protocol/canopy-core';
 import {
   BOT_TRIGGER_SOURCE_ICONS,
   BOT_TRIGGER_SOURCE_NAMES,
@@ -46,14 +45,11 @@ export const WatcherFiredTitle = memo(function WatcherFiredTitle({
   const trigger = combinedWatchers?.length
     ? null
     : parseBotTriggerWatcherKind(watcherFired.kind);
-  // A Bot's check-in on its open work reads as "Check-in", not a watcher.
   const title = combinedWatchers?.length
     ? watcherFired.kind
     : trigger !== null
       ? `${BOT_TRIGGER_SOURCE_NAMES[trigger.source]} event${trigger.caughtUp ? ' (caught up)' : ''}`
-      : watcherFired.kind === BOT_CHECK_IN_WATCHER_KIND
-        ? BOT_CHECK_IN_WATCHER_KIND
-        : `${watcherFired.kind} watcher has fired`;
+      : `${watcherFired.kind} watcher has fired`;
   const Glyph =
     trigger === null
       ? AppAdvisorWatcherIcon

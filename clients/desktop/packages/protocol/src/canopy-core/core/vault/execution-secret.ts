@@ -84,18 +84,12 @@ export const VaultExecutionSecretReadParamsSchema = z.strictObject({
     .max(VAULT_EXECUTION_READ_SOURCES_MAX),
 });
 
-/** The longest `ok` value, in UTF-16 code units (`string.length`). */
-export const VAULT_EXECUTION_SECRET_VALUE_MAX = 1_000_000;
-
 /** In source order, like the worker's `ExecutionSecretRead`. */
 export const VaultExecutionSecretReadSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('ok'),
     // Memory only: never logged, cached, persisted or sent to a renderer.
-    value: z
-      .string()
-      .max(VAULT_EXECUTION_SECRET_VALUE_MAX)
-      .meta({ writeOnly: true }),
+    value: z.string().max(1_000_000).meta({ writeOnly: true }),
   }),
   z.strictObject({ status: z.literal('missing') }),
   z.strictObject({ status: z.literal('unsupported') }),

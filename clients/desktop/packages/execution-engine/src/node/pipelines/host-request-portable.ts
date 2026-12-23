@@ -139,9 +139,6 @@ export function toPortableHostResult(result: PipelineHostActionResult): {
           message: result.error || 'The host step failed.',
           outputs,
           ...sent,
-          ...(result.creditsRefusal === undefined
-            ? {}
-            : { creditsRefusal: result.creditsRefusal }),
         },
   );
   return chatSend === undefined || chatSend.success
@@ -266,9 +263,6 @@ export function fromPortableHostResult(
     error: result.message,
     outputs,
     ...sent,
-    ...(result.creditsRefusal === undefined
-      ? {}
-      : { creditsRefusal: result.creditsRefusal }),
   };
 }
 

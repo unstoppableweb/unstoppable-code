@@ -397,9 +397,7 @@ export function useSidebarWorktreeBulk(
           ? undefined
           : input.getNotificationState?.(workspace.localId, worktree.localId);
       return {
-        ...(commands &&
-        input.setWorktreePinned !== undefined &&
-        capabilitiesOf(worktree.localId).worktreePinning === true
+        ...(commands && input.setWorktreePinned !== undefined
           ? { pinned: worktree.pinned === true }
           : {}),
         // Only where the host persists visibility for this row: a cloud

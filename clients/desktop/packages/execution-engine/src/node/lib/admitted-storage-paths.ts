@@ -281,9 +281,6 @@ const APPROVALS_ROOTS = ['workspaces', 'app-workspaces'];
 const WORKSPACE_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   [APPROVALS_FILE, 'workspace_approvals'],
   [WORK_ENTRIES_FILE, 'work_entries'],
-  // The Cowork derived folder (CAN-9912 L6): core-daemon's
-  // cowork-derived-dir.ts alone creates it once the agent host rows flip.
-  ['derived', 'workspace_derived'],
 ]);
 // `terminal-presentation.json` left these rows (CAN-9905): no module writes
 // it: the drawer layout is the daemon terminal record's.

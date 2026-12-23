@@ -49,7 +49,6 @@ import {
   closePanelTab,
   closePanelTabs,
 } from '@/lib/panels/chat-panel-sync';
-import { useCanBatchClosePanelTab } from '@/lib/panels/use-batch-close-panel-tab';
 import {
   mirrorHtmlAttributesInto,
   mirrorStylesheetsInto,
@@ -438,7 +437,6 @@ export function AuxPanelWindow({
   // chrome's pop-out affordance never renders here. Add-tab is also omitted
   // (the add menu includes window-bound kinds like `browser`, which must not
   // mount in a child document).
-  const canBatchClosePanelTab = useCanBatchClosePanelTab();
   const callbacks = useMemo<PanelIntentCallbacks>(() => {
     const store = usePanelLayoutStore.getState;
     // A popped-out window routes none of its gestures through the shared
@@ -469,12 +467,6 @@ export function AuxPanelWindow({
       onCloseTab: (groupId, panelId): void => {
         closePanelTab(layoutKey, groupId, panelId);
       },
-      // The same batch closer the main window uses, so one schedule warning
-      // covers the batch and canceling it leaves every tab open.
-      onCloseTabs: (groupId, panelIds): void => {
-        closePanelTabs(layoutKey, groupId, [...panelIds]);
-      },
-      canBatchCloseTab: canBatchClosePanelTab,
       onCloseGroup: (groupId): void => {
         // Busy chats (active turn or live delegates) keep their group open.
         closePanelGroup(layoutKey, groupId);
@@ -526,7 +518,7 @@ export function AuxPanelWindow({
         store().reorderTab(layoutKey, groupId, panelId, toIndex);
       },
     };
-  }, [canBatchClosePanelTab, childWindow, layoutKey, ownerSelection]);
+  }, [childWindow, layoutKey, ownerSelection]);
 
   // Content adoption (no-remount handoff): the aux grid's groups adopt the
   // SAME per-panel containers the main grid used before the pull-out —
@@ -557,15 +549,8 @@ export function AuxPanelWindow({
       panelId: string,
       clientX: number,
       clientY: number,
-      selectedPanelIds?: readonly string[],
     ): void => {
-      setTabContextMenu({
-        groupId,
-        panelId,
-        x: clientX,
-        y: clientY,
-        ...(selectedPanelIds ? { selectedPanelIds } : {}),
-      });
+      setTabContextMenu({ groupId, panelId, x: clientX, y: clientY });
     },
     [],
   );
@@ -706,7 +691,6 @@ export function AuxPanelWindow({
             onCloseTab={closePanelTab}
             onCloseTabs={closePanelTabs}
             canCloseTab={canCloseTab}
-            canBatchCloseTab={canBatchClosePanelTab}
             onCopyFilePath={copyFilePath}
             onCopyRelativeFilePath={copyRelativeFilePath}
             onOpenFileInFileManager={

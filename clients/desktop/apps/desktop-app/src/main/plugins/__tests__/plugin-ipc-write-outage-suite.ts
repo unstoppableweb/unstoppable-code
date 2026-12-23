@@ -20,7 +20,6 @@ import { normalizePendingInstalledItemUninstalls } from '@canopy/desktop-shared/
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { createInstalledItemStatusService } from '../../installed-items/installed-item-status-service';
-import { installedItemSelectionRules } from '../../installed-items/installed-item-selection-rules';
 import type * as PluginMutationRoute from '../../lib/daemon-plugin-mutation-route';
 import type * as Mutations from '../plugin-mutation-queue';
 import type * as PluginService from '../plugin-service';
@@ -1194,7 +1193,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
         const unused = (): Promise<never> =>
           Promise.reject(new Error('unexpected provider call'));
         return createInstalledItemStatusService({
-          selectionRules: installedItemSelectionRules,
           serialize: mutations.runSerializedPluginMutation,
           readPreferences: () => Promise.resolve(preferences),
           updatePreferences: async (

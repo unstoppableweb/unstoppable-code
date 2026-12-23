@@ -1,7 +1,4 @@
-import {
-  readBotQuietTurnStamp,
-  readBotSilentTurnStamp,
-} from '@canopy/agent-transcript/lib/bot-silence';
+import { readBotSilentTurnStamp } from '@canopy/agent-transcript/lib/bot-silence';
 import { activeChatSelection } from '../active-chat-selection';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -626,13 +623,10 @@ export const createEventsSlice: StateCreator<
       (isTerminalResult &&
         !isCancellationResult &&
         !suppressDuplicateCodexResult);
-    // A Bot's silent turn (BOTS-05), and a check-in turn that reported
-    // nothing (the quiet rule), complete without marking the chat unread or
-    // pinging: main stamps its root terminal event.
+    // A Bot's silent turn (BOTS-05) completes without marking the chat
+    // unread or pinging: main stamps its root terminal event.
     const isUnreadBoundary =
-      isCompletedPresentationBoundary &&
-      readBotSilentTurnStamp(data) === null &&
-      readBotQuietTurnStamp(data) === null;
+      isCompletedPresentationBoundary && readBotSilentTurnStamp(data) === null;
     const memoryUsed = parseOrgMemoryUsedEvent(data);
     if (memoryUsed) {
       if (!get().worktreeChats[key]) {

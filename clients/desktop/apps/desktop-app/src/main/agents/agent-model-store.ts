@@ -122,27 +122,14 @@ export async function listAgentModels(): Promise<AgentModelDefinition[]> {
   }
 }
 
-/**
- * How a stored Agent's context check treats an imported Agent with no install
- * receipt yet. By default the check records the missing receipt once the
- * remote Agent authorizes. A read-only caller (core-daemon's composer facts,
- * CAN-9911) passes `recordMissingReceipt: false`: the same authorization runs
- * and nothing is written, so the receipt is recorded by the next check that
- * may write (a turn, a save).
- */
-export interface StoredAgentContextCheck {
-  readonly recordMissingReceipt?: boolean;
-}
-
 export async function getAgentModel(
   id: string,
   projectId?: string,
-  check?: StoredAgentContextCheck,
 ): Promise<AgentModelDefinition | null> {
   if (!isValidSharedAgentModelId(id)) {
     // No stored Agent can have this id; answer null as the file read did,
     // after the same context check, instead of the daemon's invalid_argument.
-    await assertStoredAgentContext(id, projectId, undefined, check);
+    await assertStoredAgentContext(id, projectId, undefined);
     return null;
   }
   try {
@@ -154,7 +141,6 @@ export async function getAgentModel(
       id,
       projectId,
       agent?.importedFromRemoteId ?? agent?.remoteId,
-      check,
     );
     return agent;
   } catch (error) {
@@ -396,7 +382,6 @@ export async function assertStoredAgentContext(
   localId: string,
   projectId?: string,
   remoteId?: string,
-  check?: StoredAgentContextCheck,
 ): Promise<void> {
   if (!agentResourceContextEnabled()) return;
   const snapshot = await agentContextSnapshot();
@@ -411,7 +396,6 @@ export async function assertStoredAgentContext(
     const detail = await getSharedAgent(remoteId);
     await assertAgentContext({ owner: detail.owner }, projectId);
     await assertAgentContextSnapshot(snapshot);
-    if (check?.recordMissingReceipt === false) return;
     await recordSharedAgentInstall(detail, localId);
     await assertAgentContextSnapshot(snapshot);
     return;

@@ -2647,12 +2647,6 @@ export class ChatStateV2Repository {
       ]))
     )
       return false;
-    // A workflow assistant scope keeps no worktree list (CAN-6995): its
-    // storage lives under the workflow assistant chat root, and its owner and
-    // binding live in Electron main's sealed workflow chat registry, which the
-    // daemon's workflow Library archive (core.chat.scope.workflowArchive)
-    // trusts for the scopes it names; every other daemon chat path refuses it.
-    if (projectId === PIPELINE_EDITOR_PROJECT_ID) return true;
     // A Bot keeps no worktree list: its scopes live in its app-managed folder,
     // which the Bot storage guard confines (CAN-9909 8a-H SC-1). Nor does a
     // cowork workspace: its Work Entries key as themselves (SC-2). Nor does a
@@ -2756,14 +2750,10 @@ export class ChatStateV2Repository {
   ): Promise<CanonicalChatState> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      // A read queued behind a deletion that completed (a restarted daemon's
-      // wipe replay, CAN-9912 S27b) meets a disposed entry while the
-      // repository still serves: its storage is gone, so it reads as a scope
-      // that was never created. A repository drain still refuses it.
-      const deleted = entry.lifecycle === 'disposed' && this.accepting;
       if (
         options.initializeIfMissing === false &&
-        ((entry.lifecycle === 'unloaded' && !entry.loadError) || deleted)
+        entry.lifecycle === 'unloaded' &&
+        !entry.loadError
       ) {
         if (this.botScopeNeedsGuard(scope, entry))
           await this.guardBotScope(scope, entry);
@@ -4644,21 +4634,15 @@ export class ChatStateV2Repository {
     });
   }
 
-  /**
-   * The desktop publishes the container only after this guarded payload is
-   * durable. The payload is stored under `destinationScopeId`, the ID the
-   * desktop reads the container by: the source scope's own, unless a resumed
-   * worktree archive keeps a historical (pre-UUID) container ID.
-   */
+  /** The desktop publishes the container only after this guarded payload is durable. */
   public async captureArchivedScope(
     scope: ChatScopeKey,
     workspaceRoot: string,
     append: boolean,
     missing: boolean,
     guard: ArchiveCaptureGuard,
-    destinationScopeId: string = scope.worktreeId,
   ): Promise<Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>> {
-    const store = this.stagedStorage(workspaceRoot, destinationScopeId);
+    const store = this.stagedStorage(workspaceRoot, scope.worktreeId);
     if (((await store.authority()) === 'v2') !== append)
       throw new Error('The archived capture changed before publication');
     guard.check();
@@ -4725,7 +4709,7 @@ export class ChatStateV2Repository {
           captureGuard,
         );
       }
-      saved = await this.readStagedScope(workspaceRoot, destinationScopeId);
+      saved = await this.readStagedScope(workspaceRoot, scope.worktreeId);
     } catch (error) {
       if (append && appendPublished) {
         let counts:

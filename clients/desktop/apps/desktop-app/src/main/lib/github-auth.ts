@@ -16,8 +16,8 @@ import {
   parseGitHubCliStatusOutput,
   type GitHubCliHostEntry,
   type GitHubCliObservation,
-} from '@canopy/core-runtime/node/github/github-cli-status';
-import { type GitHubCredentialDescription } from '@canopy/core-runtime/node/github/request-handle';
+  type GitHubCredentialDescription,
+} from '@canopy/core-runtime/node/github';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   getSecretStoragePolicy,

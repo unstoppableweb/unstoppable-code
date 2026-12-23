@@ -53,17 +53,11 @@ import {
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import {
   generateDesktopBotAvatar,
-  saveDesktopBotCheckInSetting,
   saveDesktopBotPluginSelections,
   saveDesktopBotResumeAfterUsageLimits,
   saveDesktopBotWorkAtOnce,
 } from '@/lib/bots/desktop-bots-client';
 import { DesktopBotStartTab } from './DesktopBotStartTab';
-import { useDesktopBotWorkEnabled } from './DesktopBotWork';
-import {
-  BotCheckInSettings,
-  type BotCheckInSettingsValue,
-} from '@canopy/ui-app/bots/work';
 
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
@@ -201,94 +195,6 @@ function BotWorkAtOncePicker({
             setLoadAttempt((attempt) => attempt + 1);
           })
           .finally(() => setSaving(false));
-      }}
-    />
-  );
-}
-
-/**
- * A custom Bot's Check-ins, Active hours and Suggestions, read from and
- * saved to its settings at once, as Work at once is. After a failed save it
- * reads the stored values again, so an unknown outcome shows what main holds.
- */
-function BotCheckInSettingsPicker({
-  botId,
-}: {
-  readonly botId: string;
-}): JSX.Element {
-  const [value, setValue] = useState<BotCheckInSettingsValue | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [loadAttempt, setLoadAttempt] = useState(0);
-  useEffect(() => {
-    let cancelled = false;
-    setLoadFailed(false);
-    void window.api.bots
-      .loadSettings({ botId })
-      .then((settings) => {
-        if (!cancelled)
-          setValue({
-            checkIns: settings.checkIns.enabled,
-            activeHours: settings.activeHours,
-            suggestionsPerDay: settings.suggestionsPerDay,
-          });
-      })
-      .catch((error: unknown) => {
-        reportClientAppError(error);
-        if (!cancelled) setLoadFailed(true);
-      });
-    return (): void => {
-      cancelled = true;
-    };
-  }, [botId, loadAttempt]);
-  const save = (
-    request: Parameters<typeof saveDesktopBotCheckInSetting>[0],
-    next: BotCheckInSettingsValue,
-  ): void => {
-    setSaving(true);
-    setFailure(null);
-    void saveDesktopBotCheckInSetting(request)
-      .then(() => setValue(next))
-      .catch((error: unknown) => {
-        reportClientAppError(error);
-        setFailure(
-          error instanceof BotsWriteRefusedError
-            ? error.reason
-            : 'storage_failed',
-        );
-        setValue(null);
-        setLoadAttempt((attempt) => attempt + 1);
-      })
-      .finally(() => setSaving(false));
-  };
-  return (
-    <BotCheckInSettings
-      value={value}
-      saving={saving}
-      failure={failure}
-      loadFailed={loadFailed}
-      onRetry={(): void => setLoadAttempt((attempt) => attempt + 1)}
-      onCheckInsChange={(enabled): void => {
-        if (value !== null)
-          save(
-            { botId, kind: 'checkIns', enabled, surface: 'settings' },
-            { ...value, checkIns: enabled },
-          );
-      }}
-      onActiveHoursChange={(activeHours): void => {
-        if (value !== null)
-          save(
-            { botId, kind: 'activeHours', activeHours },
-            { ...value, activeHours },
-          );
-      }}
-      onSuggestionsChange={(suggestionsPerDay): void => {
-        if (value !== null)
-          save(
-            { botId, kind: 'suggestionsPerDay', suggestionsPerDay },
-            { ...value, suggestionsPerDay },
-          );
       }}
     />
   );
@@ -511,7 +417,6 @@ export function DesktopBotSettingsModal({
         );
   }, [allProjects, botsScope, view]);
   const close = useCallback((): void => onClose(), [onClose]);
-  const botWorkEnabled = useDesktopBotWorkEnabled();
   const bot = dialog.bot;
   return (
     <BotSettingsDialog
@@ -540,7 +445,6 @@ export function DesktopBotSettingsModal({
               }
             />
             <BotResumeAfterUsageLimitsPicker botId={botId} />
-            {botWorkEnabled ? <BotCheckInSettingsPicker botId={botId} /> : null}
             <BotPluginsPicker botId={botId} />
           </>
         ) : null

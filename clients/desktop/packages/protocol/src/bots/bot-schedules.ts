@@ -12,7 +12,6 @@
  */
 import { z } from 'zod';
 import { automationCronExpressionError } from '../automations';
-import { creditsHoldShown } from '../automations/credits-hold';
 
 /**
  * The fields of a stored schedule these rows read. Main's and the renderer's
@@ -41,9 +40,6 @@ export interface BotScheduleSource {
     readonly completedAt: string;
   };
   readonly usageLimitWait?: { readonly scheduledFor: string };
-  /** CAN-5727: set while main holds the schedule for AI Credits. */
-  readonly creditsHold?: unknown;
-  readonly executionContext?: string;
   readonly disabledReason?: string;
   readonly reviewHold?: string;
   readonly executionLocation?: string;
@@ -67,8 +63,6 @@ export type BotScheduleStatus =
   /** `reason` is main's own text for why it turned the schedule off. */
   | { readonly kind: 'off'; readonly reason?: string }
   | { readonly kind: 'waiting-for-usage-limit' }
-  /** CAN-5727: on, but held until its AI Credits return. */
-  | { readonly kind: 'waiting-for-credits' }
   | { readonly kind: 'on' };
 
 export type BotScheduleRunStatus =
@@ -157,18 +151,6 @@ function readSchedule(activity: BotScheduleSource): BotSchedule {
   }
 }
 
-/**
- * Whether a schedule is switched on, whatever it waits for: a usage limit or
- * AI Credits (CAN-5727) hold an enabled schedule, never turn it off.
- */
-export function botScheduleIsOn(status: BotScheduleStatus): boolean {
-  return (
-    status.kind === 'on' ||
-    status.kind === 'waiting-for-usage-limit' ||
-    status.kind === 'waiting-for-credits'
-  );
-}
-
 function readStatus(activity: BotScheduleSource): BotScheduleStatus {
   const hold = parseBotScheduleHold(activity.reviewHold);
   if (hold !== null) return { kind: 'held', hold };
@@ -185,7 +167,6 @@ function readStatus(activity: BotScheduleSource): BotScheduleStatus {
     wait.scheduledFor === activity.nextRunAt
   )
     return { kind: 'waiting-for-usage-limit' };
-  if (creditsHoldShown(activity)) return { kind: 'waiting-for-credits' };
   return { kind: 'on' };
 }
 

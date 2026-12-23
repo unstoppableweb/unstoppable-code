@@ -249,15 +249,10 @@ function LoginFailedView({
 }): JSX.Element {
   return (
     <div
-      className="flex flex-col items-center justify-center gap-4 text-center"
-      // At least the terminal's height, so the dialog keeps its size, and
-      // taller when Technical details opens instead of spilling over the
-      // header and footer.
-      style={{ minHeight: TERMINAL_AREA_HEIGHT }}
+      className="flex flex-col items-center justify-center gap-4 px-6 text-center"
+      style={{ height: TERMINAL_AREA_HEIGHT }}
     >
-      {/* Full width: the error banner is a container-query box, so it adds no
-          width of its own and collapses inside a shrink-to-fit column. */}
-      <div className="flex w-full flex-col gap-1">
+      <div className="flex flex-col gap-1">
         <Heading level={3} variant="section">
           Couldn't connect {providerLabel(provider)}
         </Heading>

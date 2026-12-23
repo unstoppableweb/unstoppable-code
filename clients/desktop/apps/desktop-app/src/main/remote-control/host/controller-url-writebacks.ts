@@ -16,9 +16,9 @@ import {
  * stored value of the same field it came from; any other URL is stored as
  * sent, without the old credential (`mergeControllerUrl`). A field is only
  * ever compared with its own stored value, so it never receives another
- * field's credential. A saved MCP server's URLs are merged by core-daemon
- * inside its save instead (`mergeMcpControllerServerUrls`), which
- * refuses a changed one.
+ * field's credential. A saved MCP server's URLs are merged
+ * inside its save instead (`mergeControllerServerUrls`), which refuses a
+ * changed one.
  */
 
 /** The start pages a project stores now, by the field each is stored in. */

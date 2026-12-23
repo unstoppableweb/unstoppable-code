@@ -28,17 +28,8 @@ export type ScopeResult<Name extends ScopeOperation> = CanopySchemaOutput<
   ScopeDefinitions[Name]['result']
 >;
 
-export type StagingLocation = Extract<
-  ScopeParams<'core.chat.scope.import'>['source'],
-  { kind: 'staging' }
->;
-export type StagingCapture = ScopeResult<'core.chat.scope.capture'> & {
-  location: StagingLocation;
-};
-
 export type ScopeOperation =
   | 'core.chat.scope.capture'
-  | 'core.chat.scope.import'
   | 'core.chat.scope.flush'
   | 'core.chat.scope.deletion.begin'
   | 'core.chat.scope.deletion.complete'
@@ -68,48 +59,6 @@ export type ScopeKey = {
   readonly worktreeId: string;
 };
 
-/**
- * CAN-9908 fix round 1 (S-I2): the caller's hold on a daemon fence while its
- * operation runs.
- */
-export interface ChatScopeFenceHold {
-  /**
-   * Resolves only while the daemon still holds the fence for this caller:
-   * a renewal that failed, or a flush inside the fence that finds it gone
-   * (expired, its lease ended, the daemon restarted), rejects with that
-   * typed failure. A caller runs it before each step it cannot undo.
-   */
-  assertHeld(): Promise<void>;
-  /**
-   * CAN-9912 L6: `core.chat.scope.capture` of the fence's scope into the
-   * archived container of the same id, inside this fence (a worktree
-   * archive under its removal's `service` fence). Any other container is
-   * refused before any call.
-   */
-  readonly captureArchivedContainer: ArchiveChatCapture;
-}
-
-/** How a daemon fence is begun, held and ended (CAN-9908 fix round 1). */
-export interface ChatScopeFenceOptions {
-  /**
-   * The begin stops the scope's live turns on the daemon and waits for them
-   * to settle, instead of refusing them (a worktree removal's owner-side
-   * teardown, after admission closed and before the fence holds).
-   */
-  readonly teardownLiveTurns?: boolean;
-  /**
-   * Renews the fence (a flush inside it) every third of its lifetime while
-   * the operation runs, so it lasts the whole callback; a failed renewal
-   * makes every later {@link ChatScopeFenceHold.assertHeld} reject.
-   */
-  readonly keepAlive?: boolean;
-  /**
-   * Asked once the operation succeeded: `false` aborts the fence instead of
-   * completing it, so nothing the fence would commit is committed.
-   */
-  readonly shouldCommit?: () => boolean;
-}
-
 /** The scope operations ChatStateService routes. */
 export interface ChatScopeRoute {
   /**
@@ -118,28 +67,17 @@ export interface ChatScopeRoute {
    * throws {@link chatScopeOwnerUnresolvedError}, before any store access.
    */
   isDaemon(scope: ScopeKey): boolean;
-  /** Keep the caller's key across an uncertain reply. Only the daemon mints ids. */
-  captureStaging(
-    scope: ScopeKey,
-    idempotencyKey: string,
-  ): Promise<StagingCapture>;
-  importStaging(
-    scope: ScopeKey,
-    source: StagingLocation,
-    idempotencyKey: string,
-  ): Promise<ScopeResult<'core.chat.scope.import'>>;
   /** `core.chat.scope.flush`, outside any fence. */
   flush(scope: ScopeKey): Promise<void>;
   /**
    * Runs `operation` inside a daemon fence: complete on success, abort on
    * failure. A complete that does not apply aborts the fence and fails.
-   * `operation` gets the fence's {@link ChatScopeFenceHold}.
    */
   withFence<T>(
     scope: ScopeKey,
     fence: 'service' | 'storage',
-    operation: (hold: ChatScopeFenceHold) => Promise<T>,
-    options?: ChatScopeFenceOptions,
+    operation: () => Promise<T>,
+    shouldCommit?: () => boolean,
   ): Promise<T>;
   /** Publish the Work Entry before wiping, on the very fence that captured it. */
   archiveWorkEntry(

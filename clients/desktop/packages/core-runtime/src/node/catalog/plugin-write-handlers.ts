@@ -19,7 +19,6 @@ import type {
 } from '../../runtime/types';
 import type {
   CoreCatalogPluginWriteHost,
-  PluginWriteExternalInstallHostRequest,
   PluginWriteOperationRef,
   PluginWriteOriginatingCaller,
 } from './plugin-write-host';
@@ -590,11 +589,92 @@ export function createCoreCatalogPluginWriteHandlers(
         }
       }
       return runInstallExternal(params, context, async (host) => {
-        return installCheckedExternalPlugin(
-          host,
-          { ...params, marketplaceId, pluginName, origin },
+        if (!params.remote) {
+          return host.installExternalPlugin({
+            marketplaceId,
+            pluginName,
+            sourceUrl: params.sourceUrl,
+            remote: false,
+            ...(params.asCompanion !== undefined
+              ? { asCompanion: params.asCompanion }
+              : {}),
+            origin,
+          });
+        }
+        // Remote principal gate (CAN-5764, CAN-7082, CAN-7442):
+        // Never clone caller-supplied URL directly; verify against stored
+        // source, pass public-HTTPS/SSRF check, disable redirects, and
+        // scrub credentials from any failure message.
+        //
+        // Invariant: `params.remote` is trusted because these writes require
+        // the dedicated `core.catalog.pluginWrite.local` grant (never the
+        // shared `core.catalog.write`), which the daemon grants only to the
+        // launching desktop's proven peer; it derives `remote` and `origin`
+        // from the bridge or main's import policy, never from a renderer, and
+        // `resolveOrigin` has checked that the two agree.
+        //
+        // Known limit (same as the in-process gate): the SSRF lookup and git's
+        // own resolution are separate, so DNS rebinding between them is not
+        // prevented here; `disableRedirects` and the https-only rule bound it.
+        const stored = await host.readStoredPluginSource(
+          marketplaceId,
+          pluginName,
+        );
+        const credentialFree = (value: string): string =>
+          host.credentialFreeGitUrl
+            ? host.credentialFreeGitUrl(value)
+            : stripUrlCredentialsForRemote(value);
+        if (
+          stored === undefined ||
+          (params.sourceUrl !== '' &&
+            params.sourceUrl !== stored &&
+            params.sourceUrl !== credentialFree(stored))
+        ) {
+          return { success: false, error: REMOTE_PLUGIN_SOURCE_MISMATCH };
+        }
+        const refusal = await restrictedPluginSourceRefusal(
+          stored,
           options.dnsLookup,
         );
+        if (refusal !== undefined) {
+          return { success: false, error: refusal };
+        }
+        const result = await host.installExternalPlugin({
+          marketplaceId,
+          pluginName,
+          sourceUrl: stored,
+          remote: true,
+          ...(params.asCompanion !== undefined
+            ? { asCompanion: params.asCompanion }
+            : {}),
+          disableRedirects: true,
+          origin,
+        });
+        if (result.error === undefined) return result;
+        const scrub = (text: string, url: string): string =>
+          host.scrubRemoteErrorText
+            ? host.scrubRemoteErrorText(text, url)
+            : text.split(url).join(credentialFree(url));
+        const hasCredentialOrAt =
+          stored.includes('@') || credentialFree(stored) !== stored;
+        if (!hasCredentialOrAt) {
+          return { ...result, error: scrub(result.error, stored) };
+        }
+        const reason = remoteInstallFailureReason(result.error);
+        host.logRemoteCredentialedFailure?.({
+          marketplaceId,
+          pluginName,
+          reason,
+          error: scrub(result.error, stored),
+        });
+        return {
+          ...result,
+          error: remoteInstallCredentialedFailureMessage(
+            stored,
+            reason,
+            credentialFree,
+          ),
+        };
       });
     },
 
@@ -754,115 +834,16 @@ export function createCoreCatalogPluginWriteHandlers(
         params.clearOptOutKeys,
       );
       return runApplyRecommended(params, context, (host) =>
-        host.applyRecommendedPlugins(
-          {
-            workspaceId: params.workspaceId,
-            worktreeId: params.worktreeId,
-            ...(params.repoId !== undefined ? { repoId: params.repoId } : {}),
-            selectedKeys,
-            optOutKeys,
-            clearOptOutKeys,
-            origin,
-          },
-          context,
-        ),
+        host.applyRecommendedPlugins({
+          workspaceId: params.workspaceId,
+          worktreeId: params.worktreeId,
+          ...(params.repoId !== undefined ? { repoId: params.repoId } : {}),
+          selectedKeys,
+          optOutKeys,
+          clearOptOutKeys,
+          origin,
+        }),
       );
     },
-  };
-}
-
-/** Shared by direct installs and nested imports already in the plugin write queue. */
-export async function installCheckedExternalPlugin(
-  host: Pick<
-    CoreCatalogPluginWriteHost,
-    | 'installExternalPlugin'
-    | 'readStoredPluginSource'
-    | 'credentialFreeGitUrl'
-    | 'scrubRemoteErrorText'
-    | 'logRemoteCredentialedFailure'
-  >,
-  params: PluginWriteExternalInstallHostRequest,
-  dnsLookup?: PluginDnsLookup,
-): ReturnType<CoreCatalogPluginWriteHost['installExternalPlugin']> {
-  const { marketplaceId, pluginName, origin } = params;
-  if (!params.remote) {
-    return host.installExternalPlugin({
-      marketplaceId,
-      pluginName,
-      sourceUrl: params.sourceUrl,
-      remote: false,
-      ...(params.asCompanion !== undefined
-        ? { asCompanion: params.asCompanion }
-        : {}),
-      origin,
-    });
-  }
-  // Remote principal gate (CAN-5764, CAN-7082, CAN-7442):
-  // Never clone caller-supplied URL directly; verify against stored
-  // source, pass public-HTTPS/SSRF check, disable redirects, and
-  // scrub credentials from any failure message.
-  //
-  // Invariant: `params.remote` is trusted because these writes require
-  // the dedicated `core.catalog.pluginWrite.local` grant (never the
-  // shared `core.catalog.write`), which the daemon grants only to the
-  // launching desktop's proven peer; it derives `remote` and `origin`
-  // from the bridge or main's import policy, never from a renderer, and
-  // `resolveOrigin` has checked that the two agree.
-  //
-  // Known limit (same as the in-process gate): the SSRF lookup and git's
-  // own resolution are separate, so DNS rebinding between them is not
-  // prevented here; `disableRedirects` and the https-only rule bound it.
-  const stored = await host.readStoredPluginSource(marketplaceId, pluginName);
-  const credentialFree = (value: string): string =>
-    host.credentialFreeGitUrl
-      ? host.credentialFreeGitUrl(value)
-      : stripUrlCredentialsForRemote(value);
-  if (
-    stored === undefined ||
-    (params.sourceUrl !== '' &&
-      params.sourceUrl !== stored &&
-      params.sourceUrl !== credentialFree(stored))
-  ) {
-    return { success: false, error: REMOTE_PLUGIN_SOURCE_MISMATCH };
-  }
-  const refusal = await restrictedPluginSourceRefusal(stored, dnsLookup);
-  if (refusal !== undefined) {
-    return { success: false, error: refusal };
-  }
-  const result = await host.installExternalPlugin({
-    marketplaceId,
-    pluginName,
-    sourceUrl: stored,
-    remote: true,
-    ...(params.asCompanion !== undefined
-      ? { asCompanion: params.asCompanion }
-      : {}),
-    disableRedirects: true,
-    origin,
-  });
-  if (result.error === undefined) return result;
-  const scrub = (text: string, url: string): string =>
-    host.scrubRemoteErrorText
-      ? host.scrubRemoteErrorText(text, url)
-      : text.split(url).join(credentialFree(url));
-  const hasCredentialOrAt =
-    stored.includes('@') || credentialFree(stored) !== stored;
-  if (!hasCredentialOrAt) {
-    return { ...result, error: scrub(result.error, stored) };
-  }
-  const reason = remoteInstallFailureReason(result.error);
-  host.logRemoteCredentialedFailure?.({
-    marketplaceId,
-    pluginName,
-    reason,
-    error: scrub(result.error, stored),
-  });
-  return {
-    ...result,
-    error: remoteInstallCredentialedFailureMessage(
-      stored,
-      reason,
-      credentialFree,
-    ),
   };
 }

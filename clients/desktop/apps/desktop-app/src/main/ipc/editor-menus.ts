@@ -17,13 +17,14 @@ import type { IpcMainInvokeEvent } from 'electron';
 import {
   type ChatTabPluginSelections,
   type InvocableInventoryProvider,
+  type PersistedChatTab,
   type RemoteControlEditorListInvocablesResult,
   type RemoteControlEditorListSlashCommandsPayload,
   type RemoteControlEditorSlashCommandOption,
   type RemoteControlPluginCatalog,
 } from '@canopy/desktop-shared/types';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { validateId } from '../lib/validation';
 import { readInvocableChatTarget } from '../remote-projection/chat-plugin-selections';
 import {
@@ -39,10 +40,7 @@ import {
   listChatInvocablesInDaemon,
   resolveChatInvocableInDaemon,
 } from '../lib/daemon-invocable-inventory-route';
-import {
-  CanopyOperationError,
-  canopyPermissionDeniedError,
-} from '@canopy/core-runtime';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 
 /** One invocable resolved for a chat; nothing is written. */
@@ -63,6 +61,10 @@ export interface EditorResolveInvocableResult {
 }
 
 export interface EditorMenuRuntime {
+  readonly dispatcher: Pick<
+    DesktopCanopyDispatcher,
+    'queryChatStateForLegacyIpc'
+  >;
   readonly resolveCaller: DesktopIpcCallerResolver;
 }
 
@@ -95,25 +97,34 @@ function readProvider(value: unknown): InvocableInventoryProvider | undefined {
 
 interface ResolvedChat {
   readonly scope: InvocableChatScope;
-  readonly chatId: string;
-  readonly caller: CanopyCallerDescriptor;
+  readonly tab: PersistedChatTab;
 }
 
-/**
- * The chat a request names, resolved to its canonical scope (CAN-9911).
- * Main reads no chat state for it: core-daemon reads the chat from its own
- * chat host where it owns chats and refuses one that is missing or not a
- * chat (`chatNotFound`). The caller still needs the chat read grant main's
- * own read asked of it (`core.chat.snapshot.get`), checked here first.
- */
+async function readChatTab(
+  runtime: EditorMenuRuntime,
+  event: IpcMainInvokeEvent,
+  scope: InvocableChatScope,
+  chatId: string,
+): Promise<PersistedChatTab> {
+  const { legacyResult } = await runtime.dispatcher.queryChatStateForLegacyIpc(
+    { scope: { workspaceId: scope.projectId, worktreeId: scope.worktreeId } },
+    { caller: runtime.resolveCaller(event) },
+  );
+  const tab = legacyResult.tabsFile.tabs.find(
+    (candidate) =>
+      candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
+  );
+  if (!tab)
+    throw new RemoteControlServiceError('not_found', 'The chat was not found.');
+  return tab;
+}
+
+/** The chat a request names, resolved to its canonical scope and tab. */
 async function resolveChat(
   runtime: EditorMenuRuntime,
   event: IpcMainInvokeEvent,
   value: unknown,
 ): Promise<ResolvedChat> {
-  const caller = runtime.resolveCaller(event);
-  if (!caller.grants.includes('core.chat.read'))
-    throw canopyPermissionDeniedError();
   const target = readInvocableChatTarget(value);
   if (!target) invalid('Invalid chat target.');
   let scope: InvocableChatScope;
@@ -139,7 +150,10 @@ async function resolveChat(
       standalone: true,
     };
   }
-  return { scope, chatId: target.chatId, caller };
+  return {
+    scope,
+    tab: await readChatTab(runtime, event, scope, target.chatId),
+  };
 }
 
 function invocableError(error: unknown): RemoteControlServiceError {
@@ -197,20 +211,21 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
   >(IPC_CHANNELS.editorListInvocables, async (event, payload) => {
     if (!isRecord(payload)) invalid('Invalid invocable list payload.');
     const providerType = readProvider(payload.providerType);
-    // core-daemon reads the chat and assembles the menu from main's
-    // read-only facts (CAN-9911). Nothing runs in process.
+    // The caller's read of its chat stays here; core-daemon assembles the
+    // menu from main's read-only facts (CAN-9911). Nothing runs in process.
     const chat = await resolveChat(runtime, event, payload.target);
+    // As before: the worktree's discovery only for a caller that may read it.
+    const caller = runtime.resolveCaller(event);
     try {
       return await listChatInvocablesInDaemon({
         scope: {
           workspaceId: chat.scope.projectId,
           worktreeId: chat.scope.worktreeId,
         },
-        chatId: chat.chatId,
-        // As before: the worktree's discovery only for a caller that may read it.
+        chatId: chat.tab.id,
         readWorktreeDiscovery:
           !chat.scope.standalone &&
-          chat.caller.grants.includes('core.worktree.read'),
+          caller.grants.includes('core.worktree.read'),
         ...(providerType ? { providerType } : {}),
       });
     } catch (error) {
@@ -246,7 +261,7 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
           workspaceId: chat.scope.projectId,
           worktreeId: chat.scope.worktreeId,
         },
-        chatId: chat.chatId,
+        chatId: chat.tab.id,
         entryId: payload.entryId,
         ...(providerType ? { providerType } : {}),
       });
@@ -261,7 +276,7 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
       enable: {
         projectId: chat.scope.projectId,
         worktreeId: chat.scope.worktreeId,
-        tabId: chat.chatId,
+        tabId: chat.tab.id,
         pluginSelections: enable.pluginSelections,
         expectedPluginSelections: enable.expectedPluginSelections,
       },

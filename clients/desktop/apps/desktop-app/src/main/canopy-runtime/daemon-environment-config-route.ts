@@ -9,7 +9,7 @@ import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import { hashCanonicalSecureStorageDir } from '@canopy/core-runtime/node/user-environment/store';
+import { hashCanonicalSecureStorageDir } from '@canopy/core-runtime/node/user-environment';
 import { getEnvironmentConfigFilePath } from '@canopy/execution-engine/canopy-paths';
 import {
   CONFIG_GRANTS,

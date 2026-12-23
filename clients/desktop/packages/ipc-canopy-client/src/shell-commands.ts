@@ -240,9 +240,6 @@ function unsupported(operation: string, message: string): Promise<never> {
   return Promise.reject(new UnsupportedOperationError(operation, message));
 }
 
-/** A close refused for a stale revision is tried this many times in all. */
-const CLOSE_CONFLICT_ATTEMPTS = 3;
-
 function isApplied(result: WireChatCommandResult): boolean {
   return result.outcome === 'applied' || result.outcome === 'already_applied';
 }
@@ -502,28 +499,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       resolved.push(uploaded.path);
     }
     return resolved;
-  };
-
-  // A close reads the worktree's chat state and names that revision in its
-  // command, so closes sent together (a batch from the tab list or menu)
-  // would all name the same revision and all but the first be refused.
-  // They run one at a time per worktree instead.
-  const closeQueues = new Map<string, Promise<unknown>>();
-  const oneCloseAtATime = <T>(
-    target: { readonly projectId: string; readonly worktreeId: string },
-    run: () => Promise<T>,
-  ): Promise<T> => {
-    const key = JSON.stringify([target.projectId, target.worktreeId]);
-    const next = (closeQueues.get(key) ?? Promise.resolve()).then(run);
-    const settled = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    closeQueues.set(key, settled);
-    void settled.then(() => {
-      if (closeQueues.get(key) === settled) closeQueues.delete(key);
-    });
-    return next;
   };
 
   const chatCommand = async (
@@ -1110,62 +1085,41 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         projectId: payload.projectId,
         worktreeId: payload.worktreeId,
       };
-      // One attempt reads the state and names its revision; a conflict from
-      // an unrelated change (another chat created meanwhile) reads again and
-      // re-checks the guards, up to a few times.
-      const attempt = async (): Promise<
-        ShellCommandReceipt | { conflict: ShellCommandReceipt }
-      > => {
-        const state = await channels.invoke(
-          C.chatGetState,
-          isChatState,
-          target,
-        );
-        const tab = state.tabsFile.tabs.find(
-          (candidate) => candidate.id === payload.chatId,
-        );
-        // Closing a tab the computer does not have changes nothing, as on Portal.
-        if (tab === undefined) return acceptedReceipt(randomId(), {});
-        const runtime = state.runtimeByChatId?.[payload.chatId];
-        if (
-          tab.pendingPlanExit !== undefined ||
-          (runtime?.status !== undefined &&
-            ACTIVE_RUNTIME_STATUSES.has(runtime.status)) ||
-          (runtime?.queuedMessageIds?.length ?? 0) > 0
-        ) {
-          return refusedReceipt(randomId(), CLOSE_BLOCKED);
-        }
-        const messageCount =
-          tab.transcript?.messageCount ??
-          tab.transcript?.committedMessageCount ??
-          tab.messages?.length ??
-          0;
-        const { commandId, reply } = await chatCommand(
-          target,
-          {
-            type: 'chat.close_tab',
-            tabId: payload.chatId,
-            mode: messageCount > 0 ? 'archive' : 'discard_empty',
-            ...(state.tabsFile.tabs.length === 1
-              ? { replacementTabId: randomId() }
-              : {}),
-          },
-          state.revision === undefined
-            ? {}
-            : { expectedRevision: state.revision },
-        );
-        const receipt = chatCommandReceipt(commandId, reply);
-        return reply.outcome === 'conflict' ? { conflict: receipt } : receipt;
-      };
-      return oneCloseAtATime(target, async () => {
-        let last: ShellCommandReceipt | undefined;
-        for (let tries = 0; tries < CLOSE_CONFLICT_ATTEMPTS; tries += 1) {
-          const result = await attempt();
-          if (!('conflict' in result)) return result;
-          last = result.conflict;
-        }
-        return last ?? refusedReceipt(randomId(), refusalMessage('conflict'));
-      });
+      const state = await channels.invoke(C.chatGetState, isChatState, target);
+      const tab = state.tabsFile.tabs.find(
+        (candidate) => candidate.id === payload.chatId,
+      );
+      // Closing a tab the computer does not have changes nothing, as on Portal.
+      if (tab === undefined) return acceptedReceipt(randomId(), {});
+      const runtime = state.runtimeByChatId?.[payload.chatId];
+      if (
+        tab.pendingPlanExit !== undefined ||
+        (runtime?.status !== undefined &&
+          ACTIVE_RUNTIME_STATUSES.has(runtime.status)) ||
+        (runtime?.queuedMessageIds?.length ?? 0) > 0
+      ) {
+        return refusedReceipt(randomId(), CLOSE_BLOCKED);
+      }
+      const messageCount =
+        tab.transcript?.messageCount ??
+        tab.transcript?.committedMessageCount ??
+        tab.messages?.length ??
+        0;
+      const { commandId, reply } = await chatCommand(
+        target,
+        {
+          type: 'chat.close_tab',
+          tabId: payload.chatId,
+          mode: messageCount > 0 ? 'archive' : 'discard_empty',
+          ...(state.tabsFile.tabs.length === 1
+            ? { replacementTabId: randomId() }
+            : {}),
+        },
+        state.revision === undefined
+          ? {}
+          : { expectedRevision: state.revision },
+      );
+      return chatCommandReceipt(commandId, reply);
     },
     'chat.setModel': async ({ payload }) => {
       const target = {

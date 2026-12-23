@@ -150,7 +150,6 @@ export const STORAGE_OWNERSHIP = [
     "id": "bot_memory",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon",
       "electron_main"
     ],
     "schemaVersion": "none",
@@ -168,37 +167,8 @@ export const STORAGE_OWNERSHIP = [
       "packages/memory-store/src/snapshot-restore.ts",
       "main/memory/local/store",
       "main/memory/local/structured-helper",
-      "main/memory/local/usage",
-      "packages/memory-store/src/usage.ts"
-    ],
-    "daemonAdmitted": true
-  },
-  {
-    "id": "bot_work",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none"
-  },
-  {
-    "id": "chat_history_legacy",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "electron_main"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none"
-  },
-  {
-    "id": "chat_import_staging",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "electron_main"
-    ],
-    "schemaVersion": "none",
-    "backupPolicy": "none"
+      "main/memory/local/usage"
+    ]
   },
   {
     "id": "chat_plugins",
@@ -213,15 +183,6 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
-    "id": "chat_scope_deletion_records",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none"
-  },
-  {
     "id": "chat_search_index",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -229,26 +190,6 @@ export const STORAGE_OWNERSHIP = [
       "electron_main"
     ],
     "schemaVersion": 12,
-    "backupPolicy": "none"
-  },
-  {
-    "id": "chat_storage_manifests",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "daemon",
-      "electron_main"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none"
-  },
-  {
-    "id": "chat_storage_v2",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "daemon",
-      "electron_main"
-    ],
-    "schemaVersion": 2,
     "backupPolicy": "none"
   },
   {
@@ -578,17 +519,9 @@ export const STORAGE_OWNERSHIP = [
     "schemaVersion": "none",
     "backupPolicy": "none",
     "admittedWriters": [
-      "packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts"
+      "packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts",
+      "main/e2e-fixtures/delegation-stream-fixture"
     ]
-  },
-  {
-    "id": "delegation_startup_stream_repair_checkpoint",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "electron_main"
-    ],
-    "schemaVersion": 2,
-    "backupPolicy": "none"
   },
   {
     "id": "delegation_transcript_spools",
@@ -770,15 +703,6 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
-    "id": "linear_token",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": "none",
-    "backupPolicy": "none"
-  },
-  {
     "id": "live_share_comments",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -838,24 +762,30 @@ export const STORAGE_OWNERSHIP = [
     "id": "mcp_server_configs",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon"
+      "daemon",
+      "electron_main"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "packages/core-runtime/src/node/catalog/mcp-server-repository.ts",
-      "packages/core-runtime/src/node/catalog/mcp-removal-evidence-disk.ts"
+      "main/mcp/config-repository",
+      "main/mcp/config-store",
+      "packages/core-runtime/src/node/catalog/mcp-removal-evidence-disk.ts",
+      "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
     ]
   },
   {
     "id": "mcp_servers_index",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon"
+      "daemon",
+      "electron_main"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
+      "main/mcp/config-repository",
+      "main/mcp/config-store",
       "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
     ]
   },
@@ -1479,19 +1409,6 @@ export const STORAGE_OWNERSHIP = [
     ],
     "schemaVersion": "none",
     "backupPolicy": "none"
-  },
-  {
-    "id": "workspace_derived",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "daemon",
-      "electron_main"
-    ],
-    "schemaVersion": "none",
-    "backupPolicy": "none",
-    "admittedWriters": [
-      "packages/core-runtime/src/node/workspace/cowork-derived-dir.ts"
-    ]
   },
   {
     "id": "workspace_derived_history_index",

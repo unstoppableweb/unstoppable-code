@@ -21,14 +21,12 @@ import {
   sharedPluginName,
   SharedBotPreview,
   SharedBotTurnOnRoutines,
-  SUGGESTED_BOT_COPY,
 } from '@canopy/ui-app/bots';
 import {
   Button,
   ChoiceField,
   DelayedLoadingPlaceholder,
   DialogModal,
-  FieldError,
   Skeleton,
 } from '@canopy/ui-shared/components';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -192,11 +190,6 @@ interface InstallSharedBotModalProps {
   readonly link: DeepLinkShareOpenEvent;
   readonly origin: ShareInstallOrigin;
   readonly onClose: () => void;
-  /**
-   * Hides the suggestion this preview was opened from (CAN-10751), resolving
-   * true once hidden; omitted, no Hide is offered.
-   */
-  readonly onHideSuggestion?: () => Promise<boolean>;
 }
 
 /**
@@ -210,7 +203,6 @@ export function InstallSharedBotModal({
   link,
   origin,
   onClose,
-  onHideSuggestion,
 }: InstallSharedBotModalProps): JSX.Element {
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' });
   const [importing, setImporting] = useState(false);
@@ -220,19 +212,6 @@ export function InstallSharedBotModal({
   // CAN-9819: "Turn on routines", ticked by default.
   const [turnOnRoutines, setTurnOnRoutines] = useState(true);
   const [installMissing, setInstallMissing] = useState(true);
-  // CAN-10751: Hide suggestion in flight, or failed (its own line, so it
-  // never replaces `message`). The ref answers a second press in the same
-  // tick; Add and Hide never run together.
-  const [hiding, setHiding] = useState(false);
-  const [hideFailed, setHideFailed] = useState(false);
-  const hidingNow = useRef(false);
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return (): void => {
-      mounted.current = false;
-    };
-  }, []);
   // Rule I: each read and Add belongs to one generation; a later read (an
   // account change, Log in, Try again) makes every earlier reply stale.
   const generation = useRef(0);
@@ -248,7 +227,6 @@ export function InstallSharedBotModal({
       // The previous account's preview never stays on screen.
       setPhase({ kind: 'loading' });
       setMessage(notice);
-      setHideFailed(false);
       const request: SharedBotSource =
         sourceKind === 'public'
           ? { kind: 'public', externalId: sourceId }
@@ -332,7 +310,7 @@ export function InstallSharedBotModal({
     // Rule R: while Add runs, a newer share link waits (the shared busy
     // gate), so this modal is not replaced halfway.
     const navigation = useNavigationStore.getState();
-    if (importing || hidingNow.current || navigation.shareInstallBusy) return;
+    if (importing || navigation.shareInstallBusy) return;
     navigation.setShareInstallBusy(true);
     let gateRaised = true;
     // Lowers the gate once; true when no newer link arrived meanwhile.
@@ -482,7 +460,6 @@ export function InstallSharedBotModal({
     inspection: BotShareImportInspection,
     botId: BotId,
   ): void => {
-    if (hidingNow.current) return;
     // CAN-10048: with the box ticked, main installs the reviewed plugins
     // still missing, as Add does; the outcome shows as Add's, then it opens.
     if (installMissing && offersInstall(inspection)) {
@@ -491,37 +468,6 @@ export function InstallSharedBotModal({
     }
     onClose();
     useAppAdvisorStore.getState().openBot(botId, { docked: true });
-  };
-
-  // Main hides it bound to the account and organization the row was read
-  // for. A committed Hide always closes this request, even after onboarding
-  // unmounted the dialog; the host closes only its own request.
-  const hideSuggestion = async (
-    hideBound: () => Promise<boolean>,
-  ): Promise<void> => {
-    if (
-      importing ||
-      hidingNow.current ||
-      useNavigationStore.getState().shareInstallBusy
-    )
-      return;
-    hidingNow.current = true;
-    setHiding(true);
-    setHideFailed(false);
-    const hidden = await hideBound().catch((error: unknown) => {
-      reportClientAppError(error);
-      return false;
-    });
-    hidingNow.current = false;
-    if (hidden) {
-      // An Add started meanwhile (in a dialog shown again after onboarding)
-      // closes the dialog itself.
-      if (!useNavigationStore.getState().shareInstallBusy) onClose();
-      return;
-    }
-    if (!mounted.current) return;
-    setHiding(false);
-    setHideFailed(true);
   };
 
   const loginGate = (
@@ -579,7 +525,7 @@ export function InstallSharedBotModal({
         type="button"
         variant="primary"
         data-testid="install-shared-bot-finish"
-        disabled={importing || hiding}
+        disabled={importing}
         loading={importing}
         loadingLabel={COPY.adding}
         onClick={() => void add(inspection, false)}
@@ -591,7 +537,7 @@ export function InstallSharedBotModal({
         type="button"
         variant="primary"
         data-testid="install-shared-bot-add-copy"
-        disabled={importing || hiding}
+        disabled={importing}
         loading={importing}
         loadingLabel={COPY.adding}
         onClick={() => void add(inspection, true)}
@@ -604,7 +550,7 @@ export function InstallSharedBotModal({
           type="button"
           variant="primary"
           data-testid="install-shared-bot-open-existing"
-          disabled={importing || hiding}
+          disabled={importing}
           loading={opening}
           loadingLabel={COPY.installing}
           onClick={() => openExisting(inspection, choice.botId)}
@@ -615,7 +561,7 @@ export function InstallSharedBotModal({
           type="button"
           variant="secondary"
           data-testid="install-shared-bot-add-copy"
-          disabled={importing || hiding}
+          disabled={importing}
           loading={importing && !opening}
           loadingLabel={COPY.adding}
           onClick={() => void add(inspection, true)}
@@ -628,7 +574,7 @@ export function InstallSharedBotModal({
         type="button"
         variant="primary"
         data-testid="install-shared-bot-add"
-        disabled={importing || hiding}
+        disabled={importing}
         loading={importing}
         loadingLabel={COPY.adding}
         onClick={() => void add(inspection, false)}
@@ -734,32 +680,7 @@ export function InstallSharedBotModal({
             />
           </>
         )}
-        {hideFailed && (
-          <FieldError
-            id="install-shared-bot-hide-failed"
-            announce
-            data-testid="install-shared-bot-hide-failed"
-          >
-            {SUGGESTED_BOT_COPY.hideFailed}
-          </FieldError>
-        )}
         <div className="flex items-center justify-end gap-2 pt-1">
-          {/* CAN-10751: only where Add is offered; main refuses Hide while
-              Bots are off. */}
-          {inspection.botsEnabled && onHideSuggestion !== undefined && (
-            <Button
-              type="button"
-              variant="secondary"
-              data-testid="install-shared-bot-hide-suggestion"
-              className="mr-auto"
-              disabled={importing || hiding}
-              loading={hiding}
-              loadingLabel={SUGGESTED_BOT_COPY.hiding}
-              onClick={() => void hideSuggestion(onHideSuggestion)}
-            >
-              {SUGGESTED_BOT_COPY.hideSuggestion}
-            </Button>
-          )}
           {actions}
         </div>
       </>

@@ -2897,26 +2897,22 @@ function withChatScopeActivity(
     assertChatScopeAcceptsTurns(request.projectId, request.worktreeId);
     await assertCoworkChatRootPresent(request.projectId, request.worktreeId);
     assertChatPairingAuthorized(resolvedCanCommit);
-    const run = (): Promise<ChatSendMessageResult> =>
-      handler(
-        event,
-        request,
-        authorization,
-        resolvedCanCommit,
-        remoteSend,
-        onTurnAccepted,
-        prompt,
-        keptBotModeOrigins,
-      );
-    // CAN-6995: under the daemon chat route core-daemon holds the scope for
-    // the send and its turn; main never builds its chat state service.
-    if (resolveChatMessagingRoute()() === 'daemon') return run();
     return getChatStateService().runWithScopeActivity(
       {
         projectId: request.projectId,
         worktreeId: request.worktreeId,
       },
-      run,
+      () =>
+        handler(
+          event,
+          request,
+          authorization,
+          resolvedCanCommit,
+          remoteSend,
+          onTurnAccepted,
+          prompt,
+          keptBotModeOrigins,
+        ),
     );
   };
 }
@@ -5255,9 +5251,7 @@ export function registerChatHandlers(
               isCodexPersistentSendRoute(req)))
         )
           throw canopyCapabilityUnavailableError();
-        // CAN-6995: in process only; under the daemon route main builds no
-        // chat state (its rows are daemon-owned).
-        const chatState = daemonRoute ? null : getChatStateService();
+        const chatState = getChatStateService();
         // CAN-10119: a live share message the owner attached must still be
         // in this chat's store; the turn resolves it from core by id. A retry
         // of a send already accepted is answered as accepted below, even if
@@ -5272,7 +5266,7 @@ export function registerChatHandlers(
           await assertLiveShareQuoteAvailable(req, {
             daemonRoute,
             alreadyAccepted:
-              chatState !== null &&
+              !daemonRoute &&
               (await chatState.hasMutation(
                 req,
                 `${req.chatId}:${req.userMessageId}:accepted`,
@@ -5300,8 +5294,6 @@ export function registerChatHandlers(
             })
           : undefined;
         if (routed) return routed;
-        // The daemon route answered or threw above; nothing below runs there.
-        if (chatState === null) throw canopyCapabilityUnavailableError();
         const remoteSender = event
           ? resolveRemoteBridgeSender(event.sender)
           : null;

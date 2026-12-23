@@ -7,7 +7,7 @@ import { DAEMON_CLAUDE_WORKER_RUNNER_PLATFORMS } from '../canopy-runtime/daemon-
 import {
   CLAUDE_WORKER_PROVIDER_ROUTING_ENV,
   isClaudeWorkerAccountEnvKey,
-} from '@canopy/core-runtime/node/agent/claude-worker-launch/env';
+} from '@canopy/core-runtime/node/agent/claude-worker-launch';
 import { getFeatureFlagService } from '../feature-flags';
 
 const DEFAULT_WORKER_CONCURRENCY_LIMIT = 5;

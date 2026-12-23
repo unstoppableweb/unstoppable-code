@@ -18,7 +18,6 @@ import {
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   PIPELINE_DEFINITION_OWNER_EFFECTS_FAILED,
-  pipelineDefinitionChecksum,
   pipelineDefinitionError,
   pipelineDefinitionOwnerKey,
   pipelineDefinitionReplayKey,
@@ -1010,17 +1009,6 @@ async function republishPipelineSchedules(pipelineId: string): Promise<void> {
       )
         return;
     }
-    // CAN-5727: any save, an agent's or the editor's, may change what the
-    // workflow bills, so its schedules stop waiting for credits. A failed
-    // write stays queued in the service and the next due pass retries it.
-    await service
-      .endCreditsHoldsForPipeline(pipelineId)
-      .catch((error: unknown) =>
-        logMainProcessWarn(
-          "[pipelines] A saved workflow's credits holds didn't end; retrying on the next due pass",
-          error,
-        ),
-      );
     await service.republish();
   } catch {
     // Nothing to tell the windows; their next snapshot carries the change.
@@ -1172,7 +1160,6 @@ function savedPipelineInfo(
     ),
     scopes: definition.executionScopes,
     revision: definition.revision,
-    textChecksum: pipelineDefinitionChecksum(definition.document),
     source: 'user',
     readonly: false,
   };
@@ -1866,10 +1853,7 @@ function desktopPipelineData(
           // The revision is the document's own, never a later save's: a
           // caller sends it back as the write's precondition.
           ...(definition.source === 'user'
-            ? {
-                revision: definition.revision,
-                textChecksum: pipelineDefinitionChecksum(definition.document),
-              }
+            ? { revision: definition.revision }
             : {}),
           scopes: entry.scopes ?? definition.executionScopes,
           source: definition.source,

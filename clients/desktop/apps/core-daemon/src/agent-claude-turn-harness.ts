@@ -1,7 +1,3 @@
-import {
-  bindClaudeBotTools,
-  type DaemonBotToolCheck,
-} from './agent-claude-bot-tools';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   CanUseTool,
@@ -74,8 +70,8 @@ export { ClaudeCodeProvider };
  * process; each turn's answers are bound with AsyncLocalStorage, so a member
  * called outside a turn refuses). Every SDK attempt passes the plugin-free
  * isolation last: one toolless, daemon-minted Canopy route, so the worker
- * never holds a route that can write. Bot calls pass the mode gate. Ordinary
- * approvals are denied except AskUserQuestion on that route while the turn's
+ * never holds a route that can write. Approvals are denied and the Bot gate
+ * refuses tools, except AskUserQuestion on that route while the turn's
  * question waits are bound (S2b); no attempt skips permissions, and a tool
  * check that fails denies the tool. The turn is accepted on the CLI's first
  * turn message (never a setup frame) and ends on the root `result`, an
@@ -85,7 +81,8 @@ export { ClaudeCodeProvider };
 export const DAEMON_CLAUDE_APPROVAL_UNAVAILABLE =
   'Approvals are not available on the daemon agent host.';
 
-export { DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE } from './agent-claude-bot-tools';
+export const DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE =
+  'This Bot chat cannot use tools on the daemon agent host.';
 
 export const DAEMON_CLAUDE_TOOL_CHECK_FAILED =
   'The tool check did not finish, so the tool was not run.';
@@ -303,7 +300,6 @@ export interface DaemonClaudeTurnHarnessOptions {
   readonly dataDir: string;
   /** The tool namespace the plugin-free isolation accepts. */
   readonly toolsNamespace: string;
-  readonly checkBotTool?: DaemonBotToolCheck;
   readonly resolveCwd: (
     scope: WorkerAgentTurnScope,
     cwdRootId: string,
@@ -313,13 +309,6 @@ export interface DaemonClaudeTurnHarnessOptions {
   readonly readPreferences: () => Promise<PreferencesData> | undefined;
   /** Tests only: shorter deadlines than the production ones. */
   readonly deadlines?: { readonly teardownMs: number; readonly waitMs: number };
-  /**
-   * The env of main's turn-scoped lease for a run (CAN-6995 native_auth
-   * option A), read when the turn starts.
-   */
-  readonly routeEnv?: (
-    turnRunId: string,
-  ) => Readonly<Record<string, string>> | undefined;
 }
 
 interface BoundTurn {
@@ -711,31 +700,27 @@ export function createDaemonClaudeTurnHarness(
           waits && !signal.aborted && !ended.signal.aborted
             ? route.serverName
             : undefined;
-        const routeEnv = options.routeEnv?.(params.turnRunId);
         const turn: BoundTurn = {
           route,
           // No composer shows a prompt suggestion here: none is asked for.
           preferences: { ...read, promptSuggestionsEnabled: false },
           host: {
-            // The launch has not admitted local memory.
+            // What the gate proved; memory off and the Bot gate on are
+            // cautious defaults (the launch says neither).
             routing: claudeRouting,
             owner: { kind: 'personal' },
             nativeAuthenticated: true,
             modelPermitted: true,
             localMemoryEnabled: false,
-            ...(routeEnv && { routeEnv }),
-            botModeToolRefusal: bindClaudeBotTools(
-              params.scope,
-              options.checkBotTool,
-              AbortSignal.any([signal, ended.signal]),
-              () => !harnessStopped(),
-              () => {
-                const server = asks();
-                return server === undefined
-                  ? undefined
-                  : `mcp__${server}__${ASK_TOOL}`;
-              },
-            ),
+            botModeToolRefusal: (_chat, toolName) => {
+              const server = asks();
+              return Promise.resolve(
+                server !== undefined &&
+                  toolName === `mcp__${server}__${ASK_TOOL}`
+                  ? null
+                  : DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
+              );
+            },
           },
           // Every field the isolation owns is taken from it.
           isolate: (sdk) => ({

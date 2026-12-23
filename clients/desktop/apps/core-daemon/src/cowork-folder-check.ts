@@ -6,17 +6,12 @@ import type { W5DaemonMetadataBinding } from '@canopy/core-runtime/node/w5/works
 import { checkExternalCoworkRoot } from '@canopy/core-runtime/node/workspace/cowork-folder';
 import type { WorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
 import {
-  CORE_COWORK_FOLDER_INSTRUCTIONS,
   CORE_COWORK_FOLDER_QUERIES,
   type CoworkFolderStatus,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isOrgTeamsLapsed } from '@canopy/protocol/canopy-server/org-billing-state-parsing';
 import { readCoworkWorkspaceId } from './chat-host-fork';
-import {
-  rollbackCoworkSendInDaemon,
-  type DaemonCoworkSendRollbackOptions,
-} from './cowork-send-rollback';
 
 /*
  * CAN-9912 L6 ghref B: `core.workspace.cowork.folder.check`, core-daemon's
@@ -45,12 +40,6 @@ export interface DaemonCoworkFolderCheckOptions {
   readonly organizationProjectsAvailable: () => boolean;
   /** This daemon's Cloud account; absent where Cloud custody isn't composed. */
   readonly readAccount?: () => Promise<CloudAccountAuthorityRead>;
-  /**
-   * Optional rollback host (CAN-9912 L6, stacked on CAN-6995): when the
-   * daemon composes the chat host, the same module also serves
-   * `core.workspace.cowork.send.rollback`.
-   */
-  readonly rollback?: Omit<DaemonCoworkSendRollbackOptions, 'folderCheck'>;
 }
 
 const ORG_PROJECTS_CAPABILITY = 'org-projects-v1';
@@ -97,13 +86,10 @@ async function organizationEligible(
   );
 }
 
-export async function requireCoworkWorkspaceInDaemon(
+export async function checkCoworkFolderInDaemon(
   options: DaemonCoworkFolderCheckOptions,
   projectId: string,
-): Promise<{
-  readonly workspaceId: string;
-  readonly externalPath: string | null;
-}> {
+): Promise<CoworkFolderStatus> {
   validateId(projectId, 'projectId');
   let workspaceId: string;
   try {
@@ -128,56 +114,15 @@ export async function requireCoworkWorkspaceInDaemon(
   const owner = detail.config.owner;
   if (owner && !(await organizationEligible(options, owner.organizationId)))
     throw notFound();
-  return {
-    workspaceId,
-    externalPath: detail.config.externalPath ?? null,
-  };
-}
-
-export async function checkCoworkFolderInDaemon(
-  options: DaemonCoworkFolderCheckOptions,
-  projectId: string,
-): Promise<CoworkFolderStatus> {
-  const { workspaceId, externalPath } = await requireCoworkWorkspaceInDaemon(
-    options,
-    projectId,
-  );
-  return externalPath === null
+  const root = detail.config.externalPath ?? null;
+  return root === null
     ? { kind: 'managed' }
-    : checkExternalCoworkRoot(workspaceId, externalPath);
+    : checkExternalCoworkRoot(workspaceId, root);
 }
 
 export function createDaemonCoworkFolderCheckModule(
   options: DaemonCoworkFolderCheckOptions,
 ): RuntimeModule {
-  const rollback = options.rollback;
-  if (rollback) {
-    return defineRuntimeModule({
-      name: 'core.workspace.cowork.folder',
-      plane: 'core',
-      services: [],
-      definitions: {
-        queries: CORE_COWORK_FOLDER_QUERIES,
-        instructions: CORE_COWORK_FOLDER_INSTRUCTIONS,
-        streams: {},
-      },
-      handlers: {
-        queries: {
-          'core.workspace.cowork.folder.check': ({ workspaceId }) =>
-            checkCoworkFolderInDaemon(options, workspaceId),
-        },
-        instructions: {
-          'core.workspace.cowork.send.rollback': (params, context) =>
-            rollbackCoworkSendInDaemon(
-              { ...rollback, folderCheck: options },
-              params,
-              context,
-            ),
-        },
-        streams: {},
-      },
-    });
-  }
   return defineRuntimeModule({
     name: 'core.workspace.cowork.folder',
     plane: 'core',

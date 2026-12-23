@@ -78,7 +78,6 @@ import {
   archiveTeardownOption,
   archiveWorktree,
 } from '../lib/worktree-archive';
-import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { assertMutuallyExclusiveWorktreeBaseSources } from './worktree-create-validation';
 import {
@@ -554,7 +553,6 @@ export function registerWorktreeHandlers(
                     { telemetryParent: 'inherit' },
                   ),
               ),
-            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)

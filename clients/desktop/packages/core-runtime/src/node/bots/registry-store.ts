@@ -43,6 +43,7 @@ import {
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import {
   pinsInOwnScope,
+  pinsToSave,
   readBotPinScopeEvidence,
   type BotPinScopeSource,
 } from './pin-scope';
@@ -1828,7 +1829,7 @@ export function createBotRegistryStore(
           const parsedInput = parseCreateInput(input);
           assertNameAvailable(parsedInput.name);
           await requirePinsExist(parsedInput.projectIds);
-          const pinnedIds = pinsInOwnScope(
+          const pinnedIds = pinsToSave(
             { kind: 'custom', ownerScope: parsedInput.ownerScope },
             parsedInput.projectIds.map((projectId) => ({ projectId })),
             evidence,
@@ -1980,7 +1981,7 @@ export function createBotRegistryStore(
           );
           const updatedAt = updatedTimestamp(record, timestamp);
           // The scope the Bot has with the pins written, never the old ones.
-          const pins = pinsInOwnScope(
+          const pins = pinsToSave(
             record,
             [
               ...parsedProjectIds.map((projectId) => ({

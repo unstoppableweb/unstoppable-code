@@ -261,11 +261,13 @@ async function persistTab(args: {
   projectId: string;
   worktreeId: string;
   tab: PersistedChatTab;
-  activateTab: boolean;
 }): Promise<void> {
-  // A pull the person asked for brings its resolution chat forward like any
-  // chat they start; a background Bot turn's stays behind (CAN-10712).
-  await upsertPersistedChatTab(args);
+  // The user asked for the pull, so its resolution chat comes forward like
+  // any chat they start; only chats nobody asked for stay behind.
+  await upsertPersistedChatTab({
+    ...args,
+    activateTab: true,
+  });
 }
 
 async function rollbackTab(args: {
@@ -297,11 +299,6 @@ type LaunchRebaseResolutionChatArgs = {
   prefs: PreferencesData;
   context: ResolutionContext;
   getWindow: () => BrowserWindow | null;
-  /**
-   * CAN-10712: false when a Bot turn the person didn't start ran the pull;
-   * the chat starts without coming forward. Default true.
-   */
-  activateTab?: boolean;
 };
 
 async function launchRebaseResolutionChatWithScopeLease(
@@ -343,7 +340,6 @@ async function launchRebaseResolutionChatWithScopeLease(
         projectId: args.projectId,
         worktreeId: args.worktreeId,
         tab,
-        activateTab: args.activateTab ?? true,
       });
 
       const delivered = sendToWindow(
@@ -354,7 +350,7 @@ async function launchRebaseResolutionChatWithScopeLease(
           worktreeId: args.worktreeId,
           chatId,
           tab,
-          activateTab: args.activateTab ?? true,
+          activateTab: true,
         },
       );
       if (!delivered) {

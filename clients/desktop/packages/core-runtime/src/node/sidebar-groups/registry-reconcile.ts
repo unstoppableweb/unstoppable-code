@@ -1,6 +1,5 @@
 import {
   anchorKeptSidebarItemGroups,
-  isSidebarItemGroupWithoutInFlowMembers,
   normalizeSidebarItemGroups,
   normalizeGroupedOrder,
   parseSidebarItemGroupsFile,
@@ -51,12 +50,11 @@ export interface SidebarGroupReconcileIo {
   readSortMode(workspaceId: string): Promise<'manual' | 'last-updated'>;
   readWorkEntries(
     workspaceId: string,
-  ): Promise<{ entries: readonly SidebarGroupWorkEntryRow[] }>;
+  ): Promise<{ entries: readonly { id: string }[] }>;
   /** The same group objects, sorted into left-nav order. */
   orderGroups(state: {
     groups: SidebarItemGroup[];
     order: string[];
-    pinnedIds?: ReadonlySet<string>;
   }): SidebarItemGroup[];
 }
 
@@ -83,14 +81,6 @@ export type SidebarGroupItemRow =
 
 export function sidebarGroupItemId(item: SidebarGroupItemRow): string {
   return 'uuid' in item ? item.uuid : item.id;
-}
-
-export function sidebarGroupPinnedIds(
-  items: readonly SidebarGroupItemRow[],
-): Set<string> {
-  return new Set(
-    items.filter((item) => item.pinned === true).map(sidebarGroupItemId),
-  );
 }
 
 export function sidebarGroupRegistryItems(
@@ -146,39 +136,19 @@ export async function requireAppliedWorktreeInventory(
     );
 }
 
-/** Resolve a retained slot to the beginning of the unpinned block the UI displays. */
+/** Resolve a retained slot to the beginning of the block the UI displays. */
 export function emptySlotIndex(
   order: readonly string[],
   groups: readonly SidebarItemGroup[],
   units: readonly string[][],
   anchor?: string,
-  pinnedIds?: ReadonlySet<string>,
 ): number {
   if (anchor === undefined) return order.length;
-  const root = pinnedIds?.has(anchor)
-    ? anchor
-    : (units.find((unit) => unit.includes(anchor))?.[0] ?? anchor);
+  const root = units.find((unit) => unit.includes(anchor))?.[0] ?? anchor;
   const owner = groups.find((group) => group.memberIds.includes(root));
-  const candidateRoots = owner
-    ? owner.memberIds.filter((id) => !pinnedIds?.has(id))
-    : pinnedIds?.has(root)
-      ? []
-      : [root];
-  if (candidateRoots.length === 0) {
-    const anchorIndex = order.indexOf(anchor);
-    if (anchorIndex >= 0 && pinnedIds) {
-      const nextUnpinned = order.findIndex(
-        (id, index) => index >= anchorIndex && !pinnedIds.has(id),
-      );
-      return nextUnpinned < 0 ? order.length : nextUnpinned;
-    }
-    return order.length;
-  }
-  const roots = new Set(candidateRoots);
+  const roots = new Set(owner?.memberIds ?? [root]);
   const block = new Set(
-    units
-      .filter((unit) => roots.has(unit[0] ?? ''))
-      .flatMap((unit) => unit.filter((id) => !pinnedIds?.has(id))),
+    units.filter((unit) => roots.has(unit[0] ?? '')).flat(),
   );
   const index = order.findIndex((id) => block.has(id) || roots.has(id));
   return index < 0 ? order.length : index;
@@ -228,13 +198,12 @@ function retainSlotsThroughRegistryReorder(
   next: readonly string[],
   inventory: SidebarItemGroupInventory,
   previousUnits: readonly string[][],
-  previousPinnedIds: ReadonlySet<string>,
-  pinnedIds: ReadonlySet<string>,
 ): void {
   if (
     !groups.some(
       (group) =>
-        isSidebarItemGroupWithoutInFlowMembers(group, pinnedIds) &&
+        group.keepWhenEmpty &&
+        group.memberIds.length === 0 &&
         group.emptyAnchorId !== undefined,
     )
   )
@@ -248,17 +217,11 @@ function retainSlotsThroughRegistryReorder(
   )
     return;
   const stable = stableRegistryIds(previous, next);
-  const previousNonFlow = new Set([
-    ...previousUnits.flatMap((unit) => unit.slice(1)),
-    ...previousPinnedIds,
-  ]);
-  const nonFlow = new Set([
-    ...(inventory.ineligibleItemIds ?? []),
-    ...pinnedIds,
-  ]);
+  const ineligible = new Set(inventory.ineligibleItemIds);
   for (const group of groups) {
     if (
-      !isSidebarItemGroupWithoutInFlowMembers(group, pinnedIds) ||
+      !group.keepWhenEmpty ||
+      group.memberIds.length ||
       group.emptyAnchorId === undefined
     )
       continue;
@@ -267,16 +230,13 @@ function retainSlotsThroughRegistryReorder(
       groups,
       previousUnits,
       group.emptyAnchorId,
-      previousPinnedIds,
     );
     const preceding = previous
       .slice(0, slot)
       .reverse()
-      .find(
-        (id) => stable.has(id) && !previousNonFlow.has(id) && !nonFlow.has(id),
-      );
+      .find((id) => stable.has(id) && !ineligible.has(id));
     const start = preceding === undefined ? 0 : next.indexOf(preceding) + 1;
-    const anchor = next.slice(start).find((id) => !nonFlow.has(id));
+    const anchor = next.slice(start).find((id) => !ineligible.has(id));
     delete group.emptyAnchorId;
     if (anchor !== undefined) group.emptyAnchorId = anchor;
   }
@@ -292,7 +252,6 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
   retainedItemIds: readonly string[] = [],
   worktreeScope = false,
   requireAppliedInventory?: () => Promise<void>,
-  previousRowsInput?: readonly SidebarGroupItemRow[],
 ): Promise<SidebarGroupRegistryReconciliation<T>> {
   if (options?.groupMutation) return { rows };
   if (options?.sidebarItemGroupId)
@@ -305,41 +264,19 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
     worktreeScope ? workspaceId : undefined,
     retainedItemIds,
   );
-  const pinnedIds = sidebarGroupPinnedIds(rows);
   // Rows the registry keeps but could not read stay live, so a write never
   // prunes their membership or deletes the group they leave empty.
   const inventory = rowInventory;
   const envelope = await ports.readEnvelope(workspaceId);
   // Work Entry reconciliation runs before its canonical registry is replaced.
-  let previousRows = previousRowsInput;
-  if (previousUnits === undefined) {
-    if (envelope === undefined) {
-      previousRows = [];
-      previousUnits = [];
-    } else {
-      const entries = (await ports.readWorkEntries(workspaceId)).entries;
-      previousRows = entries;
-      previousUnits = entries.map((entry) => [entry.id]);
-    }
-  }
-  const previousPinnedIds =
-    previousRows === undefined
-      ? new Set<string>()
-      : sidebarGroupPinnedIds(previousRows);
-  const previousNonFlow = new Set([
-    ...previousUnits.flatMap((unit) => unit.slice(1)),
-    ...previousPinnedIds,
-  ]);
-  const previousOrder =
-    previousRows !== undefined
-      ? previousRows.map(sidebarGroupItemId)
-      : previousUnits.flat();
-  const previousRootOf = new Map<string, string>();
-  for (const unit of previousUnits) {
-    if (unit[0]) {
-      for (const id of unit) previousRootOf.set(id, unit[0]);
-    }
-  }
+  if (previousUnits === undefined)
+    previousUnits =
+      envelope === undefined
+        ? []
+        : (await ports.readWorkEntries(workspaceId)).entries.map((entry) => [
+            entry.id,
+          ]);
+  const previousOrder = previousUnits.flat();
   // This first parse historically keeps ineligible rows until the final
   // normalization below, so preserve that staging while projecting IDs.
   // Previous rows' saved references resolve too, so a removed root keeps its
@@ -371,32 +308,12 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
       previousOrder,
     ),
     order: previousOrder,
-    pinnedIds: previousPinnedIds,
   });
-  const lastPreviousInFlowIndex = new Map<string, number>();
-  for (const group of groups) {
-    const members = new Set(group.memberIds);
-    let lastIndex = -1;
-    previousOrder.forEach((id, index) => {
-      const root = previousRootOf.get(id) ?? id;
-      if (
-        !previousPinnedIds.has(id) &&
-        !previousNonFlow.has(root) &&
-        members.has(root)
-      ) {
-        lastIndex = index;
-      }
-    });
-    lastPreviousInFlowIndex.set(group.id, lastIndex);
-  }
   const previousCounts = new Map(
     groups.map((group) => [group.id, group.memberIds.length]),
   );
   const live = new Set(inventory.liveItemIds);
-  const nonFlow = new Set([
-    ...(inventory.ineligibleItemIds ?? []),
-    ...pinnedIds,
-  ]);
+  const ineligible = new Set(inventory.ineligibleItemIds);
   for (const group of groups) {
     if (group.emptyAnchorId === undefined || live.has(group.emptyAnchorId))
       continue;
@@ -405,7 +322,7 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
     if (previousIndex < 0) continue;
     const anchor = previousOrder
       .slice(previousIndex + 1)
-      .find((id) => live.has(id) && !nonFlow.has(id));
+      .find((id) => live.has(id) && !ineligible.has(id));
     if (anchor !== undefined) group.emptyAnchorId = anchor;
   }
   for (const group of groups) {
@@ -426,8 +343,6 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
     rows.map(sidebarGroupItemId),
     inventory,
     previousUnits,
-    previousPinnedIds,
-    pinnedIds,
   );
   const creationItemId = options?.newItemId;
   const creationMembershipChanged =
@@ -450,7 +365,7 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
         (id) => id !== options.newItemId,
       );
     if (group) {
-      if (isSidebarItemGroupWithoutInFlowMembers(group, pinnedIds)) {
+      if (group.memberIds.length === 0) {
         // Earlier empty headers sharing this displayed slot stay above the new member.
         const rowOrder = rows.map(sidebarGroupItemId);
         const slot = emptySlotIndex(
@@ -458,19 +373,14 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
           groups,
           units,
           group.emptyAnchorId,
-          pinnedIds,
         );
         for (const preceding of groups) {
           if (preceding === group) break;
           if (
-            isSidebarItemGroupWithoutInFlowMembers(preceding, pinnedIds) &&
-            emptySlotIndex(
-              rowOrder,
-              groups,
-              units,
-              preceding.emptyAnchorId,
-              pinnedIds,
-            ) === slot
+            preceding.keepWhenEmpty &&
+            preceding.memberIds.length === 0 &&
+            emptySlotIndex(rowOrder, groups, units, preceding.emptyAnchorId) ===
+              slot
           )
             preceding.emptyAnchorId = options.newItemId;
         }
@@ -478,7 +388,6 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
       group.memberIds.push(options.newItemId);
       let first = rows.findIndex(
         (row) =>
-          row.pinned !== true &&
           group.memberIds.includes(sidebarGroupItemId(row)) &&
           sidebarGroupItemId(row) !== options.newItemId,
       );
@@ -488,7 +397,6 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
           groups,
           units,
           group.emptyAnchorId,
-          pinnedIds,
         );
       if (first < 0) first = rows.length;
       const created = rows.find(
@@ -512,102 +420,17 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
     if (previousCount !== undefined)
       group.collapsed = resolveSidebarItemGroupCollapsed(group, previousCount);
   }
-  const nextRootOf = new Map<string, string>();
-  const nextUnitByRoot = new Map<string, readonly string[]>();
-  for (const unit of units) {
-    const root = unit[0];
-    if (root) {
-      nextUnitByRoot.set(
-        root,
-        pinnedIds.has(root) ? [root] : unit.filter((id) => !pinnedIds.has(id)),
-      );
-      for (const id of unit) nextRootOf.set(id, root);
-    }
-  }
-  for (const group of groups) {
-    const lastIndex = lastPreviousInFlowIndex.get(group.id) ?? -1;
-    if (
-      lastIndex < 0 ||
-      group.emptyAnchorId !== undefined ||
-      !isSidebarItemGroupWithoutInFlowMembers(group, pinnedIds)
-    ) {
-      continue;
-    }
-    const members = new Set(group.memberIds);
-    const anchor = previousOrder
-      .slice(lastIndex + 1)
-      .find(
-        (id) =>
-          live.has(id) &&
-          !nonFlow.has(id) &&
-          !members.has(nextRootOf.get(id) ?? id),
-      );
-    if (anchor !== undefined) group.emptyAnchorId = anchor;
-  }
   const manual =
     isBotProjectId(workspaceId) ||
     (await ports.readSortMode(workspaceId)) !== 'last-updated';
-  let baseOrder = rows.map(sidebarGroupItemId);
-  if (manual) {
-    for (const group of groups) {
-      const hadPreviousInFlowMember =
-        (lastPreviousInFlowIndex.get(group.id) ?? -1) >= 0;
-      if (
-        hadPreviousInFlowMember ||
-        (previousOrder.length === 0 && group.emptyAnchorId === undefined)
-      ) {
-        continue;
-      }
-      const returningRoots = group.memberIds.filter(
-        (id) => id !== options?.newItemId && live.has(id) && !nonFlow.has(id),
-      );
-      if (returningRoots.length === 0) continue;
-      const returningSet = new Set(returningRoots);
-      const returningUnitIds = baseOrder
-        .filter((id) => returningSet.has(id))
-        .flatMap((rootId) => [...(nextUnitByRoot.get(rootId) ?? [rootId])]);
-      if (returningUnitIds.length === 0) continue;
-      const movingIds = new Set(returningUnitIds);
-      const remainder = baseOrder.filter((id) => !movingIds.has(id));
-      const slot = emptySlotIndex(
-        remainder,
-        groups,
-        units,
-        group.emptyAnchorId,
-        pinnedIds,
-      );
-      const firstReturningId = returningUnitIds[0];
-      if (firstReturningId !== undefined) {
-        for (const preceding of groups) {
-          if (preceding === group) break;
-          if (
-            isSidebarItemGroupWithoutInFlowMembers(preceding, pinnedIds) &&
-            emptySlotIndex(
-              remainder,
-              groups,
-              units,
-              preceding.emptyAnchorId,
-              pinnedIds,
-            ) === slot
-          ) {
-            preceding.emptyAnchorId = firstReturningId;
-          }
-        }
-      }
-      remainder.splice(slot, 0, ...returningUnitIds);
-      baseOrder = remainder;
-    }
-  }
   const order = manual
-    ? normalizeGroupedOrder(baseOrder, groups, {
+    ? normalizeGroupedOrder(rows.map(sidebarGroupItemId), groups, {
         stackUnits: units,
-        pinnedItemIds: pinnedIds,
       })
-    : baseOrder;
+    : rows.map(sidebarGroupItemId);
   groups = anchorKeptSidebarItemGroups(groups, order, {
     stackUnits: units,
     ineligibleItemIds: inventory.ineligibleItemIds,
-    pinnedItemIds: pinnedIds,
   });
   const savedCurrentGroups = preserveSidebarItemGroupSavedReferences(
     groups,
@@ -677,7 +500,6 @@ export function createSidebarGroupRegistryReconcilers<
         retainedItemIds,
         true,
         () => ports.requireAppliedInventory(workspaceId),
-        current,
       );
     },
     workEntries: (workspaceId, entries, options) =>

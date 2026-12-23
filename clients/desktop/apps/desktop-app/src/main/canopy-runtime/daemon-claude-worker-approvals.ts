@@ -38,9 +38,7 @@ import {
  * - Fail closed: a check for a session not open here is denied, and the
  *   owner drops every session when its subscription to the daemon ends.
  *
- * The daemon's Claude worker runner raises these requests. Once this
- * desktop's subscription ends, the daemon denies its sessions' calls itself
- * with `approval_unavailable` (CAN-10779).
+ * Inert until the daemon Claude worker runner (B4) raises these requests.
  */
 
 /** The worker service's defaults for a launch with no workspace. */

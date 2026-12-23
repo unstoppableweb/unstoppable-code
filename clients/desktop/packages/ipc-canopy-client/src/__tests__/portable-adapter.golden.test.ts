@@ -9489,54 +9489,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     };
     expect(await readSchedules()).toBeNull();
     expect(bots).not.toHaveProperty('botSchedules');
-    // A Bot's work record (CAN-10696): read only, from a computer that
-    // announced it; an off, unreadable or lost read can't say.
-    const checkIns = {
-      enabled: true,
-      offerDismissed: false,
-      activeHours: { days: [1, 2, 3, 4, 5], start: '09:00', end: '18:00' },
-    };
-    let readsWork = false;
-    let workLink: 'active' | 'reconnecting' = 'reconnecting';
-    let workReply: () => unknown = () => ({
-      status: 'ok',
-      items: [],
-      checkIns,
-    });
-    const working = harness(
-      { [C.botWorkRead]: () => workReply() },
-      {
-        botsSupport: () => 'supported',
-        botWorkSupported: () => readsWork,
-        subscribeConnectionStatus: (handler) => {
-          handler({ status: workLink, occurredAt: NOW });
-          return (): void => undefined;
-        },
-      },
-    );
-    const readWork = (): Promise<unknown> | undefined =>
-      working.client.bots?.botWork?.(triggersBotId);
-    expect(await readWork()).toBeNull();
-    workLink = 'active';
-    expect(await readWork()).toEqual({ status: 'unsupported' });
-    expect(working.fake.calls).toEqual([]);
-    readsWork = true;
-    expect(await readWork()).toEqual({ status: 'ok', items: [], checkIns });
-    expect(working.fake.calls).toEqual([
-      call(C.botWorkRead, { botId: triggersBotId }),
-    ]);
-    // The panel is read only here: no person's change or check-ins write.
-    expect(working.client.bots).not.toHaveProperty('applyBotWork');
-    expect(working.client.bots).not.toHaveProperty('setBotCheckIns');
-    for (const unreadable of [{ status: 'off' }, { status: 'unreadable' }]) {
-      workReply = (): unknown => unreadable;
-      expect(await readWork()).toBeNull();
-    }
-    workReply = (): unknown => {
-      throw new Error('offline');
-    };
-    expect(await readWork()).toBeNull();
-    expect(bots).not.toHaveProperty('botWork');
     // Other registry writes are not served over Remote Control.
     await expect(
       bots.delete({
@@ -9552,7 +9504,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         ...suggesting.fake.calls,
         ...reading.fake.calls,
         ...scheduling.fake.calls,
-        ...working.fake.calls,
       ].map((entry) => entry.channel),
       suggesting.fake.listened,
     );
@@ -9564,7 +9515,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         ...suggesting.fake.calls,
         ...reading.fake.calls,
         ...scheduling.fake.calls,
-        ...working.fake.calls,
       ].map((entry) => entry.channel),
     );
     observe(observedListens, 'member:bots', suggesting.fake.listened);

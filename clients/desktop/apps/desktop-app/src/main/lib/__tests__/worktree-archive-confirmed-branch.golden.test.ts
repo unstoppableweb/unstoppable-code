@@ -195,10 +195,6 @@ async function freePort(): Promise<number> {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return typeof address === 'object' && address ? address.port : 0;
 }
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { createWorktreeDiscardService } from '@canopy/core-runtime/node/worktree/discard';
-import { createDaemonWorktreeDiscardGitPort } from '../../../../../core-daemon/src/worktree-discard';
-import * as discardRoute from '../daemon-worktree-discard-route';
 import * as preferencesStore from '../preferences-store';
 import * as mainProcessLogging from '../main-process-logging';
 import { updatePreferencesFile } from '../preferences-store';
@@ -391,30 +387,6 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       scripts: { teardown: 'echo down' },
     });
     closeW5Store = await installRoutedW5GoldenStore();
-    // The W5 fixture owns the root. Bind the real daemon inspector and Git
-    // probes here without opening a second commit-log host on that root.
-    const osName = hostPlatformOperatingSystem();
-    const inspector = createWorktreeDiscardService({
-      dataRoot: process.env.CANOPY_DATA_DIR,
-      os: osName,
-      git: createDaemonWorktreeDiscardGitPort({ os: osName }),
-    });
-    spies.push(
-      jest
-        .spyOn(discardRoute, 'describeWorktreeDiscardThroughDaemon')
-        .mockImplementation((workspaceId, worktreeId, options) =>
-          inspector.describeWorktreeDiscard({
-            workspaceId,
-            worktreeId,
-            ...options,
-          }),
-        ),
-      jest
-        .spyOn(discardRoute, 'discardWorktreeThroughDaemon')
-        .mockImplementation((request, execute) =>
-          inspector.discardWorktree(request, execute),
-        ),
-    );
     handlers.clear();
     spies.push(
       jest.spyOn(ipcMain, 'handle').mockImplementation((channel, handler) => {

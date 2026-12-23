@@ -30,9 +30,6 @@ import type * as PathsModule from '../lib/paths';
 import type * as QueueModule from '../services/resume-queue-service';
 import type * as QueueStorageModule from '../services/resume-queue-storage';
 import type { ChatStateServiceOptions } from '../services/chat-state-service';
-import type * as StorageModule from '@canopy/core-runtime/storage';
-import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
-import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 
 interface SentResume {
   userMessageId: string;
@@ -219,44 +216,9 @@ interface App {
 }
 
 /** One app process with its own session, queue and registry module state. */
-async function inProcess<T>(
-  run: (app: App) => Promise<T>,
-  /**
-   * CAN-6995: compose main as a host that keeps chats in process. The
-   * compiled rows hand the agent host namespaces to core-daemon, where main
-   * refuses every chat write, so a process that reconciles chat storage runs
-   * on the in-process rows: the two chat writer rows unlisted, as the host
-   * authorization golden names them. The usage-limit rows stay the daemon's.
-   */
-  options: { inProcessChats?: true } = {},
-): Promise<T> {
+async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
-    if (options.inProcessChats)
-      jest.doMock('@canopy/core-runtime/storage', () => {
-        const actual = jest.requireActual<typeof StorageModule>(
-          '@canopy/core-runtime/storage',
-        );
-        // Lazy: the hosting module reads these rows while it loads.
-        let inProcess: readonly StorageOwnershipRow[] | undefined;
-        return {
-          __esModule: true,
-          ...actual,
-          get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
-            if (!inProcess) {
-              const chatWriters: ReadonlySet<string> = new Set(
-                jest.requireActual<typeof HostingModule>(
-                  '@canopy/core-runtime/node/agent/hosting',
-                ).CHAT_STORAGE_WRITER_NAMESPACES,
-              );
-              inProcess = actual.STORAGE_OWNERSHIP.filter(
-                (row) => !chatWriters.has(row.id),
-              );
-            }
-            return inProcess;
-          },
-        };
-      });
     const paths = await import('../lib/paths');
     // Fresh modules have no row source; main installs one at startup.
     const uninstallRowSource = paths.installDesktopWorktreeRowSource();
@@ -274,7 +236,6 @@ async function inProcess<T>(
       };
     } finally {
       uninstallRowSource();
-      if (options.inProcessChats) jest.dontMock('@canopy/core-runtime/storage');
     }
   });
   if (!outcome) throw new Error('The app process returned no result.');
@@ -750,7 +711,6 @@ async function resumeEveryWay(
 }
 
 const RELAUNCHED_AT = 1_786_104_000_000;
-const IN_PROCESS_CHATS = { inProcessChats: true } as const;
 
 /** Inert host callbacks: nothing dispatches, authorizes or launches. */
 function inertHost(): Omit<ChatStateServiceOptions, 'repository'> {
@@ -824,7 +784,7 @@ async function relaunchWithRunningTurn(startedAt: number): Promise<void> {
       { source: 'provider' },
     );
     await repository.drainAll();
-  }, IN_PROCESS_CHATS);
+  });
   await inProcess(async () => {
     const chatState = await import('../services/chat-state-service');
     const app = new chatState.ChatStateService(inertHost());
@@ -834,7 +794,7 @@ async function relaunchWithRunningTurn(startedAt: number): Promise<void> {
     } finally {
       await app.drain();
     }
-  }, IN_PROCESS_CHATS);
+  });
 }
 
 it('CAN-7225 a terminal quit then relaunch reconciliation: the turn running at the quit merges into the stored entry, its queued resume stays valid and it resumes once; a turn started after it replaces the entry and resumes once', async () => {

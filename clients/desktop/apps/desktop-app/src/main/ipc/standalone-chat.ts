@@ -59,7 +59,6 @@ import {
   type StandaloneWorkspaceSnapshotRequest,
   type StandaloneWorkspaceSnapshotResponse,
   type AgentModelConfig,
-  type CoworkWorkEntryData,
   type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
@@ -86,19 +85,12 @@ import {
   getWorkspaceHomeDir,
   getCoworkWorkspaceRootDir,
 } from '../lib/paths';
-import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  appendWorkEntryRowsReportingInserted,
   listWorkEntryIds,
   parseWorkEntriesFile,
   readWorkEntryChatCatalog,
-  removeInsertedWorkEntryRow,
 } from '../lib/cowork-work-entries';
-import {
-  homeChatWorkEntryId,
-  migrateWorkspaceChatsToWorkEntries,
-} from '../lib/cowork-work-entry-migration';
+import { migrateWorkspaceChatsToWorkEntries } from '../lib/cowork-work-entry-migration';
 import {
   exportWorkEntryRegistry,
   importWorkEntryRegistry,
@@ -113,23 +105,7 @@ import { getChatStateService } from '../services/chat-state-service';
 import {
   readMcpServersBefore,
   saveReturningChats,
-  saveReturningChatsWithChoices,
 } from '../lib/inherited-plugin-defaults-normalization';
-import {
-  discardChatBundleOnDaemon,
-  exportChatBundleOnDaemon,
-  installChatBundleOnDaemon,
-  prepareChatBundleOnDaemon,
-  routesChatBundleToDaemon,
-} from '../canopy-runtime/daemon-chat-bundle-route';
-import {
-  normalizePluginSelectionTombstones,
-  type McpChoiceKeepInputs,
-} from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import {
-  CoreChatBundleMcpChoicesSchema,
-  type CoreChatBundleMcpChoices,
-} from '@canopy/protocol/canopy-core';
 import {
   createCoworkWorkspace,
   listCoworkWorkspacesAsChatProjects,
@@ -157,11 +133,7 @@ import {
 } from '../lib/standalone-project-state';
 import {
   listBotHistoryOnDaemon,
-  readStandaloneHistoryArchiveOnDaemon,
   routesBotChatRead,
-  routesCoworkHistoryRead,
-  routesStandaloneHistoryToDaemon,
-  standaloneArchiveForDisplay,
 } from '../canopy-runtime/daemon-chat-archive-route';
 import {
   evaluateStorageWrite,
@@ -648,16 +620,6 @@ async function getWorkspaceProjectFile(
 export async function readArchive(
   req: StandaloneArchiveReadRequest,
 ): Promise<StandaloneArchiveReadResponse> {
-  // CAN-6995 (boss ruling 2b, option B): under the daemon agent host route
-  // core-daemon reads the archive, migrating an old-format one on first
-  // access. Electron main opens no chat storage for it and never falls back.
-  if (routesStandaloneHistoryToDaemon())
-    return standaloneArchiveForDisplay(
-      await readStandaloneHistoryArchiveOnDaemon({
-        projectId: req.projectId,
-        chatId: req.chatId,
-      }),
-    );
   // Shared read (CAN-9199 S37); main's in-process storage is its port.
   return readStandaloneHistoryArchive<PersistedChatTab>(req, {
     workspaceId: resolveCoworkWorkspaceId,
@@ -926,15 +888,11 @@ export async function exportProject(
       chatScopeIds.add(id);
     }
   }
-  // CAN-6995 (ruling 2a): under the daemon agent host route core-daemon
-  // flushes and copies the chats itself; Electron main writes none of them.
-  const chatsOnDaemon = routesChatBundleToDaemon();
-  if (!chatsOnDaemon)
-    await settleAll(
-      Array.from(chatScopeIds, (worktreeId) =>
-        getChatStateService().flushScope(workspaceId, worktreeId),
-      ),
-    );
+  await settleAll(
+    Array.from(chatScopeIds, (worktreeId) =>
+      getChatStateService().flushScope(workspaceId, worktreeId),
+    ),
+  );
 
   const destinationRoot =
     req.destinationPath ??
@@ -983,16 +941,6 @@ export async function exportProject(
     await cp(homeSource, join(targetPath, 'home'), { recursive: true });
   }
 
-  if (chatsOnDaemon) {
-    // Fails closed: a daemon that can't be reached fails the export.
-    await exportChatBundleOnDaemon({
-      workspaceId,
-      destinationPath: targetPath,
-      scopeIds: Array.from(chatScopeIds),
-    });
-    await exportWorkEntryRegistry(workspaceId, targetPath);
-    return { exportedPath: targetPath };
-  }
   for (const worktreeId of Array.from(chatScopeIds)) {
     await getChatStateService().captureStorageScope(
       { projectId: workspaceId, worktreeId },
@@ -1398,8 +1346,6 @@ export async function importProject(
       }
     : { chatTabsSource: join(sourcePath, 'chat-tabs.json') };
   await preflightCoworkWorkspaceContents(sources);
-  if (routesChatBundleToDaemon())
-    return importProjectThroughDaemon(sourcePath, manifest, sources);
   const restore = (
     preparedHistory?: string,
   ): Promise<StandaloneProjectImportResponse> =>
@@ -1421,241 +1367,6 @@ export async function importProject(
   });
 }
 
-/**
- * CAN-7661 choices as `core.chat.bundle.install` carries them, checked
- * against the wire schema here: malformed choices fail before anything is
- * sent.
- */
-function bundleMcpChoices(
-  choices: McpChoiceKeepInputs | undefined,
-): CoreChatBundleMcpChoices | undefined {
-  if (!choices) return undefined;
-  const selections = (
-    value: ChatTabPluginSelections | undefined,
-  ): ChatTabPluginSelections | undefined =>
-    value === undefined ? undefined : normalizePluginSelections(value);
-  return CoreChatBundleMcpChoicesSchema.parse({
-    serverKeys: [...choices.serverKeys],
-    previous: {
-      defaultPluginSelections: selections(
-        choices.previous.defaultPluginSelections,
-      ),
-      disabledGlobalPluginSelections:
-        normalizePluginSelectionTombstones(
-          choices.previous.disabledGlobalPluginSelections,
-        ) ?? undefined,
-    },
-    next: {
-      defaultPluginSelections: selections(choices.next.defaultPluginSelections),
-      connectorScope: choices.connectorScope,
-    },
-    global: selections(choices.global),
-  });
-}
-
-/** A bundle's home folder and Work Entry registry; no chat storage. */
-async function restoreCoworkWorkspaceFiles(
-  workspaceId: string,
-  sources: CoworkWorkspaceImportSources,
-): Promise<void> {
-  const home = getWorkspaceHomeDir(workspaceId);
-  assertInsideWorkspaceDir(workspaceId, home);
-  if (sources.homeSource && (await pathIsDirectory(sources.homeSource)))
-    await cp(sources.homeSource, home, { recursive: true });
-  if (
-    sources.workEntriesSource &&
-    (await pathExists(sources.workEntriesSource))
-  )
-    await importWorkEntryRegistry(workspaceId, sources.workEntriesSource);
-}
-
-/**
- * CAN-6995 (rulings 2a-1..3): an import whose chats core-daemon copies.
- * The daemon validates, migrates and projects the bundle's chats into its
- * staging area first, so an invalid archive fails before the workspace
- * exists; then the workspace is created, and the daemon imports the chats
- * into it with the project's MCP account choices (CAN-7661), splitting a
- * legacy bundle's flat home chats into Work Entries in its own storage. A
- * prepared bundle whose install was never sent, or that the daemon refused,
- * is discarded; one whose install outcome is unknown is kept, since the
- * daemon may still be importing from it (it removes the staging when that
- * install settles, or at its next start). Nothing falls back to main.
- */
-async function importProjectThroughDaemon(
-  sourcePath: string,
-  manifest: CoworkWorkspaceExportManifest | null,
-  sources: CoworkWorkspaceImportSources,
-): Promise<StandaloneProjectImportResponse> {
-  const prepared = await prepareChatBundleOnDaemon({
-    sourcePath,
-    layout: manifest ? 'bundle' : 'legacy',
-    storageClosure: manifest?.version === 2,
-  });
-  // Push 7 (S4): what the install did, as far as this process knows.
-  // `uncertain`: no answer, so its staging and rows stay. `installed`: the
-  // daemon committed every scope, so nothing here is rolled back.
-  // `refused`: the daemon answered with the split entries it committed.
-  const install: { outcome: BundleInstallOutcome } = {
-    outcome: { kind: 'not_sent' },
-  };
-  // The split's Work Entry rows this import inserted, as written (S4).
-  let splitRows: CoworkWorkEntryData[] = [];
-  let splitWorkspaceId: string | undefined;
-  /**
-   * Push 7/8 (S4): rows go only where the daemon is known not to have
-   * committed their scope. An unknown outcome keeps everything; after a
-   * committed install (a later history or project read failed) the chats are
-   * there, so their rows stay. Push 9: runs inside the import's own project
-   * operation, so no queued operation sees the rows between the refusal and
-   * their removal, and nothing re-enters the queue under a deadline.
-   */
-  const rollBackSplitRows = async (): Promise<void> => {
-    const { outcome } = install;
-    if (outcome.kind !== 'not_sent' && outcome.kind !== 'refused') return;
-    const committed =
-      outcome.kind === 'refused' ? outcome.committed : new Set<string>();
-    const rollbackWorkspaceId = splitWorkspaceId;
-    if (!rollbackWorkspaceId) return;
-    // Only a row that is still exactly what this import wrote; a changed or
-    // reclaimed row is kept.
-    for (const row of splitRows)
-      if (!committed.has(row.id))
-        await removeInsertedWorkEntryRow(rollbackWorkspaceId, row).catch(
-          () => false,
-        );
-  };
-  try {
-    return await serializeChatProjectOperation(async () => {
-      try {
-        return await importIntoNewProject();
-      } catch (error) {
-        await rollBackSplitRows();
-        throw error;
-      }
-    });
-  } catch (error) {
-    const { outcome } = install;
-    if (outcome.kind === 'not_sent' || outcome.kind === 'refused')
-      // The daemon removes a staging folder whose install it attempted, and
-      // a discard waits for an install of it still running.
-      await discardChatBundleOnDaemon({
-        stagingId: prepared.stagingId,
-      }).catch(() => undefined);
-    throw error;
-  }
-
-  async function importIntoNewProject(): Promise<StandaloneProjectImportResponse> {
-    let workspaceId: string;
-    if (manifest) {
-      const created = await createCoworkWorkspace(
-        manifest.name,
-        manifest.cowork?.createdAt ?? new Date().toISOString(),
-      );
-      workspaceId = created.id;
-      await applyImportedCoworkSettings(workspaceId, manifest);
-    } else {
-      const legacyProjectFile = await readFile(
-        join(sourcePath, 'project.json'),
-        'utf8',
-      )
-        .then((raw) => parseImportedStandaloneProjectFile(raw))
-        .catch(() => null);
-      const created = await createCoworkWorkspace(
-        legacyProjectFile?.name.trim() || basename(sourcePath),
-        legacyProjectFile?.createdAt ?? new Date().toISOString(),
-      );
-      workspaceId = created.id;
-      if (legacyProjectFile)
-        await applyImportedCoworkSettings(workspaceId, {
-          ...(legacyProjectFile.color !== undefined
-            ? { color: legacyProjectFile.color }
-            : {}),
-          cowork: {
-            createdAt: legacyProjectFile.createdAt,
-            description: legacyProjectFile.description,
-            defaultModel: legacyProjectFile.defaultModel,
-            defaultPresetId: legacyProjectFile.defaultPresetId,
-            presets: legacyProjectFile.presets,
-            archiveRetentionDays:
-              legacyProjectFile.settings?.archiveRetentionDays,
-          },
-        });
-      await restoreLegacyWorkspaceHome(workspaceId, sourcePath);
-    }
-    await restoreCoworkWorkspaceFiles(workspaceId, sources);
-    // Push 6 (S4): the daemon splits a legacy bundle's flat home chats into
-    // Work Entries as it installs. Their registry rows land first, from the
-    // plan the prepare returned, so a lost install reply never leaves split
-    // chats without rows; a refused install removes them again.
-    // Push 8 (S4): only the rows this import actually inserted are its to
-    // roll back, decided in the registry's own write.
-    splitWorkspaceId = workspaceId;
-    splitRows = await appendWorkEntryRowsReportingInserted(
-      workspaceId,
-      prepared.homeChats.map(({ chatId, createdAt }) => ({
-        id: homeChatWorkEntryId(workspaceId, chatId),
-        createdAt,
-      })),
-    );
-    // The project's settings are saved already, so a fill may land first.
-    const installed = await saveReturningChatsWithChoices(
-      workspaceId,
-      undefined,
-      (choices) =>
-        installChatBundleOnDaemon({
-          stagingId: prepared.stagingId,
-          workspaceId,
-          ...(choices ? { mcpChoices: bundleMcpChoices(choices) } : {}),
-        }).then(
-          (result) => {
-            install.outcome = { kind: 'installed' };
-            return result;
-          },
-          (error: unknown) => {
-            install.outcome =
-              error instanceof CanopyOutcomeUnknownError
-                ? { kind: 'uncertain' }
-                : { kind: 'refused', committed: committedWorkEntries(error) };
-            throw error;
-          },
-        ),
-    );
-    // The rows the daemon reports; already there unless the plan missed one.
-    if (installed.workEntries.length > 0)
-      await appendWorkEntryRowsReportingInserted(
-        workspaceId,
-        installed.workEntries,
-      );
-    await rebuildHistoryIndex(workspaceId);
-    return { project: await findImportedChatProject(workspaceId) };
-  }
-}
-
-/** What a bundle install did, as far as Electron main knows (push 7 S4). */
-type BundleInstallOutcome =
-  | { kind: 'not_sent' }
-  | { kind: 'uncertain' }
-  | { kind: 'installed' }
-  | { kind: 'refused'; committed: ReadonlySet<string> };
-
-/**
- * The split Work Entries a refused install still committed (push 7 S4):
- * the daemon names them in its error details; none when it names none.
- */
-function committedWorkEntries(error: unknown): ReadonlySet<string> {
-  if (!(error instanceof CanopyOperationError)) return new Set();
-  const details = error.payload.details;
-  const ids =
-    typeof details === 'object' && details !== null && !Array.isArray(details)
-      ? Reflect.get(details, 'committedWorkEntryIds')
-      : undefined;
-  return new Set(
-    Array.isArray(ids)
-      ? ids.filter((id): id is string => typeof id === 'string')
-      : [],
-  );
-}
-
 export function registerStandaloneChatHandlers(): void {
   registerIpcHandler<[string?], void>(
     IPC_CHANNELS.standaloneChatInit,
@@ -1668,12 +1379,9 @@ export function registerStandaloneChatHandlers(): void {
       const resolvedProjectId = resolveChatProjectId(projectId);
       validateId(resolvedProjectId, 'projectId');
       const rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
-      // CAN-9908: a daemon-owned build lists every Cowork project's history
-      // on core-daemon; main's archive read would build its chat state.
       if (
         resolveCoworkWorkspaceId(resolvedProjectId) === resolvedProjectId &&
-        (routesBotChatRead(resolvedProjectId) ||
-          routesCoworkHistoryRead(resolvedProjectId)) &&
+        routesBotChatRead(resolvedProjectId) &&
         evaluateStorageWrite('chat_history_legacy', 'daemon', rows).allowed
       ) {
         return listBotHistoryOnDaemon({

@@ -88,11 +88,7 @@ import {
   recordCursorMcpCapabilities,
   resolveMcpExecutable,
 } from '@canopy/core-runtime/node/agent/providers/cursor';
-import {
-  forgetCursorAccount,
-  getCursorAccountGeneration,
-  getManagedCursorRuntime,
-} from '../cursor/connection';
+import { getManagedCursorRuntime } from '../cursor/connection';
 import { cursorDataPolicyMessage } from '../cursor/model-data-policy';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { clampThinkingLevelToDeclared } from '@canopy/protocol/thinking';
@@ -776,9 +772,6 @@ export class CursorProvider implements AgentProvider {
             invocableLabels.has(command.id),
           ),
         );
-        // A refusal that lands after the account changed belongs to the old
-        // account and must not revoke the new one's state.
-        const accountGeneration = getCursorAccountGeneration();
         const outcome = await runCursorTurn(
           {
             cwd: opts.cwd,
@@ -1387,25 +1380,6 @@ export class CursorProvider implements AgentProvider {
           },
         );
         sessionId = outcome.sessionId;
-        // A refused login revokes the catalog, the discovery cache and the
-        // account read like the picker's discovery does, so Settings and the
-        // picker ask to log in instead of serving cached models.
-        if (
-          outcome.loginRefused &&
-          accountGeneration === getCursorAccountGeneration()
-        ) {
-          const { invalidateCursorModels } = await import('../cursor/models');
-          // Checked again after the await, right before revoking: a sign-in
-          // may have committed meanwhile.
-          if (accountGeneration === getCursorAccountGeneration()) {
-            forgetCursorAccount();
-            // Clears the discovery cache synchronously; only the drain waits.
-            const draining = invalidateCursorModels({ loginRefused: true });
-            initCursorModels([]);
-            broadcastModelRegistryUpdated();
-            await draining;
-          }
-        }
         if (outcome.inheritedContextDelivered && outcome.sessionId)
           await forkContext.delivered(profile, outcome.sessionId);
         // The CLI's settings notice hides which setting: for a model whose

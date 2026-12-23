@@ -215,7 +215,6 @@ import {
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { botChatSessionHasMemoryTools } from '../bots/memory-session';
 import { isBotModesEnabled } from '../bots/bot-modes-rollout';
-import { isBotWorkEnabled } from '../bots/bot-work-rollout';
 import { VISUAL_PREVIEW_BUDGETS } from '../browser/visual-preview-types';
 import { executeCanopyInjectedTool } from '../canopy-tools/core';
 import {
@@ -676,8 +675,6 @@ export function createDesktopCodexProviderHostPort(): CodexProviderHostPort {
         botChatSessionHasMemoryTools(...args),
       botChatSessionHasDecisionTool: (...args) =>
         botChatSessionHasMemoryTools(...args) && isBotModesEnabled(),
-      botChatSessionHasWorkTools: (...args) =>
-        botChatSessionHasMemoryTools(...args) && isBotWorkEnabled(),
       readChatTabsFile: (...args) => readChatTabsFile(...args),
       readChatTranscript: (...args) => readChatTranscript(...args),
       findCodexRolloutFiles: (...args) => findCodexRolloutFiles(...args),

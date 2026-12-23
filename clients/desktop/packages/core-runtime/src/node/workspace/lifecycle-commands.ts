@@ -8,7 +8,6 @@ import {
   type CanopyCallerDescriptor,
   type CanopyWorkspaceScope,
   type CoreWorkspaceCreateParams,
-  type CoreWorkspaceDeleteParams,
   type CoreWorkspaceCreateResult,
   type CoreWorktreeCommandResult,
   type CoreWorktreeCreateParams,
@@ -341,25 +340,6 @@ function refused(
     details: { reason },
     retry: { kind: 'never' },
   });
-}
-
-export function assertDesktopDeleteOptions(
-  params: CoreWorkspaceDeleteParams,
-): void {
-  // B6: `false` is a no-op; the desktop keeps every remote branch.
-  if (params.deleteRemoteBranches === true)
-    throw refused(
-      'capability_unavailable',
-      "This host can't delete remote branches.",
-      'delete-remote-branches-unavailable',
-    );
-  // CAN-6109: only the web core keeps a whole project archived.
-  if (params.mode === 'archive')
-    throw refused(
-      'capability_unavailable',
-      "This host can't keep a project archived.",
-      'archive-mode-unavailable',
-    );
 }
 
 /** The only destination this host restores into: the archive's workspace. */
@@ -804,7 +784,20 @@ export function createCoreWorkspaceLifecycleHandlers(
       }),
     'core.workspace.delete': (params, context) =>
       admitted('core.workspace.delete', context, async () => {
-        assertDesktopDeleteOptions(params);
+        // B6: `false` is a no-op; the desktop keeps every remote branch.
+        if (params.deleteRemoteBranches === true)
+          throw refused(
+            'capability_unavailable',
+            "This host can't delete remote branches.",
+            'delete-remote-branches-unavailable',
+          );
+        // CAN-6109: only the web core keeps a whole project archived.
+        if (params.mode === 'archive')
+          throw refused(
+            'capability_unavailable',
+            "This host can't keep a project archived.",
+            'archive-mode-unavailable',
+          );
         const wireCall = call(context);
         await host.deleteWorkspace(
           {

@@ -22,19 +22,7 @@ import {
   type TestInitiatedWork,
 } from './helpers/initiated-work-runtime';
 
-/**
- * Budget for every case and hook. A restart, or the first foreign activity
- * hydrate (it imports the chat state service), evaluates a large part of the
- * main-process module graph, and the case with that hydrate has passed 30 s on
- * a loaded CI shard. A case that times out keeps running into the next one and
- * restores the spies they share, so one slow case fails two.
- */
-jest.setTimeout(60_000);
-/**
- * How long one wait may take. It stays below the case budget, so a wait that
- * hangs fails with its label instead of the bare Jest timeout.
- */
-const SETTLE_TIMEOUT_MS = 20_000;
+jest.setTimeout(30_000);
 
 let mockRuntime: TestInitiatedWork;
 let mockActive = true;
@@ -285,19 +273,12 @@ async function queueOperation(id: string): Promise<OperationRecord> {
   if (!found) throw new Error('Queue operation missing');
   return found;
 }
-/** Waits for `check`, up to a deadline. A stall names what it waited for. */
-async function until(
-  check: () => boolean | Promise<boolean>,
-  label = 'the hook pipeline queue',
-): Promise<void> {
-  const deadline = Date.now() + SETTLE_TIMEOUT_MS;
-  while (!(await check())) {
-    if (Date.now() > deadline)
-      throw new Error(
-        `Hook pipeline queue did not settle: waiting for ${label}`,
-      );
+async function until(check: () => boolean | Promise<boolean>): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if (await check()) return;
     await new Promise<void>((resolve) => setTimeout(resolve, 5));
   }
+  throw new Error('Hook pipeline queue did not settle');
 }
 async function restart(): Promise<void> {
   mockRuntime.operations.close();
@@ -1053,7 +1034,7 @@ it('CAN-9912 L6: routes foreign-activity:get and foreign-activity:changed throug
         seen.push(projection);
       },
     );
-    await until(() => seen.length > 0, 'a foreign activity event');
+    await until(() => seen.length > 0);
     stopEvents();
     expect(openStream).toHaveBeenCalledWith(
       'core.workspace.foreignActivity.events',
@@ -1327,10 +1308,7 @@ it('CAN-9912 L6: re-initializes foreign activity on daemon restart, broadcasts r
 
   try {
     await service.initialize();
-    await until(
-      () => openStream1.mock.calls.length === 1,
-      'the first event stream',
-    );
+    await until(() => openStream1.mock.calls.length === 1);
     expect(broadcast).toEqual([{ epoch: 'epoch-shared', sequence: 57 }]);
 
     // Simulate daemon restart: switch to fresh daemon 2 and end stream 1.
@@ -1342,7 +1320,6 @@ it('CAN-9912 L6: re-initializes foreign activity on daemon restart, broadcasts r
         openStream2.mock.calls.length === 1 &&
         instruction2.mock.calls.length >= 2 &&
         broadcast.some((entry) => entry.sequence === 2),
-      'the restarted daemon to initialize and reconcile',
     );
 
     expect(instruction2.mock.calls[0]?.[0]).toBe(
@@ -1387,10 +1364,7 @@ it('CAN-9912 L6: re-initializes foreign activity on daemon restart, broadcasts r
       sequence: 3,
       groups: [restartedGroup],
     });
-    await until(
-      () => broadcast.some((entry) => entry.sequence === 3),
-      'the streamed projection',
-    );
+    await until(() => broadcast.some((entry) => entry.sequence === 3));
 
     // stop() works against daemon 2's active projection.
     await service.stop({ epoch: 'epoch-shared', target: restartedTarget });
@@ -1521,10 +1495,7 @@ it('CAN-9912 L6: retries failed first initialize with bounded backoff until daem
     expect(initAttempts).toBe(1);
     expect(broadcast).toEqual([]);
 
-    await until(
-      () => broadcast.length > 0,
-      'the retried initialize to broadcast',
-    );
+    await until(() => broadcast.length > 0);
     expect(initAttempts).toBe(3);
     expect(broadcast).toEqual([{ epoch: 'epoch-recovered', sequence: 1 }]);
   } finally {
@@ -1748,36 +1719,28 @@ it('CAN-9912 L6: re-initializes foreign activity when a session reopens while th
     async ({ service, sourceListener }) => {
       try {
         await service.initialize();
-        await until(
-          () => client.openStream.mock.calls.length === 1,
-          'the first event stream',
-        );
+        await until(() => client.openStream.mock.calls.length === 1);
         expect(initializeCalls).toBe(1);
 
         // Daemon session reopens: the restart initialize is held in flight.
         streams[0]?.end();
         await until(
           () => initializeCalls === 2 && releaseHeldInitialize !== null,
-          'the restart initialize',
         );
 
         // A second session opens before that initialize answers.
         streams[1]?.end();
-        await until(
-          () => client.openStream.mock.calls.length === 3,
-          'the third event stream',
-        );
+        await until(() => client.openStream.mock.calls.length === 3);
         releaseHeldInitialize?.();
 
         // The superseded attempt must hand off to exactly one new initialize.
-        await until(() => initializeCalls === 3, 'the handed-off initialize');
+        await until(() => initializeCalls === 3);
 
         const listener = sourceListener();
         expect(listener).not.toBeNull();
         listener?.(foreignActivitySourceEvent);
-        await until(
-          () => foreignActivitySyncKinds(client).includes('sourceUpdate'),
-          'the source update',
+        await until(() =>
+          foreignActivitySyncKinds(client).includes('sourceUpdate'),
         );
         const update = client.instruction.mock.calls.find(
           (call) => call[1].action.kind === 'sourceUpdate',
@@ -1850,17 +1813,15 @@ it('CAN-9912 L6: retries foreign activity initialize when the stream and sync re
         ]);
 
         // The mismatch must schedule a fresh initialize against the stream's daemon.
-        await until(
-          () => foreignActivitySyncKinds(streamClient).includes('initialize'),
-          'the fresh initialize',
+        await until(() =>
+          foreignActivitySyncKinds(streamClient).includes('initialize'),
         );
 
         const listener = sourceListener();
         expect(listener).not.toBeNull();
         listener?.(foreignActivitySourceEvent);
-        await until(
-          () => foreignActivitySyncKinds(streamClient).includes('sourceUpdate'),
-          'the source update',
+        await until(() =>
+          foreignActivitySyncKinds(streamClient).includes('sourceUpdate'),
         );
         expect(foreignActivitySyncKinds(streamClient)).toEqual([
           'initialize',

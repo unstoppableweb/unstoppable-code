@@ -149,19 +149,6 @@ export function endLiveShareHostSharesInDaemon(
   );
 }
 
-/**
- * Ends the shares whose entries are gone from this computer (CAN-10738),
- * and says when to sweep again for entries gone for the first time.
- */
-export function endMissingLiveShareHostSharesInDaemon(): Promise<{
-  ended: LiveShareHostShare[];
-  recheckAfterMs?: number;
-}> {
-  return onLiveShareSession((s) =>
-    s.instruction('core.liveShareHost.shares.endMissing', {}),
-  );
-}
-
 export function listLiveShareHostEndedSharesInDaemon(): Promise<
   LiveShareHostEndedShare[]
 > {
@@ -285,7 +272,7 @@ export function queryLiveShareViewerFilesInDaemon(
   });
 }
 
-export type ViewerStreamHandle<Item> = {
+type ViewerStreamHandle<Item> = {
   onFrame(
     listener: (
       frame:
@@ -329,7 +316,7 @@ export function openLiveShareViewerLayoutWatchInDaemon(params: {
   }, 'electron-main:live-share-watch');
 }
 
-export function relayViewerStream<Item>(
+function relayViewerStream<Item>(
   s: ElectronDaemonClient,
   handle: ViewerStreamHandle<Item>,
   params: {

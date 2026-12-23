@@ -44,10 +44,7 @@ export const RemoteBotScheduleRowSchema = z.object({
     }),
     z.object({ kind: z.literal('off'), reason: z.string().optional() }),
     z.object({ kind: z.literal('waiting-for-usage-limit') }),
-    z.object({
-      kind: z.literal('on'),
-      waitingForCredits: z.literal(true).optional(),
-    }),
+    z.object({ kind: z.literal('on') }),
   ]),
   nextRunAt: IsoTimeSchema.optional(),
   lastResult: z
@@ -58,11 +55,11 @@ export const RemoteBotScheduleRowSchema = z.object({
     .optional(),
   local: z.boolean(),
   switchable: z.boolean(),
-});
-type RemoteBotScheduleRow = z.output<typeof RemoteBotScheduleRowSchema>;
+}) satisfies z.ZodType<BotScheduleRow>;
 
-export const RemoteBotSchedulesReadReplySchema = z
-  .discriminatedUnion('status', [
+export const RemoteBotSchedulesReadReplySchema = z.discriminatedUnion(
+  'status',
+  [
     z.object({
       status: z.literal('ok'),
       rows: z.array(RemoteBotScheduleRowSchema),
@@ -70,22 +67,8 @@ export const RemoteBotSchedulesReadReplySchema = z
     }),
     z.object({ status: z.literal('off') }),
     z.object({ status: z.literal('unreadable') }),
-  ])
-  .transform((reply) => {
-    if (reply.status !== 'ok') return reply;
-    return {
-      ...reply,
-      rows: reply.rows.map(
-        (row): BotScheduleRow =>
-          row.status.kind === 'on' && row.status.waitingForCredits === true
-            ? { ...row, status: { kind: 'waiting-for-credits' } }
-            : row,
-      ),
-    };
-  });
-export type RemoteBotSchedulesReadWireReply = z.input<
-  typeof RemoteBotSchedulesReadReplySchema
->;
+  ],
+);
 export type RemoteBotSchedulesReadReply = z.output<
   typeof RemoteBotSchedulesReadReplySchema
 >;
@@ -94,9 +77,7 @@ export type RemoteBotSchedulesReadReply = z.output<
  * A row as the browser may see it, key by key, so a field a later row gains
  * stays on the computer until it is added here.
  */
-export function remoteBotScheduleRow(
-  row: BotScheduleRow,
-): RemoteBotScheduleRow {
+export function remoteBotScheduleRow(row: BotScheduleRow): BotScheduleRow {
   const { schedule, status, lastResult } = row;
   return {
     id: row.id,
@@ -115,9 +96,7 @@ export function remoteBotScheduleRow(
           ? status.reason === undefined
             ? { kind: 'off' }
             : { kind: 'off', reason: status.reason }
-          : status.kind === 'waiting-for-credits'
-            ? { kind: 'on', waitingForCredits: true }
-            : { kind: status.kind },
+          : { kind: status.kind },
     ...(row.nextRunAt === undefined ? {} : { nextRunAt: row.nextRunAt }),
     ...(lastResult === undefined
       ? {}

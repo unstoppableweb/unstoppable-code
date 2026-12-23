@@ -97,14 +97,7 @@ export async function sendReceiptFields(
 }
 
 export type RemoteCreateTabSeed =
-  | {
-      noDispatchableModel: 'billing-lane' | 'policy-allowance' | 'both';
-      /**
-       * CAN-5727: on a billing dead end, the provider whose own sign-in would
-       * open a lane for the default; `either` when Claude's or Codex's does.
-       */
-      signInProvider?: 'claude' | 'codex' | 'either';
-    }
+  | { noDispatchableModel: 'billing-lane' | 'policy-allowance' | 'both' }
   | Pick<
       Extract<ChatCommand, { type: 'chat.create_tab' }>,
       | 'model'
@@ -290,17 +283,6 @@ async function resolveRemoteCreateTabSeedWithOptions(
     options.accountProxyReadiness,
   );
   if (resolution.outcome === 'no-dispatchable-model') {
-    const natives = resolution.lanesNeeded.filter(
-      (lane) => lane === 'claude-native' || lane === 'codex-native',
-    );
-    const signInProvider =
-      natives.length === 0
-        ? undefined
-        : natives.length > 1
-          ? ('either' as const)
-          : natives[0] === 'codex-native'
-            ? ('codex' as const)
-            : ('claude' as const);
     return {
       seed: {
         noDispatchableModel:
@@ -308,10 +290,6 @@ async function resolveRemoteCreateTabSeedWithOptions(
           (resolution.missing === 'both' && !resolution.hasPolicyAllowedLane)
             ? 'policy-allowance'
             : resolution.missing,
-        ...(resolution.missing === 'billing-lane' &&
-        signInProvider !== undefined
-          ? { signInProvider }
-          : {}),
       },
     };
   }

@@ -1,10 +1,7 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { create } from 'zustand';
 import { LiveShareCommentChangeSchema } from '@canopy/protocol/canopy-core';
-import {
-  mentionsLiveSharePerson,
-  type LiveShareRemoveFromSidebarResult,
-} from '@canopy/ui-app/sharing';
+import { mentionsLiveSharePerson } from '@canopy/ui-app/sharing';
 import { z } from 'zod';
 import type {
   LiveShareKeyedPerson,
@@ -284,25 +281,6 @@ export function closeLiveShare(): void {
   // Every navigation calls this: with no share open, notify no subscriber.
   if (useLiveShareViewerStore.getState().openGrantId === null) return;
   useLiveShareViewerStore.setState({ openGrantId: null });
-}
-
-/**
- * Removes a share from this person's sidebar on the web (CAN-10738): every
- * one of their desktops stops listing it, and the owner's grant stands.
- */
-export async function removeLiveShareFromSidebar(
-  grantId: string,
-): Promise<LiveShareRemoveFromSidebarResult> {
-  const result = await window.api.liveShare.viewer({
-    type: 'dismiss',
-    grantId,
-  });
-  if (!result.ok) return { ok: false, message: result.message };
-  useLiveShareViewerStore.setState((state) => ({
-    openGrantId: state.openGrantId === grantId ? null : state.openGrantId,
-    rows: state.rows.filter((row) => row.grantId !== grantId),
-  }));
-  return { ok: true };
 }
 
 export function dismissLiveShare(grantId: string): void {

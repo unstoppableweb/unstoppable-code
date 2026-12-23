@@ -42,51 +42,6 @@ function locationFromRow(value: unknown): SymbolLocation {
   };
 }
 
-// Edge kinds whose source depends on its target, walked target -> source by
-// the impact-radius walks.
-// - TESTED_BY is stored source=tested-symbol, target=test-file-symbol.
-//   Walking target→source here would pull sibling symbols of a shared test
-//   file into the impact set, so it is intentionally excluded.
-// - DOCUMENTS is included: a doc_section/file that documents a changed file IS
-//   impacted by that change (its content may now be stale), mirroring the
-//   code-reference kinds.
-// - IPC_INVOKES is included: an invoker (a renderer/preload caller of
-//   window.api.<channel>) genuinely depends on the ipc_channel symbol's
-//   contract, so it IS impacted when that channel changes.
-// - USES_PIPELINE_ACTION is included: a workflow_job that references a
-//   pipeline action IS impacted when that action changes. Phase 6's
-//   resolve/workflow-action-resolver.ts resolves LOCAL 'uses: ./path' refs to a
-//   real action.yml or action.yaml file symbol, so this walk is LIVE for those
-//   edges; EXTERNAL refs (owner/repo@ref, docker://...) never resolve, so they
-//   never match here.
-// - IPC_HANDLES is deliberately EXCLUDED: the handler IS the channel's
-//   implementation, so its own edits already surface by running impact
-//   analysis starting from the handler symbol itself — walking channel ->
-//   handler here would treat the implementation as merely "impacted" by its
-//   own contract, inverting the real dependency direction.
-const IMPACT_EDGE_KINDS_SQL =
-  "('CALLS', 'IMPORTS_FROM', 'REFERENCES', 'DOCUMENTS', 'IPC_INVOKES', 'USES_PIPELINE_ACTION')";
-
-/** One symbol reported by an impact-radius walk. */
-export interface CodeGraphImpactHit {
-  qualifiedName: string;
-  kind: string;
-  filePath: string;
-  depth: number;
-}
-
-function clampImpactDepth(maxDepth: number | undefined): number {
-  return Math.max(1, Math.min(maxDepth ?? 2, 5));
-}
-
-// Binary comparison, matching the order computeChangeImpactRadius always used.
-function compareQualifiedName(a: string, b: string): number {
-  if (a === b) {
-    return 0;
-  }
-  return a < b ? -1 : 1;
-}
-
 export class CodeGraphQueryService {
   // Derived-analysis reads (Phase 6 Task 7: communities/flows/hubs query
   // modes, plus the risk formula's flow-participation/community-crossing
@@ -756,12 +711,17 @@ export class CodeGraphQueryService {
     qualifiedName: string,
     options?: { maxDepth?: number; maxNodes?: number },
     repoId?: string,
-  ): CodeGraphImpactHit[] {
+  ): Array<{
+    qualifiedName: string;
+    kind: string;
+    filePath: string;
+    depth: number;
+  }> {
     const id = this.symbolIdFor(canonicalQualifiedName(qualifiedName), repoId);
     if (id === null) {
       return [];
     }
-    const maxDepth = clampImpactDepth(options?.maxDepth);
+    const maxDepth = Math.max(1, Math.min(options?.maxDepth ?? 2, 5));
     const maxNodes = Math.max(1, Math.min(options?.maxNodes ?? 200, 1000));
     // Depth at which each id is expanded (its shortest distance from a seed).
     const expandedAt = new Map<string, number>([[id, 0]]);
@@ -777,7 +737,29 @@ export class CodeGraphQueryService {
        FROM edges e
        WHERE e.target_symbol_id IN (SELECT value FROM json_each(?))
          AND e.source_symbol_id IS NOT NULL
-         AND e.kind IN ${IMPACT_EDGE_KINDS_SQL}`,
+         -- TESTED_BY is stored source=tested-symbol, target=test-file-symbol.
+         -- Walking target→source here would pull sibling symbols of a shared
+         -- test file into the impact set, so it is intentionally excluded.
+         -- DOCUMENTS is included: a doc_section/file that documents a
+         -- changed file IS impacted by that change (its content may now be
+         -- stale), mirroring the code-reference kinds above.
+         -- IPC_INVOKES is included: an invoker (a renderer/preload caller
+         -- of window.api.<channel>) genuinely depends on the ipc_channel
+         -- symbol's contract, so it IS impacted when that channel changes.
+         -- USES_PIPELINE_ACTION is included: a workflow_job that
+         -- references a pipeline action IS impacted when that action
+         -- changes. Phase 6's resolve/workflow-action-resolver.ts resolves
+         -- LOCAL 'uses: ./path' refs to a real action.yml or action.yaml
+         -- file symbol, so this walk is LIVE for those edges; EXTERNAL refs
+         -- (owner/repo@ref, docker://...) never resolve, so they never
+         -- match here.
+         -- IPC_HANDLES is deliberately EXCLUDED: the handler IS
+         -- the channel's implementation, so its own edits already surface
+         -- by running impact analysis starting from the handler symbol
+         -- itself — walking channel -> handler here would treat the
+         -- implementation as merely "impacted" by its own contract,
+         -- inverting the real dependency direction.
+         AND e.kind IN ('CALLS', 'IMPORTS_FROM', 'REFERENCES', 'DOCUMENTS', 'IPC_INVOKES', 'USES_PIPELINE_ACTION')`,
     );
     // Reached ids that name an existing symbol in an existing file, as the
     // distinct rows the result reports.
@@ -832,146 +814,6 @@ export class CodeGraphQueryService {
           depth: requireNumber(row, 'depth'),
         };
       });
-  }
-
-  /**
-   * The union of `getImpactRadius` over several seeds, in one breadth-first
-   * walk that starts from every seed (and each seed's direct children) at
-   * depth 0, so shared dependents are expanded once instead of once per seed.
-   *
-   * It reports what merging the per-seed results would: one hit per qualified
-   * name at its smallest depth over all seeds, ordered by depth then qualified
-   * name, cut to `maxNodes`; `truncated` says more existed. A seed is
-   * reported like any other symbol when a walk of at least one step reaches
-   * it. When two symbols share a qualified name and depth (only across
-   * repositories), the one reached from the earliest seed wins, then the
-   * lower kind and file path, as the merge kept the first such hit.
-   *
-   * The walk stops after the first depth that brings the result past
-   * `maxNodes`: every deeper symbol sorts after those already reached.
-   *
-   * The result is the exact first `maxNodes` of the whole merged set. The
-   * per-seed merge differed only where its 1000-row cap per seed dropped a
-   * name: when `maxNodes` is 1000 or more, or when a seed reached over 1000
-   * rows at one depth whose names sort differently in SQLite's binary (UTF-8)
-   * order and this JavaScript (UTF-16) order, such as paths that mix
-   * characters above U+FFFF with ones in U+E000-U+FFFF.
-   */
-  public getMultiSeedImpactRadius(
-    seedQualifiedNames: readonly string[],
-    options: { maxDepth?: number; maxNodes: number },
-    repoId?: string,
-  ): { impacted: CodeGraphImpactHit[]; truncated: boolean } {
-    const maxDepth = clampImpactDepth(options.maxDepth);
-    const maxNodes = options.maxNodes;
-    // For each id: the depth it is expanded at (its shortest distance from a
-    // seed) and the earliest seed at that distance.
-    const expanded = new Map<string, number>();
-    let frontier = new Map<string, number>();
-    const children = this.db.prepare(
-      'SELECT id FROM symbols WHERE parent_symbol_id = ?',
-    );
-    seedQualifiedNames.forEach((seedQualifiedName, seed) => {
-      const id = this.symbolIdFor(
-        canonicalQualifiedName(seedQualifiedName),
-        repoId,
-      );
-      if (id === null) {
-        return;
-      }
-      const starts = [id];
-      for (const value of children.all(id)) {
-        starts.push(requireString(requireRow(value), 'id'));
-      }
-      for (const start of starts) {
-        if (!expanded.has(start)) {
-          expanded.set(start, 0);
-          frontier.set(start, seed);
-        }
-      }
-    });
-    // Shortest walk of at least one step to each reached id, and the earliest
-    // seed with a walk that short.
-    const reached = new Map<string, { depth: number; seed: number }>();
-    // The earliest seed among the frontier targets of each dependent.
-    const dependents = this.db.prepare(
-      `SELECT e.source_symbol_id AS id, MIN(j.value) AS seed
-       FROM json_each(?) j
-       JOIN edges e ON e.target_symbol_id = j.key
-       WHERE e.source_symbol_id IS NOT NULL
-         AND e.kind IN ${IMPACT_EDGE_KINDS_SQL}
-       GROUP BY e.source_symbol_id`,
-    );
-    // Distinct qualified names among reached ids that name an existing
-    // symbol in an existing file.
-    const reportedNameCount = this.db.prepare(
-      `SELECT COUNT(DISTINCT s.qualified_name) AS n
-       FROM json_each(?) j
-       JOIN symbols s ON s.id = j.key
-       JOIN files f ON f.id = s.file_id`,
-    );
-    for (let depth = 0; depth < maxDepth && frontier.size > 0; depth += 1) {
-      const next = new Map<string, number>();
-      for (const value of dependents.all(
-        JSON.stringify(Object.fromEntries(frontier)),
-      )) {
-        const row = requireRow(value);
-        const dependent = requireString(row, 'id');
-        const seed = requireNumber(row, 'seed');
-        if (!reached.has(dependent)) {
-          reached.set(dependent, { depth: depth + 1, seed });
-        }
-        if (!expanded.has(dependent)) {
-          expanded.set(dependent, depth + 1);
-          next.set(dependent, seed);
-        }
-      }
-      // Every id within depth + 1 is now known with its final depth and seed.
-      if (
-        requireNumber(
-          requireRow(
-            reportedNameCount.get(JSON.stringify(Object.fromEntries(reached))),
-          ),
-          'n',
-        ) > maxNodes
-      ) {
-        break;
-      }
-      frontier = next;
-    }
-    // Rows in the order the per-seed merge preferred them for one qualified
-    // name; the first row for each name wins.
-    const byQualifiedName = new Map<string, CodeGraphImpactHit>();
-    for (const value of this.db
-      .prepare(
-        `SELECT s.qualified_name, s.kind, f.relative_path,
-           json_extract(j.value, '$.depth') AS depth
-         FROM json_each(?) j
-         JOIN symbols s ON s.id = j.key
-         JOIN files f ON f.id = s.file_id
-         ORDER BY depth, json_extract(j.value, '$.seed'), s.kind, f.relative_path`,
-      )
-      .all(JSON.stringify(Object.fromEntries(reached)))) {
-      const row = requireRow(value);
-      const qualifiedName = requireString(row, 'qualified_name');
-      if (!byQualifiedName.has(qualifiedName)) {
-        byQualifiedName.set(qualifiedName, {
-          qualifiedName,
-          kind: requireString(row, 'kind'),
-          filePath: requireString(row, 'relative_path'),
-          depth: requireNumber(row, 'depth'),
-        });
-      }
-    }
-    const all = Array.from(byQualifiedName.values()).sort((a, b) =>
-      a.depth !== b.depth
-        ? a.depth - b.depth
-        : compareQualifiedName(a.qualifiedName, b.qualifiedName),
-    );
-    return {
-      impacted: all.slice(0, maxNodes),
-      truncated: all.length > maxNodes,
-    };
   }
 
   // --- Derived analyses (Phase 6 Task 7): communities + flows + hubs -------

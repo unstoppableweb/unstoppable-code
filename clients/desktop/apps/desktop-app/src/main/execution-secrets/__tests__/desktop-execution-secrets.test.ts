@@ -10,7 +10,6 @@ import { dirname, join, resolve } from 'node:path';
 import ts from 'typescript';
 import {
   McpServerDiskRepository,
-  McpServerSecretsUnavailableError,
   mcpServerStoredSecretSlots as daemonMcpServerSlots,
   normalizePersistedMcpServerFile,
   projectMcpServerDataView,
@@ -30,14 +29,9 @@ import {
   decodeMcpServerSecretsDocument,
   encodeMcpServerSecretsDocument,
   encodeUserEnvironmentDocument,
-  MCP_SERVER_SECRETS_DOCUMENT_BASE_BYTES,
   MCP_SERVER_SECRETS_FAMILY_ROW,
   mcpServerSecretsDocumentValues,
-  mcpServerSecretsEntry,
-  McpServerSecretsOverflowError,
   VAULT_EXECUTION_READ_TABLE,
-  type McpServerSecretsDocument,
-  type McpServerSecretsStore,
   type VaultFamilyAuthority,
 } from '@canopy/core-runtime/node/vault';
 import type {
@@ -47,11 +41,7 @@ import type {
 import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
-import type {
-  CatalogMcpServerSaveParams,
-  ExecutionSecretBinding,
-} from '@canopy/protocol/canopy-core';
-import type { McpServerData } from '@canopy/protocol/mcp-servers';
+import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
 import {
   createDefaultEnvironmentConfig,
   normalizeEnvironmentConfig,
@@ -66,6 +56,7 @@ jest.mock('../../lib/user-environment-store', () => ({
 jest.mock('../../lib/github-pat-env', () => ({
   readGitHubPatForExecution: jest.fn(),
 }));
+jest.mock('../../lib/linear-auth', () => ({ resolveLinearToken: jest.fn() }));
 
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
@@ -221,7 +212,7 @@ it('the PAT binding wins over an environment GH_TOKEN for scripts', async () => 
 it('the worker host modules import no secret store', () => {
   const forbidden = [
     '/user-environment-store',
-    '/linear-token-seed',
+    '/linear-auth',
     '/github-pat-env',
     '/run-env-store',
     '/stored-secrets',
@@ -616,53 +607,12 @@ describe('the reserved mcp-server vault document (CAN-10581 M-1a)', () => {
       normalizePersistedMcpServerFile(commandFile(), COMMAND).server,
     ];
     const built = buildMcpServerSecretsDocument(servers);
-    const encoded = encodeMcpServerSecretsDocument(
-      built,
+    const encoded = encodeMcpServerSecretsDocument(built);
+    expect(Buffer.byteLength(encoded)).toBeLessThan(
       MCP_SERVER_SECRETS_FAMILY_ROW.maxBytes,
     );
-    if (encoded === undefined) throw new Error('over the bound');
-    const document = decodeMcpServerSecretsDocument(encoded);
+    const document = decodeMcpServerSecretsDocument(Buffer.from(encoded));
     expect(document).toEqual(built);
-    // Encoded piece by piece, exactly as one `JSON.stringify`, and refused
-    // one byte past the bound: multi-byte and lone-surrogate values too.
-    const odd: McpServerSecretsDocument = {
-      version: 1,
-      servers: {
-        ...built.servers,
-        '123': { 'definition/headers/é': { value: 'ü\uD800😀' } },
-        abc: {},
-      },
-    };
-    const exact = Buffer.from(JSON.stringify(odd), 'utf8');
-    for (const value of [built, odd]) {
-      const whole = Buffer.from(JSON.stringify(value), 'utf8');
-      expect(encodeMcpServerSecretsDocument(value, whole.byteLength)).toEqual(
-        whole,
-      );
-      expect(
-        encodeMcpServerSecretsDocument(value, whole.byteLength - 1),
-      ).toBeUndefined();
-    }
-    expect(decodeMcpServerSecretsDocument(exact)).toEqual(odd);
-    // The bounded entry builder counts exactly the bytes its entry encodes
-    // to, and stops one byte short.
-    for (const server of servers) {
-      const { id } = server.definition;
-      const entry = mcpServerSecretsEntry(id, server, Infinity);
-      if (entry === undefined) throw new Error('unbounded entry refused');
-      expect(entry.slots).toEqual(built.servers[id]);
-      const single = Buffer.from(
-        JSON.stringify({ version: 1, servers: { [id]: entry.slots } }),
-        'utf8',
-      );
-      expect(entry.bytes).toBe(
-        single.byteLength - MCP_SERVER_SECRETS_DOCUMENT_BASE_BYTES,
-      );
-      expect(mcpServerSecretsEntry(id, server, entry.bytes)).toEqual(entry);
-      expect(
-        mcpServerSecretsEntry(id, server, entry.bytes - 1),
-      ).toBeUndefined();
-    }
 
     // Every slot the in-process reader maps, read from the same files.
     const slots = servers.flatMap((server) =>
@@ -774,13 +724,13 @@ describe('the reserved mcp-server vault document (CAN-10581 M-1a)', () => {
     expect(refusal).toMatchObject({
       code: 'stored_secret_destination_changed',
     });
-    // M-1b: the read table serves mcp.server from the active owned family.
-    expect(MCP_SERVER_SECRETS_FAMILY_ROW.state).toBe('active');
+    // Reserved: the read table still serves mcp.server from the files.
+    expect(MCP_SERVER_SECRETS_FAMILY_ROW.state).toBe('reserved');
     expect(
       VAULT_EXECUTION_READ_TABLE.find(
         (row) => row.source === 'stored-secret:mcp.server',
       )?.family,
-    ).toBe('mcp-server');
+    ).toBeNull();
   });
 
   it('refuses a malformed document with one fixed error that echoes nothing', () => {
@@ -963,593 +913,6 @@ describe('the reserved mcp-server vault document (CAN-10581 M-1a)', () => {
   });
 });
 
-describe('the owned mcp-server vault document beside the server files (CAN-10581 M-1b)', () => {
-  const now = '2026-12-21T00:00:00.000Z';
-  const HTTP = 'abc-123';
-  const COMMAND = 'def-456';
-  const ORPHAN = 'fed-789';
-  const DAMAGED = 'bad-000';
-  const httpServer = (
-    url = 'https://mcp.example.test/',
-    authorization:
-      | string
-      | { kind: 'stored-secret'; ref: string } = 'Bearer header',
-  ): CatalogMcpServerSaveParams => ({
-    definition: {
-      id: HTTP,
-      name: 'HTTP',
-      description: '',
-      type: 'http',
-      url,
-      headers: { Authorization: authorization, 'X-Empty': '' },
-      oauth: { clientId: 'client', clientSecret: '' },
-      createdAt: now,
-      updatedAt: now,
-    },
-    configs: [
-      {
-        id: 'c1',
-        name: 'c1',
-        description: '',
-        enabled: true,
-        envVars: {},
-        extraArgs: [],
-        extraHeaders: { 'X-Extra': 'extra-value', 'X-Blank': '' },
-        authToken: 'token-value',
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-  });
-  const commandServer = (): CatalogMcpServerSaveParams => ({
-    definition: {
-      id: COMMAND,
-      name: 'Command',
-      description: '',
-      type: 'command',
-      command: 'node',
-      args: ['server.js'],
-      createdAt: now,
-      updatedAt: now,
-    },
-    configs: [
-      {
-        id: 'c1',
-        name: 'c1',
-        description: '',
-        enabled: true,
-        envVars: { API_KEY: 'env-value', UNSET: '' },
-        extraArgs: [],
-        extraHeaders: {},
-        createdAt: now,
-        updatedAt: now,
-      },
-    ],
-  });
-  const AUTHORIZATION = 'definition/headers/Authorization';
-  /** An in-memory document as the daemon's vault family holds it. */
-  function memoryVault(maxBytes = MCP_SERVER_SECRETS_FAMILY_ROW.maxBytes): {
-    readonly store: McpServerSecretsStore;
-    document(): McpServerSecretsDocument | null;
-    put(document: McpServerSecretsDocument): void;
-    readonly faults: { read: boolean; write: boolean };
-    readonly writes: { count: number };
-  } {
-    let stored: Buffer | null = null;
-    const faults = { read: false, write: false };
-    const writes = { count: 0 };
-    const decode = (): McpServerSecretsDocument | null =>
-      stored === null ? null : decodeMcpServerSecretsDocument(stored);
-    return {
-      faults,
-      writes,
-      document: decode,
-      put: (document) => {
-        stored = encodeMcpServerSecretsDocument(document, maxBytes) ?? null;
-      },
-      store: {
-        maxBytes,
-        read: () =>
-          faults.read
-            ? Promise.reject(new Error('The vault is locked.'))
-            : Promise.resolve(decode()),
-        write: (document) => {
-          if (faults.write)
-            return Promise.reject(new Error('The vault is locked.'));
-          // The vault store's bound, refused before anything is held.
-          const encoded = encodeMcpServerSecretsDocument(document, maxBytes);
-          if (encoded === undefined)
-            return Promise.reject(new McpServerSecretsOverflowError());
-          writes.count += 1;
-          stored = encoded;
-          return Promise.resolve();
-        },
-      },
-    };
-  }
-  let root: string;
-  let previousDataDir: string | undefined;
-  let vault: ReturnType<typeof memoryVault>;
-  let repository: McpServerDiskRepository;
-  const warnings: string[] = [];
-  beforeEach(() => {
-    previousDataDir = process.env.CANOPY_DATA_DIR;
-    root = mkdtempSync(join(tmpdir(), 'can-10581-mcp-owned-'));
-    process.env.CANOPY_DATA_DIR = root;
-    resetResolvedCanopyDataDirForTests();
-    vault = memoryVault();
-    warnings.length = 0;
-    repository = new McpServerDiskRepository(root, {
-      secrets: vault.store,
-      warn: (message): void => {
-        warnings.push(message);
-      },
-    });
-  });
-  afterEach(() => {
-    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
-    else process.env.CANOPY_DATA_DIR = previousDataDir;
-    resetResolvedCanopyDataDirForTests();
-    rmSync(root, { recursive: true, force: true });
-  });
-  /** What execution reads for every slot of `id`'s file, by reference. */
-  async function readBack(
-    reader: ExecutionSecretReader,
-    id: string,
-  ): Promise<Map<string, ExecutionSecretRead>> {
-    const file = await new McpServerDiskRepository(root).readServerForMutation(
-      id,
-    );
-    const slots = file ? daemonMcpServerSlots(file.server) : [];
-    const reads = await reader.read(
-      slots.map(({ slot }) => ({
-        name: 'SECRET',
-        source: {
-          kind: 'stored-secret',
-          family: 'mcp.server',
-          record: id,
-          ref: storedSecretRef('mcp.server', id, slot),
-        },
-      })),
-      new AbortController().signal,
-    );
-    return new Map(
-      slots.flatMap(({ slot }, index) => {
-        const read = reads[index];
-        return read ? [[slot, read] as const] : [];
-      }),
-    );
-  }
-  const filesReader = (): ExecutionSecretReader =>
-    createDaemonExecutionSecretReader({
-      mcpServers: new McpServerDiskRepository(root),
-    });
-  const ownedReader = (): ExecutionSecretReader =>
-    createDaemonExecutionSecretReader({
-      mcpServers: {
-        readServerForMutation: (id) => repository.readServerWithSecrets(id),
-      },
-    });
-  async function fileOf(id: string): Promise<McpServerData> {
-    const file = await repository.readServerForMutation(id);
-    if (!file) throw new Error(`${id} is not saved`);
-    return file.server;
-  }
-
-  it('imports every server file and reads back exactly what the files hold, never the client secret', async () => {
-    await repository.saveServer(httpServer());
-    await repository.saveServer(commandServer());
-    // A damaged file keeps its entry; an entry with no file is dropped.
-    writeFileSync(repository.serverPath(DAMAGED), '{"version":1,');
-    const damagedEntry = {
-      [AUTHORIZATION]: { value: 'kept', destination: 'd' },
-    };
-    vault.put({
-      version: 1,
-      servers: {
-        [ORPHAN]: { [AUTHORIZATION]: { value: 'gone', destination: 'd' } },
-        [DAMAGED]: damagedEntry,
-      },
-    });
-    await repository.importSecrets();
-    const files = [await fileOf(HTTP), await fileOf(COMMAND)];
-    expect(vault.document()).toEqual({
-      version: 1,
-      servers: {
-        [DAMAGED]: damagedEntry,
-        ...buildMcpServerSecretsDocument(files).servers,
-      },
-    });
-    // Every slot reads back as the files read today, empty ones served empty.
-    for (const id of [HTTP, COMMAND]) {
-      const owned = await readBack(ownedReader(), id);
-      expect(owned).toEqual(await readBack(filesReader(), id));
-      expect(owned.size).toBeGreaterThan(0);
-    }
-    const http = await readBack(ownedReader(), HTTP);
-    expect(http.get(AUTHORIZATION)).toEqual({
-      status: 'ok',
-      value: 'Bearer header',
-    });
-    expect(http.get('definition/headers/X-Empty')).toEqual({
-      status: 'ok',
-      value: '',
-    });
-    expect(http.get('definition/oauth/clientSecret')).toEqual({
-      status: 'missing',
-    });
-    // Unknown and impossible ids read as missing, not as a failure.
-    for (const record of [ORPHAN, 'Not-Hex'])
-      expect(
-        await ownedReader().read(
-          [
-            {
-              name: 'SECRET',
-              source: {
-                kind: 'stored-secret',
-                family: 'mcp.server',
-                record,
-                ref: storedSecretRef('mcp.server', record, AUTHORIZATION),
-              },
-            },
-          ],
-          new AbortController().signal,
-        ),
-      ).toEqual([{ status: 'missing' }]);
-    // A second import changes nothing and writes nothing.
-    const before = vault.writes.count;
-    await repository.importSecrets();
-    expect(vault.writes.count).toBe(before);
-    // The import's bound is exact, commas and the kept damaged entry
-    // included: the same files import under a bound of the document's
-    // encoded size, and not under one byte less.
-    const imported = vault.document();
-    const size =
-      imported === null
-        ? undefined
-        : encodeMcpServerSecretsDocument(imported, Infinity)?.byteLength;
-    if (imported === null || size === undefined)
-      throw new Error('nothing imported');
-    const damagedOnly: McpServerSecretsDocument = {
-      version: 1,
-      servers: { [DAMAGED]: damagedEntry },
-    };
-    for (const [bound, fits] of [
-      [size, true],
-      [size - 1, false],
-    ] as const) {
-      const bounded = memoryVault(bound);
-      bounded.put(damagedOnly);
-      const refused: string[] = [];
-      await new McpServerDiskRepository(root, {
-        secrets: bounded.store,
-        warn: (message): void => {
-          refused.push(message);
-        },
-      }).importSecrets();
-      expect(bounded.document()).toEqual(fits ? imported : damagedOnly);
-      expect(refused).toEqual(
-        fits
-          ? []
-          : [
-              'MCP server secrets were not imported: they exceed the vault document bound',
-            ],
-      );
-    }
-  });
-
-  it('keeps the document in step with saves, a kept reference, a destination change and a delete', async () => {
-    await repository.saveServer(httpServer());
-    const entry = (): unknown =>
-      vault.document()?.servers[HTTP]?.[AUTHORIZATION];
-    const destination = daemonMcpServerSlots(await fileOf(HTTP)).find(
-      ({ slot }) => slot === AUTHORIZATION,
-    )?.destination;
-    expect(entry()).toEqual({ value: 'Bearer header', destination });
-    // Empty values are never held.
-    expect(vault.document()?.servers[HTTP]).not.toHaveProperty(
-      'definition/headers/X-Empty',
-    );
-    // Re-saving the projection keeps every reference and changes nothing.
-    const writes = vault.writes.count;
-    const view = await repository.loadServerView(HTTP);
-    await repository.saveServer(view.server);
-    expect(vault.writes.count).toBe(writes);
-    expect(entry()).toEqual({ value: 'Bearer header', destination });
-    // A new value replaces the entry, in the document as in the file.
-    await repository.saveServer(
-      httpServer('https://mcp.example.test/', 'Bearer rotated'),
-    );
-    expect(entry()).toEqual({ value: 'Bearer rotated', destination });
-    expect((await fileOf(HTTP)).definition.headers?.Authorization).toBe(
-      'Bearer rotated',
-    );
-    // A kept reference to a moved server is refused; nothing changes.
-    const moved = 'https://elsewhere.example.test/';
-    const kept = (await repository.loadServerView(HTTP)).server;
-    await expect(
-      repository.saveServer({
-        ...kept,
-        definition: { ...kept.definition, url: moved },
-      }),
-    ).rejects.toMatchObject({ code: 'stored_secret_destination_changed' });
-    expect(entry()).toEqual({ value: 'Bearer rotated', destination });
-    // Re-entered there, the entry binds the new destination.
-    await repository.saveServer(httpServer(moved, 'Bearer moved'));
-    const movedDestination = daemonMcpServerSlots(await fileOf(HTTP)).find(
-      ({ slot }) => slot === AUTHORIZATION,
-    )?.destination;
-    expect(movedDestination).not.toBe(destination);
-    expect(entry()).toEqual({
-      value: 'Bearer moved',
-      destination: movedDestination,
-    });
-    // Cleared, it leaves the document.
-    await repository.saveServer(httpServer(moved, ''));
-    expect(entry()).toBeUndefined();
-    await repository.saveServer(httpServer(moved, 'Bearer again'));
-    await repository.saveServer(commandServer());
-    // A delete drops the server's entry and keeps every other one.
-    await repository.deleteServer(HTTP);
-    expect(vault.document()?.servers[HTTP]).toBeUndefined();
-    expect(vault.document()?.servers[COMMAND]).toEqual(
-      buildMcpServerSecretsDocument([await fileOf(COMMAND)]).servers[COMMAND],
-    );
-    // A lease lost while the save reads the document stops it before its
-    // first write: neither the document nor the file changes.
-    const lost = new AbortController();
-    const leased = new McpServerDiskRepository(root, {
-      secrets: {
-        maxBytes: vault.store.maxBytes,
-        read: (): Promise<McpServerSecretsDocument | null> => {
-          lost.abort();
-          return vault.store.read();
-        },
-        write: (document): Promise<void> => vault.store.write(document),
-      },
-    });
-    const saved = await fileOf(COMMAND);
-    const held = vault.document();
-    const rotated = commandServer();
-    await expect(
-      leased.saveServer(
-        {
-          ...rotated,
-          configs: rotated.configs.map((config) => ({
-            ...config,
-            envVars: { API_KEY: 'env-rotated' },
-          })),
-        },
-        lost.signal,
-      ),
-    ).rejects.toThrow('Operation cancelled');
-    expect(await fileOf(COMMAND)).toEqual(saved);
-    expect(vault.document()).toEqual(held);
-  });
-
-  it('reads a value cleared in the file as cleared, and the next read drops its stale entry', async () => {
-    await repository.saveServer(httpServer());
-    const file = await fileOf(HTTP);
-    // The file's header rewritten out of band (main's fallback writers, an
-    // older build, or a save whose vault write failed), all else as saved.
-    const writeAuthorization = (value: string): void =>
-      writeFileSync(
-        repository.serverPath(HTTP),
-        JSON.stringify({
-          version: 1,
-          server: {
-            ...file,
-            definition: {
-              ...file.definition,
-              headers: { ...file.definition.headers, Authorization: value },
-            },
-          },
-        }),
-      );
-    const entry = (): unknown =>
-      vault.document()?.servers[HTTP]?.[AUTHORIZATION];
-    const destination = daemonMcpServerSlots(file).find(
-      ({ slot }) => slot === AUTHORIZATION,
-    )?.destination;
-    expect(entry()).toEqual({ value: 'Bearer header', destination });
-    // Cleared in the file: every value reads back as the files hold it,
-    // never the document's stale entry, and the read drops that entry.
-    writeAuthorization('');
-    expect(await readBack(ownedReader(), HTTP)).toEqual(
-      await readBack(filesReader(), HTTP),
-    );
-    expect((await readBack(ownedReader(), HTTP)).get(AUTHORIZATION)).toEqual({
-      status: 'ok',
-      value: '',
-    });
-    expect(entry()).toBeUndefined();
-    // A non-empty file value always wins, and the read folds it in.
-    writeAuthorization('Bearer file');
-    expect((await readBack(ownedReader(), HTTP)).get(AUTHORIZATION)).toEqual({
-      status: 'ok',
-      value: 'Bearer file',
-    });
-    expect(entry()).toEqual({ value: 'Bearer file', destination });
-    // A kept reference to the cleared value is refused as without the
-    // document, never resolved to the stale entry.
-    writeAuthorization('');
-    await expect(
-      repository.saveServer(
-        httpServer('https://mcp.example.test/', {
-          kind: 'stored-secret',
-          ref: storedSecretRef('mcp.server', HTTP, AUTHORIZATION),
-        }),
-      ),
-    ).rejects.toMatchObject({ code: 'stored_secret_unknown' });
-    // The refused save changes nothing; the next import drops the stale entry.
-    expect(entry()).toEqual({ value: 'Bearer file', destination });
-    await repository.importSecrets();
-    expect(vault.document()).toEqual(
-      buildMcpServerSecretsDocument([await fileOf(HTTP)]),
-    );
-    expect(vault.document()?.servers[HTTP]?.[AUTHORIZATION]).toBeUndefined();
-  });
-
-  it('serves structure without the document, fails value reads as unavailable, and never fails a save or delete on it', async () => {
-    await repository.saveServer(httpServer());
-    await repository.saveServer(commandServer());
-    const held = vault.document();
-    vault.faults.read = true;
-    // Structure reads never touch the vault.
-    await expect(repository.loadServerView(HTTP)).resolves.toMatchObject({
-      server: { definition: { id: HTTP } },
-    });
-    await expect(repository.loadIndexWithUrlBackfill()).resolves.toMatchObject({
-      servers: [{ id: HTTP }, { id: COMMAND }],
-    });
-    // Value reads fail closed, with a fixed error and no cause.
-    let refusal: unknown;
-    try {
-      await repository.readServerWithSecrets(HTTP);
-    } catch (error) {
-      refusal = error;
-    }
-    expect(refusal).toBeInstanceOf(McpServerSecretsUnavailableError);
-    if (!(refusal instanceof Error)) throw new Error('not refused');
-    expect(refusal.message).toBe('MCP server secrets are unavailable.');
-    expect(refusal.cause).toBeUndefined();
-    // An absent server needs no document.
-    await expect(repository.readServerWithSecrets(ORPHAN)).resolves.toBe(
-      undefined,
-    );
-    // A save and a delete still land on the files; the document is left
-    // as it was rather than replaced unread.
-    await repository.saveServer(
-      httpServer('https://mcp.example.test/', 'Bearer offline'),
-    );
-    expect((await fileOf(HTTP)).definition.headers?.Authorization).toBe(
-      'Bearer offline',
-    );
-    await repository.deleteServer(COMMAND);
-    await expect(repository.readServerForMutation(COMMAND)).resolves.toBe(
-      undefined,
-    );
-    // Nor does the import, which skips quietly.
-    await repository.importSecrets();
-    vault.faults.read = false;
-    expect(vault.document()).toEqual(held);
-    expect(warnings).toEqual([
-      'MCP server secrets were not updated: the vault document could not be read',
-      'MCP server secrets were not updated: the vault document could not be read',
-    ]);
-    // The next value read, the vault readable again, folds the file in.
-    const readable = vault.writes.count;
-    await repository.readServerWithSecrets(HTTP);
-    expect(vault.document()?.servers[HTTP]).toEqual(
-      buildMcpServerSecretsDocument([await fileOf(HTTP)]).servers[HTTP],
-    );
-    expect(vault.document()?.servers[HTTP]?.[AUTHORIZATION]).toMatchObject({
-      value: 'Bearer offline',
-    });
-    expect(vault.writes.count).toBe(readable + 1);
-    expect(warnings).toHaveLength(2);
-    // A failed write never fails the save, and the next import folds it in.
-    vault.faults.write = true;
-    await repository.saveServer(
-      httpServer('https://mcp.example.test/', 'Bearer unwritten'),
-    );
-    expect(warnings.at(-1)).toBe(
-      'MCP server secrets could not be written to the vault',
-    );
-    vault.faults.write = false;
-    await repository.importSecrets();
-    expect(vault.document()).toEqual(
-      buildMcpServerSecretsDocument([await fileOf(HTTP)]),
-    );
-    // A server's warning never carries a value.
-    expect(JSON.stringify(warnings)).not.toMatch(/Bearer/);
-  });
-
-  it('keeps a document over the bound unwritten on a save and the import, the files keeping every value', async () => {
-    await repository.saveServer(httpServer());
-    // A damaged file keeps its entry.
-    writeFileSync(repository.serverPath(DAMAGED), '{"version":1,');
-    const damagedEntry = {
-      [AUTHORIZATION]: { value: 'kept', destination: 'd' },
-    };
-    vault.put({
-      version: 1,
-      servers: { ...vault.document()?.servers, [DAMAGED]: damagedEntry },
-    });
-    // Deleted while the document can't be read, the server's entry stays.
-    vault.faults.read = true;
-    await repository.deleteServer(HTTP);
-    vault.faults.read = false;
-    const held = vault.document();
-    expect(held?.servers[HTTP]).toBeDefined();
-    const writes = vault.writes.count;
-    // Within the save limits, but every slot's destination repeats the
-    // config's 1 MiB of arguments: tens of MiB encoded.
-    const args = Array.from({ length: 256 }, () => 'a'.repeat(4096));
-    const envVars = Object.fromEntries(
-      Array.from({ length: 64 }, (_, index) => [`KEY_${index}`, `v${index}`]),
-    );
-    const large = commandServer();
-    await repository.saveServer({
-      ...large,
-      definition: { ...large.definition, args },
-      configs: large.configs.map((config) => ({ ...config, envVars })),
-    });
-    // The save lands on the file; the document is left as it was.
-    expect((await fileOf(COMMAND)).configs[0]?.envVars).toEqual(envVars);
-    expect(vault.document()).toEqual(held);
-    expect(warnings).toEqual([
-      'MCP server secrets were not updated: the vault document could not be read',
-      'MCP server secrets could not be written to the vault',
-    ]);
-    // Stopped as it reaches the bound, the import writes nothing.
-    const stop = new AbortController();
-    await new McpServerDiskRepository(root, {
-      secrets: vault.store,
-      warn: (): void => {
-        stop.abort();
-      },
-    }).importSecrets(stop.signal);
-    expect(stop.signal.aborted).toBe(true);
-    expect(vault.writes.count).toBe(writes);
-    expect(vault.document()).toEqual(held);
-    // On restart the import stops at the bound and imports nothing, but the
-    // deleted server's entry still leaves; the damaged file's stays.
-    await new McpServerDiskRepository(root, {
-      secrets: vault.store,
-      warn: (message): void => {
-        warnings.push(message);
-      },
-    }).importSecrets();
-    expect(warnings.at(-1)).toBe(
-      'MCP server secrets were not imported: they exceed the vault document bound',
-    );
-    expect(vault.writes.count).toBe(writes + 1);
-    expect(vault.document()).toEqual({
-      version: 1,
-      servers: { [DAMAGED]: damagedEntry },
-    });
-    // With nothing left to drop, the next import writes nothing.
-    await repository.importSecrets();
-    expect(warnings.at(-1)).toBe(
-      'MCP server secrets were not imported: they exceed the vault document bound',
-    );
-    expect(vault.writes.count).toBe(writes + 1);
-    // Every value still reads back as the files hold it; the read's own
-    // entry is over the bound, so it warns and writes nothing.
-    const owned = await readBack(ownedReader(), COMMAND);
-    expect(warnings.at(-1)).toBe(
-      'MCP server secrets could not be written to the vault',
-    );
-    expect(vault.writes.count).toBe(writes + 1);
-    expect(owned).toEqual(await readBack(filesReader(), COMMAND));
-    expect(owned.get('config/c1/envVars/KEY_63')).toEqual({
-      status: 'ok',
-      value: 'v63',
-    });
-  });
-});
-
 describe('environment execution reads in main and the daemon (CAN-10295)', () => {
   let present: boolean;
   const daemonReader = (): ExecutionSecretReader => {
@@ -1667,9 +1030,10 @@ describe('environment execution reads in main and the daemon (CAN-10295)', () =>
   });
 });
 
-// CAN-10593 (L-3): main's Linear read comes from core-daemon's q-10 read
-// only, and the pipeline binding from its presence read, so the key crosses
-// only for the run.
+// CAN-10593 (L-3): under owned custody (LINEAR_TOKEN_OWNED_CUSTODY, compiled
+// off) main's Linear read comes from core-daemon's q-10 read only, and the
+// pipeline binding from its presence read, so the key crosses only for the
+// run; the legacy store is never read.
 describe('the Linear key under owned custody (CAN-10593)', () => {
   type DaemonRead = (signal?: AbortSignal) => Promise<ExecutionSecretRead>;
   type Presence = 'stored' | 'absent' | 'unreadable';
@@ -1697,6 +1061,9 @@ describe('the Linear key under owned custody (CAN-10593)', () => {
           pipelineBindings: typeof buildPipelineSecretBindings;
         }
       | undefined;
+    jest.doMock('../../lib/linear-token-owned-custody', () => ({
+      LINEAR_TOKEN_OWNED_CUSTODY: true,
+    }));
     jest.doMock('../../canopy-runtime/daemon-linear-token-route', () => ({
       readLinearTokenForExecutionOnDaemon: (
         runSignal?: AbortSignal,
@@ -1724,11 +1091,15 @@ describe('the Linear key under owned custody (CAN-10593)', () => {
   } as const satisfies ExecutionSecretBinding;
   const signal = new AbortController().signal;
   afterEach(() => {
+    jest.dontMock('../../lib/linear-token-owned-custody');
     jest.dontMock('../../canopy-runtime/daemon-linear-token-route');
     jest.dontMock('../../lib/main-process-logging');
   });
 
-  it('reads the key over q-10 per run and fails the source on a refusal', async () => {
+  it('reads the key over q-10 per run, never the legacy store, and fails the source on a refusal', async () => {
+    const { resolveLinearToken } = jest.requireMock<{
+      resolveLinearToken: jest.Mock;
+    }>('../../lib/linear-auth');
     const subject = owned(() =>
       Promise.resolve({ status: 'ok', value: 'lin_api_owned' }),
     );
@@ -1749,9 +1120,13 @@ describe('the Linear key under owned custody (CAN-10593)', () => {
     ]);
     const refused = owned(() => Promise.reject(new Error('custodyLegacy')));
     await expect(refused.reader.read([linear], signal)).rejects.toThrow();
+    expect(resolveLinearToken).not.toHaveBeenCalled();
   });
 
   it('binds the key to a pipeline only when the daemon holds it, without reading the key', async () => {
+    const { resolveLinearToken } = jest.requireMock<{
+      resolveLinearToken: jest.Mock;
+    }>('../../lib/linear-auth');
     const named = async (presence: Presence): Promise<string[]> => {
       const subject = owned(
         () => Promise.resolve({ status: 'ok', value: 'lin_api_owned' }),
@@ -1770,5 +1145,6 @@ describe('the Linear key under owned custody (CAN-10593)', () => {
     expect(warn).not.toHaveBeenCalled();
     await expect(named('unreadable')).resolves.toEqual([]);
     expect(warn).toHaveBeenCalledTimes(1);
+    expect(resolveLinearToken).not.toHaveBeenCalled();
   });
 });

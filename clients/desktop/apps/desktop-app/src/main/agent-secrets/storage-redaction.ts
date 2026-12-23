@@ -5,7 +5,7 @@ import {
   agentSecretValueForms,
 } from '@canopy/protocol/agent-secrets';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
-import { CompiledSecretGroups, MergedSecretRedactor } from './merged-redactor';
+import { MergedSecretRedactor } from './merged-redactor';
 import { refusedProjection } from './refused-projection';
 import { getChatSecretStore, type ChatSecretScope } from './chat-secret-store';
 
@@ -231,11 +231,7 @@ interface Skip {
 export class ChatSecretStorageBackstop {
   private readonly streams = new Map<string, Stream>();
   private version = '';
-  /**
-   * The groups compiled once per version, so the redactors made for each
-   * event share them instead of compiling the same values again.
-   */
-  private compiled = new CompiledSecretGroups([]);
+  private groups: Groups = [];
   private whole: MergedSecretRedactor | null = null;
   private wholeForms = new Map<string, string>();
 
@@ -293,8 +289,8 @@ export class ChatSecretStorageBackstop {
     const version = fingerprint(groups);
     if (version === this.version && this.whole) return;
     this.version = version;
-    this.compiled = new CompiledSecretGroups(groups);
-    this.whole = new MergedSecretRedactor(this.compiled);
+    this.groups = groups;
+    this.whole = new MergedSecretRedactor(groups);
     this.wholeForms = new Map(
       groups.flatMap((group) =>
         Object.entries(group).flatMap(([name, value]) =>
@@ -419,7 +415,7 @@ export class ChatSecretStorageBackstop {
         const placeholder = stream.redactor.takeHeld();
         this.streams.set(key, {
           ...stream,
-          redactor: new MergedSecretRedactor(this.compiled),
+          redactor: new MergedSecretRedactor(this.groups),
           version: this.version,
           withheld: true,
         });
@@ -434,7 +430,7 @@ export class ChatSecretStorageBackstop {
     if (!stream) {
       stream = {
         kind: 'delta',
-        redactor: new MergedSecretRedactor(this.compiled),
+        redactor: new MergedSecretRedactor(this.groups),
         version: this.version,
         template: {},
         field,
@@ -522,7 +518,7 @@ export class ChatSecretStorageBackstop {
         : event.delta;
     const text =
       typeof event.text === 'string'
-        ? new MergedSecretRedactor(this.compiled).push(event.text)
+        ? new MergedSecretRedactor(this.groups).push(event.text)
         : event.text;
     const next = { ...event, delta, text };
     events.push(
@@ -602,7 +598,7 @@ export class ChatSecretStorageBackstop {
       if (typeof text !== 'string' || !text) continue;
       // The whole text so far: a fresh redactor holds back its tail while the
       // item is in progress, since the next update may complete a value.
-      const redactor = new MergedSecretRedactor(this.compiled);
+      const redactor = new MergedSecretRedactor(this.groups);
       const redacted = inProgress ? redactor.push(text) : redactor.redact(text);
       if (redacted !== text) next = { ...next, [field]: redacted };
     }

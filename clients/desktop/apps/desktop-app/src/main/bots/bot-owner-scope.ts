@@ -12,6 +12,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   botPinsInScope,
+  isBotScopeSettled,
   resolveBotScope,
   type BotScopeResolution,
 } from '@canopy/protocol/bots/bot-scope';
@@ -135,16 +136,17 @@ async function ownersOf(
 /**
  * The Bot's scope now. A decisive inference is saved once per (Bot, revision,
  * memberships), never awaited: a failed or conflicting save is only logged
- * and the next read infers again from the same evidence.
+ * and the next read infers again from the same evidence. Nothing is saved
+ * while a pinned project's owner is unknown.
  */
 export async function resolveBotOwnerScope(
   bot: BotRecord,
   deps: BotOwnerScopeDeps = DEFAULT_DEPS,
 ): Promise<BotScopeResolution> {
   const memberships = await deps.memberships();
-  // A stored scope decides alone: no project reads on the hot path.
+  // A settled scope decides alone: no project reads on the hot path.
   const owner =
-    bot.kind === 'default' || bot.ownerScope !== undefined
+    bot.kind === 'default' || isBotScopeSettled(bot.ownerScope)
       ? (): null => null
       : await ownersOf(
           bot.pins.map((pin) => pin.projectId),
@@ -152,7 +154,11 @@ export async function resolveBotOwnerScope(
         );
   // CAN-10687 wires the audience, work and plugin evidence.
   const resolution = resolveBotScope(bot, owner, { memberships });
-  const save = resolution.status === 'decided' ? resolution.save : null;
+  // An owner unknown now can change the answer, and a stored scope is final:
+  // later pin saves drop what is outside it. This read may still use it.
+  const complete = bot.pins.every((pin) => owner(pin.projectId) !== null);
+  const save =
+    resolution.status === 'decided' && complete ? resolution.save : null;
   if (save !== null) {
     const key = `${bot.botId}:${bot.revision}:${(memberships ?? []).join(',')}`;
     if (!attempted.has(key)) {

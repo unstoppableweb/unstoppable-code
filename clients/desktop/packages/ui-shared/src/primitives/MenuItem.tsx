@@ -594,12 +594,7 @@ export function MenuDivider({
   ...props
 }: HTMLAttributes<HTMLDivElement>): JSX.Element {
   return (
-    <div
-      role="separator"
-      data-menu-divider=""
-      className={`px-2 py-1 ${className}`}
-      {...props}
-    >
+    <div role="separator" className={`px-2 py-1 ${className}`} {...props}>
       <div className="border-t" />
     </div>
   );

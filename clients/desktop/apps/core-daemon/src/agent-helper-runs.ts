@@ -22,11 +22,9 @@ import {
 import {
   AgentHostRequestBroker,
   createAgentHostOwnerPorts,
-  createClaudeTerminalOwnerPort,
   createClaudeWorkerToolApprovalPort,
   createOwnerHelperPorts,
   type AgentHostOwnerPorts,
-  type ClaudeTerminalOwnerPort,
   type ClaudeWorkerToolApprovalPort,
   type OwnerHelperPorts,
 } from '@canopy/core-runtime/node/agent/host-requests';
@@ -34,14 +32,6 @@ import {
   DAEMON_AGENT_HELPER_USAGE_KEYS,
   type DaemonAgentHelperUsage,
 } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
-import {
-  createDaemonTurnCredentials,
-  type DaemonTurnCredentials,
-} from './chat-turn-credentials';
-import {
-  createDaemonTurnModelDefault,
-  type DaemonTurnModelDefault,
-} from './chat-turn-model-default';
 import {
   createAgentOwnerModelRoutingDeps,
   raiseAgentOwnerRequest,
@@ -318,8 +308,6 @@ export interface DaemonHelperHost {
   readonly ownerPorts: Pick<OwnerHelperPorts, 'policy'>;
   /** Owner-backed Claude worker tool approval port (`claudeWorker.approval.*`, CAN-9909 B2). */
   readonly claudeWorkerApprovals: ClaudeWorkerToolApprovalPort;
-  /** Owner-backed daemon Claude terminal session port (`claudeTerminal.*`, CAN-9905). */
-  readonly claudeTerminalOwner: ClaudeTerminalOwnerPort;
   /**
    * Gates and raises an agent-host model routing/invocation request over the
    * owner channel, settling to route flags only (CAN-9909 PR 7a).
@@ -330,16 +318,6 @@ export interface DaemonHelperHost {
   ): Promise<DaemonAgentOwnerOutcome>;
   /** Whether an owner subscription is open now. */
   ownerSubscribed(): boolean;
-  /**
-   * Main's per-attempt chat turn credential attestations (CAN-6995
-   * native_auth option A), on this owner channel.
-   */
-  readonly turnCredentials: DaemonTurnCredentials;
-  /**
-   * Main's lane-aware default model for a chat turn that names none
-   * (`owner.model.default`, CAN-6995 G2-b), on this owner channel.
-   */
-  readonly modelDefault: DaemonTurnModelDefault;
   close(): Promise<void>;
 }
 
@@ -372,14 +350,6 @@ export function createDaemonHelperHost(options: {
   const ownerPorts = createOwnerHelperPorts(broker);
   const hostOwnerPorts = createAgentHostOwnerPorts(broker);
   const claudeWorkerApprovals = createClaudeWorkerToolApprovalPort(broker);
-  const turnCredentials = createDaemonTurnCredentials({
-    owner: {
-      raise: (request, signal, raiseOptions) =>
-        broker.raise(request, signal, raiseOptions),
-      onOwnerLost: (listener) => broker.onOwnerLost(listener),
-    },
-  });
-  const claudeTerminalOwner = createClaudeTerminalOwnerPort(broker);
   const modelOwnerDeps = createAgentOwnerModelRoutingDeps(
     hostOwnerPorts.modelRouting,
   );
@@ -511,17 +481,10 @@ export function createDaemonHelperHost(options: {
     owner: hostOwnerPorts,
     ownerPorts: { policy: ownerPorts.policy },
     claudeWorkerApprovals,
-    claudeTerminalOwner,
     raiseModelOwnerRequest: (post, signal) =>
       raiseAgentOwnerRequest(modelOwnerDeps, post, signal),
     ownerSubscribed: () => broker.ownerSubscribed(),
-    turnCredentials,
-    modelDefault: createDaemonTurnModelDefault({
-      raise: (request, signal, raiseOptions) =>
-        broker.raise(request, signal, raiseOptions),
-    }),
     close: async () => {
-      turnCredentials.close();
       claudeWorkerApprovals.close();
       hostOwnerPorts.close();
       broker.close();

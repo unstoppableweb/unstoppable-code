@@ -2794,42 +2794,12 @@ export function WorkspacesSidebarSections({
           : undefined;
       return { depth: state.ancestryDepth, topMost, directParent };
     };
-    const rawItemGroupCommands =
+    const itemGroupCommands =
       !hidden &&
       !workspaceCommandsDisabled &&
       workspaceCapabilities.itemGrouping === true
         ? itemGroupCommandsFor?.(workspace.localId)
         : undefined;
-    const itemGroupCommands: CodeSidebarItemGroupCommands | undefined =
-      rawItemGroupCommands === undefined
-        ? undefined
-        : {
-            ...rawItemGroupCommands,
-            moveItem: (itemId, drop): void => {
-              if (
-                !drop.membershipOnly &&
-                onReorderGroupedChild !== undefined &&
-                visibleRowById.get(itemId)?.pinned === true
-              ) {
-                const pins = localVisibleRows.filter(
-                  (row) => row.pinned === true,
-                );
-                const remainder = pins.filter((row) => row.localId !== itemId);
-                const index = drop.before
-                  ? remainder.findIndex((row) => row.localId === drop.before)
-                  : drop.after
-                    ? remainder.findIndex((row) => row.localId === drop.after) +
-                      1
-                    : -1;
-                const target = index >= 0 ? pins[index]?.localId : undefined;
-                if (target && target !== itemId) {
-                  onReorderGroupedChild(workspace.localId, itemId, target);
-                }
-                return;
-              }
-              rawItemGroupCommands.moveItem(itemId, drop);
-            },
-          };
     const itemGroupsEnabled =
       itemGroupCommands !== undefined || localItemGroups.length > 0;
     // A create inside a group lists its pending row as the group's first
@@ -2838,18 +2808,11 @@ export function WorkspacesSidebarSections({
       localItemGroups,
       pendingCreates.get(workspace.localId),
     );
-    const isGroupableWorktreeUnit = (worktreeId: string): boolean =>
-      !isPendingRow(workspace.localId, worktreeId) &&
-      capsOf(worktreeId).itemGrouping !== false &&
-      depthGrouping?.stateById.get(worktreeId)?.isChild !== true &&
-      !commandsDisabledFor(worktreeId) &&
-      isWorktreeRemovalInProgress?.(workspace.localId, worktreeId) !== true;
     const rootUnits = grouping
       ? grouping.groups.map((group) => ({
           rootId: group.node.id,
           itemIds: [group.node.id, ...group.children.map((child) => child.id)],
           pinned: group.node.worktree.pinned === true,
-          groupable: isGroupableWorktreeUnit(group.node.id),
           recencyMs: Math.max(
             ...[
               group.node.worktree,
@@ -2866,7 +2829,6 @@ export function WorkspacesSidebarSections({
           rootId: row.localId,
           itemIds: [row.localId],
           pinned: row.pinned === true,
-          groupable: isGroupableWorktreeUnit(row.localId),
           recencyMs:
             toRecencyMs(row.lastActivityAt) ?? toRecencyMs(row.createdAt),
         }));
@@ -3023,34 +2985,20 @@ export function WorkspacesSidebarSections({
       sortable,
       collapsed,
     };
-    const canSortWorktree = (worktree: SnapshotWorktree): boolean => {
-      const trueStackChild =
-        depthGrouping?.stateById.get(worktree.localId)?.isChild === true;
-      const paintedStackChild =
-        grouping?.stateById.get(worktree.localId)?.isChild === true;
-      const canReorderWorktree =
-        capsOf(worktree.localId).worktreeReordering === true &&
-        canDragSidebarRow(itemSortMode, worktree.pinned === true) &&
-        (!itemGroupsEnabled ||
-          !trueStackChild ||
-          ((worktree.pinned === true || paintedStackChild) &&
-            onReorderGroupedChild !== undefined));
-      // A row its host withholds grouping from (a desktop cloud session the
-      // local store cannot persist) is not a drag source either.
-      const canDragItemGroupMember =
-        itemGroupCommands !== undefined &&
-        capsOf(worktree.localId).itemGrouping !== false &&
-        worktree.pinned !== true &&
-        !trueStackChild;
-      return (
-        !isPendingRow(workspace.localId, worktree.localId) &&
-        (canReorderWorktree || canDragItemGroupMember) &&
-        !commandsDisabledFor(worktree.localId) &&
-        isWorktreeRemovalInProgress?.(workspace.localId, worktree.localId) !==
-          true &&
-        !hidden
-      );
-    };
+    const canSortWorktree = (worktree: SnapshotWorktree): boolean =>
+      !isPendingRow(workspace.localId, worktree.localId) &&
+      ((capsOf(worktree.localId).worktreeReordering === true &&
+        canDragSidebarRow(itemSortMode, worktree.pinned === true)) ||
+        // A row its host withholds grouping from (a desktop cloud session the
+        // local store cannot persist) is not a drag source either.
+        (itemGroupCommands !== undefined &&
+          capsOf(worktree.localId).itemGrouping !== false &&
+          worktree.pinned !== true &&
+          !grouping?.stateById.get(worktree.localId)?.isChild)) &&
+      !commandsDisabledFor(worktree.localId) &&
+      isWorktreeRemovalInProgress?.(workspace.localId, worktree.localId) !==
+        true &&
+      !hidden;
     // Shared by `renderRow` and the drag preview below (CAN-3053 finding 10):
     // the DISPLAY fields a worktree row shows regardless of interaction state
     // — the drag preview's own hand-built `rowProps` had drifted from this

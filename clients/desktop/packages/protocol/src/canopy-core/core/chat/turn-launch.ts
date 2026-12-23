@@ -5,7 +5,6 @@ import { CanopyRequestMetadataSchema } from '../../common';
 import {
   WORKER_AGENT_APPROVAL_MODES,
   WORKER_AGENT_CONTEXT_WINDOW_PRESETS,
-  WORKER_AGENT_HARNESSES,
 } from '../../worker/agent-turns';
 import {
   CanopyErrorPayloadSchema,
@@ -32,45 +31,6 @@ const Generation = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
-/**
- * The chat providers a launch intent may name: every worker harness, plus
- * Ollama, which runs on the Codex harness.
- */
-export const CORE_CHAT_TURN_LAUNCH_PROVIDERS = [
-  ...WORKER_AGENT_HARNESSES,
-  'ollama',
-] as const;
-
-/**
- * CAN-9908: the `core.chat.message.send` commandId (and its idempotency key)
- * and the `core.chat.turn.launch` launchRequestId of one composer press.
- * Derived from the chat and message only, so a lost reply, a replay and a
- * restart reuse them; hashed, so they pass the daemon's id charset
- * (`^[a-z0-9][a-z0-9-]*$`) and two chat/message pairs never share one.
- */
-export function chatSendCommandId(
-  chatId: string,
-  messageId: string,
-  digest: (input: string) => string,
-): string {
-  return `chat-send-${digest(JSON.stringify(['chat-send', chatId, messageId]))}`;
-}
-
-export function chatTurnLaunchRequestId(
-  chatId: string,
-  messageId: string,
-  digest: (input: string) => string,
-): string {
-  return `chat-turn-${digest(JSON.stringify(['chat-turn', chatId, messageId]))}`;
-}
-
-/**
- * The instruction a voice send's prompt starts with, on both the in-process
- * and the daemon launch, so the two prompts match.
- */
-export const CHAT_VOICE_INPUT_SYSTEM_INSTRUCTION =
-  "<system_instruction>This message was transcribed from speech; transcription errors may exist. Prioritize the user's intent. Silently fix obvious transcription errors before acting.</system_instruction>";
-
 /** Value-free launch intent: no path, credential, env, settings document or free text. */
 export const CoreChatTurnLaunchIntentSchema = z.strictObject({
   /** A `worker.filesystem` root id, never a path. */
@@ -87,48 +47,6 @@ export const CoreChatTurnLaunchIntentSchema = z.strictObject({
     mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
     policyRevision: count,
   }),
-  /*
-   * CAN-9908 L2 wire-field parity: the composer settings an ordinary send
-   * carries, so the daemon launch honors them instead of fixed defaults.
-   * Each is optional: an intent stored before they existed keeps its digest
-   * and launches with the earlier defaults. None is a path, credential or
-   * free text.
-   */
-  /** Plan mode and Codex plan proposals, as the composer chose them. */
-  mode: z
-    .strictObject({
-      planMode: z.boolean().nullable(),
-      codexProposalMode: z.enum(['optional', 'required']).nullable(),
-    })
-    .optional(),
-  /** The chat's SearchDeferredTools / LoadDeferredTools permission. */
-  capabilities: z
-    .strictObject({ deferredToolsAllowed: z.boolean().nullable() })
-    .optional(),
-  /**
-   * The provider and execution harness the composer sent for. The daemon
-   * launches the chat's own harness and refuses a send naming another.
-   */
-  harness: z
-    .strictObject({
-      providerType: z.enum(CORE_CHAT_TURN_LAUNCH_PROVIDERS).nullable(),
-      executionHarness: z.enum(WORKER_AGENT_HARNESSES).nullable(),
-    })
-    .optional(),
-  /** 'voice' adds the transcription-tolerance instruction to the prompt. */
-  inputMode: z.enum(['typed', 'voice']).optional(),
-  /**
-   * Whether the send resumes the chat's provider session (it named one). Only
-   * the choice crosses, never a session id: the daemon resumes the session
-   * its own chat store holds, and a send naming none starts fresh (CAN-9343).
-   */
-  resume: z.boolean().optional(),
-  /**
-   * Whether the send names a Codex reconstruction seed. Only the choice
-   * crosses; the daemon uses the seed its own chat store holds. Separate from
-   * `resume`, so a seed alone never resumes the stored session.
-   */
-  reseed: z.boolean().optional(),
 });
 
 /** The single-use receipt `core.chat.message.send` minted with the prompt. */

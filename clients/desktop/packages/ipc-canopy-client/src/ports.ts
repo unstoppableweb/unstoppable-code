@@ -209,11 +209,6 @@ export interface IpcCanopyClientPorts {
    */
   readonly botSchedulesSupported?: () => boolean;
   /**
-   * Whether the computer's open session reads a Bot's work record
-   * (`features.botWork`), read at call time. Absent: the client never asks.
-   */
-  readonly botWorkSupported?: () => boolean;
-  /**
    * Whether the computer's open session announced the archive schedule
    * impact read (`features.archiveScheduleImpact`), read at call time. With
    * the port, the client serves `archiveScheduleImpact`; without it, the

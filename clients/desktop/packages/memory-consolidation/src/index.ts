@@ -10,7 +10,6 @@ export * from './chat-history-profile';
 export * from './input';
 export * from './input-budget';
 export * from './limits';
-export * from './model-budget';
 export * from './memory-index';
 export * from './output';
 export * from './prompt';

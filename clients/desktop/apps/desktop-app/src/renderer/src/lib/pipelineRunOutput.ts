@@ -3,6 +3,7 @@ import type {
   StepOutputEvent,
   StepOutputLogPosition,
 } from '@canopy/execution-engine/types/pipeline';
+import { STEP_LOG_OMITTED_LINE } from '@canopy/execution-engine/pipelines/step-log-tail';
 
 export interface StreamRemainder {
   text: string;
@@ -319,7 +320,11 @@ export type StepLogSnapshot = StepLogReadResult;
 export interface PositionedStepLog {
   mode: 'positioned';
   generation: number;
-  /** Persisted content from byte 0 to `byteLength`, decoded. */
+  /**
+   * Persisted content up to `byteLength`, decoded: from byte 0, or for a log
+   * over the read limit its last lines after a line that says so. Only
+   * `byteLength` places later output, so where the text starts doesn't matter.
+   */
   text: string;
   byteLength: number;
   /**
@@ -580,4 +585,16 @@ export function getReconciledStepLogLines(log: ReconciledStepLog): string[] {
       identity.recovery ?? 0,
     ),
   );
+}
+
+/**
+ * Says under a log that its beginning was left out. The log's own first line
+ * says it too, but the view opens at the end and Rich hides that line.
+ */
+export function omittedStepLogFooter(
+  lines: readonly string[],
+): string | undefined {
+  return lines[0] === STEP_LOG_OMITTED_LINE
+    ? STEP_LOG_OMITTED_LINE.slice(1, -1)
+    : undefined;
 }

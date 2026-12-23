@@ -33,18 +33,10 @@ import {
   type WorkerFilesystemDocumentBytesReadParams,
   type WorkerFilesystemDocumentBytesReadResult,
 } from '@canopy/protocol/canopy-core';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import type { DeviceKind } from '@canopy/protocol/device-relay';
-import {
-  remoteBridgeControllerKind,
-  resolveRemoteBridgeSender,
-} from '../remote-control/host/bridge-window';
 import type { FileBrowserRootsResult } from '../lib/file-browser-roots';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { validateId } from '../lib/validation';
 import { getWorkspaceType } from '../lib/workspace-registry';
-import { remoteBridgeOfCaller } from './desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { carryDaemonError, legacyOperationError } from './daemon-error-carrier';
 import {
   DAEMON_FILES_EXCLUDED_WORKSPACE_IDS,
@@ -54,8 +46,7 @@ import {
   type DaemonFilesRouteSender,
 } from './daemon-files-route';
 import {
-  isLocalWindowCaller,
-  resolveLocalRouteScope,
+  evaluateLocalRouteTarget,
   resolveReadRoutePlatform,
   type ReadRoutePlatform,
 } from './daemon-read-route-guard';
@@ -115,11 +106,6 @@ export interface DaemonDocumentBytesConnections {
 
 export interface DaemonDocumentBytesRouteOptions {
   readonly lifetime: ElectronDaemonCallerLifetime;
-  /** Live host attribution only. An absent or retired bridge grants nothing. */
-  readonly rangeBridgeKind?: (
-    sender: DaemonFilesRouteSender,
-    controllerDeviceId: string,
-  ) => DeviceKind | null;
   readonly connections: () => DaemonDocumentBytesConnections;
   readonly hostContext: () => Promise<DaemonFilesHostContext>;
   readonly coworkManagedDirName: string;
@@ -190,12 +176,7 @@ export interface DaemonDocumentBytesRoute {
       readonly signal: AbortSignal;
     },
     request: DaemonFilesRouteRequest,
-    /**
-     * The in-process chunk reader, used only for an admitted caller whose
-     * scope is a Bot project or an excluded workspace, which core-daemon
-     * cannot resolve yet (compatibility debt, CAN-9912).
-     */
-    unservedScopeReader: () => Promise<WorkerFilesystemDocumentBytesReadResult>,
+    direct: () => Promise<WorkerFilesystemDocumentBytesReadResult>,
   ): Promise<WorkerFilesystemDocumentBytesReadResult>;
   dispose(): void;
 }
@@ -645,28 +626,6 @@ const UNOBSERVED_REACHABILITY: DaemonFilesReachability = {
   noteFallback: () => undefined,
 };
 
-/** The exact window asked for, at the pinned version, from either reader. */
-function checkRangeWindow(
-  params: Pick<
-    WorkerFilesystemDocumentBytesReadParams,
-    'offset' | 'maxChunkBytes' | 'expectedVersion'
-  >,
-  result: WorkerFilesystemDocumentBytesReadResult,
-): WorkerFilesystemDocumentBytesReadResult {
-  // A short window could omit part of a secret crossing the range edge.
-  if (
-    result.bytesRead !==
-    Math.min(params.maxChunkBytes, result.sizeBytes - params.offset)
-  )
-    throw filesystemDocumentBytesError('invalidState');
-  if (
-    params.expectedVersion !== undefined &&
-    result.version !== params.expectedVersion
-  )
-    throw filesystemDocumentBytesError('versionConflict');
-  return result;
-}
-
 export function createDaemonDocumentBytesRoute(
   options: DaemonDocumentBytesRouteOptions,
 ): DaemonDocumentBytesRoute {
@@ -710,50 +669,7 @@ export function createDaemonDocumentBytesRoute(
     return pending;
   };
 
-  // Only the range channel admits a bridge. The host already checked the
-  // controller profile and arguments before replaying IPC on this sender.
-  const admitsRangeBridge = (
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean => {
-    const bridge = remoteBridgeOfCaller(caller);
-    if (
-      !bridge?.controllerDeviceId ||
-      bridge.bridgeId !== sender.id ||
-      caller.interfaceKind !== 'desktop' ||
-      caller.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID ||
-      !caller.grants.includes('worker.filesystem.read')
-    )
-      return false;
-    const kind = options.rangeBridgeKind?.(sender, bridge.controllerDeviceId);
-    return kind === 'mobile' || kind === 'desktop';
-  };
-
-  const admitsCaller = (
-    purpose: 'preview' | 'range',
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean =>
-    isLocalWindowCaller(caller, sender.id) ||
-    (purpose === 'range' && admitsRangeBridge(caller, sender));
-
-  // Scopes core-daemon refuses to resolve (daemon-read-route-guard.ts
-  // resolveLocalRouteScope). An admitted range read of one stays in process,
-  // as previews of the same files do, until the daemon can serve them.
-  const isUnservedRangeScope = (
-    scope: { readonly workspaceId: string; readonly worktreeId: string },
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean =>
-    !disposed &&
-    platform !== null &&
-    DAEMON_DOCUMENT_BYTES_PLATFORMS[platform] &&
-    admitsCaller('range', caller, sender) &&
-    (isBotProjectId(scope.workspaceId) ||
-      DAEMON_FILES_EXCLUDED_WORKSPACE_IDS.has(scope.workspaceId));
-
   const select = (
-    purpose: 'preview' | 'range',
     scope: CanopyWorkspaceScope,
     caller: CanopyCallerDescriptor,
     sender: DaemonFilesRouteSender,
@@ -767,8 +683,9 @@ export function createDaemonDocumentBytesRoute(
   } | null => {
     if (disposed || platform === null) return null;
     if (!DAEMON_DOCUMENT_BYTES_PLATFORMS[platform]) return null;
-    if (!admitsCaller(purpose, caller, sender)) return null;
-    const target = resolveLocalRouteScope({
+    const target = evaluateLocalRouteTarget({
+      caller,
+      senderId: sender.id,
       scope,
       shape: 'worktree',
       lookups: {
@@ -793,9 +710,8 @@ export function createDaemonDocumentBytesRoute(
     readonly modifiedAtMs: number;
   }>;
 
-  /** Only a whole-document preview may use a direct reader on non-selection. */
+  /** The daemon chunk read for a selected request, or null to read directly. */
   const daemonChunkFetcher = (
-    purpose: 'preview' | 'range',
     requestScope: { readonly workspaceId: string; readonly worktreeId: string },
     context: {
       readonly caller: CanopyCallerDescriptor;
@@ -806,7 +722,7 @@ export function createDaemonDocumentBytesRoute(
     readonly scope: CanopyWorkspaceScope;
     readonly fetch: ChunkFetcher;
   } | null => {
-    const plan = select(purpose, requestScope, context.caller, request.sender);
+    const plan = select(requestScope, context.caller, request.sender);
     if (!plan) return null;
     try {
       validateId(requestScope.workspaceId, 'projectId');
@@ -934,12 +850,7 @@ export function createDaemonDocumentBytesRoute(
 
   return {
     async readDocumentBytes(params, context, request, direct) {
-      const daemon = daemonChunkFetcher(
-        'preview',
-        params.scope,
-        context,
-        request,
-      );
+      const daemon = daemonChunkFetcher(params.scope, context, request);
       if (!daemon) return direct();
       try {
         return await readDocumentBytesWithChunks(
@@ -959,34 +870,20 @@ export function createDaemonDocumentBytesRoute(
         throw normalizeDaemonDocumentBytesError(error);
       }
     },
-    // file:read-range goes to core-daemon, including paired downloads. A
-    // caller that fails admission is refused. Only an admitted caller whose
-    // scope is a Bot project or an excluded workspace, which the daemon
-    // cannot resolve yet, reads in process. An outage or a lost lease never
-    // retries against the host filesystem.
-    async readDocumentBytesChunk(
-      params,
-      context,
-      request,
-      unservedScopeReader,
-    ) {
-      const daemon = daemonChunkFetcher(
-        'range',
-        params.scope,
-        context,
-        request,
-      );
-      if (!daemon) {
-        if (!isUnservedRangeScope(params.scope, context.caller, request.sender))
-          throw routeError('permission_denied', 'File range read refused.');
-        return checkRangeWindow(params, await unservedScopeReader());
-      }
+    // Nothing reaches the daemon branch today: `file:read-range`'s only
+    // caller is a Remote Control bridge sender, which `select` keeps on the
+    // in-process read. It is kept for downloads from a local window.
+    async readDocumentBytesChunk(params, context, request, direct) {
+      const daemon = daemonChunkFetcher(params.scope, context, request);
+      if (!daemon) return direct();
       try {
         const { result } = await daemon.fetch({
           ...params,
           scope: daemon.scope,
         });
-        return checkRangeWindow(params, result);
+        if (result.bytesRead > params.maxChunkBytes)
+          throw filesystemDocumentBytesError('invalidState');
+        return result;
       } catch (error) {
         if (error instanceof DocumentBytesReadUnavailable) throw error;
         throw normalizeDaemonDocumentBytesError(error);
@@ -1008,10 +905,6 @@ export function getDesktopDaemonDocumentBytesRoute(): DaemonDocumentBytesRoute {
   setElectronDaemonFilesConsumerEnabled(true);
   singleton = createDaemonDocumentBytesRoute({
     lifetime: getElectronDaemonCallerLifetime(),
-    rangeBridgeKind: (sender, deviceId) =>
-      resolveRemoteBridgeSender(sender) === deviceId
-        ? remoteBridgeControllerKind(sender)
-        : null,
     connections: getElectronDaemonConnections,
     hostContext: getElectronDaemonFilesContext,
     coworkManagedDirName: BRAND.storage.projectConfigDirNames[0],

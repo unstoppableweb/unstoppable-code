@@ -52,7 +52,6 @@ import {
   CorePullRequestPollerEventV2Schema as CorePullRequestPollerEventSchema,
   CorePullRequestRepoStatusSchema,
   CorePullRequestWorktreeStatusSchema,
-  isHookKeyPaused,
   type CoreHookAction,
   type CorePullRequestPollerEventV2 as CorePullRequestPollerEvent,
   type CorePullRequestWorktreeStatus,
@@ -517,7 +516,7 @@ function prAdvancedEvent(
     // outgrow the event, and the watchers are told about these alone.
     pausedHookKeys: triggers
       .map((triggerName) => prHookRef(target, triggerName).hookKey)
-      .filter((hookKey) => isHookKeyPaused(dispatch.pausedHookKeys, hookKey)),
+      .filter((hookKey) => dispatch.pausedHookKeys.has(hookKey)),
     timeoutSeconds: dispatch.timeoutSeconds,
     // Only configured triggers have a ledger outcome; the rest still reach
     // the hook watchers through `triggers`.

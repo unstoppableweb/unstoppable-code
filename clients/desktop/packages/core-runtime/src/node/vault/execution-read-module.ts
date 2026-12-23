@@ -2,9 +2,7 @@ import { Buffer } from 'node:buffer';
 import {
   CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
-  VAULT_EXECUTION_SECRET_VALUE_MAX,
   vaultError,
-  type ExecutionSecretBinding,
   type VaultExecutionReadPurpose,
   type VaultExecutionReadSource,
   type VaultExecutionSecretReadResult,
@@ -14,7 +12,6 @@ import {
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
-import type { ExecutionSecretReader } from '../execution-secrets/types';
 import {
   DAEMON_VAULT_FAMILY_ROWS,
   VAULT_FAMILY_EXECUTION_PURPOSE,
@@ -53,12 +50,10 @@ const EXECUTION = Object.freeze([
  * `notGranted`. `stored-secret:environment` keeps `family: null` while the
  * `user-environment-secrets` family is a mirror (CAN-10295); its consumers
  * are Lane 4's pipelines and scripts (CAN-9910) and Lane 3's
- * `harness.spawnEnv`. `mcp.server` is the `mcp-server` owned family
- * (CAN-10581 M-1b), the first served per reference: trusted composition
- * passes a reader over the server files merged with the family's document
- * (`createDaemonExecutionSecretReader`), which never maps
- * `definition/oauth/clientSecret` (MCP_OAUTH_CLIENT_SECRET_SLOT), and a
- * document it can't read is `unavailable`; `mcp-oauth-access`
+ * `harness.spawnEnv`. `mcp.server` has no family: the daemon's in-process reader
+ * (`createDaemonExecutionSecretReader`) reads its plaintext server files and
+ * never maps `definition/oauth/clientSecret` (MCP_OAUTH_CLIENT_SECRET_SLOT),
+ * while its wire read stays `custodyLegacy`; `mcp-oauth-access`
  * returns the access token only, for the agent MCP HTTP proxy, cloud
  * reach-back and main's `owner.mcp.*` owner (tool refresh and settings probes
  * move into the daemon instead of reading back).
@@ -83,7 +78,7 @@ export const VAULT_EXECUTION_READ_TABLE: readonly VaultExecutionReadRow[] =
     } as const),
     Object.freeze({
       source: 'stored-secret:mcp.server',
-      family: 'mcp-server',
+      family: null,
       purposes: Object.freeze([
         'catalog.materialize',
         'mcp.upstream.forward',
@@ -112,8 +107,6 @@ export const VAULT_EXECUTION_NEVER_READABLE = Object.freeze([
   // custody's lease selects one key after its owner check.
   'model-gateway',
   'local-model-gateway',
-  // CAN-10736: the demoted Linear mirror; only `linear-token.owned` is served.
-  'linear-token',
 ] as const);
 
 export function vaultExecutionReadSourceKey(
@@ -187,77 +180,6 @@ async function readOwned(
 }
 
 /**
- * An owned family read per reference rather than as one copy (CAN-10581:
- * `mcp-server`, one document of every server's values, read per server).
- */
-export interface VaultFamilyExecutionReader {
-  readonly row: DaemonVaultFamilyRow;
-  readonly reader: ExecutionSecretReader;
-}
-
-/** How an admitted source is read: its family's one copy, or a reader. */
-type Custody =
-  | { readonly kind: 'copy'; readonly authority: VaultFamilyAuthority }
-  | { readonly kind: 'reader'; readonly reader: ExecutionSecretReader };
-
-/** A wire source as the reader's binding; the name only keeps them distinct. */
-function readerBinding(
-  source: VaultExecutionReadSource,
-  index: number,
-): ExecutionSecretBinding | null {
-  const name = `SOURCE_${String(index)}`;
-  switch (source.kind) {
-    case 'stored-secret':
-      return {
-        name,
-        source: {
-          kind: 'stored-secret',
-          family: source.family,
-          record: source.record,
-          ref: source.ref,
-        },
-      };
-    case 'integration-token':
-      return {
-        name,
-        source: { kind: 'integration-token', provider: source.provider },
-      };
-    case 'mcp-oauth-access':
-      return null;
-  }
-}
-
-/** One reader's values for `sources`, in order; any failure is `unavailable`. */
-async function readReferences(
-  reader: ExecutionSecretReader,
-  sources: readonly VaultExecutionReadSource[],
-  signal: AbortSignal,
-): Promise<VaultExecutionSecretRead[]> {
-  const bindings: ExecutionSecretBinding[] = [];
-  for (const [index, source] of sources.entries()) {
-    const binding = readerBinding(source, index);
-    if (!binding) return refused('core.vault.executionSecret.unavailable');
-    bindings.push(binding);
-  }
-  let reads: Awaited<ReturnType<ExecutionSecretReader['read']>>;
-  try {
-    reads = await reader.read(bindings, signal);
-  } catch {
-    return refused('core.vault.executionSecret.unavailable');
-  }
-  if (reads.length !== bindings.length)
-    return refused('core.vault.executionSecret.unavailable');
-  return reads.map((read): VaultExecutionSecretRead => {
-    if (read.status !== 'ok') return { status: read.status };
-    // Server files allow longer legacy values than one response carries. Only
-    // that reference can't be served here; the rest of the call still is.
-    return read.value.length > VAULT_EXECUTION_SECRET_VALUE_MAX
-      ? { status: 'unsupported' }
-      : { status: 'ok', value: read.value };
-  });
-}
-
-/**
  * CF-0r (CAN-10238): the definitions and refusals of
  * `core.vault.executionSecret.read` / `reject`. A row is served only when its
  * family is `active`, `executionRead: 'debt'` and `owned`, and trusted
@@ -265,10 +187,7 @@ async function readReferences(
  * Linear token once `linear-token.owned` is active). Every source is checked
  * before any copy is read, so a refusal reads nothing; a read resolves each
  * family once, answers `ok` or `missing`, and refuses a blocked copy as
- * `unavailable`. A family served per reference (CAN-10581: `mcp-server`)
- * instead passes a reader in `readers`, called once per call with all of its
- * sources; any failure of it is `unavailable`. Nothing is cached or logged.
- * `reject` serves no family yet.
+ * `unavailable`. Nothing is cached or logged. `reject` serves no family yet.
  * The daemon grants both only to the launching desktop's proven peer
  * (CAN-9910), each call under its live lease (CAN-10311).
  */
@@ -278,35 +197,29 @@ export function createVaultExecutionReadModule(
     readonly rows?: readonly DaemonVaultFamilyRow[];
     /** Trusted composition only: the owned families' authorities. */
     readonly families?: readonly VaultFamilyExecutionSource[];
-    /** Trusted composition only: owned families read per reference. */
-    readonly readers?: readonly VaultFamilyExecutionReader[];
   } = {},
 ): RuntimeModule {
   const rows = options.rows ?? DAEMON_VAULT_FAMILY_ROWS;
-  const served = new Map<string, Custody>();
+  const served = new Map<string, VaultFamilyAuthority>();
   for (const { row, authority } of options.families ?? [])
-    if (vaultFamilyExecutionReadServed(row))
-      served.set(row.family, { kind: 'copy', authority });
-  for (const { row, reader } of options.readers ?? [])
-    if (vaultFamilyExecutionReadServed(row))
-      served.set(row.family, { kind: 'reader', reader });
+    if (vaultFamilyExecutionReadServed(row)) served.set(row.family, authority);
   const tableRow = (
     source: VaultExecutionReadSource,
   ): VaultExecutionReadRow | null => {
     const key = vaultExecutionReadSourceKey(source);
     return VAULT_EXECUTION_READ_TABLE.find((row) => row.source === key) ?? null;
   };
-  /** Each source's owned custody, or the refusal for the whole call. */
+  /** Each source's owned authority, or the refusal for the whole call. */
   function admit(
     sources: readonly VaultExecutionReadSource[],
     purpose: VaultExecutionReadPurpose | null,
-  ): Custody[] {
+  ): VaultFamilyAuthority[] {
     const found = sources.map(tableRow);
     // Every source is checked before any custody: one refusal, no partial read.
     for (const row of found)
       if (!row || (purpose !== null && !row.purposes.includes(purpose)))
         refused('core.vault.executionSecret.notGranted');
-    const custodies: Custody[] = [];
+    const authorities: VaultFamilyAuthority[] = [];
     for (const row of found) {
       const family = row?.family
         ? daemonVaultFamilyRow(row.family, rows)
@@ -318,56 +231,24 @@ export function createVaultExecutionReadModule(
         family.custody !== 'owned'
       )
         refused('core.vault.executionSecret.custodyLegacy');
-      const custody = served.get(family.family);
+      const authority = served.get(family.family);
       // An owned family whose reader composition didn't pass is unavailable.
-      if (!custody) refused('core.vault.executionSecret.unavailable');
-      custodies.push(custody);
+      if (!authority) refused('core.vault.executionSecret.unavailable');
+      authorities.push(authority);
     }
-    return custodies;
+    return authorities;
   }
   async function read(
     sources: readonly VaultExecutionReadSource[],
     purpose: VaultExecutionReadPurpose,
-    signal: AbortSignal,
   ): Promise<VaultExecutionSecretReadResult> {
-    const custodies = admit(sources, purpose);
-    const byReader = new Map<
-      ExecutionSecretReader,
-      { readonly index: number; readonly source: VaultExecutionReadSource }[]
-    >();
-    for (const [index, source] of sources.entries()) {
-      const custody = custodies[index];
-      if (custody?.kind !== 'reader') continue;
-      const pending = byReader.get(custody.reader) ?? [];
-      pending.push({ index, source });
-      byReader.set(custody.reader, pending);
-    }
-    // One call per reader with all of its sources, before any copy is read.
-    const referenced = new Map<number, VaultExecutionSecretRead>();
-    for (const [reader, pending] of byReader) {
-      const values = await readReferences(
-        reader,
-        pending.map(({ source }) => source),
-        signal,
-      );
-      for (const [n, { index }] of pending.entries()) {
-        const value = values[n];
-        if (value) referenced.set(index, value);
-      }
-    }
+    const authorities = admit(sources, purpose);
     const copies = new Map<
       VaultFamilyAuthority,
       Promise<VaultExecutionSecretRead>
     >();
     const reads: VaultExecutionSecretRead[] = [];
-    for (const [index, custody] of custodies.entries()) {
-      if (custody.kind === 'reader') {
-        const value = referenced.get(index);
-        if (!value) return refused('core.vault.executionSecret.unavailable');
-        reads.push(value);
-        continue;
-      }
-      const { authority } = custody;
+    for (const authority of authorities) {
       let copy = copies.get(authority);
       if (!copy) {
         copy = readOwned(authority);
@@ -388,8 +269,8 @@ export function createVaultExecutionReadModule(
     },
     handlers: {
       queries: {
-        'core.vault.executionSecret.read': ({ purpose, sources }, context) =>
-          read(sources, purpose, context.signal),
+        'core.vault.executionSecret.read': ({ purpose, sources }) =>
+          read(sources, purpose),
       },
       instructions: {
         // No owned family serves an MCP access token yet: refused as before.

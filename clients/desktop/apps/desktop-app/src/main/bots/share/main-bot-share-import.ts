@@ -4,7 +4,7 @@
  * installer (CAN-9774) and Bot settings behind `import-shared-bot.ts`.
  * Loaded on first use, off the startup path.
  */
-import { createFilePendingImportStore } from '@canopy/core-runtime/node/bots/registry-store';
+import { createFilePendingImportStore } from '@canopy/core-runtime/node/bots';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type { SharedBotSource } from '@canopy/protocol/bots/share-desktop';

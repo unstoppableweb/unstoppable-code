@@ -50,6 +50,8 @@ import {
   useSessionWriter,
 } from './pipelineDetailSession';
 import type { ArchivedPipelineSource } from './pipelineDetailTypes';
+import { StepLogReadError } from './StepLogReadError';
+import { omittedStepLogFooter } from '@/lib/pipelineRunOutput';
 import { FindBar } from '@canopy/ui-shared/components/FindBar';
 import type { SearchExecutor } from '@/components/shared/search/search-types';
 import { useAnsiSearch } from '@/hooks/useAnsiSearch';
@@ -315,7 +317,14 @@ export function PipelineStepDetail({
       ? archivedSeparateRichLog
       : archivedPlainLog;
   const logMessage = archivedStepLogMessage(archivedLog);
-  const footer = archivedStepLogFooter(archivedLog);
+  const liveLog =
+    logViewMode === 'rich' && richIsSeparateSource && !isStepRunning
+      ? liveSeparateRichLog
+      : liveLogPlain;
+  const readFailure = archived ? undefined : liveLog.failure;
+  const shownLines = archived ? archivedLog.lines : liveLog.lines;
+  const footer =
+    archivedStepLogFooter(archivedLog) ?? omittedStepLogFooter(shownLines);
   const loadingOutput =
     logViewMode === 'rich' ? !isStepRunning && loadingRich : loadingPlain;
 
@@ -546,6 +555,7 @@ export function PipelineStepDetail({
         />
 
         <div data-testid={`pipeline-step-log-output-${stepDef.id}`}>
+          {readFailure && <StepLogReadError failure={readFailure} />}
           {archivedLog.retry ? (
             <ErrorBanner
               error={logMessage}
@@ -557,7 +567,8 @@ export function PipelineStepDetail({
             <div className="flex min-h-40 items-center justify-center text-s fg-secondary">
               {logMessage ?? 'Loading output…'}
             </div>
-          ) : logViewMode === 'rich' && richTranscriptAvailable ? (
+          ) : readFailure && shownLines.length === 0 ? null : logViewMode ===
+              'rich' && richTranscriptAvailable ? (
             <Surface variant="subtle" className="overflow-hidden">
               <div
                 className="min-h-40 overflow-auto px-3 py-2"

@@ -74,14 +74,14 @@ export function registerInstalledItemHandlers(): () => void {
               expectedAccountEpoch,
               hostDerived,
             );
-      const { setInstalledItemStatusInDaemon } =
-        await import('../lib/daemon-installed-item-route');
-      // A Remote Control bridge window keeps the in-process fallback.
-      const bridge = resolveRemoteBridgeSender(event.sender) !== null;
-      return setInstalledItemStatusInDaemon(
+      const { installedItemService } =
+        await import('../installed-items/installed-item-service');
+      return installedItemService.setStatus(
         context === undefined ? operation : { ...operation, context },
-        admission,
-        bridge,
+        // A Remote Control bridge window keeps the in-process fallback.
+        resolveRemoteBridgeSender(event.sender) === null
+          ? { ...admission, windowCall: true }
+          : admission,
       );
     },
   );
@@ -89,19 +89,33 @@ export function registerInstalledItemHandlers(): () => void {
     INSTALLED_ITEM_CHANNELS.UNINSTALL,
     async (event, request: unknown) => {
       const parsed = UninstallInstalledItemRequestSchema.parse(request);
-      // CAN-9911 L5: the core daemon admits (expected revision and account
-      // epoch, the host-derived scope), serializes and records the
-      // uninstall. Every window, Remote Control included (R4), refuses an
-      // outage with nothing removed: there is no in-process path.
-      const { uninstallInstalledItemOnDaemon } =
-        await import('../lib/daemon-installed-item-uninstall-route');
-      return uninstallInstalledItemOnDaemon({
-        request: parsed,
-        initiator:
-          resolveRemoteBridgeSender(event.sender) === null
-            ? 'window'
-            : 'remote_control',
-      });
+      const { expectedWorkspaceRevision, expectedAccountEpoch, ...operation } =
+        parsed;
+      const hostDerived = operation.context === undefined;
+      const context = operation.context ?? getWorkspaceScopingContext();
+      const admission =
+        context === undefined
+          ? await unscopedInstalledItemMutationAdmission(
+              expectedWorkspaceRevision,
+              expectedAccountEpoch,
+            )
+          : await installedItemMutationAdmission(
+              context,
+              expectedWorkspaceRevision,
+              expectedAccountEpoch,
+              hostDerived,
+            );
+      const { installedItemService } =
+        await import('../installed-items/installed-item-service');
+      return installedItemService.uninstall(
+        context === undefined ? operation : { ...operation, context },
+        // As set-status: this computer's window refuses a device MCP
+        // removal's outage; a Remote Control bridge window keeps the
+        // in-process fallback until W2b.
+        resolveRemoteBridgeSender(event.sender) === null
+          ? { ...admission, windowCall: true }
+          : admission,
+      );
     },
   );
 

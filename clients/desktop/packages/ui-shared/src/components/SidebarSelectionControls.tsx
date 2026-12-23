@@ -96,14 +96,9 @@ export function SidebarSelectionToolbar({
   const displayedItems = visible ? items : lastItems;
   const pin = displayedItems.find((item) => item.key === 'bulk-pin');
   const archive = displayedItems.find((item) => item.key === 'bulk-archive');
-  // With Archive on the toolbar, Delete starts the removal group in More.
-  const more = displayedItems
-    .filter((item) => item !== pin && item !== archive)
-    .map((item, index) => ({
-      ...item,
-      separatorBefore:
-        index > 0 && (item.separatorBefore || item.key === 'bulk-delete'),
-    }));
+  const more = displayedItems.filter(
+    (item) => item !== pin && item !== archive,
+  );
   return (
     <div
       ref={presence}

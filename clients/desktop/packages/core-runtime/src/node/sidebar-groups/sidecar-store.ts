@@ -505,7 +505,9 @@ export function sidebarGroupInventory(
     liveItemIds: [...items.map((item) => item.id), ...additionalLiveItemIds],
     ineligibleItemIds: [
       ...childIds,
-      ...items.filter((item) => item.hidden).map((item) => item.id),
+      ...items
+        .filter((item) => item.pinned || item.hidden)
+        .map((item) => item.id),
     ],
     savedReferenceToCurrentId,
   };

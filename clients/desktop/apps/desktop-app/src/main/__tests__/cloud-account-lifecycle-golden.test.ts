@@ -6122,11 +6122,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
   });
 
   // CAN-10540: create and update. The share dialog's IPC calls them.
-  const share = async (
-    channel: string,
-    request: object,
-    caller: object = WINDOW,
-  ): Promise<unknown> => {
+  const share = async (channel: string, request: object): Promise<unknown> => {
     let result: unknown;
     // One module registry for the handler and the route it imports, so the
     // share classifier sees the route's error classes. The outer handlers
@@ -6135,7 +6131,7 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
     try {
       await jest.isolateModulesAsync(async () => {
         (await import('../skills/skill-handlers')).registerSkillHandlers();
-        result = await (handlers.get(channel) as Handler)(caller, request);
+        result = await (handlers.get(channel) as Handler)(WINDOW, request);
       });
     } finally {
       handlers.clear();
@@ -6300,86 +6296,6 @@ describe('shared skills through core-daemon (CAN-9911 S2)', () => {
       expect(link).not.toHaveBeenCalled();
     }
   });
-
-  // CAN-10585: the IPC handler's credential-bound check is the share's only
-  // skills-crud-v1 probe, so a capability that flips afterwards refuses nothing.
-  it('create and update: the share dialog probes skills-crud-v1 once, from a window and from Remote Control', async () => {
-    for (const caller of [WINDOW, REMOTE])
-      for (const [channel, request] of [
-        [
-          SKILLS_CHANNELS.SHARED_CREATE,
-          { sourceSkillId: SOURCE, rawSkill: RAW },
-        ],
-        [
-          SKILLS_CHANNELS.SHARED_UPDATE,
-          { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
-        ],
-      ] as const) {
-        reset();
-        sk.send = (): Promise<unknown> => Promise.resolve(SHARED);
-        // The first probe passes; any later one would refuse.
-        capability.mockImplementation(() => {
-          if (capability.mock.calls.length > 1) sk.capable = false;
-        });
-        await expect(share(channel, request, caller)).resolves.toEqual({
-          ok: true,
-          value: SHARED,
-        });
-        expect(capability).toHaveBeenCalledTimes(1);
-        expect(sent).toHaveLength(1);
-        expect(link).toHaveBeenCalledTimes(1);
-      }
-  });
-
-  // CAN-10585: an in-process send uses the credentials the handler captured
-  // before its capability check, so it checks main is still on their account.
-  it.each([
-    [
-      'a window whose daemon declines',
-      WINDOW,
-      (): void => {
-        sk.advertised = false;
-      },
-    ],
-    [
-      'Remote Control with the daemon down',
-      REMOTE,
-      (): void => {
-        sk.down = true;
-      },
-    ],
-  ] as const)(
-    'create and update in process from %s: credentials for another account than main refuse before the send and link nothing',
-    async (_name, caller, arrange) => {
-      for (const [channel, request] of [
-        [
-          SKILLS_CHANNELS.SHARED_CREATE,
-          { sourceSkillId: SOURCE, rawSkill: RAW },
-        ],
-        [
-          SKILLS_CHANNELS.SHARED_UPDATE,
-          { sourceSkillId: SOURCE, skillId: 'sk-1', rawSkill: RAW },
-        ],
-      ] as const) {
-        reset();
-        arrange();
-        // The handler captured acct-2's credentials; main is on acct-1.
-        sk.credAccount = 'acct-2';
-        mainAnswers(SHARED);
-        await expect(share(channel, request, caller)).resolves.toMatchObject({
-          ok: false,
-          failure: {
-            kind: 'authentication',
-            stage: 'access',
-            commitState: 'not-committed',
-          },
-        });
-        expect(sent).toEqual([]);
-        expect(cloud.json).not.toHaveBeenCalled();
-        expect(link).not.toHaveBeenCalled();
-      }
-    },
-  );
 
   it('update: under resource contexts the share is read in process just before the send, and its authorized bytes are sent', async () => {
     sk.lanes = true;

@@ -556,41 +556,8 @@ export interface LiveShareSharedWithMeRow {
    */
   readonly entryName?: string;
   readonly sharedAt: string;
-  /**
-   * Whether the owner's computer is reachable and lets this viewer in; null
-   * while unknown. False once it refused this share (its entry is gone, or
-   * access ended), whatever the relay says of the computer (CAN-10738).
-   */
+  /** Whether the owner's computer is reachable; null while unknown. */
   readonly ownerOnline: boolean | null;
-  /**
-   * Whether this person can remove the row from their sidebar (CAN-10738):
-   * their web serves it. Absent reads as no.
-   */
-  readonly removable?: boolean;
-  /**
-   * Something happened in the entry since this person last had it open
-   * (CAN-10740): the row shows the unread dot. Absent from a web on an
-   * earlier version, which reports no activity.
-   */
-  readonly unread?: boolean;
-  /** This person was invited and hasn't opened the share yet (CAN-10740). */
-  readonly invited?: boolean;
-}
-
-/**
- * Whether a "Shared with you" row has something new for the sidebar to
- * point at (CAN-10740): unread activity or an invite never opened.
- */
-export function liveShareRowHasNews(row: LiveShareSharedWithMeRow): boolean {
-  return row.unread === true || row.invited === true;
-}
-
-/** A person in a presence notice: who joined or left (CAN-10740). */
-export interface LiveSharePresenceNoticePerson {
-  readonly viewerId: string;
-  readonly email: string;
-  /** Their registered name, once they opened the share (CAN-10562). */
-  readonly name?: string;
 }
 
 export const LIVE_SHARE_VIEWER_STATUSES = [
@@ -646,12 +613,6 @@ export const LiveShareViewerRequestSchema = z.discriminatedUnion('type', [
     grantId: z.uuid(),
     url: z.string().min(1).max(256),
   }),
-  /**
-   * Removes the share from this person's "Shared with you" list
-   * (CAN-10738). The owner's grant stands; the owner adding them again
-   * brings it back.
-   */
-  z.strictObject({ type: z.literal('dismiss'), grantId: z.uuid() }),
 ]);
 
 /** The value of a `mediaOpen` viewer request. */
@@ -704,18 +665,6 @@ export type LiveShareViewerEvent =
     }
   /** Who is watching one of this owner's shares changed (D15). */
   | { readonly type: 'ownerPresenceChanged' }
-  /**
-   * People joined or left one of this owner's shared entries (CAN-10740):
-   * the owner's window says so ("Sergii joined"). A viewer who drops and
-   * comes back within the settle time is neither.
-   */
-  | {
-      readonly type: 'ownerPresenceNotice';
-      readonly projectId: string;
-      readonly entryId: string;
-      readonly joined: readonly LiveSharePresenceNoticePerson[];
-      readonly left: readonly LiveSharePresenceNoticePerson[];
-    }
   /**
    * A viewer wrote or deleted a message in one of this owner's shared chats
    * (CAN-10119); the owner's chat reads its comments again.

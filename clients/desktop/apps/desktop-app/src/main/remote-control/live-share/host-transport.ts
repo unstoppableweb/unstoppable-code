@@ -113,12 +113,6 @@ export interface LiveShareHostTransportOptions {
   /** Who is watching changed (D15). */
   readonly onPresenceChange?: () => void;
   /**
-   * A viewer device reached this computer, or was refused as not admitted
-   * (CAN-10738): the owner looks for shares whose entries are gone, so a
-   * share its entry outlived doesn't stay in its viewers' lists.
-   */
-  readonly onViewerSeen?: () => void;
-  /**
    * The shared entry's own name ("tarsier"), for a viewer whose hello asks
    * for it (CAN-10561); undefined when it can't be read.
    */
@@ -311,22 +305,18 @@ export class LiveShareHostTransport {
   private readonly endedPeers = new WeakSet<RpcPeer>();
 
   /**
-   * What core may send this session (CAN-10563): room mode and the context
-   * row (CAN-10739) only when its hello asked for them and this host serves
-   * them. A session that hasn't said reads as an earlier viewer.
+   * What core may send this session (CAN-10563): room mode only when its
+   * hello asked for it and this host serves it. A session that hasn't said
+   * reads as an earlier viewer.
    */
   private features(
     viewer: LiveShareViewerIdentity,
     peer: RpcPeer,
   ): LiveShareViewerSessionFeatures {
-    const served = this.grants
-      .get(viewer.grantId)
-      ?.peerDevices.get(peer)?.served;
-    if (served === undefined) return LIVE_SHARE_EARLIER_VIEWER;
-    return {
-      room: served.has(LIVE_SHARE_HELLO_FEATURES.room),
-      context: served.has(LIVE_SHARE_HELLO_FEATURES.context),
-    };
+    const session = this.grants.get(viewer.grantId)?.peerDevices.get(peer);
+    return session?.served.has(LIVE_SHARE_HELLO_FEATURES.room) === true
+      ? { room: true }
+      : LIVE_SHARE_EARLIER_VIEWER;
   }
 
   /** Grant ids with at least one viewer session open now, per share. */
@@ -449,7 +439,6 @@ export class LiveShareHostTransport {
           this.endViewer(event.grantId, peer, 'unavailable');
       for (const listener of Array.from(grant.onlineListeners))
         listener(event.peer.deviceId);
-      this.options.onViewerSeen?.();
       return;
     }
     const grant = this.grants.get(event.grantId);
@@ -644,7 +633,6 @@ export class LiveShareHostTransport {
         stage: request.stage,
         notAdmitted: isNotAdmitted(error),
       });
-      if (isNotAdmitted(error)) this.options.onViewerSeen?.();
       return null;
     }
   }

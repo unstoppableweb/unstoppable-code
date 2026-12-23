@@ -124,51 +124,6 @@ export function replicaSessionCurrent(
   );
 }
 
-type AccountEligibility =
-  | { readonly kind: 'unavailable' }
-  | { readonly kind: 'signed_out' }
-  | { readonly kind: 'not_offered' }
-  | {
-      readonly kind: 'offered';
-      readonly accountId: string;
-      readonly credentialGeneration: number;
-    };
-
-function accountEligibility(
-  account: CloudAccountAuthorityRead,
-): AccountEligibility {
-  if (account.kind === 'unavailable') return { kind: 'unavailable' };
-  if (
-    account.kind !== 'ok' ||
-    account.sessionExpired ||
-    !hasCloudAccountCredential(account.record) ||
-    isGuestCloudAccount(account.record)
-  )
-    return { kind: 'signed_out' };
-  const parsed = MemoryAccountIdSchema.safeParse(account.record.accountId);
-  const capabilities = account.record.entry.capabilities;
-  if (
-    !parsed.success ||
-    !Array.isArray(capabilities) ||
-    !capabilities.includes(MEMORY_SYNC_CAPABILITY)
-  )
-    return { kind: 'not_offered' };
-  return {
-    kind: 'offered',
-    accountId: parsed.data,
-    credentialGeneration: account.credentialGeneration,
-  };
-}
-
-function noDeviceDecision(
-  account: CloudAccountAuthorityRead,
-): 'settled' | 'unsettled' {
-  const eligibility = accountEligibility(account);
-  return eligibility.kind === 'signed_out' || eligibility.kind === 'not_offered'
-    ? 'settled'
-    : 'unsettled';
-}
-
 /**
  * A user or project scope whose routing no reconciliation has decided: the
  * desktop surfaces it, never reading the scope in process instead.
@@ -231,24 +186,6 @@ export function createDaemonMemorySyncModule({
   // its replicas are not yet (or no longer) registered, so routing is
   // unsettled. Without an account authority and Cloud, nothing ever syncs.
   let settledEpoch = authority && cloud ? -1 : 0;
-  // The last completed no-device routing decision for the current epoch:
-  // 'settled' (signed out or not offered; device-local allowed),
-  // 'unsettled' (sync offered or authority unreadable; fail closed), or
-  // null (reconciliation pending or a device session owns routing).
-  let noDeviceRouting: 'settled' | 'unsettled' | null = null;
-  let notices = 0; // synchronous: a confirmation or reconcile spanning one is refused
-  // Notices whose account check has not finished. Without a device session the
-  // decision they may overturn is not trusted meanwhile, although the epoch
-  // moves only if it really changed. A scope refused for this reason is
-  // announced once the checks end, so a suspended scope watch reopens.
-  let noticeChecks = 0;
-  let refusedDuringCheck = false;
-  const undecided = (): boolean => {
-    if (settledEpoch !== epoch) return true;
-    if (device || noticeChecks === 0) return false;
-    refusedDuringCheck = true;
-    return true;
-  };
   let pending = Promise.resolve();
   let restart: ReturnType<typeof setTimeout> | undefined;
   let bindingRead = Promise.resolve();
@@ -303,27 +240,37 @@ export function createDaemonMemorySyncModule({
   // True once the account's routing is decided: no synced account, or its
   // replicas registered. A skipped run (stopped, superseded, or a signed-in
   // account without a device session to load replicas) decides nothing.
-  const reconcile = async (version: number, seen: number): Promise<boolean> => {
+  const reconcile = async (version: number): Promise<boolean> => {
     if (stopped || !authority || !cloud || version !== epoch) return false;
     const account = await authority.read({ settleMutations: true });
+    if (account.kind === 'unavailable') throw unavailable();
     if (stopped || version !== epoch) return false;
-    const eligibility = accountEligibility(account);
-    if (eligibility.kind === 'unavailable') throw unavailable();
-    if (eligibility.kind === 'signed_out') return notices === seen;
-    if (eligibility.kind === 'not_offered') {
-      if (notices !== seen) return false;
+    if (
+      account.kind !== 'ok' ||
+      account.sessionExpired ||
+      !hasCloudAccountCredential(account.record) ||
+      isGuestCloudAccount(account.record)
+    )
+      return true;
+    const parsed = MemoryAccountIdSchema.safeParse(account.record.accountId);
+    const capabilities = account.record.entry.capabilities;
+    if (
+      !parsed.success ||
+      !Array.isArray(capabilities) ||
+      !capabilities.includes(MEMORY_SYNC_CAPABILITY)
+    ) {
       if (device) availability = 'not_offered';
       return true;
     }
     if (!device) return false;
-    const { accountId, credentialGeneration } = eligibility;
+    const accountId = parsed.data;
     await backupMemoryReplicas(dataRoot);
     if (stopped || version !== epoch) return false;
     const connection = syncCloud(
       authority,
       cloud.baseUrl,
       accountId,
-      credentialGeneration,
+      account.credentialGeneration,
     );
     const abort = new AbortController();
     const engine = new MemorySyncEngine({
@@ -375,7 +322,7 @@ export function createDaemonMemorySyncModule({
     });
     let stream: { stop(): void } | undefined;
     active = {
-      credentialGeneration,
+      credentialGeneration: account.credentialGeneration,
       engine,
       abort,
       close: (): void => {
@@ -407,7 +354,6 @@ export function createDaemonMemorySyncModule({
   const reset = (): Promise<void> => {
     clearTimeout(restart);
     const version = ++epoch;
-    noDeviceRouting = null;
     const previous = active;
     active = undefined;
     availability = 'signed_out';
@@ -418,28 +364,10 @@ export function createDaemonMemorySyncModule({
     const run = async (): Promise<void> => {
       await stop;
       if (previous) registry.unregisterAccount(previous.engine.accountId);
-      const seen = notices;
-      try {
-        const decided = await runWithMemoryDataDir(dataRoot, () =>
-          reconcile(version, seen),
-        );
-        if (version === epoch) {
-          if (decided) settledEpoch = version;
-          if (!stopped && !device && authority && cloud && notices === seen)
-            noDeviceRouting = decided ? 'settled' : 'unsettled';
-        }
-      } catch (error) {
-        if (
-          version === epoch &&
-          !stopped &&
-          !device &&
-          authority &&
-          cloud &&
-          notices === seen
-        )
-          noDeviceRouting = 'unsettled';
-        throw error;
-      }
+      const decided = await runWithMemoryDataDir(dataRoot, () =>
+        reconcile(version),
+      );
+      if (decided && version === epoch) settledEpoch = version;
     };
     pending = pending.then(run, run);
     void pending.then(changed, () => {
@@ -480,22 +408,15 @@ export function createDaemonMemorySyncModule({
     // Not offered before and still not offered: nothing to start.
     return availability === 'not_offered' && !offered;
   };
+  let notices = 0; // synchronous: a confirmation spanning one is refused
   const notice = (): void => {
     notices += 1;
-    noticeChecks += 1;
     const version = epoch;
     const inspect = async (): Promise<void> => {
-      if (!authority || !cloud || stopped || version !== epoch) return;
-      // Without a device session, reset only when the no-device routing
-      // decision (settled device-local vs fail-closed unsettled) changes.
+      if (!authority || stopped || version !== epoch) return;
+      // No session runs: re-decide the routing from the account itself.
       if (!device) {
-        if (noDeviceRouting === null) {
-          invalidate();
-          return;
-        }
-        const read = await authority.read({ settleMutations: true });
-        if (stopped || version !== epoch || device) return;
-        if (noDeviceDecision(read) !== noDeviceRouting) invalidate();
+        invalidate();
         return;
       }
       if (!active && availability === 'signed_out') {
@@ -509,19 +430,7 @@ export function createDaemonMemorySyncModule({
       if (read.kind === 'unavailable') return;
       if (!sameSession(read)) invalidate();
     };
-    checking = checking
-      .then(inspect)
-      .catch(() => {
-        if (stopped || version !== epoch) return;
-        if (!device && noDeviceRouting === 'unsettled') return;
-        invalidate();
-      })
-      .then(() => {
-        noticeChecks -= 1;
-        if (noticeChecks > 0 || !refusedDuringCheck) return;
-        refusedDuringCheck = false;
-        if (!stopped) changed();
-      });
+    checking = checking.then(inspect).catch(invalidate);
   };
   const unsubscribe = authority?.onAccountChanged(notice);
   const unsubscribeInvalidation = authority?.onCustodyInvalidated?.(notice);
@@ -670,7 +579,7 @@ export function createDaemonMemorySyncModule({
   const canWriteDeviceLocal = (target: ExplorerMemoryTarget): boolean => {
     if (stopped || enabling) return false;
     if (target.scope === 'bot') return true;
-    if (undecided()) return false;
+    if (settledEpoch !== epoch) return false;
     const id = active?.engine.accountId;
     if (!id) return true;
     if (target.scope === 'user') return !registry.dirFor(id, { kind: 'user' });
@@ -693,7 +602,8 @@ export function createDaemonMemorySyncModule({
   const replicas: DaemonMemoryToolsReplicas & DaemonReplicaConsolidation = {
     resolveScope: (target) => {
       if (target.scope === 'bot') return null;
-      if (stopped || enabling || undecided()) throw routingUnsettled();
+      if (stopped || enabling || settledEpoch !== epoch)
+        throw routingUnsettled();
       const id = active?.engine.accountId;
       if (!id) return null;
       const dirs = new Set<string>();

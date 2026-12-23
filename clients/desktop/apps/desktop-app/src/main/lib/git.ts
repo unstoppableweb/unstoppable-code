@@ -57,7 +57,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   addGitWorktree,
-  type GitWorktreeAdded,
   classifyWorktreeAddFailure,
   readGitHeadState,
   appendBranchSuffix,
@@ -3039,16 +3038,9 @@ export async function createWorktree(
   repoPath: string,
   worktreePath: string,
   branchName: string,
-  options: {
-    backgroundPriority?: boolean;
-    /**
-     * Told the branch and whether this add made it: false when it checked out
-     * a local branch of that name (CAN-10536).
-     */
-    onAdded?: (added: GitWorktreeAdded) => void;
-  } = {},
+  options: { backgroundPriority?: boolean } = {},
 ): Promise<string> {
-  const added = await addGitWorktree(
+  return addGitWorktree(
     {
       fetch: () =>
         fetchOrigin(repoPath, {
@@ -3077,8 +3069,6 @@ export async function createWorktree(
     },
     branchName,
   );
-  options.onAdded?.(added);
-  return added.branch;
 }
 
 /**
@@ -3317,19 +3307,9 @@ export async function createWorktreeForExistingBranch(
     backgroundPriority?: boolean;
     /** Use only this exact namespace. Omitted keeps the local-then-origin lookup. */
     namespace?: 'local' | 'origin';
-    /**
-     * Told the branch and whether this add made it: a local tracking branch
-     * created from origin is made, a local branch checked out is not
-     * (CAN-10536).
-     */
-    onAdded?: (added: GitWorktreeAdded) => void;
   } = {},
 ): Promise<string> {
-  const { namespace, onAdded, ...gitOptions } = options;
-  const report = (branch: string, created: boolean): string => {
-    onAdded?.({ branch, created });
-    return branch;
-  };
+  const { namespace } = options;
   await fetchOrigin(repoPath, {
     backgroundPriority: options.backgroundPriority,
   });
@@ -3341,20 +3321,17 @@ export async function createWorktreeForExistingBranch(
     // A local branch of the same name is a different identity; never attach it.
     if (await doesLocalBranchExist(repoPath, branchName))
       throw new Error(`Branch "${branchName}" exists locally`);
-    return report(
-      await createWorktreeFromStartPoint(
-        repoPath,
-        worktreePath,
-        branchName,
-        `${commit}^{commit}`,
-        {
-          ...gitOptions,
-          trackingRef: ref,
-          exactBranchName: true,
-          forceTracking: true,
-        },
-      ),
-      true,
+    return createWorktreeFromStartPoint(
+      repoPath,
+      worktreePath,
+      branchName,
+      `${commit}^{commit}`,
+      {
+        ...options,
+        trackingRef: ref,
+        exactBranchName: true,
+        forceTracking: true,
+      },
     );
   }
   if (await doesLocalBranchExist(repoPath, branchName)) {
@@ -3382,7 +3359,7 @@ export async function createWorktreeForExistingBranch(
       );
       throw new Error(`Branch "${branchName}" could not be checked out`);
     }
-    return report(branchName, false);
+    return branchName;
   }
   if (
     namespace !== 'local' &&
@@ -3403,7 +3380,7 @@ export async function createWorktreeForExistingBranch(
       repoPath,
       { backgroundPriority: options.backgroundPriority },
     );
-    return report(branchName, true);
+    return branchName;
   }
   throw new Error(`Branch "${branchName}" was not found`);
 }

@@ -1,12 +1,10 @@
 import { CHAT_HISTORY_PROFILE_FILE_KEY } from './chat-history-profile';
 import type {
   ConsolidationInput,
-  ConsolidationInputFile,
   ConsolidationInputOmission,
   ConsolidationOutput,
 } from './input';
 import { promptInputEntry } from './input-budget';
-import { estimateConsolidationTokens } from './model-budget';
 import {
   LINK_HEALTH_INPUT_BUDGET_BYTES,
   MEMORY_INDEX_MAX_BYTES,
@@ -133,96 +131,17 @@ export function projectLinkHealth(
   };
 }
 
-function usageStatsEntry(file: ConsolidationInputFile): {
-  file: string;
-  usage_count: number;
-  last_used_at: string | null;
-  created_at: string;
-  modified_at: string;
-} {
-  return {
+export function buildConsolidationPrompt(input: ConsolidationInput): string {
+  const rankedFiles = [...input.topicFiles, ...input.inboxFiles].sort(
+    compareUsageForRetention,
+  );
+  const usageStats = rankedFiles.map((file) => ({
     file: file.fileKey,
     usage_count: file.usage.usageCount,
     last_used_at: file.usage.lastUsedAt,
     created_at: file.usage.createdAt,
     modified_at: file.modifiedAt,
-  };
-}
-
-function usefulnessEntry(file: ConsolidationInputFile): {
-  file: string;
-  citation_count: number;
-  usage_signal_count: number;
-} | null {
-  return (file.usage.citationCount ?? 0) > 0 ||
-    (file.usage.usageSignalCount ?? 0) > 0
-    ? {
-        file: file.fileKey,
-        citation_count: file.usage.citationCount ?? 0,
-        usage_signal_count: file.usage.usageSignalCount ?? 0,
-      }
-    : null;
-}
-
-// Each array entry is indented two more spaces per line inside its section
-// and followed by a ",\n" separator. Charging four overestimates on purpose.
-function arrayEntryTokens(value: unknown): number {
-  const serialized = JSON.stringify(value, null, 2);
-  return (
-    estimateConsolidationTokens(serialized) +
-    Math.ceil((4 * serialized.split('\n').length + 2) / 3)
-  );
-}
-
-/**
- * What one selected file adds to the consolidation prompt, in estimated
- * tokens (CAN-10328): its own entry, plus the retention and usefulness rows
- * topics and inbox notes carry.
- */
-export function consolidationFileTokens(
-  file: ConsolidationInputFile,
-  section: 'topic' | 'inbox' | 'import',
-): number {
-  if (section === 'import') return arrayEntryTokens(promptInputEntry(file));
-  const usefulness = usefulnessEntry(file);
-  return (
-    arrayEntryTokens({ filename: file.filename, content: file.content }) +
-    arrayEntryTokens(usageStatsEntry(file)) +
-    (usefulness === null ? 0 : arrayEntryTokens(usefulness))
-  );
-}
-
-// Room for the omission lines and the usefulness heading, which the base
-// estimate leaves out because they depend on the selection.
-const PROMPT_SELECTION_SLACK_TOKENS = 512;
-
-/**
- * The estimated tokens of a consolidation prompt with no topics, notes or
- * imports selected: the instructions, MEMORY.md and the link health.
- */
-export function consolidationPromptBaseTokens(
-  input: ConsolidationInput,
-): number {
-  return (
-    estimateConsolidationTokens(
-      buildConsolidationPrompt({
-        ...input,
-        topicFiles: [],
-        inboxFiles: [],
-        importFiles: [],
-        omittedTopicFiles: undefined,
-        omittedInboxFiles: undefined,
-        omittedImportFiles: undefined,
-      }),
-    ) + PROMPT_SELECTION_SLACK_TOKENS
-  );
-}
-
-export function buildConsolidationPrompt(input: ConsolidationInput): string {
-  const rankedFiles = [...input.topicFiles, ...input.inboxFiles].sort(
-    compareUsageForRetention,
-  );
-  const usageStats = rankedFiles.map(usageStatsEntry);
+  }));
   const topics = [...input.topicFiles]
     .sort(compareUsageForRetention)
     .map((file) => ({
@@ -289,12 +208,24 @@ export function buildConsolidationPrompt(input: ConsolidationInput): string {
 function localUsefulnessSection(
   files: ConsolidationInput['topicFiles'],
 ): string[] {
-  const signals = files.map(usefulnessEntry).filter((entry) => entry !== null);
+  const signals = files.filter(
+    (file) =>
+      (file.usage.citationCount ?? 0) > 0 ||
+      (file.usage.usageSignalCount ?? 0) > 0,
+  );
   if (signals.length === 0) return [];
   return [
     '',
     '## Local usefulness signals',
     'Prefer preserving still-true facts with positive citation_count or usage_signal_count. These advisory turn counts are stronger than exposure alone; zero or missing counts do not prove disuse and never authorize deletion.',
-    JSON.stringify(signals, null, 2),
+    JSON.stringify(
+      signals.map((file) => ({
+        file: file.fileKey,
+        citation_count: file.usage.citationCount ?? 0,
+        usage_signal_count: file.usage.usageSignalCount ?? 0,
+      })),
+      null,
+      2,
+    ),
   ];
 }

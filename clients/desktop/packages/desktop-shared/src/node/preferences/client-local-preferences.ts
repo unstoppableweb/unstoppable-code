@@ -18,7 +18,6 @@ import {
 import { clampUiScale } from '../../lib/ui-scale';
 import {
   normalizeSidebarBotOrder,
-  normalizeSidebarPinnedChatOrder,
   normalizeSidebarSectionLayout,
 } from '@canopy/protocol/sidebar';
 import { DEFAULT_CLIENT_LOCAL_PREFERENCES } from './defaults';
@@ -56,9 +55,6 @@ export function normalizeClientLocalPreferences(
   const workflowEditChatWidthPercent = data?.workflowEditChatWidthPercent;
   const sidebarSectionLayout = normalizeSidebarSectionLayout(
     data?.sidebarSectionLayout,
-  );
-  const sidebarPinnedChatOrder = normalizeSidebarPinnedChatOrder(
-    data?.sidebarPinnedChatOrder,
   );
   const sidebarBotOrder = normalizeSidebarBotOrder(data?.sidebarBotOrder);
   return {
@@ -121,7 +117,6 @@ export function normalizeClientLocalPreferences(
     // Optional: only persisted once the user customizes the sections
     // (absent = the default order with every section shown).
     ...(sidebarSectionLayout === null ? {} : { sidebarSectionLayout }),
-    ...(sidebarPinnedChatOrder === null ? {} : { sidebarPinnedChatOrder }),
     // Optional: only persisted once the person drags a Bot (CAN-10632).
     ...(sidebarBotOrder.length === 0
       ? {}

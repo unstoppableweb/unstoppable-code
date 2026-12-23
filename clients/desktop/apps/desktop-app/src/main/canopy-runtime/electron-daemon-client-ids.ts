@@ -81,9 +81,6 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-9909: the provider usage snapshot is keyed by main's publisher id,
   // never by the lease, so it rides the shared session.
   'electron-main:provider-usage': shared(),
-  // CAN-9909: Copilot connection attempts are keyed by main's window key and
-  // ticket, never by the lease, so they ride the shared session.
-  'electron-main:copilot-connection': shared(),
   // CAN-9909: the passive usage-limits snapshot is keyed by main's publisher
   // id, never by the lease, so it rides the shared session.
   'electron-main:usage-limits': shared(),
@@ -98,6 +95,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:annotation-writes': shared(),
   // CAN-9912: archived container lock update and restore; keyed per request.
   'electron-main:archive-writes': shared(),
+  // CAN-9912: archived container permanent deletion; keyed per request.
+  'electron-main:archive-delete': shared(),
   'electron-main:archive-storage': shared(),
   'electron-main:approval-rules': shared(),
   // CAN-9910: shared automation list and public links.
@@ -116,8 +115,6 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:catalog-source-list': shared(READS),
   'electron-main:chat-attachment-preview': shared(READS),
   'electron-main:chat-plugins': shared(),
-  // CAN-9909 Z-ING-b: Electron main's host turn pauses, keyed per pause.
-  'electron-main:chat-ingest': shared(),
   'electron-main:chat-lifecycle': shared(),
   'electron-main:chat-live-turns': shared(),
   'electron-main:chat-messaging': shared(),
@@ -155,9 +152,6 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-9905 LG-3a: forwarded Ledger calls and the host channel; nothing
   // keyed by the id or its lease.
   'electron-main:ledger': shared(),
-  // CAN-9911 L5: installed-item uninstall and its host channel; nothing
-  // keyed by the id or its lease (the daemon holds its own slot ticket).
-  'electron-main:installed-items': shared(),
   'electron-main:linear-token-validate': shared(),
   // CAN-9912 L6 Path C: member multi-repo organization project create.
   'electron-main:org-member-multi-repo-create': shared(),
@@ -184,10 +178,6 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-9913: Personal AI gateway per-computer opt-outs; nothing keyed by the id.
   'electron-main:local-model-gateway': shared(),
   'electron-main:model-gateway-device-use': shared(),
-  // CAN-10598 G-2b: AI gateway key custody calls (the save keyed by a random
-  // idempotency key) and its family change events.
-  'electron-main:model-gateway-custody': shared(),
-  'electron-main:model-gateway-custody-events': events(),
   'electron-main:model-harness-overrides': shared(),
   // CAN-9905: main publishes its audit changes to the daemon's feed, in order
   // per publisher id carried in each batch, not keyed by the client id.
@@ -296,11 +286,6 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:pipeline-preferences': shared(), // #12893
   'electron-main:skill-catalog-list': shared(), // #12549
   'electron-main:panel-layout': shared(), // #13219
-  'electron-main:agent-secrets': {
-    lane: 'pinned',
-    reason:
-      'The daemon binds pending secret requests and managed launches to this lease.',
-  },
   'electron-main:usage-limited-chats': shared(), // CAN-9909
   // CAN-9910: script actions sole writer & scanner unary calls (shared) and
   // push events stream (shared-events).

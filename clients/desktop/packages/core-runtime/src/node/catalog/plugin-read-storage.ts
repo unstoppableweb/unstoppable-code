@@ -189,7 +189,7 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 /** Extracts `owner/repo` from GitHub URLs or `owner/repo` shorthand. */
-export function parseGitHubRepoString(input: string): string | null {
+function parseGitHubRepoString(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
   const sshMatch = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(
@@ -1413,7 +1413,7 @@ async function scanDirectorySkills(
   return results;
 }
 
-export async function readDaemonInstalledSkills(
+async function readDaemonInstalledSkills(
   dataRoot: string,
   options: PluginReadStorageOptions = {},
 ): Promise<StoredSkillSummary[]> {
@@ -1578,7 +1578,7 @@ type PortableMatch =
       readonly displaySource: string;
     };
 
-export async function matchPortableRef(
+async function matchPortableRef(
   ref: ShareablePluginRef,
   catalog: {
     readonly skills: readonly StoredSkillSummary[];

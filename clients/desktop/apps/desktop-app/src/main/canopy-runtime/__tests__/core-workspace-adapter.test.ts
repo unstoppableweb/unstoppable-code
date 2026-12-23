@@ -5573,7 +5573,6 @@ import type * as WorkspaceFailClosedConnection from '../electron-daemon-connecti
 import type * as WorkspaceFailClosedRoute from '../../lib/daemon-workspace-read-route';
 import type * as WorkspaceFailClosedCoreClient from '@canopy/core-client';
 import { registerCoworkFolderForwardSuite } from './cowork-folder-forward-suite';
-import { registerCoworkSendRollbackForwardSuite } from './cowork-send-rollback-forward-suite';
 import { registerCoworkChatProjectRouteSuite } from './cowork-chat-project-route-suite';
 
 describe('workspace reads fail closed on a daemon outage for a local window (CAN-9913 PR 7.11n)', () => {
@@ -6085,8 +6084,6 @@ describe('workspace reads fail closed on a daemon outage for a local window (CAN
       }),
   });
 });
-
-registerCoworkSendRollbackForwardSuite();
 
 import { CanopyClientError } from '@canopy/core-client';
 import { desktopWorkspaceInstructionsHost } from '../core-workspace-instructions-adapter';

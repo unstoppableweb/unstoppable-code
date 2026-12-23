@@ -15,10 +15,7 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import { isStorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
-  CANOPY_OUTCOME_UNKNOWN_CODE,
-  isReservedPipelinePluginCollectionId,
   PIPELINE_PREFERENCE_GRANTS,
   PIPELINE_PREFERENCE_INSTRUCTION_DEFINITIONS,
   PIPELINE_PREFERENCE_QUERY_DEFINITIONS,
@@ -79,16 +76,6 @@ function stored(
 
 /** A refused write as its typed failure; anything else rethrown. */
 function refused(error: unknown): never {
-  if (isStorageOutcomeUnknownError(error))
-    throw new CanopyOperationError(
-      {
-        kind: 'unavailable',
-        code: CANOPY_OUTCOME_UNKNOWN_CODE,
-        message: 'The outcome is unknown.',
-        retry: NEVER,
-      },
-      error,
-    );
   if (!(error instanceof PipelinePreferencesWriteRefusedError)) throw error;
   throw new CanopyOperationError(
     {
@@ -99,30 +86,6 @@ function refused(error: unknown): never {
     },
     error,
   );
-}
-
-/** Trims collection IDs and rejects blank, reserved or duplicate IDs. */
-function trimUniqueCollectionKeys(
-  map: PipelinePluginCollectionsSetParams['preferences'],
-): PipelinePluginCollectionsSetParams['preferences'] {
-  const entries = new Map<
-    string,
-    PipelinePluginCollectionsSetParams['preferences'][string]
-  >();
-  for (const [rawKey, value] of Object.entries(map)) {
-    const key = rawKey.trim();
-    const invalid = !key || isReservedPipelinePluginCollectionId(key);
-    if (invalid || entries.has(key))
-      throw new CanopyOperationError({
-        kind: 'invalid_argument',
-        message: invalid
-          ? 'Reserved or blank plugin collection IDs are not allowed.'
-          : 'Duplicate plugin collection IDs are not allowed after trimming whitespace.',
-        retry: NEVER,
-      });
-    entries.set(key, value);
-  }
-  return Object.fromEntries(entries);
 }
 
 /** Saves the plugin collections as the daemon writer. */
@@ -174,16 +137,11 @@ async function save(
   }
 }
 
-interface TrackedReplay {
-  bytes: number;
-  settled: boolean;
-  readonly remove: () => void;
-}
-
-/** A keyed save remembered for replay: its request digest and typed outcome. */
-interface Replay<T> extends TrackedReplay {
+/** A keyed save remembered for replay: its request digest and outcome. */
+interface Replay {
   readonly digest: string;
-  readonly outcome: Promise<T>;
+  readonly outcome: Promise<unknown>;
+  bytes: number;
 }
 
 /** The request as canonical JSON: object keys sorted, arrays kept in order. */
@@ -205,27 +163,13 @@ export function createDaemonPipelinePreferencesModule(options: {
   readonly replayLimits?: { readonly entries: number; readonly bytes: number };
 }): RuntimeModule {
   const limits = options.replayLimits ?? { entries: 256, bytes: 32 << 20 };
-  const aliasReplays = new Map<
-    string,
-    Replay<Awaited<ReturnType<typeof save>>>
-  >();
-  const pluginReplays = new Map<
-    string,
-    Replay<Awaited<ReturnType<typeof savePluginCollections>>>
-  >();
-  const order = new Set<TrackedReplay>();
+  const replays = new Map<string, Replay>();
   let replayBytes = 0;
-  const forget = (entry: TrackedReplay): void => {
-    if (!order.delete(entry)) return;
-    replayBytes -= entry.bytes;
-    entry.remove();
-  };
-  const evict = (reserve = 0): void => {
-    const limit = Math.max(0, limits.entries - reserve);
-    for (const entry of order) {
-      if (order.size <= limit && replayBytes <= limits.bytes) return;
-      if (!entry.settled) continue;
-      forget(entry);
+  const evict = (): void => {
+    for (const [key, entry] of replays) {
+      if (replays.size <= limits.entries && replayBytes <= limits.bytes) return;
+      replays.delete(key);
+      replayBytes -= entry.bytes;
     }
   };
   /**
@@ -235,63 +179,44 @@ export function createDaemonPipelinePreferencesModule(options: {
    * dispatcher refuses a keyed instruction without a key.
    */
   const keyed = <T>(
-    bucket: Map<string, Replay<T>>,
     operation: string,
     params: object,
     context: CanopyHandlerContext,
     run: () => Promise<T>,
   ): Promise<T> => {
-    const scoped = peerScopedIdempotencyKey(
+    const scoped = `${operation}\0${peerScopedIdempotencyKey(
       context.caller,
       context.metadata.idempotencyKey ?? '',
-    );
+    )}`;
     const digest = digestOf(operation, params);
-    const replay = bucket.get(scoped);
+    const replay = replays.get(scoped);
     if (replay && replay.digest !== digest)
       throw new CanopyOperationError({
         kind: 'invalid_argument',
         message: 'This idempotency key was used for a different save.',
         retry: NEVER,
       });
-    if (replay) {
-      // A joined save may still be queued: a late abort is outcome unknown.
-      context.markDispatched?.();
-      return replay.outcome;
-    }
-    evict(1);
-    if (order.size >= limits.entries)
-      throw new CanopyOperationError({
-        kind: 'resource_exhausted',
-        message: 'Too many workflow preference saves are already in progress.',
-        retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
-      });
+    // A joined save may still be queued: a late abort is outcome unknown.
     context.markDispatched?.();
+    if (replay) return replay.outcome as Promise<T>;
     const outcome = run();
-    const entry: Replay<T> = {
-      digest,
-      outcome,
-      bytes: 0,
-      settled: false,
-      remove: () => {
-        if (bucket.get(scoped) === entry) bucket.delete(scoped);
-      },
-    };
-    bucket.set(scoped, entry);
-    order.add(entry);
+    const entry: Replay = { digest, outcome, bytes: 0 };
+    replays.set(scoped, entry);
+    evict();
     void outcome.then(
       (result) => {
-        entry.settled = true;
-        if (!order.has(entry)) return;
-        entry.bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+        if (replays.get(scoped) !== entry) return;
+        entry.bytes = JSON.stringify(result).length;
         replayBytes += entry.bytes;
         evict();
       },
       (error: unknown) => {
-        entry.settled = true;
-        // Refused writes and outcome-unknown saves stay pinned so a same-key
-        // retry does not write again; unexpected failures clear the key.
-        if (!(error instanceof CanopyOperationError)) forget(entry);
-        else evict();
+        // Only a refused write is final; a same-key retry saves again.
+        if (
+          replays.get(scoped) === entry &&
+          !(error instanceof CanopyOperationError)
+        )
+          replays.delete(scoped);
       },
     );
     return outcome;
@@ -324,7 +249,6 @@ export function createDaemonPipelinePreferencesModule(options: {
             return { ok: false, reason: 'missing-locator' } as const;
           const { locator } = params;
           return keyed(
-            aliasReplays,
             'core.pipeline.preferences.modelAliases.set',
             params,
             context,
@@ -338,18 +262,12 @@ export function createDaemonPipelinePreferencesModule(options: {
           admit(context, PIPELINE_PREFERENCE_GRANTS.write, options.dataRoot);
           if (!params.locator)
             return { ok: false, reason: 'missing-locator' } as const;
-          const normalized: PipelinePluginCollectionsSetParams = {
-            ...params,
-            preferences: trimUniqueCollectionKeys(params.preferences),
-            ...(params.base && { base: trimUniqueCollectionKeys(params.base) }),
-          };
           const { locator } = params;
           return keyed(
-            pluginReplays,
             'core.pipeline.preferences.pluginCollections.set',
-            normalized,
+            params,
             context,
-            () => savePluginCollections(locator, normalized),
+            () => savePluginCollections(locator, params),
           );
         },
       },

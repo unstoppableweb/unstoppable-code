@@ -184,15 +184,11 @@ export function createBotChatReadsModule(
   ownership: readonly StorageOwnershipRow[],
   ready: () => boolean,
 ): RuntimeModule {
-  // `core.chat.locate` stays Bot-only. History lists any Cowork project's
-  // home scope (CAN-9908): a daemon-owned build has no main reader for it.
-  function admit(id: string, botOnly: boolean): void {
-    if (!isValidId(id) || (botOnly && !isBotProjectId(id)))
+  function admit(id: string): void {
+    if (!isValidId(id) || !isBotProjectId(id))
       throw new CanopyOperationError({
         kind: 'capability_unavailable',
-        message: botOnly
-          ? 'Only Bot history is served here.'
-          : 'This chat history is not served here.',
+        message: 'Only Bot history is served here.',
         retry: { kind: 'never' },
       });
     if (!ready()) throw unavailable();
@@ -212,7 +208,7 @@ export function createBotChatReadsModule(
     handlers: {
       queries: {
         'core.chat.locate': async ({ scope, chatId }) => {
-          admit(scope.workspaceId, true);
+          admit(scope.workspaceId);
           if (
             !isValidId(chatId) ||
             scope.worktreeId !== undefined ||
@@ -227,7 +223,7 @@ export function createBotChatReadsModule(
           }
         },
         'core.chat.history.list': async ({ projectId, worktreeId }) => {
-          admit(projectId, false);
+          admit(projectId);
           if (
             worktreeId !==
               (projectId === APP_ADVISOR_PROJECT_ID

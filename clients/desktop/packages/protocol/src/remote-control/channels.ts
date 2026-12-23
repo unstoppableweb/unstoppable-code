@@ -459,10 +459,6 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *   and by the Bot's id, from a host that announces `features.botSchedules`:
  *   each schedule's name, when it runs, its status and last result, and the
  *   computer's time zone. Prompts, run messages and inputs stay there.
- * - A Bot's work record (Bot work): `bots:work:read`, read only and by the
- *   Bot's id, from a host that announces `features.botWork`: the items its
- *   Work panel shows, with their updates and links, and whether check-ins
- *   are on. Every change to the record stays on the computer.
  * - Suggested Bots (CAN-9877): `organization-suggested-bots:list`, read only
  *   from a host that announces `features.suggestedBots`: the ids and names of
  *   the Bots the browser's organization suggests that this person hasn't
@@ -521,7 +517,6 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'bots:schedules:read',
   'bots:triggers:read',
   'bots:unarchive',
-  'bots:work:read',
   'chat:cancel',
   'chat:command',
   'chat:event',

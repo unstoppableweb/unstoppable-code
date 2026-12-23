@@ -468,34 +468,6 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
     finalDecisionFailure = undefined;
     finalDecisionAttempts = 0;
     publicationFailure = undefined;
-    // CAN-6995: the compiled rows hand chats to core-daemon, so an archive's
-    // chat wipe runs in the daemon's scope fence. No daemon runs here, so the
-    // route names it and the stub daemon answers its fence and wipe, as
-    // worktree-archive-confirmed-branch.golden.test.ts does.
-    const { createChatScopeDeletion, setChatScopeDeletionForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
-    const { createChatScopeRoute } =
-      await import('../../canopy-runtime/daemon-chat-scope-route');
-    const { stubDaemonChatScopeWrite } =
-      await import('../../__tests__/helpers/chat-state-service-fixture');
-    setChatScopeDeletionForTests(
-      createChatScopeDeletion({
-        route: () =>
-          createChatScopeRoute({
-            route: () => 'daemon',
-            workspaceType: (id) =>
-              id === SINGLE
-                ? 'single-repo'
-                : id === MULTI
-                  ? 'multi-repo'
-                  : null,
-            registryComplete: () => true,
-            hasCodeReviewRow: () => false,
-            daemon: stubDaemonChatScopeWrite,
-          }),
-        revokeScopeSecrets: () => Promise.resolve(),
-      }),
-    );
     closeW5Store = await installRoutedW5GoldenStore({
       onStore: (store) => {
         routedStore = store;
@@ -545,9 +517,6 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
 
   afterEach(async () => {
     await closeW5Store?.();
-    const { setChatScopeDeletionForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
-    setChatScopeDeletionForTests();
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = originalDataDir;
   });
@@ -3263,17 +3232,6 @@ exec git "$@"
   });
 
   describe('multi-repository', () => {
-    // Queue admission uses the sidebar registry even with a stub daemon fence.
-    const registerArchiveFixtures = (): void =>
-      registerWorkspaceTypes(
-        new Map([
-          [SINGLE, 'single-repo'],
-          [MULTI, 'multi-repo'],
-        ]),
-      );
-    beforeEach(registerArchiveFixtures);
-    afterEach(() => registerWorkspaceTypes(new Map()));
-
     it(
       'persists per-repository bases',
       async () => {
@@ -3654,44 +3612,6 @@ exec git "$@"
       });
       afterEach(() => setDeleteBranchOnArchive(false));
 
-      // The request must match at admission. Simulate a repository change
-      // at the locked recheck so the failed archive still cancels the setup.
-      async function failAfterCancellation(
-        worktreeId: string,
-        deleteBranch: boolean | undefined,
-        onCancellation?: () => Promise<void>,
-      ): Promise<void> {
-        const { createdAt } = await persistedRow(SINGLE, worktreeId);
-        const ref = { workspaceId: SINGLE, worktreeId, createdAt };
-        const readConfig = workspacePersistence.readWorkspaceConfig;
-        const spy = jest
-          .spyOn(workspacePersistence, 'readWorkspaceConfig')
-          .mockImplementation(async (id) => {
-            if (id !== SINGLE || !isWorktreeSetupCancellationRequested(ref))
-              return readConfig(id);
-            spy.mockRestore();
-            await onCancellation?.();
-            return { ...(await readConfig(id)), repoPath: apiRepo };
-          });
-        try {
-          await expect(
-            archiveSingleRepoWorktree({
-              workspaceId: SINGLE,
-              worktreeId,
-              retainAsArchivedContainer: false,
-              deleteBranch,
-              repoPath: singleRepo,
-            }),
-          ).rejects.toThrow('requested repository does not match');
-        } finally {
-          spy.mockRestore();
-          // The failed archive rebuilds the workspace registry from the
-          // fixture's sidebar, which lists neither project; register them
-          // again for the next archive's queue admission.
-          registerArchiveFixtures();
-        }
-      }
-
       /**
        * Archives the create while its add on `holdRepo` is held, then lets it
        * run; `deleteBranch` is the archive request's own choice. With
@@ -3795,8 +3715,18 @@ exec git "$@"
               throw new Error(`Git setup settled ${early} before the held add`);
             }),
           ]);
-          if (failedKeepFirst)
-            await failAfterCancellation(outcome.record.worktreeId, false);
+          if (failedKeepFirst) {
+            // Only the single-repo archive takes the repository it expects.
+            await expect(
+              archiveSingleRepoWorktree({
+                workspaceId,
+                worktreeId: outcome.record.worktreeId,
+                retainAsArchivedContainer: false,
+                deleteBranch: false,
+                repoPath: path.join(root, 'not-the-project-repository'),
+              }),
+            ).rejects.toThrow('requested repository does not match');
+          }
           const failure = new Error('Simulated archive failure');
           if (archiveFails === 'after-setup-cleanup' || afterSetupCleanup) {
             // The setup cancels and cleans up while the archive is still
@@ -4058,6 +3988,8 @@ exec git "$@"
           let holdNextRemoval = false;
           const createWorktree = worktreeGit.createWorktree;
           const withRemovalLock = worktreeGit.withWorktreeRemovalLock;
+          const readConfig = workspacePersistence.readWorkspaceConfig;
+          let cancelled: () => boolean = () => false;
           const spies = [
             jest
               .spyOn(worktreeGit, 'createWorktree')
@@ -4080,6 +4012,19 @@ exec git "$@"
                 }
                 return withRemovalLock(repoPath, operation);
               }),
+            // The first archive, once it has cancelled the setup, waits for
+            // the setup's cleanup to start, then fails before any effect.
+            jest
+              .spyOn(workspacePersistence, 'readWorkspaceConfig')
+              .mockImplementation(async (...args) => {
+                if (cancelled()) {
+                  cancelled = (): boolean => false;
+                  holdNextRemoval = true;
+                  releaseAdd();
+                  await cleanupHolding;
+                }
+                return readConfig(...args);
+              }),
           ];
           let settle: (outcome: string) => void = () => {};
           const settled = new Promise<string>((resolve) => {
@@ -4097,12 +4042,22 @@ exec git "$@"
             if (outcome.status !== 'created')
               throw new Error('Expected a create');
             const { worktreeId } = outcome.record;
+            const { createdAt } = await persistedRow(SINGLE, worktreeId);
             await addHolding;
-            await failAfterCancellation(worktreeId, undefined, async () => {
-              holdNextRemoval = true;
-              releaseAdd();
-              await cleanupHolding;
-            });
+            cancelled = (): boolean =>
+              isWorktreeSetupCancellationRequested({
+                workspaceId: SINGLE,
+                worktreeId,
+                createdAt,
+              });
+            await expect(
+              archiveSingleRepoWorktree({
+                workspaceId: SINGLE,
+                worktreeId,
+                retainAsArchivedContainer: false,
+                repoPath: path.join(root, 'not-the-project-repository'),
+              }),
+            ).rejects.toThrow('requested repository does not match');
             await archiveSingleRepoWorktree({
               workspaceId: SINGLE,
               worktreeId,

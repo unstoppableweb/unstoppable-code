@@ -481,7 +481,9 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
     if (
       !isPlainRecord(parsed) ||
       parsed['version'] !== 1 ||
-      parsed['id'] !== projectId ||
+      // No writer saves an id: the folder names the workspace. One that is
+      // there and names another is a misplaced manifest.
+      (parsed['id'] !== undefined && parsed['id'] !== projectId) ||
       !isTelemetryWorkspaceType(parsed['type'])
     ) {
       return {
@@ -503,8 +505,13 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
           }
         : undefined;
     const rawPrivateMemory = parsed['privateMemory'];
+    const managedBy = parsed['privateMemoryManagedBy'];
+    // The desktop reader's rule (workspace-config-normalizer.ts).
     const memoryMalformed =
-      rawPrivateMemory !== undefined && typeof rawPrivateMemory !== 'boolean';
+      (rawPrivateMemory !== undefined &&
+        typeof rawPrivateMemory !== 'boolean') ||
+      (managedBy !== undefined && managedBy !== 'organization') ||
+      (managedBy === 'organization' && typeof rawPrivateMemory !== 'boolean');
     return {
       authority: 'ok',
       ...(owner ? { owner } : {}),

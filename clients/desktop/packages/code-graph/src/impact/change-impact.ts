@@ -581,28 +581,71 @@ export function impactSeedQualifiedNames(
   };
 }
 
+// `getImpactRadius` clamps its own `maxNodes` option to at most 1000 (see
+// query/queries.ts) — the hard technical ceiling for a single seed's query.
+// Per-seed fetches always use that ceiling regardless of the caller's
+// requested union cap below: if the per-seed fetch were capped at the same
+// (potentially much smaller) final `maxNodes`, a single seed's own query
+// would silently truncate BEFORE the union/dedupe step, and comparing the
+// union's size against `maxNodes` would then always look non-truncated even
+// when more impacted symbols really exist.
+const IMPACT_RADIUS_PER_SEED_FETCH_CAP = 1000;
+
+// Every this-many seeds, the radius loop yields to the event loop. node:sqlite
+// runs each seed's breadth-first traversal synchronously, so a large seed set
+// would otherwise execute back-to-back with no await points and block the
+// caller's thread (Electron main). Yielding keeps it responsive.
+const IMPACT_RADIUS_SEED_YIELD_INTERVAL = 25;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(() => resolve());
+  });
+}
+
 // `maxNodes`/`maxDepth` default to the SAME shared constants the rest of the
 // code-graph tool surface uses for `getImpactRadius` (see
 // types/code-graph-tools.ts) — "per existing radius caps" from the brief —
 // but are exposed as overridable inputs so this can be unit tested with a
-// small cap instead of constructing hundreds of fixture symbols. One walk
-// covers every seed (see `getMultiSeedImpactRadius`), so a large seed set
-// no longer runs a traversal per seed on the caller's thread.
-export function computeChangeImpactRadius(input: {
+// small cap instead of constructing hundreds of fixture symbols.
+export async function computeChangeImpactRadius(input: {
   queries: CodeGraphQueryService;
   repoId: string;
   seedQualifiedNames: readonly string[];
   maxDepth?: number;
   maxNodes?: number;
-}): { impacted: ChangeImpactHit[]; truncated: boolean } {
-  return input.queries.getMultiSeedImpactRadius(
-    input.seedQualifiedNames,
-    {
-      maxDepth: input.maxDepth ?? CODE_GRAPH_IMPACT_DEFAULT_DEPTH,
-      maxNodes: input.maxNodes ?? CODE_GRAPH_IMPACT_MAX_NODES,
-    },
-    input.repoId,
-  );
+}): Promise<{ impacted: ChangeImpactHit[]; truncated: boolean }> {
+  const maxDepth = input.maxDepth ?? CODE_GRAPH_IMPACT_DEFAULT_DEPTH;
+  const maxNodes = input.maxNodes ?? CODE_GRAPH_IMPACT_MAX_NODES;
+
+  const byQualifiedName = new Map<string, ChangeImpactHit>();
+  let processed = 0;
+  for (const seed of input.seedQualifiedNames) {
+    const hits = input.queries.getImpactRadius(
+      seed,
+      { maxDepth, maxNodes: IMPACT_RADIUS_PER_SEED_FETCH_CAP },
+      input.repoId,
+    );
+    for (const hit of hits) {
+      const existing = byQualifiedName.get(hit.qualifiedName);
+      if (existing === undefined || hit.depth < existing.depth) {
+        byQualifiedName.set(hit.qualifiedName, hit);
+      }
+    }
+    processed += 1;
+    if (processed % IMPACT_RADIUS_SEED_YIELD_INTERVAL === 0) {
+      await yieldToEventLoop();
+    }
+  }
+
+  const all = Array.from(byQualifiedName.values()).sort((a, b) => {
+    if (a.depth !== b.depth) {
+      return a.depth - b.depth;
+    }
+    return compareQualifiedName(a.qualifiedName, b.qualifiedName);
+  });
+  const truncated = all.length > maxNodes;
+  return { impacted: all.slice(0, maxNodes), truncated };
 }
 
 // "impacted tests via getTestsFor per changed symbol, deduped, bounded 50" —
@@ -869,12 +912,13 @@ export async function assembleChangeImpact(input: {
 
   const { seeds: seedQualifiedNames, truncated: impactSeedsTruncated } =
     impactSeedQualifiedNames(delta, changed);
-  const { impacted, truncated: impactTruncated } = computeChangeImpactRadius({
-    queries: input.queries,
-    repoId: input.repoId,
-    seedQualifiedNames,
-    maxDepth: input.maxDepth,
-  });
+  const { impacted, truncated: impactTruncated } =
+    await computeChangeImpactRadius({
+      queries: input.queries,
+      repoId: input.repoId,
+      seedQualifiedNames,
+      maxDepth: input.maxDepth,
+    });
 
   const { impactedTests, truncated: impactedTestsTruncated } =
     computeImpactedTests({

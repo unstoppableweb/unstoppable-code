@@ -9,16 +9,14 @@ import {
 } from '../../../storage';
 import { validateId } from '../../identifiers';
 import { startupStreamRepairHostPorts } from './host-ports';
-import {
-  CHECKPOINT_MAX_SCOPES,
-  CHECKPOINT_MAX_BYTES,
-} from './checkpoint-limits';
 
 // A full successful pass covers everything observed before it began. Keep a
 // margin for filesystem timestamp granularity and writes concurrent with reads.
 const CHECKPOINT_SAFETY_MARGIN_MS = 60_000;
 // Version 2 keeps a bounded set of per-scope counts for the zero-count guard.
+const CHECKPOINT_MAX_SCOPES = 4096;
 const CHECKPOINT_MAX_KEY_LENGTH = 512;
+const CHECKPOINT_MAX_BYTES = 1024 * 1024;
 
 function checkpointPath(): string {
   return startupStreamRepairHostPorts().checkpointPath();
@@ -80,6 +78,31 @@ function validScopeCounts(
     )
       return undefined;
     scopes[key] = records;
+  }
+  return scopes;
+}
+
+/** Pick a stable prefix of audited scopes that fits both writer limits. */
+export function boundStartupStreamRepairCheckpointScopes(
+  covered: [string, number][],
+): Readonly<Record<string, number>> {
+  covered.sort(([left], [right]): number => {
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  });
+  // Budget for the longest valid cutoff so the selected scopes fit either
+  // when keeping the old cutoff or advancing it.
+  let bytesLeft =
+    CHECKPOINT_MAX_BYTES -
+    JSON.stringify({ version: 2, cutoff: Number.MAX_SAFE_INTEGER, scopes: {} })
+      .length;
+  const scopes: Record<string, number> = {};
+  for (const [key, count] of covered.slice(0, CHECKPOINT_MAX_SCOPES)) {
+    // Valid scope keys contain only unescaped ASCII. Include both quotes,
+    // the colon, and a comma (even for the first entry).
+    bytesLeft -= key.length + String(count).length + 4;
+    if (bytesLeft < 0) break;
+    scopes[key] = count;
   }
   return scopes;
 }
@@ -152,7 +175,8 @@ export type StartupStreamRepairCheckpointWriter = 'daemon' | 'electron_main';
 
 /**
  * The checkpoint writer for one principal: each write checks the row before
- * any file effect. Missing ownership never admits a writer.
+ * any file effect. With no compiled row Electron main writes and the daemon
+ * is refused (`rows`: the compiled table; tests inject).
  */
 export function startupStreamRepairCheckpointWriter(
   writer: StartupStreamRepairCheckpointWriter,
@@ -164,7 +188,10 @@ export function startupStreamRepairCheckpointWriter(
       writer,
       rows,
     );
-    if (!decision.allowed)
+    if (
+      !decision.allowed &&
+      (decision.reason !== 'unknown_namespace' || writer !== 'electron_main')
+    )
       throw new StorageWriteRefusedError(
         'delegation_startup_stream_repair_checkpoint',
         writer,

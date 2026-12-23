@@ -1,4 +1,3 @@
-import type { CanopyHandlerContext } from '../../runtime/types';
 import type {
   CatalogPluginCodexCompatPrepareParams,
   CatalogPluginCodexCompatResult,
@@ -230,6 +229,5 @@ export interface CoreCatalogPluginWriteHost {
 
   applyRecommendedPlugins(
     request: PluginWriteRecommendedApplyHostRequest,
-    context: CanopyHandlerContext,
   ): Promise<CatalogRecommendedPluginsApplyResult>;
 }

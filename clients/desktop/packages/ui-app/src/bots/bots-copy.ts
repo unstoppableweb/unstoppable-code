@@ -830,8 +830,6 @@ export const SUGGESTED_BOT_COPY = {
   turnOnTooltip: (source: string): string => `Turn on · ${source}`,
   /** Read with the Bot's name after it. */
   hideSuggestion: 'Hide suggestion',
-  /** The preview's Hide suggestion button while it is answered (CAN-10751). */
-  hiding: 'Hiding…',
   hideFailed: 'Couldn’t hide this Bot. Try again.',
 } as const;
 
@@ -1227,7 +1225,6 @@ export const BOT_SCHEDULES_COPY = {
     other: 'Needs your review',
   },
   waitingForUsageLimit: 'Waiting for usage limits to reset',
-  waitingForCredits: 'Waiting for credits',
   next: (when: string): string => `Next: ${when}`,
   lastRun: {
     success: (age: string): string => `Last ran ${age}`,

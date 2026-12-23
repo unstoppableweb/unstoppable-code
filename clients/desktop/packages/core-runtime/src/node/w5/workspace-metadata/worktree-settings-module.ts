@@ -60,7 +60,6 @@ import {
 } from '../../work-entries/daemon-host';
 import { w5RecordPathFor } from '../record-port/contract';
 import { W5CoworkSettingsRefusedError } from './cowork-settings';
-import { fingerprintW5File } from '../commit-log/fingerprint';
 import { w5DaemonReceiptCaller } from './receipt-caller';
 import { toCoreLifecycleWireError } from '../../workspace/lifecycle-wire-errors';
 import {
@@ -290,7 +289,6 @@ function createW5DaemonWorktreeSettingsHost(
   admitNewKey: () => Promise<void>,
   /** The call's signal: its connection's, aborted when the caller is gone. */
   signal: AbortSignal,
-  allowRecommended: boolean,
 ): CoreWorkspaceGuardedHost {
   const forCall = (
     principalId: string,
@@ -339,17 +337,6 @@ function createW5DaemonWorktreeSettingsHost(
             expectedCloudAccountId: input.expectedCloudAccountId,
           }),
           signal,
-        });
-      if (allowRecommended && input.change.kind === 'selectRecommended')
-        return commands.selectRecommendedPlugins({
-          workspaceId: input.workspaceId,
-          expectedRevision: input.expectedRevision,
-          idempotencyKey: call.idempotencyKey,
-          change: input.change,
-          pluginDefaultsPreimage: input.pluginDefaultsPreimage,
-          ...(input.expectedCloudAccountId !== undefined && {
-            expectedCloudAccountId: input.expectedCloudAccountId,
-          }),
         });
       if (input.change.kind !== 'setDefaults') return unserved();
       return commands.updatePluginDefaults({
@@ -496,7 +483,6 @@ function guardedCalls(
   binding: W5DaemonMetadataBinding,
   guard: RuntimeInstructionGuard | undefined,
   coworkUpdateRevision?: number,
-  allowRecommended = false,
 ): GuardedCall {
   return async (operation, params, context, invoke) => {
     const releases: (() => void)[] = [];
@@ -511,7 +497,6 @@ function guardedCalls(
             binding,
             admitNewKey,
             context.signal,
-            allowRecommended,
           ),
           coworkUpdateRevision === undefined ? {} : { coworkUpdateRevision },
         ),
@@ -551,60 +536,6 @@ export function createW5HostedPluginsUpdate(
   return pluginsUpdate(
     guardedCalls(createW5DaemonMetadataBinding(options), options.guard),
   );
-}
-
-/**
- * Internal composition only. Check the indexed workspace and chat preimage
- * before an install, then check both again under the normal W5 write fence.
- * The peer cannot submit invented selections on the public settings route.
- */
-export function createW5RecommendedPluginsPort(
-  options: W5HostedWorktreeSettingsModuleOptions,
-): {
-  prepare: (
-    workspaceId: string,
-    context: CanopyHandlerContext,
-  ) => Promise<void>;
-  update: PluginsUpdate;
-} {
-  const binding = createW5DaemonMetadataBinding(options);
-  return {
-    prepare: async (workspaceId, context) => {
-      if (
-        !context.caller.grants.includes(DAEMON_PLUGIN_DEFAULTS_PEER_GRANT) ||
-        workspaceId === W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID
-      )
-        throw new CanopyOperationError({
-          kind: 'permission_denied',
-          message: 'Cannot change plugin defaults for this project.',
-          retry: { kind: 'never' },
-        });
-      const { pluginDefaultsPreimage } = context.metadata;
-      if (!pluginDefaultsPreimage)
-        throw new CanopyOperationError({
-          kind: 'invalid_argument',
-          message: 'The project chats were not prepared.',
-          retry: { kind: 'never' },
-        });
-      // An address refusal stays raw: the caller projects it onto its own
-      // wire with the workspace code (CAN-9911).
-      await admitWorkspace(binding, workspaceId);
-      const manifest = await binding.readManifest(workspaceId);
-      if (
-        manifest.authority !== 'ok' ||
-        fingerprintW5File(manifest.raw) !== pluginDefaultsPreimage
-      )
-        throw new CanopyOperationError({
-          kind: 'conflict',
-          message:
-            'The project changed while its chats were being updated. Refresh and try again.',
-          retry: { kind: 'after_refresh', resource: 'workspaces' },
-        });
-    },
-    update: pluginsUpdate(
-      guardedCalls(binding, options.guard, undefined, true),
-    ),
-  };
 }
 
 /** The three settings writes on the daemon's W5 host (CAN-9912). */

@@ -376,11 +376,6 @@ async function queueOperation(queueId: string): Promise<OperationRecord> {
   return found;
 }
 /**
- * How long one wait may take. It stays below the case budget, so a wait that
- * hangs fails with its label instead of the bare Jest timeout.
- */
-const SETTLE_TIMEOUT_MS = 20_000;
-/**
  * Waits for `check`, up to a deadline rather than a count of polls: each poll
  * reads the ledger, which takes far longer on a loaded CI shard. A stall
  * names what it waited for.
@@ -388,7 +383,7 @@ const SETTLE_TIMEOUT_MS = 20_000;
 async function until(
   check: () => boolean | Promise<boolean>,
   label = 'the hook queue',
-  timeoutMs = SETTLE_TIMEOUT_MS,
+  timeoutMs = 10_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
@@ -406,15 +401,15 @@ async function saved(
   return z.object({ revision: z.number(), payload: z.json() }).parse(value);
 }
 /**
- * Budget for every case and hook in this file. Each `beforeEach` loads the hook
- * chat module and `restart()` and `loadChat()` load it again, which evaluates a
- * large part of the main-process module graph: about half a second on a quiet
- * machine, but a restarting case has passed 20 s on a loaded CI shard. A case
- * that times out keeps running into the next one, closes that case's runtime
- * and fires its activity listeners, so one slow case fails two.
+ * Budget for every case whose body restarts or otherwise reloads the hook chat
+ * module (`restart()`, `loadChat()`): reloading evaluates a large part of the
+ * main-process module graph again, about half a second on a quiet machine and
+ * close to CI's 15 s test timeout on a loaded shard, where the reload is mostly
+ * garbage collection. A case that times out keeps running into the next one
+ * and closes that case's runtime, so give each such case the budget, not only
+ * the ones that have flaked.
  */
-const RESTART_CASE_TIMEOUT_MS = 60_000;
-jest.setTimeout(RESTART_CASE_TIMEOUT_MS);
+const RESTART_CASE_TIMEOUT_MS = 20_000;
 async function restart(): Promise<void> {
   mockRuntime.operations.close();
   mockRuntime = createTestInitiatedWork(dir);
@@ -1010,10 +1005,7 @@ it.each([true, false])(
       );
     else {
       clearActivity();
-      await until(
-        () => mark.mock.calls.length > 0,
-        'the start to be marked running',
-      );
+      await until(() => mark.mock.calls.length > 0);
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
     expect((await queueOperation(queueId(identity))).status).toBe('queued');

@@ -321,21 +321,6 @@ import {
 } from '@canopy/desktop-shared/lib/bot-decisions';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import {
-  BOT_CHECK_IN_NOTICE_KIND,
-  createBotCheckInService,
-  type BotCheckInCandidate,
-} from '@canopy/core-runtime/node/bots/work-check-ins';
-import { createCoreBotsWorkModule } from '@canopy/core-runtime/node/bots/work-module';
-import {
-  BotWorkListResultSchema,
-  DEFAULT_BOT_ACTIVE_HOURS,
-} from '@canopy/protocol/canopy-core';
-import {
-  BOT_QUIET_TURN_STAMP,
-  readBotQuietTurnStamp,
-} from '@canopy/agent-transcript/lib/bot-silence';
-import { stampQuietCheckIn } from '../quiet-check-in';
-import {
   createBotApprovalStore,
   type BotApprovalStore,
 } from '@canopy/core-runtime/node/bots/approval-store';
@@ -19445,271 +19430,6 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
     ).toBeNull();
   });
 
-  // CAN-10749: a managed delegate's message to its root chat reads as its
-  // delivery row does, row or not, and only work the turn before started
-  // carries that turn into a later one.
-  it("caps no worktree turn by a delegate's steering message, or by work a later turn started (CAN-10749)", async () => {
-    let sequence = 0;
-    const base = {
-      version: 1,
-      provider: 'claude',
-      projectId: 'p',
-      worktreeId: 'w',
-      chatId: 'c',
-      observedAtMs: 1,
-    } as const;
-    const binding = (
-      turnId: string,
-      input: string | undefined,
-      woke?: string,
-    ): TurnBinding => ({
-      turnId,
-      origin: input === undefined ? 'autonomous' : 'user',
-      binding: input === undefined ? 'unbound' : 'bound',
-      submissionIds: input === undefined ? [] : [`sub-${input}`],
-      userMessageIds: input === undefined ? [] : [input],
-      providerUserMessageUuids: [],
-      ...(woke === undefined ? {} : { spawnedBy: { taskId: woke } }),
-    });
-    const started = (
-      turnId: string,
-      input: string | undefined,
-      woke?: string,
-    ): ChatTurnLifecycleEvent => ({
-      ...base,
-      ...binding(turnId, input, woke),
-      sequence: ++sequence,
-      eventId: `e${sequence}`,
-      type: 'TurnStarted',
-      phase: 'start',
-      startedAtMs: sequence,
-    });
-    const ended = (
-      turnId: string,
-      input: string | undefined,
-    ): ChatTurnLifecycleEvent => ({
-      ...base,
-      ...binding(turnId, input),
-      sequence: ++sequence,
-      eventId: `e${sequence}`,
-      type: 'TurnEnded',
-      endedAtMs: sequence,
-      outcome: 'completed',
-      source: 'result',
-    });
-    const tasks = (...ids: string[]): ChatTurnLifecycleEvent => ({
-      ...base,
-      sequence: ++sequence,
-      eventId: `e${sequence}`,
-      type: 'BackgroundSet',
-      semantics: 'replace',
-      native: ids.map((id) => ({ id, taskType: 'local_bash' })),
-      managed: { live: 0, queued: 0 },
-    });
-    const run = (events: ChatTurnLifecycleEvent[]): TurnOriginsRuntime => ({
-      turn: serializeChatTurnState(
-        events.reduce(
-          (state, event) => reduceChatTurn(state, event).state,
-          initialChatTurnState(),
-        ),
-      ),
-    });
-    // A delegate's RequestSteering message reached the idle root chat, so it
-    // has no input-delivery row: only its message on the page.
-    const delegate = (
-      extra: Partial<PersistedChatMessage> = {},
-    ): PersistedChatMessage => ({
-      ...message('d'),
-      agentSent: {
-        kind: 'managed_delegate' as const,
-        delegationId: 'delegation-1',
-        title: 'Coder',
-      },
-      ...extra,
-    });
-    const directive = row(typed('p', { initiationSource: 'user' }));
-    const worktree = (
-      state: TurnOriginsRuntime,
-      rows: ChatInputDeliveryRow<Request>[],
-      page: PersistedChatMessage[],
-    ): TurnBotModeOrigins =>
-      turnBotModeOrigins(state, tab(rows, { messages: [...PAGE, ...page] }), {
-        withoutActingBot: true,
-      });
-
-    // m-1: the delegate's message starts turn 1; the person's directive (with
-    // a row) starts turn 2, which starts background Bash; the Bash wakes the
-    // chat. No turn reads as the floor, ended or running.
-    const turnOne = [started('t1', 'd')];
-    const turnTwo = [
-      ...turnOne,
-      ended('t1', 'd'),
-      started('t2', 'p'),
-      tasks('bash'),
-    ];
-    const wake = [
-      ...turnTwo,
-      ended('t2', 'p'),
-      tasks(),
-      started('w', undefined, 'bash'),
-    ];
-    const replay = [
-      turnOne,
-      [...turnOne, ended('t1', 'd')],
-      turnTwo,
-      [...turnTwo, ended('t2', 'p')],
-      wake,
-    ];
-    for (const events of replay) {
-      expect(worktree(run(events), [directive], [delegate()])).toEqual(set());
-      expect(
-        read(run(events), [directive], { messages: [...PAGE, delegate()] }),
-      ).toEqual(set());
-    }
-    // So the gate lets the worktree turn act, as a person's own turn.
-    let turnRead: TurnBotModeOrigins = TURN_BOT_MODE_FLOOR;
-    const { deps } = gateDeps(new Map<BotId, Effective>(), () => turnRead);
-    const wt = { projectId: 'p', ...CHAT, ...TURN };
-    for (const events of replay) {
-      turnRead = worktree(run(events), [directive], [delegate()]);
-      expect(
-        await worktreeToolBotModeRefusal(wt, 'set_base_branch', {}, deps),
-      ).toBeNull();
-    }
-    // A delegate's message keeps a set stamped on it, and a garbled one is
-    // the floor, as on its row.
-    expect(
-      worktree(run(turnOne), [], [delegate({ botModeOrigins: [A] })]),
-    ).toEqual(set(A));
-    expect(
-      worktree(
-        run(turnOne),
-        [],
-        [delegate({ botModeOrigins: BOT_MODE_ORIGINS_FLOOR })],
-      ),
-    ).toBe(TURN_BOT_MODE_FLOOR);
-    // Any other agent's message with no row and no set is still the floor:
-    // a Bot chat's, an external agent's, and a sender the shared schema
-    // doesn't read as a delegate's.
-    const unverified = {
-      ...message('d'),
-      agentSent: {
-        kind: 'external_agent' as const,
-        connectionId: '00000000-0000-4000-8000-000000000001',
-        clientName: 'Agent',
-        verified: false,
-        userId: '00000000-0000-4000-8000-000000000002',
-      },
-    };
-    const malformed = message('d');
-    Reflect.set(malformed, 'agentSent', {
-      kind: 'managed_delegate',
-      delegationId: 'delegation-1',
-      title: 'Coder',
-      botModeOrigins: [],
-    });
-    for (const other of [message('d', A), unverified, malformed]) {
-      expect(worktree(run(turnOne), [], [other])).toBe(TURN_BOT_MODE_FLOOR);
-      turnRead = worktree(run(turnOne), [], [other]);
-      expect(
-        (await worktreeToolBotModeRefusal(wt, 'set_base_branch', {}, deps))
-          ?.error.reason,
-      ).toBe('blocked');
-    }
-
-    // The turn before counts only while the record hasn't caught up or work
-    // it started still runs. A Bot's floored turn 1, then the person's turn 2:
-    const floored = [message('d', A)];
-    const afterFloored = [started('t1', 'd'), ended('t1', 'd')];
-    // work turn 2 starts is its own;
-    expect(
-      worktree(
-        run([...afterFloored, started('t2', 'p'), tasks('mine')]),
-        [directive],
-        floored,
-      ),
-    ).toEqual(set());
-    // turn 1's work still running keeps turn 1 counted, beside turn 2's;
-    const botWork = [started('t1', 'd'), tasks('bot'), ended('t1', 'd')];
-    for (const events of [
-      [...botWork, started('t2', 'p')],
-      [...botWork, started('t2', 'p'), tasks('bot', 'mine')],
-    ])
-      expect(worktree(run(events), [directive], floored)).toBe(
-        TURN_BOT_MODE_FLOOR,
-      );
-    // so does an earlier turn's, from its kept inputs;
-    const later = row(typed('q', { initiationSource: 'user' }));
-    expect(
-      worktree(
-        run([
-          ...botWork,
-          started('t2', 'p'),
-          ended('t2', 'p'),
-          started('t3', 'q'),
-        ]),
-        [directive, later],
-        floored,
-      ),
-    ).toBe(TURN_BOT_MODE_FLOOR);
-    // work a wake-up started is its starter's, so a person's turn after the
-    // wake-up, or after a later turn, still reads turn 1's set. Read with no
-    // whole-chat fallback, so a woken task that lost its starter can't also
-    // read as turn 1's;
-    const woken = [
-      ...botWork,
-      started('w', undefined, 'bot'),
-      tasks('bot', 'woken'),
-      tasks('woken'),
-      ended('w', undefined),
-      started('t2', 'p'),
-    ];
-    const afterWake = (
-      events: ChatTurnLifecycleEvent[],
-      rows: ChatInputDeliveryRow<Request>[],
-    ): TurnBotModeOrigins =>
-      turnBotModeOrigins(
-        run(events),
-        tab(rows, { messages: [...PAGE, delegate({ botModeOrigins: [A] })] }),
-      );
-    expect(afterWake(woken, [directive])).toEqual(set(A));
-    expect(
-      afterWake(
-        [...woken, ended('t2', 'p'), started('t3', 'q')],
-        [directive, later],
-      ),
-    ).toEqual(set(A));
-    // before the record has seen the host's turn, the turn before counts;
-    expect(
-      worktree(
-        {
-          ...run(afterFloored),
-          activeTurn: { userMessageId: 'p', startedAt: 1 },
-        },
-        [directive],
-        floored,
-      ),
-    ).toBe(TURN_BOT_MODE_FLOOR);
-    // and work no one placed is still the floor.
-    expect(
-      worktree(
-        {
-          turn: {
-            ...idle,
-            lastEnded: { ...record('d', 't1'), endedAtMs: 2 },
-            current: record('p', 't2'),
-            background: {
-              native: [{ id: 'bg' }],
-              managed: { live: 0, queued: 0 },
-            },
-          },
-        },
-        [directive],
-        [delegate()],
-      ),
-    ).toBe(TURN_BOT_MODE_FLOOR);
-  });
-
   // CAN-10162 C4: only a route serving a real chat tab's turns names its
   // chat to the gate. A pipeline step's route (no tab to read, so the
   // reader would floor it) is decided by its step, never here.
@@ -20017,22 +19737,9 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
     ).toBeUndefined();
     // With the switch off a declared worktree turn reads no chat and
     // stamps nothing: no floor written while off caps its row once on.
-    // CAN-6995: the compiled rows refuse to build main's chat state, which
-    // the stamp reads; it runs here on a host that keeps chats in process.
-    const chatStateModule = await import('../../services/chat-state-service');
-    const { createChatStateServiceFixture } =
-      await import('../../__tests__/helpers/chat-state-service-fixture');
-    const { STORAGE_OWNERSHIP } = await import('@canopy/core-runtime/storage');
-    const { CHAT_STORAGE_WRITER_NAMESPACES } =
-      await import('@canopy/core-runtime/node/agent/hosting');
-    const chats = createChatStateServiceFixture({
-      ownershipRows: STORAGE_OWNERSHIP.filter(
-        ({ id }) =>
-          !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
-      ),
-    });
-    chatStateModule.resetChatStateServiceForTests(chats.service);
-    const chatState = chatStateModule.getChatStateService();
+    const chatState = (
+      await import('../../services/chat-state-service')
+    ).getChatStateService();
     const tabRead = jest
       .spyOn(chatState, 'getChatTabAndRuntime')
       .mockRejectedValue(new Error('unreadable while off'));
@@ -20058,8 +19765,6 @@ describe('Bot mode origins of a turn (CAN-10162 C1b)', () => {
       switchOff.mockRestore();
       tabRead.mockRestore();
       turnRead.mockRestore();
-      chatStateModule.resetChatStateServiceForTests();
-      await chats.dispose();
     }
     expect(
       botModeWatchRefusal({ projectId: 'p', botModeOrigins: undefined }, deps),
@@ -25840,216 +25545,6 @@ describe('A running Gmail turn keeps its floor when a Bot modes switch is turned
   });
 });
 
-describe('Bot work: check-ins, the suggestion limit and the quiet rule (CAN-10696)', () => {
-  const BOT = 'bot_01jfz8k3m4n5p6q7r8s9t0v1w2';
-  // Monday 2026-12-21 10:00 local, inside the default weekday hours.
-  const MON10 = new Date(2026, 11, 21, 10, 0, 0);
-  const ON = { enabled: true, activeHours: DEFAULT_BOT_ACTIVE_HOURS };
-
-  // core.bots.work.apply and core.bots.work.list through the module's
-  // handlers on a temp data root, with one item due now and one due later.
-  async function workRoot(): Promise<{
-    readonly module: ReturnType<typeof createCoreBotsWorkModule>['module'];
-    readonly store: ReturnType<typeof createCoreBotsWorkModule>['store'];
-  }> {
-    const root = mkdtempSync(join(tmpdir(), 'bot-work-golden-'));
-    const composed = createCoreBotsWorkModule({
-      dataRoot: root,
-      isEnabled: () => true,
-      botExists: () => Promise.resolve(true),
-      checkInSettings: () =>
-        Promise.resolve({
-          enabled: true,
-          offerDismissed: false,
-          activeHours: null,
-        }),
-      suggestionSettings: () =>
-        Promise.resolve({
-          suggestionsPerDay: 1,
-          activeHours: null,
-        }),
-      now: () => new Date(MON10.getTime() - 30 * 60_000),
-    });
-    const apply =
-      composed.module.handlers?.instructions?.['core.bots.work.apply'];
-    if (!apply) throw new Error('core.bots.work.apply is not served');
-    for (const [key, title, minutes] of [
-      ['due', 'Schedule the design review', 15],
-      ['later', 'Draft the release notes', 240],
-    ] as const)
-      await apply(
-        {
-          botId: BOT,
-          actor: 'bot',
-          requestKey: key,
-          change: { kind: 'track', title, checkAgainInMinutes: minutes },
-        },
-        {} as never,
-      );
-    return composed;
-  }
-
-  function service(
-    store: ReturnType<typeof createCoreBotsWorkModule>['store'],
-    candidates: () => BotCheckInCandidate[],
-  ): {
-    readonly run: () => Promise<void>;
-    readonly delivered: { text: string; watcherFired: { kind: string } }[];
-  } {
-    const delivered: { text: string; watcherFired: { kind: string } }[] = [];
-    const checkIns = createBotCheckInService({
-      store,
-      candidates: () => Promise.resolve(candidates()),
-      readLivePrimary: () =>
-        Promise.resolve({
-          projectId: 'p',
-          worktreeId: 'w',
-          chatId: 'c',
-        }),
-      deliver: (message) => {
-        delivered.push(message);
-        return Promise.resolve('submitted');
-      },
-      schedule: () => ({ cancel: (): void => undefined }),
-      brand: { displayName: 'Canopy', toolNamespace: 'canopy' },
-      now: () => MON10,
-      log: () => undefined,
-    });
-    return { run: () => checkIns.runOnce(), delivered };
-  }
-
-  it('delivers one check-in for the item that is due and not for the one that is not', async () => {
-    const { module, store } = await workRoot();
-    const checkIns = service(store, () => [{ botId: BOT, settings: ON }]);
-    await checkIns.run();
-    expect(checkIns.delivered).toHaveLength(1);
-    expect(checkIns.delivered[0]?.watcherFired.kind).toBe(
-      BOT_CHECK_IN_NOTICE_KIND,
-    );
-    expect(checkIns.delivered[0]?.text).toContain('Schedule the design review');
-    expect(checkIns.delivered[0]?.text).not.toContain(
-      'Draft the release notes',
-    );
-    const list = module.handlers?.queries?.['core.bots.work.list'];
-    if (!list) throw new Error('core.bots.work.list is not served');
-    const read = BotWorkListResultSchema.parse(
-      await list({ botId: BOT }, {} as never),
-    );
-    const checked = Object.fromEntries(
-      read.items.map((item) => [item.title, item.missedChecks]),
-    );
-    expect(checked).toEqual({
-      'Schedule the design review': 1,
-      'Draft the release notes': 0,
-    });
-  });
-
-  it('delivers no check-in while check-ins are off', async () => {
-    const { store } = await workRoot();
-    // Off: the daemon offers no candidate for the Bot.
-    const checkIns = service(store, () => []);
-    await checkIns.run();
-    expect(checkIns.delivered).toEqual([]);
-    expect((await store.read(BOT)).checkIns.lastDeliveredAt).toBeNull();
-  });
-
-  it('refuses a second unprompted suggestion inside 24 hours', async () => {
-    const { module } = await workRoot();
-    const claim =
-      module.handlers?.instructions?.['core.bots.suggestions.claim'];
-    if (!claim) throw new Error('core.bots.suggestions.claim is not served');
-    const first = await claim(
-      {
-        botId: BOT,
-        requestKey: 's1',
-        text: 'Want the release status every Friday?',
-        personRepliedSince: null,
-      },
-      {} as never,
-    );
-    expect(first).toMatchObject({ granted: true });
-    // Answered, but at the default one a day.
-    const second = await claim(
-      {
-        botId: BOT,
-        requestKey: 's2',
-        text: 'Want a weekly digest too?',
-        personRepliedSince: true,
-      },
-      {} as never,
-    );
-    expect(second).toMatchObject({ granted: false, reason: 'daily_limit' });
-  });
-
-  it("stamps a check-in turn that reported nothing as quiet, and not a person's own turn", async () => {
-    const target = {
-      projectId: 'p',
-      worktreeId: 'w',
-      chatId: 'c',
-      userMessageId: 'u1',
-    };
-    const event = { type: 'result', subtype: 'success' };
-    const turn = (kind?: string) => (): Promise<never> =>
-      Promise.resolve({
-        opening: {
-          id: 'u1',
-          role: 'user',
-          blocks: [{ type: 'text', text: 'hi' }],
-          ...(kind === undefined ? {} : { watcherFired: { kind } }),
-        },
-        replies: [
-          {
-            id: 'a1',
-            role: 'assistant',
-            blocks: [{ type: 'text', text: 'Nothing new.' }],
-          },
-        ],
-      }) as never;
-    const checkIn = await stampQuietCheckIn(
-      event,
-      target,
-      turn(BOT_CHECK_IN_NOTICE_KIND),
-      false,
-    );
-    expect(readBotQuietTurnStamp(checkIn)).toEqual({
-      reason: 'check_in_no_report',
-    });
-    // A check-in turn that tracked work is a normal reply.
-    expect(
-      BOT_QUIET_TURN_STAMP in
-        (await stampQuietCheckIn(
-          event,
-          target,
-          turn(BOT_CHECK_IN_NOTICE_KIND),
-          true,
-        )),
-    ).toBe(false);
-    const own = await stampQuietCheckIn(event, target, turn(), false);
-    expect(BOT_QUIET_TURN_STAMP in own).toBe(false);
-  });
-
-  it("keeps the Work panel's channels on this computer", () => {
-    // bots:work:list, bots:work:apply and bots:work:open-panel answer only
-    // this computer's own windows; the panel-open push stays here. The web
-    // reads the record over bots:work:read, served to browsers only.
-    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkList)).toBe(
-      'blocked',
-    );
-    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkApply)).toBe(
-      'blocked',
-    );
-    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkOpenPanel)).toBe(
-      'blocked',
-    );
-    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkPanelOpen)).toBe(
-      'local',
-    );
-    expect(getRemoteChannelDisposition(IPC_CHANNELS.botWorkRead)).toBe(
-      'tunnel',
-    );
-  });
-});
-
 /**
  * CAN-10682: Hide and pause. Main's pause record and the Bot's schedules
  * round-trip: Resume turns back on only what the pause turned off, survives
@@ -26348,10 +25843,22 @@ describe('CAN-10681 Bot owner scope', () => {
       basis: 'personal-pins',
       save: null,
     });
-    // Pins in two orgs don't decide; the one membership does.
-    expect(
-      resolveBotScope(custom(['canopy', 'other']), owner, one),
-    ).toMatchObject({ scope: orgA, basis: 'single-org' });
+    // Pins in two orgs don't decide, and one membership can't choose for
+    // them. It decides only when no pin names an owner.
+    for (const pinIds of [
+      ['canopy', 'other'],
+      ['notes', 'canopy', 'other'],
+    ])
+      expect(resolveBotScope(custom(pinIds), owner, one)).toEqual({
+        status: 'unconfirmed',
+      });
+    for (const pinIds of [[], ['gone']])
+      expect(resolveBotScope(custom(pinIds), owner, one)).toEqual({
+        status: 'decided',
+        scope: orgA,
+        basis: 'single-org',
+        save: { ...orgA, basis: 'single-org' },
+      });
     // Unknown memberships or several orgs: shown everywhere, never hidden.
     expect(resolveBotScope(bot, owner, { memberships: null })).toEqual({
       status: 'unconfirmed',
@@ -26365,6 +25872,37 @@ describe('CAN-10681 Bot owner scope', () => {
     expect(resolveBotScope({ kind: 'default', pins: [] }, owner, one)).toEqual({
       status: 'default',
     });
+  });
+
+  it('lets the pins outrank a stored single-org scope, and no other stored one', () => {
+    const guessed = { ...orgA, basis: 'single-org' } as const;
+    const resolve = (...pinIds: string[]): ReturnType<typeof resolveBotScope> =>
+      resolveBotScope(custom(pinIds, guessed), owner, one);
+    // Nothing else names an owner: the stored guess still decides.
+    for (const pinIds of [[], ['gone']])
+      expect(resolve(...pinIds)).toEqual({
+        status: 'decided',
+        scope: orgA,
+        basis: 'single-org',
+        save: null,
+      });
+    expect(resolve('canopy', 'other')).toEqual({ status: 'unconfirmed' });
+    expect(resolve('notes', 'canopy', 'other')).toEqual({
+      status: 'unconfirmed',
+    });
+    // Main never saves an inference over what is stored.
+    expect(resolve('canopy')).toMatchObject({ scope: orgA, save: null });
+    // The pins left after an unpin aren't judged by the guess either.
+    expect(resolve('other')).toMatchObject({ scope: orgB, save: null });
+    expect(resolve('notes')).toMatchObject({ scope: personal, save: null });
+    for (const basis of ['created', 'moved', 'org-pins'] as const)
+      expect(
+        resolveBotScope(
+          custom(['notes', 'canopy', 'other'], { ...orgA, basis }),
+          owner,
+          one,
+        ),
+      ).toEqual({ status: 'decided', scope: orgA, basis, save: null });
   });
 
   it("resolves every custom Bot of Sergii's profile to his one org (dry run, 2026-12-21)", () => {
@@ -26602,6 +26140,51 @@ describe('CAN-10681 Bot owner scope', () => {
     expect(botModeOrgLimitHoldsExceptions(tie)).toBe(true);
   });
 
+  it("saves no inferred scope while a pinned project's owner is unknown, and saves it once every owner is read", async () => {
+    const saved: unknown[] = [];
+    const unreadable = new Set<string>();
+    const bot: BotId = 'bot_01jz0000000000000000000a07';
+    const other: BotId = 'bot_01jz0000000000000000000a08';
+    const records = {
+      [bot]: botRecord(bot, { pins: pins('notes', 'canopy', 'other') }),
+      [other]: botRecord(other, { pins: pins('notes', 'canopy', 'registrar') }),
+    };
+    const base = scopeDeps(
+      records,
+      { selected: personal, memberships: [ORG_A, ORG_B] },
+      (target, scope) => {
+        saved.push([target.botId, scope]);
+        return Promise.resolve();
+      },
+    );
+    const deps = {
+      ...base,
+      projectOwner: (projectId: string): Promise<WorkspaceContext | null> =>
+        unreadable.has(projectId)
+          ? Promise.resolve(null)
+          : base.projectOwner(projectId),
+    };
+    // Only org A can be read: the turn uses it, and nothing is stored.
+    unreadable.add('other');
+    await expect(
+      resolveBotOwnerScope(records[bot], deps),
+    ).resolves.toMatchObject({ status: 'decided', scope: orgA });
+    expect(saved).toEqual([]);
+    // Two organizations decide nothing.
+    unreadable.clear();
+    await expect(
+      resolveBotOwnerScope(records[bot], deps),
+    ).resolves.toMatchObject({ status: 'unconfirmed' });
+    expect(saved).toEqual([]);
+    // One clear answer waits for the last owner, at the same revision.
+    unreadable.add('registrar');
+    await resolveBotOwnerScope(records[other], deps);
+    expect(saved).toEqual([]);
+    unreadable.clear();
+    await resolveBotOwnerScope(records[other], deps);
+    expect(saved).toEqual([[other, { ...orgA, basis: 'org-pins' }]]);
+  });
+
   it('saves a decisive inference once per revision, survives a refused save, and keeps saves in scope', async () => {
     const bot: BotId = 'bot_01jz0000000000000000000a06';
     const record = botRecord(bot, { pins: pins('notes', 'canopy') });
@@ -26757,17 +26340,27 @@ describe('CAN-10681 Bot owner scope', () => {
         expect(storedPins(reviewer.botId)).toEqual(['canopy', 'notes']);
 
         // A daemon-internal create (proposal accept, migration, share
-        // import) with no scope: org pins win; unknown and unreadable
-        // owners stay.
+        // import) with no scope: org pins win.
         const mixed = await store.create({
           name: 'Mixed',
-          pins: ['notes', 'canopy', 'mystery', 'boom'],
+          pins: ['notes', 'canopy'],
         });
-        expect(mixed.pins.map((pin) => pin.projectId)).toEqual([
-          'canopy',
-          'mystery',
-          'boom',
-        ]);
+        expect(storedPins(mixed.botId)).toEqual(['canopy']);
+        // With an owner unknown or unreadable, the pins decide no scope to
+        // save by: every one stays, and only what is read is in scope.
+        for (const unknown of ['mystery', 'boom']) {
+          const ids = ['notes', 'canopy', unknown];
+          const unsure = await store.create({
+            name: `Unsure ${unknown}`,
+            pins: ids,
+          });
+          expect(storedPins(unsure.botId)).toEqual(ids);
+          await store.setPins(unsure.botId, unsure.revision, ids);
+          expect(storedPins(unsure.botId)).toEqual(ids);
+          expect(
+            (await visibility.pinsInScope(unsure)).map((pin) => pin.projectId),
+          ).toEqual(['canopy', unknown]);
+        }
         const home = await store.create({
           name: 'Home',
           pins: ['notes', 'canopy'],
@@ -26809,6 +26402,86 @@ describe('CAN-10681 Bot owner scope', () => {
           'canopy',
         ]);
         expect(storedPins(APP_ADVISOR_BOT_ID)).toEqual(['notes', 'canopy']);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps pins in Personal and two organizations for a member of one, whether main or a release candidate judged them', async () => {
+      const { createBotRegistryStore } = jest.requireActual<
+        typeof BotRegistryStoreModule
+      >('@canopy/core-runtime/node/bots/registry-store');
+      const dir = mkdtempSync(join(tmpdir(), 'can-10760-'));
+      try {
+        const memberships = (): Promise<string[]> => Promise.resolve([ORG_A]);
+        const store = createBotRegistryStore({
+          filePath: join(dir, 'bots.json'),
+          now: () => new Date('2026-12-22T00:00:00.000Z'),
+          isEnabled: () => true,
+          projectExists: () => Promise.resolve(true),
+          log: () => undefined,
+          pinScope: { ...pinScope, memberships },
+        });
+        await store.load();
+        const ids = ['notes', 'canopy', 'other'];
+        const saves: unknown[] = [];
+        const deps: BotOwnerScopeDeps = {
+          readBot: () => Promise.reject(new Error('unused')),
+          projectOwner: (projectId) => Promise.resolve(owner(projectId)),
+          memberships,
+          selectedContext: () => Promise.resolve(personal),
+          persist: (_bot, scope) => {
+            saves.push(scope);
+            return Promise.resolve();
+          },
+        };
+        const stored = (botId: string): string[] | undefined =>
+          store
+            .snapshot()
+            .find((bot) => bot.botId === botId)
+            ?.pins.map((pin) => pin.projectId);
+        const fresh = await store.create({ name: 'Fresh', pins: ids });
+        const judged = await store.create({ name: 'Judged', pins: ids });
+        // What a release candidate stored on such a Bot.
+        const candidate = await store.update(judged.botId, judged.revision, {
+          ownerScope: { ...orgA, basis: 'single-org' },
+        });
+        for (const bot of [fresh, candidate]) {
+          // A turn reads its scope, then the person saves the same pins.
+          await expect(resolveBotOwnerScope(bot, deps)).resolves.toEqual({
+            status: 'unconfirmed',
+          });
+          // Its mode is read in the selected context, as before scopes.
+          await expect(
+            readBotModeContext(bot.botId, {
+              ...deps,
+              readBot: () => Promise.resolve(bot),
+            }),
+          ).resolves.toEqual(personal);
+          expect(
+            await keepPinsInBotScope(
+              {
+                kind: bot.kind,
+                ...(bot.ownerScope && { ownerScope: bot.ownerScope }),
+              },
+              ids,
+              deps,
+            ),
+          ).toEqual(ids);
+          await store.setPins(bot.botId, bot.revision, ids);
+          expect(stored(bot.botId)).toEqual(ids);
+        }
+        expect(saves).toEqual([]);
+        // Unpinning org A's project leaves org B's.
+        const pair = await store.create({
+          name: 'Pair',
+          pins: ['canopy', 'other'],
+        });
+        const guessed = await store.update(pair.botId, pair.revision, {
+          ownerScope: { ...orgA, basis: 'single-org' },
+        });
+        await store.setPins(guessed.botId, guessed.revision, ['other']);
+        expect(stored(guessed.botId)).toEqual(['other']);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -26870,6 +26543,62 @@ describe('CAN-10681 Bot owner scope', () => {
       expect((await read(botId)).pins.map((pin) => pin.projectId)).toEqual([
         OTHER,
       ]);
+    });
+
+    it('keeps every other pin when a proposal changes one of several owners', async () => {
+      const THIRD = 'workspace-three';
+      const FOURTH = 'workspace-four';
+      const known = new Map<string, WorkspaceContext>([
+        [PROJECT, personal],
+        [OTHER, orgA],
+        [THIRD, orgB],
+        [FOURTH, orgA],
+      ]);
+      const f = fixture({
+        savedProjects: [THIRD, FOURTH],
+        proposerProjects: [...known.keys()],
+        pinScope: {
+          projectOwner: (projectId) =>
+            Promise.resolve(known.get(projectId) ?? null),
+          memberships: () => Promise.resolve([ORG_A]),
+        },
+      });
+      const read = async (botId: string): Promise<BotRecord> => {
+        const bot = (await f.list()).find((one) => one.botId === botId);
+        if (bot === undefined) throw new Error('Bot gone');
+        return bot;
+      };
+      const ids = [PROJECT, OTHER, THIRD];
+      for (const guessed of [false, true]) {
+        const botId = await f.seedBot({
+          name: guessed ? 'Candidate' : 'Legacy',
+          pins: ids,
+          ...(guessed && { ownerScope: { ...orgA, basis: 'single-org' } }),
+        });
+        const accept = async (
+          change: { add: string[] } | { remove: string[] },
+        ): Promise<string[]> => {
+          await f.service.accept(
+            (
+              await f.service.propose({
+                proposer: chat,
+                change: {
+                  kind: 'update',
+                  botId,
+                  expectedRevision: (await read(botId)).revision,
+                  patch: { pins: change },
+                },
+              })
+            ).proposalId,
+          );
+          return (await read(botId)).pins.map((pin) => pin.projectId);
+        };
+        expect((await read(botId)).ownerScope?.basis).toBe(
+          guessed ? 'single-org' : undefined,
+        );
+        expect(await accept({ add: [FOURTH] })).toEqual([...ids, FOURTH]);
+        expect(await accept({ remove: [FOURTH] })).toEqual(ids);
+      }
     });
 
     it("the identity block names only the Bot's in-scope projects", async () => {
@@ -26940,7 +26669,9 @@ describe('CAN-10681 Bot owner scope', () => {
       ownerScope: { ...orgA, basis: 'created' },
       pins: pins('canopy'),
     });
-    const mixed = view('d05', { pins: pins('notes', 'canopy', 'gone') });
+    const mixed = view('d05', { pins: pins('notes', 'canopy') });
+    // Project "gone" isn't in the list: its settings could not be read.
+    const unsure = view('d08', { pins: pins('notes', 'canopy', 'gone') });
     // An organization the person has left.
     const ORG_C = '0c907e98-0000-4000-8000-000000000003';
     const left = view('d06', {
@@ -27013,10 +26744,7 @@ describe('CAN-10681 Bot owner scope', () => {
     it('reads pins in scope, names the dropped ones, and keeps the record when nothing drops', () => {
       const scoped = scopeBots(snapshot, facts(orgA));
       const mixedView = scoped.viewOf(mixed);
-      expect(mixedView.pins.map((pin) => pin.projectId)).toEqual([
-        'canopy',
-        'gone',
-      ]);
+      expect(mixedView.pins.map((pin) => pin.projectId)).toEqual(['canopy']);
       expect(mixedView.droppedPins.map((pin) => pin.projectId)).toEqual([
         'notes',
       ]);
@@ -27029,7 +26757,7 @@ describe('CAN-10681 Bot owner scope', () => {
         read.bots
           .find((bot) => bot.botId === mixed.botId)
           ?.pins.map((pin) => pin.projectId),
-      ).toEqual(['canopy', 'gone']);
+      ).toEqual(['canopy']);
       expect(read.bots.find((bot) => bot.botId === ours.botId)).toBe(ours);
       // A context switch re-reads the same snapshot without changing it.
       expect(scopeBots(snapshot, facts(personal)).viewOf(mixed)).toMatchObject({
@@ -27042,6 +26770,94 @@ describe('CAN-10681 Bot owner scope', () => {
         bots: [orchestrator, mine],
       } as const;
       expect(scopeBots(plain, facts(personal)).snapshot).toBe(plain);
+    });
+
+    it('leaves no pin out while an owner it cannot tell could change the scope', () => {
+      const guessed = { ...orgA, basis: 'single-org' } as const;
+      for (const bot of [unsure, { ...unsure, ownerScope: guessed }]) {
+        // Still listed in the scope the known pins name.
+        const read = viewBotScope(bot, facts(orgA));
+        expect(read).toMatchObject({ scope: orgA, shown: true });
+        expect(read.pins).toBe(bot.pins);
+        expect(read.droppedPins).toEqual([]);
+      }
+      // A scope the person or the Bot's creation set needs no inference.
+      const settled = viewBotScope(
+        { ...unsure, ownerScope: { ...orgA, basis: 'created' } },
+        facts(orgA),
+      );
+      expect(settled.pins.map((pin) => pin.projectId)).toEqual([
+        'canopy',
+        'gone',
+      ]);
+      expect(settled.droppedPins.map((pin) => pin.projectId)).toEqual([
+        'notes',
+      ]);
+    });
+
+    it('sends every other pin when the sidebar adds or removes one of several owners', async () => {
+      const { createBotRegistryStore } = jest.requireActual<
+        typeof BotRegistryStoreModule
+      >('@canopy/core-runtime/node/bots/registry-store');
+      const dir = mkdtempSync(join(tmpdir(), 'can-10760-view-'));
+      try {
+        const main = { selected: orgA, memberships: [ORG_A] };
+        const store = createBotRegistryStore({
+          filePath: join(dir, 'bots.json'),
+          now: () => new Date('2026-12-22T00:00:00.000Z'),
+          isEnabled: () => true,
+          projectExists: () => Promise.resolve(true),
+          log: () => undefined,
+          pinScope: {
+            projectOwner: (projectId) => Promise.resolve(owner(projectId)),
+            memberships: () => Promise.resolve(main.memberships),
+          },
+        });
+        await store.load();
+        const ids = ['notes', 'canopy', 'other'];
+        const legacy = await store.create({ name: 'Legacy', pins: ids });
+        const made = await store.create({ name: 'Candidate', pins: ids });
+        const candidate = await store.update(made.botId, made.revision, {
+          ownerScope: { ...orgA, basis: 'single-org' },
+        });
+        const current = (botId: string): RegistryBotRecord => {
+          const bot = store.snapshot().find((one) => one.botId === botId);
+          if (bot === undefined) throw new Error('no Bot');
+          return bot;
+        };
+        for (const { botId } of [legacy, candidate]) {
+          // The list the sidebar and Bot settings start from, and their edit.
+          const save = async (
+            projectId: string,
+            on: boolean,
+          ): Promise<string[]> => {
+            const bot = current(botId);
+            const facing = facts(orgA, main.memberships);
+            const read = viewBotScope(bot, facing);
+            expect(read.pins).toBe(bot.pins);
+            expect(read.droppedPins).toEqual([]);
+            const scoped = scopeBots(
+              { status: 'ready', writable: true, bots: [bot] },
+              facing,
+            ).snapshot;
+            if (scoped.status !== 'ready') throw new Error('not ready');
+            const [listed] = scoped.bots;
+            if (listed === undefined) throw new Error('no Bot');
+            const sent = botPinsAfter(listed, new Map([[projectId, on]]));
+            await store.setPins(
+              botId,
+              bot.revision,
+              await keepPinsInBotScope(bot, sent, scopeDeps({}, main)),
+            );
+            return current(botId).pins.map((pin) => pin.projectId);
+          };
+          expect(await save('registrar', true)).toEqual([...ids, 'registrar']);
+          expect(await save('registrar', false)).toEqual(ids);
+          expect(await save('notes', false)).toEqual(['canopy', 'other']);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('drops on a pin save exactly the pins settings name, and none with scoping off or before load', async () => {

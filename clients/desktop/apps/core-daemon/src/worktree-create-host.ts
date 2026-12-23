@@ -75,12 +75,9 @@ export function daemonWorktreeNamePrefix(mode: CanopyRuntimeMode): string {
  * The reservation probe's Git runner: only the registered-worktree listing,
  * as the daemon's typed read. The wire create reserves no branch names (as
  * the desktop's wire create), so any other command refuses: fail closed.
- * CAN-10537: it runs with the request's environment, as the admission and
- * the add do, so a repository the request's Git trusts is listed, not refused.
  */
 function probeGitRunner(
   git: GitRepositoryReader,
-  context: CanopyHandlerContext,
 ): (args: string[], cwd: string) => Promise<string> {
   return (args, cwd) => {
     if (args.join(' ') !== 'worktree list --porcelain')
@@ -90,7 +87,7 @@ function probeGitRunner(
     // The read is bounded by its own Git timeout; nothing cancels a probe.
     return git.read({ kind: 'worktree-list' }, cwd, {
       signal: new AbortController().signal,
-      environment: context.execution?.childEnvironment,
+      environment: undefined,
     });
   };
 }
@@ -268,7 +265,7 @@ export function createDaemonWorktreeCreateReach(
     naming: {
       generateName: (taken) => generateUniqueWorktreeName(taken, prefix),
       isClaimableName: (name) => isClaimableWorktreeName(name, prefix),
-      collectReservedNames: async (workspaceId, rows, probe, context) =>
+      collectReservedNames: async (workspaceId, rows, probe) =>
         collectReservedWorktreeNames(
           workspaceId,
           await checkoutsRoot(inputs.dataRoot, workspaceId),
@@ -278,10 +275,7 @@ export function createDaemonWorktreeCreateReach(
             // The module's probe (the desktop's repositories and branch
             // reservation), run over the daemon's Git reads.
             ...(probe !== undefined && {
-              git: {
-                ...probe,
-                runGit: probeGitRunner(inputs.gitReads, context),
-              },
+              git: { ...probe, runGit: probeGitRunner(inputs.gitReads) },
             }),
           },
         ),

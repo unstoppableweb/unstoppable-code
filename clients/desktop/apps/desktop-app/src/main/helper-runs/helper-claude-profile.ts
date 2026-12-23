@@ -1,4 +1,4 @@
-import { isClaudeWorkerAccountEnvKey } from '@canopy/core-runtime/node/agent/claude-worker-launch/env';
+import { isClaudeWorkerAccountEnvKey } from '@canopy/core-runtime/node/agent/claude-worker-launch';
 import { desktopTerminalEnvironmentFor } from '../terminal/worker-terminal';
 
 /** The legacy worker's defaults when a helper names no project/worktree. */

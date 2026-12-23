@@ -24,7 +24,6 @@ import {
   type LabsExperimentsSnapshot,
 } from '@canopy/desktop-shared/lib/labs-experiments';
 import type { BotApprovalsChangedEvent } from '@canopy/desktop-shared/lib/bot-approvals';
-import type { BotWorkPanelOpenRequest } from '@canopy/desktop-shared/lib/bot-work';
 import type { OpenCodeConnectionStatus } from '@canopy/desktop-shared/types/opencode-connection';
 import type { AntigravityRuntimeStatus } from '@canopy/desktop-shared/types/antigravity-runtime';
 import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
@@ -6349,28 +6348,6 @@ const canopyApi: CanopyApi = {
       return (): void => {
         ipcRenderer.removeListener(IPC_CHANNELS.botApprovalsChanged, handler);
       };
-    },
-  },
-  // A Bot's Work panel; main admits only this computer's own app windows.
-  botWork: {
-    list: (request) => ipcRenderer.invoke(IPC_CHANNELS.botWorkList, request),
-    apply: (request) => ipcRenderer.invoke(IPC_CHANNELS.botWorkApply, request),
-    openPanel: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.botWorkOpenPanel, {
-        botId: request.botId,
-        itemId: request.itemId,
-        entryPoint: request.entryPoint,
-      }),
-    onPanelOpen: (callback) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        value: BotWorkPanelOpenRequest,
-      ): void => {
-        callback(value);
-      };
-      ipcRenderer.on(IPC_CHANNELS.botWorkPanelOpen, handler);
-      return () =>
-        ipcRenderer.removeListener(IPC_CHANNELS.botWorkPanelOpen, handler);
     },
   },
   experiments: {

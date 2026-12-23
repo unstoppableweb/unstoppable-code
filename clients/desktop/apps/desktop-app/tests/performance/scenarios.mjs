@@ -46,7 +46,6 @@ import { workflowDesignerScenarios } from './workflow-designer-scenario.mjs';
 import { turnCardsSharingScenarios } from './turn-cards-sharing-scenario.mjs';
 import {
   FALLBACK_BASELINE_READ_MS,
-  measureRetainedPhases,
   padRetainedWorktreeRow,
   retainedIdleRates,
   retainedEventWork,
@@ -4248,7 +4247,6 @@ async function runRetainedWorktreesIdle({
   app,
   electronApp,
   config,
-  profile,
   tasks,
   fixture,
 }) {
@@ -4333,55 +4331,17 @@ async function runRetainedWorktreesIdle({
   await page.waitForTimeout(config.retainedIdleMs);
   const end = await readRetainedIdleSample(electronApp);
   const idle = retainedIdleRates(start, end);
-  const phases = await measureRetainedPhases({
-    profile,
-    idle,
-    // Main's own invalidation path, which the throttled stale broadcast follows.
-    stale: () =>
-      retainedActivePhase({
-        page,
-        electronApp,
-        durationMs: config.retainedActiveMs,
-        intervalMs: config.retainedStaleIntervalMs,
-        act: () =>
-          page.evaluate(() => window.api.invalidateDesktopSessionSnapshot()),
-        events: { key: 'send.desktop:session-snapshot-stale.main.messages' },
-      }),
-    settle: () => page.waitForTimeout(config.retainedSettleMs),
-    focus: () => retainedFocusPhase({ page, electronApp, config }),
-    chat: () => retainedChatPhase({ page, electronApp, config }),
+  // Main's own invalidation path, which the throttled stale broadcast follows.
+  const stale = await retainedActivePhase({
+    page,
+    electronApp,
+    durationMs: config.retainedActiveMs,
+    intervalMs: config.retainedStaleIntervalMs,
+    act: () =>
+      page.evaluate(() => window.api.invalidateDesktopSessionSnapshot()),
+    events: { key: 'send.desktop:session-snapshot-stale.main.messages' },
   });
-  const rowsAfter = retainedRowBytes(userDataDir);
-  if (retained.activeChatWatchers) {
-    retained.activeChatWatchers = {
-      ...retained.activeChatWatchers,
-      afterRun: retainedActiveChatWatchersAfterRun(
-        await page.evaluate(() => window.api.appAdvisor.listWatchers()),
-        retained.activeChatWatchers,
-      ),
-    };
-  }
-  const retainedWork = retainedEventWork(phases);
-  if (retainedWork) tasks.extraWork.retained = retainedWork;
-  console.log(
-    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
-  );
-  for (const [label, phase] of Object.entries(phases)) {
-    if (!phase) continue;
-    console.log(
-      `[perf] retained-worktrees-idle ${label}: main ${phase.mainCpuPercentOfCore}% of one core; ${phase.metadataReadsPerSecond} metadata reads/s; ${phase.configReadsPerSecond} config reads/s; ${phase.snapshotBuildsPerSecond ?? 'n/a'} snapshot builds/s${phase.events ? `; ${phase.events.count} events, ${phase.events.perEvent?.metadataReads ?? 'n/a'} metadata and ${phase.events.perEvent?.configReads ?? 'n/a'} config reads and ${phase.events.perEvent?.snapshotBuilds ?? 'n/a'} snapshot builds each` : ''}`,
-    );
-  }
-  return {
-    ...fixture.shape,
-    retainedWorktrees: config.retainedWorktrees,
-    worktreesPerRepository: fixture.worktreesPerRepository,
-    retained: { ...retained, rowsMeasured, rowsAfter },
-    ...phases,
-  };
-}
-
-async function retainedFocusPhase({ page, electronApp, config }) {
+  await page.waitForTimeout(config.retainedSettleMs);
   // A window focus event as the renderer's focus listeners receive it.
   let focuses = 0;
   const focus = await retainedActivePhase({
@@ -4394,13 +4354,56 @@ async function retainedFocusPhase({ page, electronApp, config }) {
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     },
   });
-  return {
+  const focusRates = {
     ...focus,
     events: {
       key: 'window.focus',
       count: focuses,
       perEvent: retainedPerEventFromRates(focus, focuses),
     },
+  };
+  await page.waitForTimeout(config.retainedSettleMs);
+  const chat = await retainedChatPhase({ page, electronApp, config });
+  const rowsAfter = retainedRowBytes(userDataDir);
+  if (retained.activeChatWatchers) {
+    retained.activeChatWatchers = {
+      ...retained.activeChatWatchers,
+      afterRun: retainedActiveChatWatchersAfterRun(
+        await page.evaluate(() => window.api.appAdvisor.listWatchers()),
+        retained.activeChatWatchers,
+      ),
+    };
+  }
+  const retainedWork = retainedEventWork({
+    idle,
+    stale,
+    focus: focusRates,
+    chat,
+  });
+  if (retainedWork) tasks.extraWork.retained = retainedWork;
+  console.log(
+    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
+  );
+  for (const [label, phase] of [
+    ['idle', idle],
+    ['stale', stale],
+    ['focus', focusRates],
+    ['chat', chat],
+  ]) {
+    if (!phase) continue;
+    console.log(
+      `[perf] retained-worktrees-idle ${label}: main ${phase.mainCpuPercentOfCore}% of one core; ${phase.metadataReadsPerSecond} metadata reads/s; ${phase.configReadsPerSecond} config reads/s; ${phase.snapshotBuildsPerSecond ?? 'n/a'} snapshot builds/s${phase.events ? `; ${phase.events.count} events, ${phase.events.perEvent?.metadataReads ?? 'n/a'} metadata and ${phase.events.perEvent?.configReads ?? 'n/a'} config reads and ${phase.events.perEvent?.snapshotBuilds ?? 'n/a'} snapshot builds each` : ''}`,
+    );
+  }
+  return {
+    ...fixture.shape,
+    retainedWorktrees: config.retainedWorktrees,
+    worktreesPerRepository: fixture.worktreesPerRepository,
+    retained: { ...retained, rowsMeasured, rowsAfter },
+    idle,
+    stale,
+    focus: focusRates,
+    chat,
   };
 }
 
@@ -25362,7 +25365,6 @@ async function runPerformanceScenarioAttempt(
           app,
           electronApp,
           config,
-          profile: options.profile,
           tasks,
           fixture,
           launchStartedAt,

@@ -31,12 +31,11 @@ import type { LiveShareWebCore } from './web-core-calls';
 
 /*
  * The viewer side of live share on this desktop (CAN-10120, D9, D17, D22):
- * the "Shared with you" list from the web core, read again when the web
- * signals a change (CAN-10738), on focus and on a timer, an OS notification
- * for each new share, and one connection per listed share that tracks the
- * owner's online dot and carries the view when it is open. Viewer surfaces
- * depend only on a live grant, never on this person's own
- * `canopy-live-share` (D27).
+ * the "Shared with you" list from the web core, polled on focus and on a
+ * timer, an OS notification for each new share, and one connection per
+ * listed share that tracks the owner's online dot and carries the view when
+ * it is open. Viewer surfaces depend only on a live grant, never on this
+ * person's own `canopy-live-share` (D27).
  */
 
 /** How often the list is read while something is shared with this person. */
@@ -45,16 +44,8 @@ export const LIVE_SHARE_SHARED_WITH_ME_POLL_MS = 60_000;
 export const LIVE_SHARE_SHARED_WITH_ME_IDLE_POLL_MS = 10 * 60_000;
 /** A window focus reads the list again at most this often. */
 const FOCUS_REFRESH_MIN_MS = 60_000;
-/** The most shares one read of the list takes, across its pages. */
-const MAX_LISTED_SHARES = 200;
 /** Shares watched for the owner's online dot at once. */
 const MAX_PRESENCE_CONNECTIONS = 10;
-/**
- * Activity this long after a view closed still counts as seen (CAN-10740):
- * the owner's computer reports a burst at most every 15 seconds, so the
- * report of what the person watched just before leaving can land after.
- */
-export const LIVE_SHARE_ACTIVITY_SEEN_SLACK_MS = 20_000;
 
 export interface LiveShareViewerServiceOptions {
   readonly web: LiveShareWebCore;
@@ -71,11 +62,6 @@ export interface LiveShareViewerServiceOptions {
   readonly emit: (event: LiveShareViewerEvent) => void;
   readonly notify: (share: LiveShareSharedWithMe) => void;
   readonly signedIn: () => boolean;
-  /**
-   * Holds the web's push for this list while started (CAN-10738): each
-   * signal reads it again. Returns the stop. Absent, only the poll reads.
-   */
-  readonly signals?: (onSignal: () => void) => () => void;
   readonly log?: (message: string, details?: unknown) => void;
   /** A share's tunnel to the owner's dev servers opened or went (CAN-10565). */
   readonly onTunnelsChange?: (grantId: string) => void;
@@ -94,13 +80,6 @@ export interface LiveShareViewerServiceOptions {
     ): string | null;
     release(grantId: string, url: string): void;
   };
-}
-
-/** A share's last activity in the web's time, or null when none is known. */
-function activityMs(share: LiveShareSharedWithMe): number | null {
-  if (share.activityAt === undefined || share.activityAt === null) return null;
-  const ms = Date.parse(share.activityAt);
-  return Number.isNaN(ms) ? null : ms;
 }
 
 /**
@@ -144,21 +123,6 @@ export class LiveShareViewerService {
    * (CAN-10562). Only an open counts, never the presence connection.
    */
   private readonly accepted = new Set<string>();
-  /**
-   * Per share, the web's time up to which its activity counts as seen
-   * (CAN-10740): when its view last closed, or, for a share first listed
-   * this session, its activity then. A share open now is all seen.
-   */
-  private readonly seenThrough = new Map<string, number>();
-  /**
-   * Shares that arrived in this session's list after its first read: an
-   * invite that reaches the sidebar while the app runs, the owner's
-   * re-invite after a removal included. Each shows as new until opened,
-   * whether or not the person opened it before (CAN-10740).
-   */
-  private readonly arrived = new Set<string>();
-  /** The web's clock less this computer's, from the last read that said. */
-  private webClockOffsetMs = 0;
   private readonly connections = new Map<string, LiveShareViewerConnection>();
   private readonly known = new Set<string>();
   /** Shares whose view is open, connected whatever their place in the list. */
@@ -167,11 +131,6 @@ export class LiveShareViewerService {
   private started = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private refreshing: Promise<void> | null = null;
-  /** A read asked for while one ran: it runs once that one ends. */
-  private again: Promise<void> | null = null;
-  private stopSignals: (() => void) | null = null;
-  /** Whether the web serves removing a row (CAN-10738), from its last read. */
-  private dismissable = false;
   /** Bumped by stop(): a read from before belongs to another session. */
   private generation = 0;
   private lastLoadAt = 0;
@@ -183,8 +142,6 @@ export class LiveShareViewerService {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.stopSignals =
-      this.options.signals?.(() => void this.refreshSoon()) ?? null;
     void this.refresh();
   }
 
@@ -193,9 +150,6 @@ export class LiveShareViewerService {
     // started lands nowhere.
     this.generation += 1;
     this.refreshing = null;
-    this.again = null;
-    this.stopSignals?.();
-    this.stopSignals = null;
     this.options.emit({ type: 'reset' });
     this.started = false;
     if (this.timer) clearTimeout(this.timer);
@@ -208,13 +162,9 @@ export class LiveShareViewerService {
     this.entryNames.clear();
     this.avatarPrefix = null;
     this.accepted.clear();
-    this.seenThrough.clear();
-    this.arrived.clear();
-    this.webClockOffsetMs = 0;
     this.known.clear();
     this.loadedOnce = false;
     this.active = false;
-    this.dismissable = false;
   }
 
   refresh(): Promise<void> {
@@ -228,24 +178,6 @@ export class LiveShareViewerService {
     });
     this.refreshing = run;
     return run;
-  }
-
-  /**
-   * The list changed on the web (CAN-10738): a read that starts after this
-   * call, so a read already running, begun before the change, doesn't
-   * stand in for it. Calls while one waits share it.
-   */
-  refreshSoon(): Promise<void> {
-    if (!this.refreshing) return this.refresh();
-    const generation = this.generation;
-    const next = (): Promise<void> => {
-      this.again = null;
-      return generation === this.generation
-        ? this.refresh()
-        : Promise.resolve();
-    };
-    this.again ??= this.refreshing.then(next, next);
-    return this.again;
   }
 
   /** A window focus: read the list again unless it was read just now. */
@@ -309,7 +241,6 @@ export class LiveShareViewerService {
 
   rows(): LiveShareSharedWithMeRow[] {
     return this.shares.map((share) => ({
-      ...this.news(share),
       grantId: share.grantId,
       shareId: share.shareId,
       kind: share.kind,
@@ -321,7 +252,6 @@ export class LiveShareViewerService {
       }),
       sharedAt: share.sharedAt,
       ownerOnline: this.online.get(share.grantId) ?? null,
-      removable: this.dismissable,
     }));
   }
 
@@ -332,19 +262,13 @@ export class LiveShareViewerService {
       await this.refresh();
       return { ok: true, value: this.rows() };
     }
-    if (request.type === 'dismiss') return this.dismiss(request.grantId);
     // Any listed share can be opened, wherever it sits in the list.
     const listed = this.shares.find(
       (share) => share.grantId === request.grantId,
     );
     if (request.type === 'open' && listed) {
-      const wasNew = this.hasNews(listed);
-      this.arrived.delete(request.grantId);
       this.open.add(request.grantId);
       this.accept(request.grantId);
-      // Its dot goes as it opens (CAN-10740).
-      if (wasNew)
-        this.options.emit({ type: 'sharedWithMe', shares: this.rows() });
     }
     const connection =
       this.connections.get(request.grantId) ??
@@ -371,10 +295,6 @@ export class LiveShareViewerService {
         case 'close':
           connection.close();
           this.open.delete(request.grantId);
-          this.seenThrough.set(
-            request.grantId,
-            this.webNow() + LIVE_SHARE_ACTIVITY_SEEN_SLACK_MS,
-          );
           this.options.onViewClosed?.(request.grantId);
           await this.syncConnections();
           return { ok: true, value: null };
@@ -448,21 +368,14 @@ export class LiveShareViewerService {
     }
     const shares: LiveShareSharedWithMe[] = [];
     let avatarPrefix: string | null = null;
-    let webClockOffsetMs: number | null = null;
-    let dismissable = false;
     try {
       let cursor: string | undefined;
       do {
-        const askedAt = Date.now();
         const page = await this.options.web.sharedWithMe(cursor);
         shares.push(...page.shares);
         avatarPrefix ??= page.accountAvatarUrlPrefix ?? null;
-        if (page.readAt !== undefined && webClockOffsetMs === null)
-          webClockOffsetMs =
-            Date.parse(page.readAt) - (askedAt + Date.now()) / 2;
-        dismissable = page.dismissable;
         cursor = page.nextCursor ?? undefined;
-      } while (cursor !== undefined && shares.length < MAX_LISTED_SHARES);
+      } while (cursor !== undefined && shares.length < 200);
     } catch (error) {
       if (generation !== this.generation) return;
       this.active = false;
@@ -475,118 +388,18 @@ export class LiveShareViewerService {
     if (generation !== this.generation || !this.options.signedIn()) return;
     this.active = shares.length > 0;
     const fresh = shares.filter((share) => !this.known.has(share.grantId));
-    // A share gone from a whole read is forgotten, so coming back (the owner
-    // inviting again after a removal) shows its banner again.
-    if (shares.length < MAX_LISTED_SHARES)
-      for (const grantId of this.known)
-        if (!shares.some((share) => share.grantId === grantId))
-          this.known.delete(grantId);
     for (const share of shares) this.known.add(share.grantId);
     // The first read after start is what was already shared: no banners.
-    if (this.loadedOnce)
-      for (const share of fresh) {
-        this.options.notify(share);
-        this.arrived.add(share.grantId);
-      }
+    if (this.loadedOnce) for (const share of fresh) this.options.notify(share);
     this.loadedOnce = true;
     this.shares = shares;
     this.avatarPrefix = avatarPrefix;
-    if (webClockOffsetMs !== null) this.webClockOffsetMs = webClockOffsetMs;
-    for (const share of shares) {
-      // First listed this session: what happened before counts as seen.
-      if (!this.seenThrough.has(share.grantId))
-        this.seenThrough.set(share.grantId, activityMs(share) ?? 0);
-    }
-    // Only a whole read says a share left (as for `known` above).
-    if (shares.length < MAX_LISTED_SHARES)
-      for (const grantId of [...this.seenThrough.keys(), ...this.arrived])
-        if (!shares.some((share) => share.grantId === grantId)) {
-          this.seenThrough.delete(grantId);
-          this.arrived.delete(grantId);
-        }
-    this.dismissable = dismissable;
     for (const grantId of this.entryNames.keys())
       if (!shares.some((share) => share.grantId === grantId))
         this.entryNames.delete(grantId);
     await this.syncConnections();
     if (generation !== this.generation) return;
     this.options.emit({ type: 'sharedWithMe', shares: this.rows() });
-  }
-
-  /** The web's time now, as its last read put it. */
-  private webNow(): number {
-    return Date.now() + this.webClockOffsetMs;
-  }
-
-  /**
-   * What a row shows as new (CAN-10740): activity since the person last had
-   * it open (`unread`), or an invite they never opened (`invited`), which
-   * includes one that arrived this session and hasn't been opened since. A
-   * web on an earlier version reports no activity or opening; an invite that
-   * arrives while the app runs still shows.
-   */
-  private news(
-    share: LiveShareSharedWithMe,
-  ): Pick<LiveShareSharedWithMeRow, 'unread' | 'invited'> {
-    const { grantId } = share;
-    if (this.open.has(grantId)) return {};
-    const activity = activityMs(share);
-    const seen = this.seenThrough.get(grantId);
-    return {
-      ...(activity !== null &&
-        seen !== undefined &&
-        activity > seen && { unread: true }),
-      ...((this.arrived.has(grantId) ||
-        (share.opened === false && !this.accepted.has(grantId))) && {
-        invited: true,
-      }),
-    };
-  }
-
-  private hasNews(share: LiveShareSharedWithMe): boolean {
-    const news = this.news(share);
-    return news.unread === true || news.invited === true;
-  }
-
-  /**
-   * Removes a share from this person's list on the web (CAN-10738), and
-   * here once any read already running has landed. The owner's grant
-   * stands; the owner adding this person again brings it back, with its
-   * banner, once a read has seen it gone.
-   */
-  private async dismiss(grantId: string): Promise<LiveShareViewerResult> {
-    if (!this.dismissable)
-      return {
-        ok: false,
-        reason: 'unavailable',
-        message: "This can't be removed from your sidebar yet.",
-      };
-    const generation = this.generation;
-    try {
-      await this.options.web.dismissSharedWithMe(grantId);
-    } catch (error) {
-      this.options.log?.('Shared with you removal failed', {
-        errorName: error instanceof Error ? error.name : typeof error,
-      });
-      return {
-        ok: false,
-        reason: 'failed',
-        message: "Couldn't remove it from your sidebar. Try again.",
-      };
-    }
-    // A read that began before the web recorded it would put the row back:
-    // let it land first. Reads from now on leave it out.
-    await this.refreshing?.catch(() => undefined);
-    if (generation !== this.generation) return { ok: true, value: null };
-    this.shares = this.shares.filter((share) => share.grantId !== grantId);
-    this.entryNames.delete(grantId);
-    await this.syncConnections();
-    if (generation === this.generation) {
-      this.options.emit({ type: 'sharedWithMe', shares: this.rows() });
-      // Confirms it, and forgets the share so an invite again banners.
-      void this.refreshSoon();
-    }
-    return { ok: true, value: null };
   }
 
   /**
@@ -703,12 +516,7 @@ export class LiveShareViewerService {
       isRemoval: this.options.isRemoval,
       createRelay: this.options.createRelay,
       onStatus: (status, hello): void => {
-        if (status === 'removed') {
-          this.options.onViewClosed?.(grantId);
-          // The owner's computer no longer lets this share in: the list,
-          // read again, drops it once the web has ended it (CAN-10738).
-          this.refreshOnFocus();
-        }
+        if (status === 'removed') this.options.onViewClosed?.(grantId);
         this.options.emit({
           type: 'status',
           grantId,
@@ -730,7 +538,6 @@ export class LiveShareViewerService {
         else this.entryNames.set(grantId, entryName);
         this.options.emit({ type: 'sharedWithMe', shares: this.rows() });
       },
-      onTokenRefused: (): void => this.refreshOnFocus(),
       onOwnerOnline: (online): void => {
         if (this.online.get(grantId) === online) return;
         this.online.set(grantId, online);

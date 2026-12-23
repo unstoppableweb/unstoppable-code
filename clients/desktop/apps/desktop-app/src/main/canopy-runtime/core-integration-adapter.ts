@@ -41,7 +41,7 @@ import {
   type GitHubRepositoryTarget,
   type ModelGatewayCredentialPort,
   type SourceRepositoryStarHost,
-} from '@canopy/core-runtime/node/github/core-integration';
+} from '@canopy/core-runtime/node/github';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,

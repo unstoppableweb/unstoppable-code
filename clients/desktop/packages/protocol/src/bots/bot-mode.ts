@@ -19,13 +19,6 @@ export const BOT_MODES = [
 
 export type BotMode = (typeof BOT_MODES)[number];
 
-export const BOT_MODE_LABELS: Readonly<Record<BotMode, string>> = {
-  'read-only': 'Read-only',
-  'asks-first': 'Asks first',
-  'decides-small-things': 'Decides small things',
-  autopilot: 'Autopilot',
-};
-
 /** The mode when nothing is set: today's built-in behaviour. */
 export const BOT_MODE_DEFAULT: BotMode = 'decides-small-things';
 

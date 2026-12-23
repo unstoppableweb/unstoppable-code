@@ -13,7 +13,6 @@ import {
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { workflowRunOutcome } from './workflow-run-outcome';
-import { executionOutOfAiCredits } from './credits-hold';
 
 /** The run-result fields that name a chat an automation sent to. */
 export type AutomationRunChatFields = Pick<
@@ -121,22 +120,11 @@ export function noteAutomationPipelineEvent(event: ExecutionEvent): void {
  */
 export function settleAutomationPipelineRun(event: ExecutionEvent): void {
   const { state, executionId } = event;
-  if (state.initiator?.kind !== 'automation') return;
-  // CAN-5727: paused for AI Credits, so its schedule waits for credits.
-  if (state.status === 'paused' && executionOutOfAiCredits(state)) {
-    void import('./service')
-      .then(({ getAutomationsService }) =>
-        getAutomationsService().holdForCreditsPausedWorkflow(executionId),
-      )
-      .catch((error: unknown) =>
-        logMainProcessError(
-          'Failed to hold a schedule that ran out of credits',
-          error,
-        ),
-      );
+  if (
+    state.initiator?.kind !== 'automation' ||
+    workflowRunOutcome(state.status) === null
+  )
     return;
-  }
-  if (workflowRunOutcome(state.status) === null) return;
   settleRun(executionId, state);
 }
 
