@@ -11,7 +11,7 @@ import type {
  * CAN-10157 (Bot modes S6b, R8): tells the Bot's chat how the person
  * answered a held call, once per answer. The notice is written with the
  * answer; it is delivered through the generated watcher message route under
- * its own ID as the chat message ID, so the daemon and main's fallback
+ * a chat message ID fixed by its own ID, so the daemon and main's fallback
  * flushing the same notice post it once.
  */
 export const BOT_APPROVAL_NOTICE_KIND = 'Bot approval';
@@ -60,6 +60,15 @@ const VISIBLE: Record<NoticeOutcome, string> = {
   lapsed: 'Approved',
 };
 
+/**
+ * A notice's chat message ID (CAN-9905). A chat takes only lowercase
+ * letters, digits and hyphens, and a notice ID
+ * (`bot-approval:bot_approval_<uuid>:approved`) has colons and underscores.
+ */
+function noticeMessageId(noticeId: string): string {
+  return noticeId.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+}
+
 export function botApprovalNoticeMessage(
   row: BotApprovalRow,
   noticeId: string,
@@ -88,7 +97,7 @@ export function botApprovalNoticeMessage(
     projectId: row.chat.projectId,
     worktreeId: row.chat.worktreeId,
     chatId: row.chat.chatId,
-    userMessageId: noticeId,
+    userMessageId: noticeMessageId(noticeId),
     text: `${VISIBLE[outcome]}: ${botApprovalClassPhrase(row.actionClass)}.`,
     hiddenContextText,
     watcherFired: { kind: BOT_APPROVAL_NOTICE_KIND },

@@ -46,6 +46,8 @@ export interface CoreBotsApprovalsModuleOptions {
   };
   readonly now?: () => Date;
   readonly log?: (message: string, error?: unknown) => void;
+  /** The host's folder flush for durable writes (CAN-10870). */
+  readonly syncDirectory?: (directoryPath: string) => Promise<void>;
 }
 
 export interface CoreBotsApprovalsModuleResult {
@@ -71,6 +73,7 @@ export function createCoreBotsApprovalsModule(
     exceptionsFilePath: join(options.dataRoot, BOT_MODE_EXCEPTIONS_FILE_NAME),
     now,
     log,
+    ...(options.syncDirectory && { syncDirectory: options.syncDirectory }),
   });
   const notices = createBotApprovalNoticeDelivery({
     store,

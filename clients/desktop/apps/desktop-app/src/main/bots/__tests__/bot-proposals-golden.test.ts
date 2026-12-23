@@ -381,6 +381,7 @@ import {
   WorkerPipelineOwnerRequestSchema,
 } from '@canopy/protocol/canopy-core';
 import { botApprovalNoticeMessage } from '@canopy/core-runtime/node/bots/approval-notices';
+import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import {
   BOT_ACTION_TYPES,
   botActionSchema,
@@ -17569,9 +17570,11 @@ describe('Bot mode approvals ops and notices (CAN-10157 S6b)', () => {
     await compose().notices.flush();
     expect(delivered).toHaveLength(1);
     expect(delivered[0]).toMatchObject({
-      userMessageId: `bot-approval:${approvalId}:approved`,
+      userMessageId: `bot-approval-${approvalId.replaceAll('_', '-')}-approved`,
       text: 'Approved: a merge.',
     });
+    // The chat refuses a message whose ID fails this check (CAN-9905).
+    expect(isValidId(delivered[0]?.userMessageId)).toBe(true);
     expect(delivered[0]?.hidden).toContain(
       `Call RunApprovedAction with approvalId ${approvalId} to run it once.`,
     );

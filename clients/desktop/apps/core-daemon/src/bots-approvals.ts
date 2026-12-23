@@ -1,5 +1,9 @@
-import type { RuntimeModule } from '@canopy/core-runtime';
+import type {
+  PlatformOperatingSystem,
+  RuntimeModule,
+} from '@canopy/core-runtime';
 import { createCoreBotsApprovalsModule } from '@canopy/core-runtime/node/bots/approvals-module';
+import { syncBotDirectory } from '@canopy/core-runtime/node/bots/registry-store';
 import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
 import { raiseBotOwnerRequest } from './bots-monitors-proposals';
 import type { DaemonBotsCoreBundle } from './bots';
@@ -15,6 +19,8 @@ const BOT_APPROVAL_OWNER_DEADLINE_MS = 30_000;
  */
 export function createDaemonBotsApprovalsModule(options: {
   readonly dataRoot: string;
+  /** The host OS: Windows flushes the approvals folder read-write (CAN-10870). */
+  readonly os: PlatformOperatingSystem;
   readonly botsBundle: DaemonBotsCoreBundle;
   readonly brand: {
     readonly displayName: string;
@@ -31,6 +37,8 @@ export function createDaemonBotsApprovalsModule(options: {
     isEnabled: options.botsBundle.gate.isEnabled,
     refreshEnabled: options.botsBundle.gate.refresh,
     brand: options.brand,
+    syncDirectory: (directoryPath) =>
+      syncBotDirectory(directoryPath, options.os),
     deliverWatcherMessage: async (message) => {
       const answer = await raiseBotOwnerRequest(
         owner,

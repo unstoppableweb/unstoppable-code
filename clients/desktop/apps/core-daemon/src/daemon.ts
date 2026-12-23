@@ -6907,6 +6907,7 @@ async function startOwnedDaemon(
         // delivered under --split-worker, as proposal notices are not.
         botsApprovals: createDaemonBotsApprovalsModule({
           dataRoot: canonicalDataRoot,
+          os,
           botsBundle: splitBotsBundle,
           brand: splitBotsBrand,
         }),
@@ -9626,6 +9627,7 @@ async function startOwnedDaemon(
         }),
         botsApprovals: createDaemonBotsApprovalsModule({
           dataRoot: canonicalDataRoot,
+          os,
           botsBundle: bundledBotsBundle,
           brand: bundledBotsBrand,
           ...(owner && { owner }),

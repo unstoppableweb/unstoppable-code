@@ -13,6 +13,7 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { createMemoryUlidFactory } from '@canopy/protocol/memory-sync';
+import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import { stableStringify } from '@canopy/protocol/plans';
 import {
   ORCHESTRATOR_LABEL,
@@ -342,10 +343,22 @@ export interface BotAtomicWriteOptions {
     | undefined;
 }
 
-export async function syncBotDirectory(directoryPath: string): Promise<void> {
+/**
+ * The default folder flush for durable Bot writes. Windows `FlushFileBuffers`
+ * refuses a read-only handle: EPERM after the rename landed, so a durable
+ * write reported an unknown outcome (CAN-10870). `os` is the host's operating
+ * system (`PlatformServices.os`, passed by the daemon composition);
+ * core-runtime reads no `process.platform` for it. Windows opens the folder
+ * `'r+'`, as `@canopy/core-platform/directory-flush` does; an absent host
+ * value opens it read-only.
+ */
+export async function syncBotDirectory(
+  directoryPath: string,
+  os: PlatformOperatingSystem | null = null,
+): Promise<void> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(directoryPath, 'r');
+    handle = await open(directoryPath, os === 'win32' ? 'r+' : 'r');
   } catch (error) {
     const code = lockErrorCode(error);
     if (code === 'EISDIR' || code === 'EPERM' || code === 'EINVAL') return;
@@ -708,7 +721,8 @@ export interface BotRegistryStoreDependencies {
   pinScope?: BotPinScopeSource;
   /**
    * The host's folder flush for durable writes (CAN-9910). Default
-   * `syncBotDirectory`, whose read-only handle Windows refuses to flush.
+   * `syncBotDirectory` with no host OS, whose read-only handle Windows
+   * refuses to flush.
    */
   syncDirectory?: (directoryPath: string) => Promise<void>;
 }

@@ -47,6 +47,11 @@ export interface BotApprovalStoreDependencies {
   now: () => Date;
   log: (message: string, error: unknown) => void;
   newId?: () => string;
+  /**
+   * The host's folder flush for durable writes (CAN-10870). Default
+   * `syncBotDirectory` with no host OS, which Windows refuses to flush.
+   */
+  syncDirectory?: (directoryPath: string) => Promise<void>;
   /** Test seam for a write that fails before or after it lands. */
   writeAtomically?: (filePath: string, contents: string) => Promise<void>;
 }
@@ -93,6 +98,7 @@ export function createBotApprovalStore(
       writeBotFileAtomically(filePath, contents, {
         mode: 0o600,
         durable: true,
+        syncDirectory: dependencies.syncDirectory,
       }));
   const exceptionsFilePath =
     dependencies.exceptionsFilePath ??
