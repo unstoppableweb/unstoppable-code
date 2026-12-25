@@ -1,4 +1,3 @@
-// Jest-only host data for shared settings tests in the desktop source export.
 import { BRAND, BRAND_THEME_COLOR_TABLES } from '@canopy/brand/current';
 import type { WebBrandRuntime } from '@canopy/protocol/brand';
 

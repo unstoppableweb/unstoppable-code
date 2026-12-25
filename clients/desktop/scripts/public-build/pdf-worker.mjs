@@ -1,4 +1,3 @@
-// Shared PDF.js assets used by the desktop renderer; no hosted app dependency.
 import { createRequire } from 'node:module';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
