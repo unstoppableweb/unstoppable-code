@@ -1298,8 +1298,6 @@ describe('consumer boundary', () => {
       'core-peer-identity',
       'channelPeer',
     ];
-    // Source archives have no Git metadata. Audit exported JS/TS source files,
-    // skipping dependencies, dot-directories and ignored build output.
     function scan(directory: string): string[] {
       return readdirSync(path.join(ROOT, directory), { withFileTypes: true }).flatMap((entry) => {
         if (/^(node_modules|out(-.*)?|dist|coverage|\..*)$/.test(entry.name)) return [];
